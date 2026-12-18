@@ -978,6 +978,131 @@ pub struct LnNColumn {
     pub halfdiff: Vec<f64>,
 }
 
+/// Canonicalize IEEE-754 `-0.0` to `+0.0` before `.to_bits()` keying so signed
+/// zeros never split identical `lnN` signatures (`PROP-02`).
+#[inline]
+fn canonical_f64(x: f64) -> f64 {
+    if x == 0.0 { 0.0 } else { x }
+}
+
+/// Compressed signature-group cache for `ModelStructure::lnn` (`PROP-02`).
+///
+/// Collapses non-zero-rate cells sharing an identical `(col, log_hi, log_lo)` `lnN`
+/// signature into one group `g`, evaluating the asymmetric `lnN` forward exponent and
+/// `exp()` once per group and summing reverse adjoints in deterministic ascending cell
+/// order into `w_group[g]`. Enabled iff `grouped_entries <= 0.7 * raw_entries`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LnnGroups {
+    /// Number of distinct non-empty `lnN` signature groups among non-zero-rate cells.
+    pub num_groups: usize,
+    /// Compressed columns parallel to `ModelStructure::lnn`; `cols[k].cells` stores
+    /// ascending group indices `g` in `0..num_groups`.
+    pub cols: Vec<LnNColumn>,
+    /// Group index `g` for each cell `c` in `0..cells.len()`, or `u32::MAX` when
+    /// `rate[c] == 0.0` or the cell has no `lnN` effects.
+    pub cell_group: Vec<u32>,
+    /// Total compressed entries across `cols`.
+    pub grouped_entries: usize,
+    /// Total raw entries across `ModelStructure::lnn`.
+    pub raw_entries: usize,
+    /// Whether any `lnN` entry touches a zero-rate cell (`rate[c] == 0.0`), used by
+    /// `eval_yield_forward_into` (`differentiable.rs`) so `fwd.f_log` remains exact
+    /// even for zero-rate cells without impacting hot NLL/grad/HVP paths.
+    pub(crate) has_zero_rate_lnn: bool,
+}
+
+impl LnnGroups {
+    /// Build a compressed signature-group cache from `st` iff `raw_entries > 0` and
+    /// `grouped_entries <= 0.7 * raw_entries`.
+    pub fn build(st: &ModelStructure) -> Option<Self> {
+        let raw_entries: usize = st.lnn.iter().map(|c| c.cells.len()).sum();
+        if raw_entries == 0 {
+            return None;
+        }
+        let n_cells = st.cells.len();
+        let mut cell_sig: Vec<Vec<(u32, u64, u64)>> = vec![Vec::new(); n_cells];
+        let mut cell_pos: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_cells];
+        let mut has_zero_rate_lnn = false;
+
+        for (k, col) in st.lnn.iter().enumerate() {
+            let k_u32 = k as u32;
+            for (j, &c_u32) in col.cells.iter().enumerate() {
+                let c = c_u32 as usize;
+                if c >= n_cells {
+                    return None;
+                }
+                if st.rate[c] == 0.0 {
+                    has_zero_rate_lnn = true;
+                    continue;
+                }
+                let lh = col.log_hi[j];
+                let ll = col.log_lo[j];
+                if !lh.is_finite() || !ll.is_finite() {
+                    return None;
+                }
+                cell_sig[c].push((
+                    k_u32,
+                    canonical_f64(lh).to_bits(),
+                    canonical_f64(ll).to_bits(),
+                ));
+                cell_pos[c].push((k_u32, j as u32));
+            }
+        }
+
+        let mut cell_group = vec![u32::MAX; n_cells];
+        let mut sig_to_group: std::collections::HashMap<&[(u32, u64, u64)], u32> =
+            std::collections::HashMap::new();
+        let mut group_rep: Vec<usize> = Vec::new();
+        let mut grouped_entries = 0usize;
+
+        for c in 0..n_cells {
+            if cell_sig[c].is_empty() {
+                continue;
+            }
+            let sig = cell_sig[c].as_slice();
+            if let Some(&g) = sig_to_group.get(sig) {
+                cell_group[c] = g;
+            } else {
+                let g = group_rep.len() as u32;
+                sig_to_group.insert(sig, g);
+                group_rep.push(c);
+                grouped_entries += sig.len();
+                cell_group[c] = g;
+            }
+        }
+
+        if (grouped_entries as f64) > 0.7 * (raw_entries as f64) {
+            return None;
+        }
+
+        let num_groups = group_rep.len();
+        let mut cols: Vec<LnNColumn> = (0..st.lnn.len()).map(|_| LnNColumn::default()).collect();
+        for (g, &rep_c) in group_rep.iter().enumerate() {
+            let g_u32 = g as u32;
+            for &(k_u32, j_u32) in &cell_pos[rep_c] {
+                let k = k_u32 as usize;
+                let j = j_u32 as usize;
+                let src = &st.lnn[k];
+                let dst = &mut cols[k];
+                dst.cells.push(g_u32);
+                dst.log_hi.push(canonical_f64(src.log_hi[j]));
+                dst.log_lo.push(canonical_f64(src.log_lo[j]));
+                dst.avg.push(canonical_f64(src.avg[j]));
+                dst.halfdiff.push(canonical_f64(src.halfdiff[j]));
+            }
+        }
+
+        Some(Self {
+            num_groups,
+            cols,
+            cell_group,
+            grouped_entries,
+            raw_entries,
+            has_zero_rate_lnn,
+        })
+    }
+}
+
 /// How one nuisance's value enters the exponent of every cell it touches: f = avg a + halfdiff b + log_hi c +
 /// log_lo d, and df/dtheta = avg da + halfdiff db + log_hi dc + log_lo dd. Within |theta| < 0.5 only (a, b) are
 /// non-zero, beyond it only c (theta >= 0) or d (theta < 0).
@@ -1157,6 +1282,52 @@ pub struct FormulaConstraint {
     pub sigma: f64,
 }
 
+/// Classification of a non-smooth (first- or second-derivative discontinuity) boundary
+/// detected near a parameter vector (`PROP-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum KinkKind {
+    /// Asymmetric (bifurcated) Gaussian `param` constraint (`sigma_up != sigma_down`) at
+    /// `|theta - g_obs| <= tol`, where the curvature jumps between `1/sigma_down^2` and
+    /// `1/sigma_up^2`.
+    BifurcatedConstraint,
+    /// Profiled Barlow–Beeston-lite bin parameter (`GaussianBbLite` or `GammaBbLite`) clamped
+    /// at or within `tol` of a finite `bb_bounds` / `bb_range` limit.
+    BbClamp,
+    /// Zero-count (`n_obs == 0`) `GaussianBbLite` bin pinned at `mu_b == 0` or within `tol`
+    /// of the pinning transition `x_pin == x_int`, or `GammaBbLite` `beta_g <= 0` / zero-yield
+    /// boundary.
+    BbZeroPin,
+    /// Clamped sum / floor or piecewise switching boundary (`max`/`min`/`abs`/ternary floor
+    /// in yield/formula expressions, `SumClamped` floor, or negative bin-sum clamp at `0.0`).
+    SumClampedFloor,
+    /// Exotic auxiliary constraint (`trG`, `unif`, `dFD`, `dFD2`, `gmM`) at or within `tol`
+    /// of its support boundary or Fermi–Dirac edge.
+    ExoticConstraintBoundary,
+    /// Non-log vertical-morphing template bin evaluated at or within `tol` of Combine's
+    /// `1e-9` positivity clamp floor.
+    TemplateClampFloor,
+    /// Free (non-constant) model parameter at or within `tol` of a finite lower or upper box bound.
+    ActiveBound,
+}
+
+/// A single non-smooth kink or active boundary site reported by [`Model::kink_report`] (`PROP-03`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KinkSite {
+    /// Classification of the kink or boundary.
+    pub kind: KinkKind,
+    /// Human-readable identifier of the parameter, bin, constraint, expression, or template cell.
+    pub name: String,
+    /// Parameter index into `Model::names`, when the kink is tied to a specific model parameter.
+    pub param_index: Option<usize>,
+    /// Bin index into `Model::bins`, when the kink is tied to a specific bin or template cell.
+    pub bin_index: Option<usize>,
+    /// Non-negative distance to the kink/boundary (`0.0` when actively clamped, pinned, or exact).
+    pub distance: f64,
+    /// Human-readable diagnostic explanation of the kink site.
+    pub detail: String,
+}
+
 /// Merged per-bin MC statistical uncertainty model for `autoMCStats` (`REV-STAT-08`).
 ///
 /// - [`McStatModel::GaussianBbLite`] (default): CMS Combine's exact Gaussian Barlow–Beeston-lite
@@ -1296,6 +1467,9 @@ pub struct ConfigOverlay {
 pub struct Model {
     /// Shared structural core (cells, templates, systematics, formulas).
     pub(crate) structure: Arc<ModelStructure>,
+    /// Derived signature-group cache for `ModelStructure::lnn` (`PROP-02`), shared via `Arc`
+    /// for O(1) model clones and invalidated automatically on [`Model::structure_mut`].
+    pub(crate) lnn_groups: Option<Arc<LnnGroups>>,
     /// Observed count of each bin.
     pub n_obs: Vec<f64>,
     /// The parameter of interest's name (`r`), always the last parameter.
@@ -1667,8 +1841,10 @@ impl Model {
     /// Construct a [`Model`] directly from its immutable [`ModelStructure`] and lightweight
     /// [`ModelOverlay`] (`ARCH-01`).
     pub fn from_parts(structure: ModelStructure, overlay: ModelOverlay) -> Model {
+        let lnn_groups = LnnGroups::build(&structure).map(Arc::new);
         Model {
             structure: Arc::new(structure),
+            lnn_groups,
             n_obs: overlay.n_obs,
             poi: overlay.poi,
             names: overlay.names,
@@ -1702,10 +1878,24 @@ impl Model {
 
     /// Mutable access to this model's structural core via copy-on-write ([`Arc::make_mut`]).
     ///
-    /// Detaches from any other [`Model`] clones sharing the same [`ModelStructure`] before mutating.
+    /// Detaches from any other [`Model`] clones sharing the same [`ModelStructure`] before mutating
+    /// and automatically invalidates the derived `lnn_groups` cache (`PROP-02`) so stale caches are
+    /// impossible. Call [`Model::rebuild_lnn_groups`] after finishing structural edits if desired.
     #[inline]
     pub fn structure_mut(&mut self) -> &mut ModelStructure {
+        self.lnn_groups = None;
         Arc::make_mut(&mut self.structure)
+    }
+
+    /// Read-only view of the derived `lnN` signature-group compression cache, if enabled (`PROP-02`).
+    #[inline]
+    pub fn lnn_groups(&self) -> Option<&LnnGroups> {
+        self.lnn_groups.as_deref()
+    }
+
+    /// Rebuild the derived `lnN` signature-group compression cache from `self.structure` (`PROP-02`).
+    pub fn rebuild_lnn_groups(&mut self) {
+        self.lnn_groups = LnnGroups::build(&self.structure).map(Arc::new);
     }
 
     /// Whether `self` and `other` share the exact same underlying `Arc<ModelStructure>` allocation.
@@ -2225,6 +2415,7 @@ impl Model {
         // Support `hist-mode=2` unnormalized morphing (`ShapeTools.py:969-980, 1103-1106`):
         // Up/Down templates carry their own normalization directly inside the template (linear extrapolation
         // for QuadLinear) instead of splitting out an `AsymPow` lnN factor.
+        let mut lnn_mutated = false;
         {
             let st = Arc::make_mut(&mut self.structure);
             for t in &mut st.templates {
@@ -2237,6 +2428,7 @@ impl Model {
                             let mut ku = 1.0_f64;
                             let mut kd = 1.0_f64;
                             if let Some(pos) = col.cells.iter().position(|&c| c as usize == first_cell) {
+                                lnn_mutated = true;
                                 if m.scale != 0.0 {
                                     ku = (col.log_hi[pos] / m.scale).exp();
                                     kd = (-col.log_lo[pos] / m.scale).exp();
@@ -2290,6 +2482,9 @@ impl Model {
                     }
                 }
             }
+        }
+        if lnn_mutated {
+            self.rebuild_lnn_groups();
         }
         let nu = self.cell_yields(&self.initial); // pre-fit, r = 1, as at text2workspace time
         let coeff = self.cell_coeffs(&self.initial);
@@ -2624,7 +2819,10 @@ impl Model {
         self.bounds.push(bounds);
         self.gobs.push(0.0);
         self.gobs_bounds.push((f64::NEG_INFINITY, f64::INFINITY));
-        self.structure_mut().param_attributes.push(Vec::new());
+        // Only `param_attributes` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
+        Arc::make_mut(&mut self.structure)
+            .param_attributes
+            .push(Vec::new());
         Ok(idx)
     }
 
@@ -2683,11 +2881,14 @@ impl Model {
             }
         }
         let idx = self.yield_exprs.len();
-        self.structure_mut().yield_exprs.push(YieldExpr {
-            name: name.into(),
-            expr,
-            args,
-        });
+        // Only `yield_exprs` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
+        Arc::make_mut(&mut self.structure)
+            .yield_exprs
+            .push(YieldExpr {
+                name: name.into(),
+                expr,
+                args,
+            });
         Ok(idx)
     }
 
@@ -2720,12 +2921,15 @@ impl Model {
             }
         }
         let idx = self.formula_constraints.len();
-        self.structure_mut().formula_constraints.push(FormulaConstraint {
-            name: name.into(),
-            expr,
-            args,
-            sigma,
-        });
+        // Only `formula_constraints` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
+        Arc::make_mut(&mut self.structure)
+            .formula_constraints
+            .push(FormulaConstraint {
+                name: name.into(),
+                expr,
+                args,
+                sigma,
+            });
         Ok(idx)
     }
 
@@ -2752,7 +2956,10 @@ impl Model {
             self.gobs_bounds[param_idx] = gobs_b;
         }
         let idx = self.exotic_constraints.len();
-        self.structure_mut().exotic_constraints.push(constraint);
+        // Only `exotic_constraints` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
+        Arc::make_mut(&mut self.structure)
+            .exotic_constraints
+            .push(constraint);
         Ok(idx)
     }
 
@@ -3061,19 +3268,68 @@ impl Model {
 
     /// Each cell's coefficient (its yield without the unit shape): what its MC error scales with.
     pub fn cell_coeffs(&self, params: &[f64]) -> Vec<f64> {
-        let (f, _) = self.log_factor(params);
         let rp_factor = self.rate_param_factor(params);
         let ye_vals = self.yield_expr_values(params);
-        (0..self.cells.len())
-            .map(|i| {
-                let scale = match self.cell_yield_scale[i] {
-                    YieldScale::One => 1.0,
-                    YieldScale::Param(k) => params[k],
-                    YieldScale::Expr(e) => ye_vals[e],
-                };
-                self.rate[i] * f[i].exp() * rp_factor[i] * scale
-            })
-            .collect()
+        if let Some(groups) = self.lnn_groups.as_deref() {
+            let mut exp_group = vec![0.0; groups.num_groups];
+            for (column, &theta) in groups.cols.iter().zip(&params[..self.n_lnn]) {
+                if theta.abs() < 0.5 {
+                    let b = theta * h(2.0 * theta);
+                    for ((&g, &avg), &halfdiff) in
+                        column.cells.iter().zip(&column.avg).zip(&column.halfdiff)
+                    {
+                        exp_group[g as usize] += avg * theta + halfdiff * b;
+                    }
+                } else if theta >= 0.0 {
+                    for (&g, &lk) in column.cells.iter().zip(&column.log_hi) {
+                        exp_group[g as usize] += lk * theta;
+                    }
+                } else {
+                    for (&g, &lk) in column.cells.iter().zip(&column.log_lo) {
+                        exp_group[g as usize] += lk * theta;
+                    }
+                }
+            }
+            for v in &mut exp_group {
+                *v = v.exp();
+            }
+            (0..self.cells.len())
+                .map(|i| {
+                    let r = self.rate[i];
+                    if r == 0.0 {
+                        return 0.0;
+                    }
+                    let scale = match self.cell_yield_scale[i] {
+                        YieldScale::One => 1.0,
+                        YieldScale::Param(k) => params[k],
+                        YieldScale::Expr(e) => ye_vals[e],
+                    };
+                    let g = groups.cell_group[i];
+                    let base = if g == u32::MAX {
+                        r
+                    } else {
+                        r * exp_group[g as usize]
+                    };
+                    base * rp_factor[i] * scale
+                })
+                .collect()
+        } else {
+            let (f, _) = self.log_factor(params);
+            (0..self.cells.len())
+                .map(|i| {
+                    let r = self.rate[i];
+                    if r == 0.0 {
+                        return 0.0;
+                    }
+                    let scale = match self.cell_yield_scale[i] {
+                        YieldScale::One => 1.0,
+                        YieldScale::Param(k) => params[k],
+                        YieldScale::Expr(e) => ye_vals[e],
+                    };
+                    r * f[i].exp() * rp_factor[i] * scale
+                })
+                .collect()
+        }
     }
 
     /// The expected yield of every cell at `params`.
@@ -3454,6 +3710,537 @@ impl Model {
         out
     }
 
+    /// Detect non-smooth kink sites (bifurcated constraints, Barlow–Beeston clamps/zero-pins,
+    /// clamped sum/expression floors, exotic constraint boundaries, template `1e-9` floors, and
+    /// active finite parameter bounds) within `tol` of `params` using this model's own observed
+    /// counts and global observables (`PROP-03`).
+    pub fn kink_report(&self, params: &[f64], tol: f64) -> Vec<KinkSite> {
+        self.kink_report_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, tol)
+    }
+
+    /// Detect non-smooth kink sites within `tol` of `params` against explicit `(n_obs, gobs, bb_gobs)`
+    /// data slices (e.g. a [`DataOverlay`] or toy dataset) (`PROP-03`).
+    pub fn kink_report_with_data(
+        &self,
+        params: &[f64],
+        n_obs: &[f64],
+        gobs: &[f64],
+        bb_gobs: &[f64],
+        tol: f64,
+    ) -> Vec<KinkSite> {
+        let st = &self.structure;
+        let n_params = self.names.len();
+        let n_bins = st.bins.len();
+        let n_cells = st.cells.len();
+        if params.len() != n_params
+            || n_obs.len() != n_bins
+            || gobs.len() != n_params
+            || bb_gobs.len() != n_bins
+            || !tol.is_finite()
+            || tol < 0.0
+        {
+            return Vec::new();
+        }
+
+        let mut sites = Vec::new();
+
+        // 1. Bifurcated Gaussian constraints (sigma_up != sigma_down) at |theta - g_obs| <= tol
+        for c in &self.constraints {
+            if self.is_constraint_ignored(c.index) || !c.is_asymmetric() {
+                continue;
+            }
+            let dist = (params[c.index] - gobs[c.index]).abs();
+            if dist <= tol {
+                sites.push(KinkSite {
+                    kind: KinkKind::BifurcatedConstraint,
+                    name: self.names[c.index].clone(),
+                    param_index: Some(c.index),
+                    bin_index: None,
+                    distance: dist,
+                    detail: format!(
+                        "bifurcated Gaussian constraint on '{}' at |theta - g_obs| = {dist:.3e} (sigma_down={}, sigma_up={})",
+                        self.names[c.index], c.sigma_down, c.sigma_up
+                    ),
+                });
+            }
+        }
+
+        // Shared primal forward pass for BB-lite, bin-sum clamp, and template checks
+        let mut fwd = YieldForward::<f64>::default();
+        self.eval_yield_forward_fast_into(params, &mut fwd);
+
+        let mut bin_has_neg_cell = vec![false; n_bins];
+        for i in 0..n_cells {
+            if fwd.nu_c[i] * fwd.shape[i] < 0.0 {
+                bin_has_neg_cell[st.cell_bin[i]] = true;
+            }
+        }
+
+        // 2. Barlow–Beeston-lite clamps & zero-count pin boundaries (GaussianBbLite & GammaBbLite)
+        for j in 0..n_bins {
+            let v = fwd.nu_b[j];
+            let tj = fwd.t_b[j];
+            let n = n_obs[j];
+            let g = bb_gobs[j];
+            let masked = self.channel_mask[j];
+
+            if self.bb[j] && self.bb_frozen[j].is_none() {
+                let (lo, hi) = self.bb_effective_bounds(j);
+                let bb_name = st
+                    .bb_names
+                    .get(j)
+                    .cloned()
+                    .unwrap_or_else(|| st.bins[j].clone());
+
+                let push_bb_clamp =
+                    |sites: &mut Vec<KinkSite>, x_free: f64, lo: f64, hi: f64| -> bool {
+                        let lo_d = if lo.is_finite() && x_free <= lo + tol {
+                            Some((x_free - lo).max(0.0))
+                        } else {
+                            None
+                        };
+                        let hi_d = if hi.is_finite() && x_free >= hi - tol {
+                            Some((hi - x_free).max(0.0))
+                        } else {
+                            None
+                        };
+                        match (lo_d, hi_d) {
+                            (Some(dl), Some(dh)) if dl <= dh => {
+                                sites.push(KinkSite {
+                                    kind: KinkKind::BbClamp,
+                                    name: bb_name.clone(),
+                                    param_index: None,
+                                    bin_index: Some(j),
+                                    distance: dl,
+                                    detail: format!(
+                                        "BB-lite bin '{}' ('{}') x_free={x_free:.6} at/near lower clamp {lo}",
+                                        st.bins[j], bb_name
+                                    ),
+                                });
+                                true
+                            }
+                            (Some(_), Some(dh)) | (None, Some(dh)) => {
+                                sites.push(KinkSite {
+                                    kind: KinkKind::BbClamp,
+                                    name: bb_name.clone(),
+                                    param_index: None,
+                                    bin_index: Some(j),
+                                    distance: dh,
+                                    detail: format!(
+                                        "BB-lite bin '{}' ('{}') x_free={x_free:.6} at/near upper clamp {hi}",
+                                        st.bins[j], bb_name
+                                    ),
+                                });
+                                true
+                            }
+                            (Some(dl), None) => {
+                                sites.push(KinkSite {
+                                    kind: KinkKind::BbClamp,
+                                    name: bb_name.clone(),
+                                    param_index: None,
+                                    bin_index: Some(j),
+                                    distance: dl,
+                                    detail: format!(
+                                        "BB-lite bin '{}' ('{}') x_free={x_free:.6} at/near lower clamp {lo}",
+                                        st.bins[j], bb_name
+                                    ),
+                                });
+                                true
+                            }
+                            (None, None) => false,
+                        }
+                    };
+
+                match self.mc_stat_model {
+                    McStatModel::GaussianBbLite => {
+                        if masked {
+                            push_bb_clamp(&mut sites, g, lo, hi);
+                        } else if tj > 0.0 && v.is_finite() && tj.is_finite() {
+                            let bq = tj + v / tj - g;
+                            let cq = v - n - (v / tj) * g;
+                            let disc = (bq * bq - 4.0 * cq).max(0.0);
+                            let tmp = -0.5 * (bq + 1.0_f64.copysign(bq) * disc.sqrt());
+                            let x_free = if tmp == 0.0 {
+                                0.0
+                            } else {
+                                np_maximum(tmp, cq / tmp)
+                            };
+                            push_bb_clamp(&mut sites, x_free, lo, hi);
+
+                            if n == 0.0 {
+                                let x_pin = -v / tj;
+                                let x_int = g - tj;
+                                let within_bounds = (!lo.is_finite() || x_pin >= lo - tol)
+                                    && (!hi.is_finite() || x_pin <= hi + tol);
+                                if x_pin >= x_int - tol && within_bounds {
+                                    let dist = (x_int - x_pin).max(0.0);
+                                    let status = if x_pin > x_int {
+                                        "pinned at mu=0"
+                                    } else {
+                                        "near zero-pin transition"
+                                    };
+                                    sites.push(KinkSite {
+                                        kind: KinkKind::BbZeroPin,
+                                        name: bb_name.clone(),
+                                        param_index: None,
+                                        bin_index: Some(j),
+                                        distance: dist,
+                                        detail: format!(
+                                            "Gaussian BB-lite bin '{}' ('{}') with n_obs=0 is {status} (x_pin={x_pin:.6}, x_int={x_int:.6})",
+                                            st.bins[j], bb_name
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    McStatModel::GammaBbLite => {
+                        if masked {
+                            push_bb_clamp(&mut sites, g, lo, hi);
+                        } else if tj > 0.0 && v > 0.0 && v.is_finite() && tj.is_finite() {
+                            let s = v / tj;
+                            let m = s * s;
+                            let beta_g = 1.0 + g / s;
+                            let x_free = if beta_g > 0.0 {
+                                let delta_free = (n - v * beta_g) / (v + m);
+                                s * delta_free + g
+                            } else {
+                                let beta_free = n / (v + m);
+                                s * (beta_free - 1.0)
+                            };
+                            push_bb_clamp(&mut sites, x_free, lo, hi);
+                            if beta_g <= tol {
+                                let dist = beta_g.max(0.0);
+                                sites.push(KinkSite {
+                                    kind: KinkKind::BbZeroPin,
+                                    name: bb_name.clone(),
+                                    param_index: None,
+                                    bin_index: Some(j),
+                                    distance: dist,
+                                    detail: format!(
+                                        "Gamma BB-lite bin '{}' ('{}') at/near beta_g=0 zero-pin boundary (beta_g={beta_g:.6}, n_obs={n})",
+                                        st.bins[j], bb_name
+                                    ),
+                                });
+                            }
+                        } else if tj > 0.0 && v <= 0.0 && n == 0.0 {
+                            sites.push(KinkSite {
+                                kind: KinkKind::BbZeroPin,
+                                name: bb_name.clone(),
+                                param_index: None,
+                                bin_index: Some(j),
+                                distance: 0.0,
+                                detail: format!(
+                                    "Gamma BB-lite bin '{}' ('{}') has non-positive raw yield V={v:.3e} with n_obs=0",
+                                    st.bins[j], bb_name
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Bin-sum zero-floor clamp (e.g. negative rate/frozen-BB sum clamped to mu=0 when n_obs=0)
+            if !masked && n == 0.0 {
+                let mu = if self.bb[j] {
+                    if let Some(xf) = self.bb_frozen[j] {
+                        v + tj * xf
+                    } else {
+                        v
+                    }
+                } else {
+                    v
+                };
+                if (!self.bb[j] || self.bb_frozen[j].is_some())
+                    && (mu < 0.0 || (bin_has_neg_cell[j] && mu <= tol))
+                {
+                    sites.push(KinkSite {
+                        kind: KinkKind::SumClampedFloor,
+                        name: st.bins[j].clone(),
+                        param_index: None,
+                        bin_index: Some(j),
+                        distance: mu.max(0.0),
+                        detail: format!(
+                            "bin '{}' sum mu={mu:.3e} at/below 0.0 clamp floor (n_obs=0)",
+                            st.bins[j]
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 3. SumClamped / piecewise floor kinks in formula rateParams, YieldExprs, and FormulaConstraints
+        let mut arg_buf = Vec::new();
+        for fm in &st.formulas {
+            if fm.cells.is_empty() {
+                continue;
+            }
+            arg_buf.clear();
+            arg_buf.extend(fm.args.iter().map(|&k| params[k]));
+            collect_expr_kinks(&fm.expr, &arg_buf, &fm.name, tol, &mut sites);
+        }
+        for ye in &st.yield_exprs {
+            arg_buf.clear();
+            arg_buf.extend(ye.args.iter().map(|&k| params[k]));
+            collect_expr_kinks(&ye.expr, &arg_buf, &ye.name, tol, &mut sites);
+        }
+        for fc in &st.formula_constraints {
+            arg_buf.clear();
+            arg_buf.extend(fc.args.iter().map(|&k| params[k]));
+            collect_expr_kinks(&fc.expr, &arg_buf, &fc.name, tol, &mut sites);
+        }
+
+        // 4. ExoticConstraint boundaries (trG, unif, dFD, dFD2, gmM; skip ignored_constraints)
+        for ex in &st.exotic_constraints {
+            let idx = ex.param_idx();
+            if self.is_constraint_ignored(idx) {
+                continue;
+            }
+            let x = params[idx];
+            let g = gobs[idx];
+            match *ex {
+                crate::exotic_pdfs::ExoticConstraint::TruncatedGauss {
+                    ref name, lo, hi, ..
+                } => {
+                    if lo.is_finite() && x <= lo + tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: (x - lo).max(0.0),
+                            detail: format!(
+                                "trG constraint '{name}' at/near lower support boundary {lo} (val={x})"
+                            ),
+                        });
+                    }
+                    if hi.is_finite() && x >= hi - tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: (hi - x).max(0.0),
+                            detail: format!(
+                                "trG constraint '{name}' at/near upper support boundary {hi} (val={x})"
+                            ),
+                        });
+                    }
+                }
+                crate::exotic_pdfs::ExoticConstraint::Uniform {
+                    ref name, lo, hi, ..
+                } => {
+                    if lo.is_finite() && x <= lo + tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: (x - lo).max(0.0),
+                            detail: format!(
+                                "unif constraint '{name}' at/near lower support boundary {lo} (val={x})"
+                            ),
+                        });
+                    }
+                    if hi.is_finite() && x >= hi - tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: (hi - x).max(0.0),
+                            detail: format!(
+                                "unif constraint '{name}' at/near upper support boundary {hi} (val={x})"
+                            ),
+                        });
+                    }
+                }
+                crate::exotic_pdfs::ExoticConstraint::FermiDirac { ref name, .. } => {
+                    let lo = g - 1.0;
+                    let hi = g + 1.0;
+                    let dl = (x - lo).abs();
+                    if dl <= tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: dl,
+                            detail: format!(
+                                "dFD constraint '{name}' near lower window edge {lo} (val={x}, dist={dl:.3e})"
+                            ),
+                        });
+                    }
+                    let dh = (x - hi).abs();
+                    if dh <= tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: dh,
+                            detail: format!(
+                                "dFD constraint '{name}' near upper window edge {hi} (val={x}, dist={dh:.3e})"
+                            ),
+                        });
+                    }
+                }
+                crate::exotic_pdfs::ExoticConstraint::DoubleFermiDirac {
+                    ref name, lo, hi, ..
+                } => {
+                    let dl = (x - lo).abs();
+                    if dl <= tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: dl,
+                            detail: format!(
+                                "dFD2 constraint '{name}' near lower window edge {lo} (val={x}, dist={dl:.3e})"
+                            ),
+                        });
+                    }
+                    if hi > lo {
+                        let dh = (x - hi).abs();
+                        if dh <= tol {
+                            sites.push(KinkSite {
+                                kind: KinkKind::ExoticConstraintBoundary,
+                                name: name.clone(),
+                                param_index: Some(idx),
+                                bin_index: None,
+                                distance: dh,
+                                detail: format!(
+                                    "dFD2 constraint '{name}' near upper window edge {hi} (val={x}, dist={dh:.3e})"
+                                ),
+                            });
+                        }
+                    }
+                }
+                crate::exotic_pdfs::ExoticConstraint::GammaMult { ref name, .. } => {
+                    if x <= tol {
+                        sites.push(KinkSite {
+                            kind: KinkKind::ExoticConstraintBoundary,
+                            name: name.clone(),
+                            param_index: Some(idx),
+                            bin_index: None,
+                            distance: x.max(0.0),
+                            detail: format!(
+                                "gmM constraint '{name}' at/near lower support boundary 0.0 (val={x})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Template 1e-9 positivity clamp floor (non-log vertical-morphing templates)
+        for t in &st.templates {
+            if t.log || t.morphs.is_empty() {
+                continue;
+            }
+            let morph_xs: Vec<(f64, f64)> = t
+                .morphs
+                .iter()
+                .map(|m| {
+                    let x = m.scale * params[m.param];
+                    let (s, _) = smooth(x, m.region);
+                    (x, s)
+                })
+                .collect();
+            for b in 0..t.h0.len() {
+                let has_active_morph = t
+                    .morphs
+                    .iter()
+                    .any(|m| m.scale != 0.0 && (m.diff[b] != 0.0 || m.sum[b] != 0.0));
+                if !has_active_morph {
+                    continue;
+                }
+                let mut h_raw = t.h0[b];
+                for (m, &(x, s)) in t.morphs.iter().zip(&morph_xs) {
+                    h_raw += 0.5 * x * (m.diff[b] + s * m.sum[b]);
+                }
+                if h_raw <= 1e-9 + tol {
+                    let cell_idx = t.cells[b];
+                    let bin_idx = st.cell_bin[cell_idx];
+                    let (ref bname, ref pname) = st.cells[cell_idx];
+                    sites.push(KinkSite {
+                        kind: KinkKind::TemplateClampFloor,
+                        name: format!("{bname}/{pname}"),
+                        param_index: None,
+                        bin_index: Some(bin_idx),
+                        distance: (h_raw - 1e-9).max(0.0),
+                        detail: format!(
+                            "template ({bname}, {pname}) raw bin value {h_raw:.3e} at/near 1e-9 clamp floor"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 6. Active parameter bounds (|x - lo| <= tol or |hi - x| <= tol for free non-const params)
+        for (k, &x) in params.iter().enumerate() {
+            if self.constant.contains(&k) {
+                continue;
+            }
+            let (lo, hi) = self.bounds[k];
+            let lo_d = if lo.is_finite() && x <= lo + tol {
+                Some((x - lo).max(0.0))
+            } else {
+                None
+            };
+            let hi_d = if hi.is_finite() && x >= hi - tol {
+                Some((hi - x).max(0.0))
+            } else {
+                None
+            };
+            match (lo_d, hi_d) {
+                (Some(dl), Some(dh)) if dl <= dh => {
+                    sites.push(KinkSite {
+                        kind: KinkKind::ActiveBound,
+                        name: self.names[k].clone(),
+                        param_index: Some(k),
+                        bin_index: None,
+                        distance: dl,
+                        detail: format!(
+                            "parameter '{}' at/near lower bound {lo} (val={x}, dist={dl:.3e})",
+                            self.names[k]
+                        ),
+                    });
+                }
+                (Some(_), Some(dh)) | (None, Some(dh)) => {
+                    sites.push(KinkSite {
+                        kind: KinkKind::ActiveBound,
+                        name: self.names[k].clone(),
+                        param_index: Some(k),
+                        bin_index: None,
+                        distance: dh,
+                        detail: format!(
+                            "parameter '{}' at/near upper bound {hi} (val={x}, dist={dh:.3e})",
+                            self.names[k]
+                        ),
+                    });
+                }
+                (Some(dl), None) => {
+                    sites.push(KinkSite {
+                        kind: KinkKind::ActiveBound,
+                        name: self.names[k].clone(),
+                        param_index: Some(k),
+                        bin_index: None,
+                        distance: dl,
+                        detail: format!(
+                            "parameter '{}' at/near lower bound {lo} (val={x}, dist={dl:.3e})",
+                            self.names[k]
+                        ),
+                    });
+                }
+                (None, None) => {}
+            }
+        }
+
+        sites
+    }
+
     // ---- NLL and gradient ----
 
     /// The NLL at `params` with every unfrozen merged MC-stat parameter at its global observable rather than profiled:
@@ -3548,6 +4335,15 @@ impl Model {
     /// to eliminate repeated intermediate heap allocations inside tight optimization or scan loops.
     pub fn new_scratch(&self) -> NllScratch {
         NllScratch::for_model(self)
+    }
+
+    /// Allocate a reusable [`DualScratch`] buffer sized for this model (`PROP-07`).
+    ///
+    /// Pass it to [`Self::eval_dual_with_scratch`] or [`Self::eval_dual_with_data_and_scratch`]
+    /// (e.g. inside `rayon::map_init` for parallel exact Hessians or serial PCG loops) to
+    /// eliminate repeated intermediate `Dual` heap allocations.
+    pub fn new_dual_scratch(&self) -> DualScratch {
+        DualScratch::for_model(self)
     }
 
     /// Saturated Poisson NLL at `params` (`REV-NUM-01`): mathematically equal to
@@ -3656,49 +4452,144 @@ impl Model {
     // ---- Shared Generic-Scalar Yield & BB-Lite Kernel (ARCH-02) ----
 
     /// Single shared forward yield pass in generic scalar `S` (`f64` or [`Dual`]), populating `fwd`
-    /// with zero per-call heap allocations once `fwd` has capacity.
+    /// (including `fwd.f_log` for callers such as `differentiable.rs`) with zero per-call heap
+    /// allocations once `fwd` has capacity.
     pub(crate) fn eval_yield_forward_into<S: YieldScalar>(
         &self,
         params: &[S],
         fwd: &mut YieldForward<S>,
+    ) {
+        self.eval_yield_forward_inner(params, fwd, true);
+    }
+
+    /// Hot-path variant of [`Self::eval_yield_forward_into`] that skips materializing `fwd.f_log`
+    /// when `LnnGroups` compression is active (`PROP-02`).
+    pub(crate) fn eval_yield_forward_fast_into<S: YieldScalar>(
+        &self,
+        params: &[S],
+        fwd: &mut YieldForward<S>,
+    ) {
+        self.eval_yield_forward_inner(params, fwd, false);
+    }
+
+    fn eval_yield_forward_inner<S: YieldScalar>(
+        &self,
+        params: &[S],
+        fwd: &mut YieldForward<S>,
+        populate_f_log: bool,
     ) {
         let st = &self.structure;
         let n_cells = st.cells.len();
         let n_bins = st.bins.len();
 
         // 1. Asymmetric lnN log-factors & interpolation coefficients
-        fwd.f_log.clear();
-        fwd.f_log.resize(n_cells, S::ZERO);
         fwd.coeffs.clear();
         fwd.coeffs.reserve(st.n_lnn);
         for &theta in &params[..st.n_lnn] {
             fwd.coeffs.push(theta.lnn_coeffs());
         }
-        for (col, c) in st.lnn.iter().zip(&fwd.coeffs) {
-            if c.interior {
-                for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
-                    fwd.f_log[cell as usize] += c.a.scale_f64(avg) + c.b.scale_f64(hd);
-                }
-            } else if c.upper {
-                for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
-                    fwd.f_log[cell as usize] += c.c.scale_f64(lk);
-                }
-            } else {
-                for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
-                    fwd.f_log[cell as usize] += c.d.scale_f64(lk);
+        if let Some(groups) = self.lnn_groups.as_deref() {
+            fwd.group_buf.clear();
+            fwd.group_buf.resize(groups.num_groups, S::ZERO);
+            for (col, c) in groups.cols.iter().zip(&fwd.coeffs) {
+                if c.interior {
+                    for ((&g, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
+                        fwd.group_buf[g as usize] += c.a.scale_f64(avg) + c.b.scale_f64(hd);
+                    }
+                } else if c.upper {
+                    for (&g, &lk) in col.cells.iter().zip(&col.log_hi) {
+                        fwd.group_buf[g as usize] += c.c.scale_f64(lk);
+                    }
+                } else {
+                    for (&g, &lk) in col.cells.iter().zip(&col.log_lo) {
+                        fwd.group_buf[g as usize] += c.d.scale_f64(lk);
+                    }
                 }
             }
-        }
+            if populate_f_log {
+                fwd.f_log.clear();
+                fwd.f_log.resize(n_cells, S::ZERO);
+                for (i, &g) in groups.cell_group.iter().enumerate() {
+                    if g != u32::MAX {
+                        fwd.f_log[i] = fwd.group_buf[g as usize];
+                    }
+                }
+                if groups.has_zero_rate_lnn {
+                    for (col, c) in st.lnn.iter().zip(&fwd.coeffs) {
+                        if c.interior {
+                            for ((&cell, &avg), &hd) in
+                                col.cells.iter().zip(&col.avg).zip(&col.halfdiff)
+                            {
+                                let ci = cell as usize;
+                                if st.rate[ci] == 0.0 {
+                                    fwd.f_log[ci] += c.a.scale_f64(avg) + c.b.scale_f64(hd);
+                                }
+                            }
+                        } else if c.upper {
+                            for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
+                                let ci = cell as usize;
+                                if st.rate[ci] == 0.0 {
+                                    fwd.f_log[ci] += c.c.scale_f64(lk);
+                                }
+                            }
+                        } else {
+                            for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
+                                let ci = cell as usize;
+                                if st.rate[ci] == 0.0 {
+                                    fwd.f_log[ci] += c.d.scale_f64(lk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for fg in &mut fwd.group_buf {
+                *fg = fg.exp();
+            }
+            fwd.base.clear();
+            fwd.base.reserve(n_cells);
+            for i in 0..n_cells {
+                let r = st.rate[i];
+                if r == 0.0 {
+                    fwd.base.push(S::ZERO);
+                } else {
+                    let g = groups.cell_group[i];
+                    if g == u32::MAX {
+                        fwd.base.push(S::from_f64(r));
+                    } else {
+                        fwd.base.push(fwd.group_buf[g as usize].scale_f64(r));
+                    }
+                }
+            }
+        } else {
+            fwd.f_log.clear();
+            fwd.f_log.resize(n_cells, S::ZERO);
+            for (col, c) in st.lnn.iter().zip(&fwd.coeffs) {
+                if c.interior {
+                    for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
+                        fwd.f_log[cell as usize] += c.a.scale_f64(avg) + c.b.scale_f64(hd);
+                    }
+                } else if c.upper {
+                    for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
+                        fwd.f_log[cell as usize] += c.c.scale_f64(lk);
+                    }
+                } else {
+                    for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
+                        fwd.f_log[cell as usize] += c.d.scale_f64(lk);
+                    }
+                }
+            }
 
-        fwd.base.clear();
-        fwd.base.reserve(n_cells);
-        for i in 0..n_cells {
-            let r = st.rate[i];
-            fwd.base.push(if r == 0.0 {
-                S::ZERO
-            } else {
-                fwd.f_log[i].exp().scale_f64(r)
-            });
+            fwd.base.clear();
+            fwd.base.reserve(n_cells);
+            for i in 0..n_cells {
+                let r = st.rate[i];
+                fwd.base.push(if r == 0.0 {
+                    S::ZERO
+                } else {
+                    fwd.f_log[i].exp().scale_f64(r)
+                });
+            }
         }
 
         // 2. Formula rateParams & plain rateParams
@@ -4166,29 +5057,64 @@ impl Model {
             rev.w_cell.push(g_i * fwd.nu_c[i]);
         }
 
-        // lnN gradients / HVPs
-        for (k, (col, c)) in st.lnn.iter().zip(&fwd.coeffs).enumerate() {
-            if c.interior {
-                let mut avg_w = S::ZERO;
-                let mut hd_w = S::ZERO;
-                for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
-                    let wc = rev.w_cell[cell as usize];
-                    avg_w += wc.scale_f64(avg);
-                    hd_w += wc.scale_f64(hd);
+        // lnN gradients / HVPs (using signature-group compression when active, PROP-02)
+        if let Some(groups) = self.lnn_groups.as_deref() {
+            rev.w_group.clear();
+            rev.w_group.resize(groups.num_groups, S::ZERO);
+            // Deterministic ascending-cell summation into w_group[g]
+            for (i, &g) in groups.cell_group.iter().enumerate() {
+                if g != u32::MAX {
+                    rev.w_group[g as usize] += rev.w_cell[i];
                 }
-                grad_out[k] += avg_w * c.da + hd_w * c.db;
-            } else if c.upper {
-                let mut acc = S::ZERO;
-                for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
-                    acc += rev.w_cell[cell as usize].scale_f64(lk);
+            }
+            for (k, (col, c)) in groups.cols.iter().zip(&fwd.coeffs).enumerate() {
+                if c.interior {
+                    let mut avg_w = S::ZERO;
+                    let mut hd_w = S::ZERO;
+                    for ((&g, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
+                        let wg = rev.w_group[g as usize];
+                        avg_w += wg.scale_f64(avg);
+                        hd_w += wg.scale_f64(hd);
+                    }
+                    grad_out[k] += avg_w * c.da + hd_w * c.db;
+                } else if c.upper {
+                    let mut acc = S::ZERO;
+                    for (&g, &lk) in col.cells.iter().zip(&col.log_hi) {
+                        acc += rev.w_group[g as usize].scale_f64(lk);
+                    }
+                    grad_out[k] += acc * c.dc;
+                } else {
+                    let mut acc = S::ZERO;
+                    for (&g, &lk) in col.cells.iter().zip(&col.log_lo) {
+                        acc += rev.w_group[g as usize].scale_f64(lk);
+                    }
+                    grad_out[k] += acc * c.dd;
                 }
-                grad_out[k] += acc * c.dc;
-            } else {
-                let mut acc = S::ZERO;
-                for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
-                    acc += rev.w_cell[cell as usize].scale_f64(lk);
+            }
+        } else {
+            for (k, (col, c)) in st.lnn.iter().zip(&fwd.coeffs).enumerate() {
+                if c.interior {
+                    let mut avg_w = S::ZERO;
+                    let mut hd_w = S::ZERO;
+                    for ((&cell, &avg), &hd) in col.cells.iter().zip(&col.avg).zip(&col.halfdiff) {
+                        let wc = rev.w_cell[cell as usize];
+                        avg_w += wc.scale_f64(avg);
+                        hd_w += wc.scale_f64(hd);
+                    }
+                    grad_out[k] += avg_w * c.da + hd_w * c.db;
+                } else if c.upper {
+                    let mut acc = S::ZERO;
+                    for (&cell, &lk) in col.cells.iter().zip(&col.log_hi) {
+                        acc += rev.w_cell[cell as usize].scale_f64(lk);
+                    }
+                    grad_out[k] += acc * c.dc;
+                } else {
+                    let mut acc = S::ZERO;
+                    for (&cell, &lk) in col.cells.iter().zip(&col.log_lo) {
+                        acc += rev.w_cell[cell as usize].scale_f64(lk);
+                    }
+                    grad_out[k] += acc * c.dd;
                 }
-                grad_out[k] += acc * c.dd;
             }
         }
 
@@ -4332,7 +5258,7 @@ impl Model {
         let n_cells = st.cells.len();
         let n_bins = st.bins.len();
         let mut fwd = YieldForward::<f64>::default();
-        self.eval_yield_forward_into(params, &mut fwd);
+        self.eval_yield_forward_fast_into(params, &mut fwd);
 
         let mut cell_dnuc: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_cells];
         for (k, (col, c)) in st.lnn.iter().zip(&fwd.coeffs).enumerate() {
@@ -4524,23 +5450,50 @@ impl Model {
         let n_cells = st.cells.len();
         let n_bins = st.bins.len();
 
-        scratch.fwd.nu_c.clear();
-        scratch.fwd.nu_c.resize(n_cells, 0.0);
-        for (column, &theta) in st.lnn.iter().zip(&params[..st.n_lnn]) {
-            if theta.abs() < 0.5 {
-                let b = theta * h(2.0 * theta);
-                for ((&cell, &avg), &halfdiff) in
-                    column.cells.iter().zip(&column.avg).zip(&column.halfdiff)
-                {
-                    scratch.fwd.nu_c[cell as usize] += avg * theta + halfdiff * b;
+        let lnn_groups = self.lnn_groups.as_deref();
+        if let Some(groups) = lnn_groups {
+            scratch.fwd.group_buf.clear();
+            scratch.fwd.group_buf.resize(groups.num_groups, 0.0);
+            for (column, &theta) in groups.cols.iter().zip(&params[..st.n_lnn]) {
+                if theta.abs() < 0.5 {
+                    let b = theta * h(2.0 * theta);
+                    for ((&g, &avg), &halfdiff) in
+                        column.cells.iter().zip(&column.avg).zip(&column.halfdiff)
+                    {
+                        scratch.fwd.group_buf[g as usize] += avg * theta + halfdiff * b;
+                    }
+                } else if theta >= 0.0 {
+                    for (&g, &lk) in column.cells.iter().zip(&column.log_hi) {
+                        scratch.fwd.group_buf[g as usize] += lk * theta;
+                    }
+                } else {
+                    for (&g, &lk) in column.cells.iter().zip(&column.log_lo) {
+                        scratch.fwd.group_buf[g as usize] += lk * theta;
+                    }
                 }
-            } else if theta >= 0.0 {
-                for (&cell, &lk) in column.cells.iter().zip(&column.log_hi) {
-                    scratch.fwd.nu_c[cell as usize] += lk * theta;
-                }
-            } else {
-                for (&cell, &lk) in column.cells.iter().zip(&column.log_lo) {
-                    scratch.fwd.nu_c[cell as usize] += lk * theta;
+            }
+            for v in &mut scratch.fwd.group_buf {
+                *v = v.exp();
+            }
+        } else {
+            scratch.fwd.nu_c.clear();
+            scratch.fwd.nu_c.resize(n_cells, 0.0);
+            for (column, &theta) in st.lnn.iter().zip(&params[..st.n_lnn]) {
+                if theta.abs() < 0.5 {
+                    let b = theta * h(2.0 * theta);
+                    for ((&cell, &avg), &halfdiff) in
+                        column.cells.iter().zip(&column.avg).zip(&column.halfdiff)
+                    {
+                        scratch.fwd.nu_c[cell as usize] += avg * theta + halfdiff * b;
+                    }
+                } else if theta >= 0.0 {
+                    for (&cell, &lk) in column.cells.iter().zip(&column.log_hi) {
+                        scratch.fwd.nu_c[cell as usize] += lk * theta;
+                    }
+                } else {
+                    for (&cell, &lk) in column.cells.iter().zip(&column.log_lo) {
+                        scratch.fwd.nu_c[cell as usize] += lk * theta;
+                    }
                 }
             }
         }
@@ -4578,19 +5531,44 @@ impl Model {
             }
         }
 
-        for i in 0..n_cells {
-            let base = if st.rate[i] == 0.0 {
-                0.0
-            } else {
-                st.rate[i] * scratch.fwd.nu_c[i].exp()
-            };
-            let rp_i = if has_rp { scratch.fwd.rp_factor[i] } else { 1.0 };
-            let scale_i = match st.cell_yield_scale[i] {
-                YieldScale::One => 1.0,
-                YieldScale::Param(k) => params[k],
-                YieldScale::Expr(e) => scratch.ye_vals[e],
-            };
-            scratch.fwd.nu_c[i] = base * rp_i * scale_i;
+        if let Some(groups) = lnn_groups {
+            scratch.fwd.nu_c.clear();
+            scratch.fwd.nu_c.reserve(n_cells);
+            for i in 0..n_cells {
+                let r = st.rate[i];
+                let base = if r == 0.0 {
+                    0.0
+                } else {
+                    let g = groups.cell_group[i];
+                    if g == u32::MAX {
+                        r
+                    } else {
+                        r * scratch.fwd.group_buf[g as usize]
+                    }
+                };
+                let rp_i = if has_rp { scratch.fwd.rp_factor[i] } else { 1.0 };
+                let scale_i = match st.cell_yield_scale[i] {
+                    YieldScale::One => 1.0,
+                    YieldScale::Param(k) => params[k],
+                    YieldScale::Expr(e) => scratch.ye_vals[e],
+                };
+                scratch.fwd.nu_c.push(base * rp_i * scale_i);
+            }
+        } else {
+            for i in 0..n_cells {
+                let base = if st.rate[i] == 0.0 {
+                    0.0
+                } else {
+                    st.rate[i] * scratch.fwd.nu_c[i].exp()
+                };
+                let rp_i = if has_rp { scratch.fwd.rp_factor[i] } else { 1.0 };
+                let scale_i = match st.cell_yield_scale[i] {
+                    YieldScale::One => 1.0,
+                    YieldScale::Param(k) => params[k],
+                    YieldScale::Expr(e) => scratch.ye_vals[e],
+                };
+                scratch.fwd.nu_c[i] = base * rp_i * scale_i;
+            }
         }
 
         let has_shapes = !st.templates.is_empty() || !st.cell_stats.is_empty();
@@ -4713,7 +5691,7 @@ impl Model {
         saturated: bool,
         scratch: &mut NllScratch,
     ) -> (f64, Vec<f64>) {
-        self.eval_yield_forward_into(params, &mut scratch.fwd);
+        self.eval_yield_forward_fast_into(params, &mut scratch.fwd);
         if self
             .eval_bb_bins_scalar_into(
                 &scratch.fwd.nu_b,
@@ -4797,33 +5775,105 @@ impl Model {
     /// templates, BB-lite Schur terms, Gaussian/Poisson/formula constraints, and exotic auxiliary
     /// constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`, `ARCH-06`).
     pub fn eval_dual(&self, params: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+        let mut scratch = self.new_dual_scratch();
+        self.eval_dual_with_data_and_scratch(
+            params,
+            v,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            &mut scratch,
+        )
+    }
+
+    /// Exact single-pass forward-over-reverse `Dual` evaluation reusing `scratch` (`PROP-07`).
+    pub fn eval_dual_with_scratch(
+        &self,
+        params: &[f64],
+        v: &[f64],
+        scratch: &mut DualScratch,
+    ) -> (f64, Vec<f64>, Vec<f64>) {
+        self.eval_dual_with_data_and_scratch(
+            params,
+            v,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            scratch,
+        )
+    }
+
+    /// Exact single-pass forward-over-reverse `Dual` evaluation against explicit
+    /// `(n_obs, gobs, bb_gobs)` data slices (e.g. a [`DataOverlay`] or toy dataset) (`PROP-07`).
+    pub fn eval_dual_with_data(
+        &self,
+        params: &[f64],
+        v: &[f64],
+        n_obs: &[f64],
+        gobs: &[f64],
+        bb_gobs: &[f64],
+    ) -> (f64, Vec<f64>, Vec<f64>) {
+        let mut scratch = self.new_dual_scratch();
+        self.eval_dual_with_data_and_scratch(params, v, n_obs, gobs, bb_gobs, &mut scratch)
+    }
+
+    /// Exact single-pass forward-over-reverse `Dual` evaluation against explicit
+    /// `(n_obs, gobs, bb_gobs)` data slices reusing `scratch` (`PROP-07`).
+    ///
+    /// Bitwise identical to [`Self::eval_dual`] when passed `&self.n_obs`, `&self.gobs`,
+    /// and `&self.bb_gobs`.
+    pub fn eval_dual_with_data_and_scratch(
+        &self,
+        params: &[f64],
+        v: &[f64],
+        n_obs: &[f64],
+        gobs: &[f64],
+        bb_gobs: &[f64],
+        scratch: &mut DualScratch,
+    ) -> (f64, Vec<f64>, Vec<f64>) {
         let n_params = self.names.len();
-        if params.len() != n_params || v.len() != n_params {
+        let n_bins = self.structure.bins.len();
+        if params.len() != n_params
+            || v.len() != n_params
+            || n_obs.len() != n_bins
+            || gobs.len() != n_params
+            || bb_gobs.len() != n_bins
+        {
             return (f64::NAN, vec![0.0; n_params], vec![0.0; n_params]);
         }
-        let p_dual: Vec<Dual> = (0..n_params).map(|k| Dual::new(params[k], v[k])).collect();
 
-        let mut fwd = YieldForward::<Dual>::default();
-        self.eval_yield_forward_into(&p_dual, &mut fwd);
+        scratch.p_dual.clear();
+        scratch.p_dual.reserve(n_params);
+        for k in 0..n_params {
+            scratch.p_dual.push(Dual::new(params[k], v[k]));
+        }
 
-        let mut bb_eval = BbBinEval::<Dual>::default();
+        self.eval_yield_forward_fast_into(&scratch.p_dual, &mut scratch.fwd);
+
         if self
-            .eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, &self.n_obs, &self.bb_gobs, false, &mut bb_eval)
+            .eval_bb_bins_scalar_into(
+                &scratch.fwd.nu_b,
+                &scratch.fwd.t_b,
+                n_obs,
+                bb_gobs,
+                false,
+                &mut scratch.bb_eval,
+            )
             .is_err()
         {
             return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
         }
-        let mut nll = bb_eval.nll;
+        let mut nll = scratch.bb_eval.nll;
 
-        let mut rev = YieldReverseScratch::<Dual>::default();
-        let mut grad_dual = vec![Dual::ZERO; n_params];
+        scratch.grad_dual.clear();
+        scratch.grad_dual.resize(n_params, Dual::ZERO);
         self.yield_reverse_pass_into(
-            &fwd,
-            &p_dual,
-            &bb_eval.d_nll_dv,
-            &bb_eval.d_nll_dt,
-            &mut rev,
-            &mut grad_dual,
+            &scratch.fwd,
+            &scratch.p_dual,
+            &scratch.bb_eval.d_nll_dv,
+            &scratch.bb_eval.d_nll_dt,
+            &mut scratch.rev,
+            &mut scratch.grad_dual,
         );
 
         let st = &self.structure;
@@ -4831,37 +5881,41 @@ impl Model {
             if self.ignored_constraints.contains(&k) {
                 continue;
             }
-            let (val, g_obs) = (params[k], self.gobs[k]);
+            let (val, g_obs) = (params[k], gobs[k]);
             if val <= 0.0 {
                 if g_obs > 0.0 {
                     return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
                 }
                 nll += val;
-                grad_dual[k] += Dual::ONE;
+                scratch.grad_dual[k] += Dual::ONE;
             } else {
                 nll += val - g_obs * val.ln();
-                grad_dual[k] += Dual::ONE - Dual::constant(g_obs) / p_dual[k];
+                scratch.grad_dual[k] += Dual::ONE - Dual::constant(g_obs) / scratch.p_dual[k];
             }
         }
         for c in &self.constraints {
             if self.ignored_constraints.contains(&c.index) {
                 continue;
             }
-            let g_obs = self.gobs[c.index];
-            let diff = p_dual[c.index] - Dual::constant(g_obs);
+            let g_obs = gobs[c.index];
+            let diff = scratch.p_dual[c.index] - Dual::constant(g_obs);
             let sigma = if diff.v >= 0.0 { c.sigma_up } else { c.sigma_down };
             let inv_s2 = 1.0 / (sigma * sigma);
             nll += 0.5 * (diff.v / sigma).powi(2);
-            grad_dual[c.index] += Dual::new(diff.v * inv_s2, diff.d * inv_s2);
+            scratch.grad_dual[c.index] += Dual::new(diff.v * inv_s2, diff.d * inv_s2);
         }
         for fc in &st.formula_constraints {
-            let args: Vec<Dual> = fc.args.iter().map(|&k| p_dual[k]).collect();
-            let (val, df) = eval_expr_grad_dual(&fc.expr, &args);
+            scratch.fwd.arg_buf.clear();
+            scratch
+                .fwd
+                .arg_buf
+                .extend(fc.args.iter().map(|&k| scratch.p_dual[k]));
+            let (val, df) = eval_expr_grad_dual(&fc.expr, &scratch.fwd.arg_buf);
             let inv_s2 = 1.0 / (fc.sigma * fc.sigma);
             nll += 0.5 * (val.v / fc.sigma).powi(2);
             let scale = Dual::new(val.v * inv_s2, val.d * inv_s2);
             for (&k, &d) in fc.args.iter().zip(&df) {
-                grad_dual[k] += scale * d;
+                scratch.grad_dual[k] += scale * d;
             }
         }
         for ex in &st.exotic_constraints {
@@ -4869,18 +5923,18 @@ impl Model {
             if self.ignored_constraints.contains(&idx) {
                 continue;
             }
-            let (enll, egrad, ehess) = ex.nll_grad_hess_with_gobs(params[idx], self.gobs[idx]);
+            let (enll, egrad, ehess) = ex.nll_grad_hess_with_gobs(params[idx], gobs[idx]);
             if !enll.is_finite() || !egrad.is_finite() || !ehess.is_finite() {
                 return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
             }
             nll += enll;
-            grad_dual[idx] += Dual::new(egrad, ehess * v[idx]);
+            scratch.grad_dual[idx] += Dual::new(egrad, ehess * v[idx]);
         }
         if !nll.is_finite() {
             return (f64::INFINITY, vec![0.0; n_params], vec![0.0; n_params]);
         }
-        let grad: Vec<f64> = grad_dual.iter().map(|g| g.v).collect();
-        let hvp: Vec<f64> = grad_dual.iter().map(|g| g.d).collect();
+        let grad: Vec<f64> = scratch.grad_dual.iter().map(|g| g.v).collect();
+        let hvp: Vec<f64> = scratch.grad_dual.iter().map(|g| g.d).collect();
         (nll, grad, hvp)
     }
 }
@@ -4918,6 +5972,7 @@ impl BbBinSens {
 #[derive(Debug, Clone)]
 pub(crate) struct YieldForward<S> {
     pub f_log: Vec<S>,
+    pub group_buf: Vec<S>,
     pub coeffs: Vec<LnnScalarCoeffs<S>>,
     pub base: Vec<S>,
     pub formula_evals: Vec<(S, Vec<S>)>,
@@ -4942,6 +5997,7 @@ impl<S: YieldScalar> Default for YieldForward<S> {
     fn default() -> Self {
         Self {
             f_log: Vec::new(),
+            group_buf: Vec::new(),
             coeffs: Vec::new(),
             base: Vec::new(),
             formula_evals: Vec::new(),
@@ -4969,6 +6025,7 @@ impl<S: YieldScalar> Default for YieldForward<S> {
 pub(crate) struct YieldReverseScratch<S> {
     pub g_nu: Vec<S>,
     pub w_cell: Vec<S>,
+    pub w_group: Vec<S>,
     pub ye_adjoint: Vec<S>,
     pub hbar: Vec<S>,
 }
@@ -4978,6 +6035,7 @@ impl<S: YieldScalar> Default for YieldReverseScratch<S> {
         Self {
             g_nu: Vec::new(),
             w_cell: Vec::new(),
+            w_group: Vec::new(),
             ye_adjoint: Vec::new(),
             hbar: Vec::new(),
         }
@@ -5032,8 +6090,14 @@ impl NllScratch {
         let n_cells = model.structure.cells.len();
         let n_bins = model.structure.bins.len();
         let n_lnn = model.structure.n_lnn;
+        let n_groups = model.lnn_groups.as_deref().map_or(0, |g| g.num_groups);
         let mut s = Self::default();
-        s.fwd.f_log.reserve(n_cells);
+        if n_groups > 0 {
+            s.fwd.group_buf.reserve(n_groups);
+            s.rev.w_group.reserve(n_groups);
+        } else {
+            s.fwd.f_log.reserve(n_cells);
+        }
         s.fwd.coeffs.reserve(n_lnn);
         s.fwd.base.reserve(n_cells);
         s.fwd.rp_factor.reserve(n_cells);
@@ -5054,6 +6118,58 @@ impl NllScratch {
         s.bb_eval.bb_impact.reserve(n_bins);
         s.bb_eval.bb_gobs_sigma.reserve(n_bins);
         s.ye_vals.reserve(model.structure.yield_exprs.len());
+        s
+    }
+}
+
+/// Reusable scratch buffers for allocation-free repeated forward-over-reverse `Dual`
+/// HVP evaluations ([`Model::eval_dual_with_scratch`] and
+/// [`Model::eval_dual_with_data_and_scratch`]) (`PROP-07`).
+#[derive(Debug, Clone, Default)]
+pub struct DualScratch {
+    p_dual: Vec<Dual>,
+    fwd: YieldForward<Dual>,
+    rev: YieldReverseScratch<Dual>,
+    bb_eval: BbBinEval<Dual>,
+    grad_dual: Vec<Dual>,
+}
+
+impl DualScratch {
+    /// Pre-allocate `Dual` scratch buffers sized for `model`.
+    pub fn for_model(model: &Model) -> Self {
+        let n_params = model.names.len();
+        let n_cells = model.structure.cells.len();
+        let n_bins = model.structure.bins.len();
+        let n_lnn = model.structure.n_lnn;
+        let n_groups = model.lnn_groups.as_deref().map_or(0, |g| g.num_groups);
+        let mut s = Self::default();
+        s.p_dual.reserve(n_params);
+        s.grad_dual.reserve(n_params);
+        if n_groups > 0 {
+            s.fwd.group_buf.reserve(n_groups);
+            s.rev.w_group.reserve(n_groups);
+        } else {
+            s.fwd.f_log.reserve(n_cells);
+        }
+        s.fwd.coeffs.reserve(n_lnn);
+        s.fwd.base.reserve(n_cells);
+        s.fwd.rp_factor.reserve(n_cells);
+        s.fwd.scale_vec.reserve(n_cells);
+        s.fwd.nu_c.reserve(n_cells);
+        s.fwd.shape_tmpl.reserve(n_cells);
+        s.fwd.shape.reserve(n_cells);
+        s.fwd.nu_b.reserve(n_bins);
+        s.fwd.t2_b.reserve(n_bins);
+        s.fwd.t_b.reserve(n_bins);
+        s.rev.g_nu.reserve(n_cells);
+        s.rev.w_cell.reserve(n_cells);
+        s.bb_eval.x_b.reserve(n_bins);
+        s.bb_eval.d_nll_dv.reserve(n_bins);
+        s.bb_eval.d_nll_dt.reserve(n_bins);
+        s.bb_eval.bb_active.reserve(n_bins);
+        s.bb_eval.bb_pinned_zero.reserve(n_bins);
+        s.bb_eval.bb_impact.reserve(n_bins);
+        s.bb_eval.bb_gobs_sigma.reserve(n_bins);
         s
     }
 }
@@ -5202,6 +6318,213 @@ impl SparseYieldJacobian {
             }
         }
         j
+    }
+}
+
+/// Return the numeric value if `expr` is a literal constant (including negated literals).
+fn const_expr_val(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Number(v) => Some(*v),
+        Expr::Neg(inner) => const_expr_val(inner).map(|v| -v),
+        _ => None,
+    }
+}
+
+/// Walk a `formula::Expr` AST and report any clamped floor / switching kinks
+/// (`max`/`min`/`abs`/ternary comparison boundaries) within `tol` as [`KinkKind::SumClampedFloor`].
+fn collect_expr_kinks(
+    expr: &Expr,
+    args: &[f64],
+    source_name: &str,
+    tol: f64,
+    out: &mut Vec<KinkSite>,
+) {
+    match expr {
+        Expr::Number(_) | Expr::Arg(_) => {}
+        Expr::Neg(e) | Expr::Not(e) => collect_expr_kinks(e, args, source_name, tol, out),
+        Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
+            collect_expr_kinks(a, args, source_name, tol, out);
+            collect_expr_kinks(b, args, source_name, tol, out);
+        }
+        Expr::Ternary(cond, then_e, else_e) => {
+            collect_cmp_kinks(cond, args, source_name, tol, out);
+            if cond.eval_value(args) != 0.0 {
+                collect_expr_kinks(then_e, args, source_name, tol, out);
+            } else {
+                collect_expr_kinks(else_e, args, source_name, tol, out);
+            }
+        }
+        Expr::Call(name, list) => match (name.as_str(), list.len()) {
+            ("max", 2) => {
+                collect_expr_kinks(&list[0], args, source_name, tol, out);
+                collect_expr_kinks(&list[1], args, source_name, tol, out);
+                let va = list[0].eval_value(args);
+                let vb = list[1].eval_value(args);
+                match (const_expr_val(&list[0]), const_expr_val(&list[1])) {
+                    (Some(_), Some(_)) => {}
+                    (Some(floor), None) => {
+                        if vb <= floor + tol {
+                            let dist = (vb - floor).max(0.0);
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' max({floor}, expr={vb:.3e}) at/below clamp floor"
+                                ),
+                            });
+                        }
+                    }
+                    (None, Some(floor)) => {
+                        if va <= floor + tol {
+                            let dist = (va - floor).max(0.0);
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' max(expr={va:.3e}, {floor}) at/below clamp floor"
+                                ),
+                            });
+                        }
+                    }
+                    (None, None) => {
+                        let dist = (va - vb).abs();
+                        if dist <= tol {
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' max(a={va:.3e}, b={vb:.3e}) at switching boundary"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            ("min", 2) => {
+                collect_expr_kinks(&list[0], args, source_name, tol, out);
+                collect_expr_kinks(&list[1], args, source_name, tol, out);
+                let va = list[0].eval_value(args);
+                let vb = list[1].eval_value(args);
+                match (const_expr_val(&list[0]), const_expr_val(&list[1])) {
+                    (Some(_), Some(_)) => {}
+                    (Some(ceil), None) => {
+                        if vb >= ceil - tol {
+                            let dist = (ceil - vb).max(0.0);
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' min({ceil}, expr={vb:.3e}) at/above clamp ceiling"
+                                ),
+                            });
+                        }
+                    }
+                    (None, Some(ceil)) => {
+                        if va >= ceil - tol {
+                            let dist = (ceil - va).max(0.0);
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' min(expr={va:.3e}, {ceil}) at/above clamp ceiling"
+                                ),
+                            });
+                        }
+                    }
+                    (None, None) => {
+                        let dist = (va - vb).abs();
+                        if dist <= tol {
+                            out.push(KinkSite {
+                                kind: KinkKind::SumClampedFloor,
+                                name: source_name.to_string(),
+                                param_index: None,
+                                bin_index: None,
+                                distance: dist,
+                                detail: format!(
+                                    "expression '{source_name}' min(a={va:.3e}, b={vb:.3e}) at switching boundary"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            ("abs", 1) => {
+                collect_expr_kinks(&list[0], args, source_name, tol, out);
+                if const_expr_val(&list[0]).is_none() {
+                    let va = list[0].eval_value(args);
+                    let dist = va.abs();
+                    if dist <= tol {
+                        out.push(KinkSite {
+                            kind: KinkKind::SumClampedFloor,
+                            name: source_name.to_string(),
+                            param_index: None,
+                            bin_index: None,
+                            distance: dist,
+                            detail: format!(
+                                "expression '{source_name}' abs({va:.3e}) at 0.0 kink"
+                            ),
+                        });
+                    }
+                }
+            }
+            _ => {
+                for arg in list {
+                    collect_expr_kinks(arg, args, source_name, tol, out);
+                }
+            }
+        },
+    }
+}
+
+/// Detect comparison switching boundaries inside a ternary condition.
+fn collect_cmp_kinks(
+    cond: &Expr,
+    args: &[f64],
+    source_name: &str,
+    tol: f64,
+    out: &mut Vec<KinkSite>,
+) {
+    match cond {
+        Expr::Compare(_, a, b) => {
+            if !matches!((a.as_ref(), b.as_ref()), (Expr::Number(_), Expr::Number(_))) {
+                let va = a.eval_value(args);
+                let vb = b.eval_value(args);
+                let dist = (va - vb).abs();
+                if dist <= tol {
+                    out.push(KinkSite {
+                        kind: KinkKind::SumClampedFloor,
+                        name: source_name.to_string(),
+                        param_index: None,
+                        bin_index: None,
+                        distance: dist,
+                        detail: format!(
+                            "expression '{source_name}' ternary branch comparison near equality ({va:.3e} vs {vb:.3e})"
+                        ),
+                    });
+                }
+            }
+        }
+        Expr::Not(e) => collect_cmp_kinks(e, args, source_name, tol, out),
+        Expr::Logic(_, a, b) => {
+            collect_cmp_kinks(a, args, source_name, tol, out);
+            collect_cmp_kinks(b, args, source_name, tol, out);
+        }
+        _ => {}
     }
 }
 

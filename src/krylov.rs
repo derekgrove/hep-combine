@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use crate::lbfgs;
 use crate::model::{
-    eval_expr_grad_dual, BbBinEval, BbBinSens, Dual, McStatModel, Model, YieldForward,
-    YieldReverseScratch,
+    eval_expr_grad_dual, BbBinEval, BbBinSens, Dual, DualScratch, McStatModel, Model,
+    YieldForward, YieldReverseScratch,
 };
 use crate::pyfmt::g;
 
@@ -105,7 +105,7 @@ pub fn directional_decomposition(
 
     // 1–5. Shared generic-scalar forward yield pass in Dual
     let mut fwd = YieldForward::<Dual>::default();
-    model.eval_yield_forward_into(&p_dual, &mut fwd);
+    model.eval_yield_forward_fast_into(&p_dual, &mut fwd);
 
     // 6–7. Shared generic-scalar Barlow–Beeston-lite (Gaussian or Gamma) & data NLL adjoints in Dual
     let mut bb_eval = BbBinEval::<Dual>::default();
@@ -289,8 +289,7 @@ pub fn directional_decomposition(
 
 /// Compute `(nll, grad, H(params) * v)` in a single $O(\text{nnz})$ forward-over-reverse pass.
 pub fn nll_grad_hvp(model: &Model, params: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
-    let d = directional_decomposition(model, params, v);
-    (d.nll, d.grad, d.hvp)
+    model.eval_dual(params, v)
 }
 
 /// Exact matrix-free Hessian-vector product $H(\theta)\mathbf{v}$ in $O(\text{nnz})$ time
@@ -302,7 +301,7 @@ pub fn nll_grad_hvp(model: &Model, params: &[f64], v: &[f64]) -> (f64, Vec<f64>,
 /// with the exact Implicit-Function-Theorem Schur complement, `gmN` Poisson, `cell_stats`,
 /// symmetric & bifurcated Gaussian `Constraint`, `FormulaConstraint`, and `channel_mask`.
 pub fn hvp(model: &Model, params: &[f64], v: &[f64]) -> Vec<f64> {
-    directional_decomposition(model, params, v).hvp
+    model.eval_dual(params, v).2
 }
 
 /// Restrict [`hvp`] cleanly to free parameters: indices in `fixed` and `model.constant`
@@ -410,11 +409,37 @@ fn symmetrize_with_asymmetry(raw: &DMatrix<f64>) -> (DMatrix<f64>, f64) {
 
 /// Compute the exact $N_{\text{free}} \times N_{\text{free}}$ analytic Hessian of `model` at
 /// `params` over all parameters not in `fixed` or `model.constant`, using $N_{\text{free}}$
-/// exact forward-over-reverse HVPs (`Model::eval_dual`) with zero finite-difference step noise.
+/// exact forward-over-reverse HVPs (`Model::eval_dual_with_scratch`) with zero finite-difference
+/// step noise and per-thread [`DualScratch`] reuse (`PROP-07`).
 ///
 /// Automatically parallelizes across columns with `rayon` when $N_{\text{free}} \ge 8$.
 pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHessian {
+    exact_hessian_with_data(
+        model,
+        params,
+        fixed,
+        &model.n_obs,
+        &model.gobs,
+        &model.bb_gobs,
+    )
+}
+
+/// Compute the exact $N_{\text{free}} \times N_{\text{free}}$ analytic Hessian of `model` at
+/// `params` against explicit `(n_obs, gobs, bb_gobs)` data slices (e.g. a [`crate::model::DataOverlay`]
+/// or toy dataset), reusing per-thread [`DualScratch`] buffers via `rayon::map_init` (`PROP-07`).
+///
+/// Automatically parallelizes across columns with `rayon` when $N_{\text{free}} \ge 8$ and is
+/// bit-reproducible across arbitrary rayon thread counts.
+pub fn exact_hessian_with_data(
+    model: &Model,
+    params: &[f64],
+    fixed: &[usize],
+    n_obs: &[f64],
+    gobs: &[f64],
+    bb_gobs: &[f64],
+) -> ExactHessian {
     let n_all = model.names.len();
+    let n_bins = model.bins.len();
     let is_fixed = build_fixed_mask(model, fixed);
     let free_indices: Vec<usize> = (0..n_all).filter(|&k| !is_fixed[k]).collect();
     let names: Vec<String> = free_indices
@@ -423,7 +448,11 @@ pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHes
         .collect();
     let nf = free_indices.len();
 
-    if params.len() != n_all {
+    if params.len() != n_all
+        || n_obs.len() != n_bins
+        || gobs.len() != n_all
+        || bb_gobs.len() != n_bins
+    {
         return ExactHessian {
             free_indices,
             names,
@@ -436,7 +465,8 @@ pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHes
     }
 
     if nf == 0 {
-        let (nll, _) = model.nll_and_grad(params);
+        let zero_v = vec![0.0; n_all];
+        let (nll, _, _) = model.eval_dual_with_data(params, &zero_v, n_obs, gobs, bb_gobs);
         return ExactHessian {
             free_indices,
             names,
@@ -448,23 +478,48 @@ pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHes
         };
     }
 
-    let eval_col = |j: usize| -> (f64, Vec<f64>, Vec<f64>) {
-        let mut e = vec![0.0; n_all];
-        e[free_indices[j]] = 1.0;
-        let (val, g_full, hv_full) = model.eval_dual(params, &e);
-        let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
-        let g_sub = if j == 0 {
-            free_indices.iter().map(|&k| g_full[k]).collect()
-        } else {
-            Vec::new()
-        };
-        (val, g_sub, col)
-    };
-
     let cols: Vec<(f64, Vec<f64>, Vec<f64>)> = if nf >= 8 {
-        (0..nf).into_par_iter().map(eval_col).collect()
+        (0..nf)
+            .into_par_iter()
+            .map_init(
+                || (model.new_dual_scratch(), vec![0.0; n_all]),
+                |(scratch, e), j| {
+                    let k_j = free_indices[j];
+                    e[k_j] = 1.0;
+                    let (val, g_full, hv_full) = model.eval_dual_with_data_and_scratch(
+                        params, e, n_obs, gobs, bb_gobs, scratch,
+                    );
+                    e[k_j] = 0.0;
+                    let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
+                    let g_sub = if j == 0 {
+                        free_indices.iter().map(|&k| g_full[k]).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (val, g_sub, col)
+                },
+            )
+            .collect()
     } else {
-        (0..nf).map(eval_col).collect()
+        let mut scratch = model.new_dual_scratch();
+        let mut e = vec![0.0; n_all];
+        (0..nf)
+            .map(|j| {
+                let k_j = free_indices[j];
+                e[k_j] = 1.0;
+                let (val, g_full, hv_full) = model.eval_dual_with_data_and_scratch(
+                    params, &e, n_obs, gobs, bb_gobs, &mut scratch,
+                );
+                e[k_j] = 0.0;
+                let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
+                let g_sub = if j == 0 {
+                    free_indices.iter().map(|&k| g_full[k]).collect()
+                } else {
+                    Vec::new()
+                };
+                (val, g_sub, col)
+            })
+            .collect()
     };
 
     let nll = cols[0].0;
@@ -502,7 +557,7 @@ pub fn exact_hessian(model: &Model, params: &[f64], fixed: &[usize]) -> ExactHes
 
 /// Compute the exact full $N \times N$ analytic Hessian of `model` at `params` across all
 /// `model.names.len()` parameters via exact forward-over-reverse HVPs (parallelized with
-/// `rayon` when $N \ge 8$).
+/// `rayon` when $N \ge 8$, reusing per-thread [`DualScratch`] buffers via `map_init`, `PROP-07`).
 pub fn exact_hessian_full(model: &Model, params: &[f64]) -> DMatrix<f64> {
     let n = model.names.len();
     if params.len() != n {
@@ -511,16 +566,30 @@ pub fn exact_hessian_full(model: &Model, params: &[f64]) -> DMatrix<f64> {
     if n == 0 {
         return DMatrix::zeros(0, 0);
     }
-    let eval_col = |j: usize| -> (f64, Vec<f64>) {
-        let mut e = vec![0.0; n];
-        e[j] = 1.0;
-        let (val, _, hv) = model.eval_dual(params, &e);
-        (val, hv)
-    };
     let cols: Vec<(f64, Vec<f64>)> = if n >= 8 {
-        (0..n).into_par_iter().map(eval_col).collect()
+        (0..n)
+            .into_par_iter()
+            .map_init(
+                || (model.new_dual_scratch(), vec![0.0; n]),
+                |(scratch, e), j| {
+                    e[j] = 1.0;
+                    let (val, _, hv) = model.eval_dual_with_scratch(params, e, scratch);
+                    e[j] = 0.0;
+                    (val, hv)
+                },
+            )
+            .collect()
     } else {
-        (0..n).map(eval_col).collect()
+        let mut scratch = model.new_dual_scratch();
+        let mut e = vec![0.0; n];
+        (0..n)
+            .map(|j| {
+                e[j] = 1.0;
+                let (val, _, hv) = model.eval_dual_with_scratch(params, &e, &mut scratch);
+                e[j] = 0.0;
+                (val, hv)
+            })
+            .collect()
     };
     if !cols[0].0.is_finite() {
         return DMatrix::from_element(n, n, f64::NAN);
@@ -1327,6 +1396,7 @@ pub fn hinv_solve(
         });
     }
     let mut p_full = vec![0.0; n];
+    let mut dual_scratch = model.new_dual_scratch();
 
     // EXT-27: test convergence in the scale-invariant preconditioned norm
     // sqrt(r^T M^-1 r) <= tol * sqrt(b^T M^-1 b) instead of raw unscaled ||r||_2, so correlated
@@ -1340,7 +1410,9 @@ pub fn hinv_solve(
         for (&idx, &pi) in free.iter().zip(&p) {
             p_full[idx] = pi;
         }
-        let ap_full = hvp(model, params, &p_full);
+        let ap_full = model
+            .eval_dual_with_scratch(params, &p_full, &mut dual_scratch)
+            .2;
         iterations += 1;
 
         let mut pap = 0.0;
@@ -1367,7 +1439,9 @@ pub fn hinv_solve(
         }
         if rz_new.max(0.0).sqrt() <= target_m {
             // Certify true preconditioned residual to prevent recurrence drift on ill-conditioned systems
-            let ax_full = hvp(model, params, &x);
+            let ax_full = model
+                .eval_dual_with_scratch(params, &x, &mut dual_scratch)
+                .2;
             let mut true_rz = 0.0;
             for (j, &idx) in free.iter().enumerate() {
                 r[j] = rhs[idx] - ax_full[idx];
@@ -1396,7 +1470,9 @@ pub fn hinv_solve(
         rz = rz_new;
     }
 
-    let final_ax = hvp(model, params, &x);
+    let final_ax = model
+        .eval_dual_with_scratch(params, &x, &mut dual_scratch)
+        .2;
     let mut residual_norm2 = 0.0;
     let mut precond_res2 = 0.0;
     for (j, &idx) in free.iter().enumerate() {
@@ -1626,6 +1702,7 @@ fn steihaug_toint_cg(
     delta: f64,
     cg_tol_factor: f64,
     cg_max_iter: usize,
+    dual_scratch: &mut DualScratch,
 ) -> SteihaugStep {
     let nf = free.len();
     let nm = moving.len();
@@ -1683,7 +1760,9 @@ fn steihaug_toint_cg(
         for (j, &fi) in moving.iter().enumerate() {
             d_full[free[fi]] = d[j];
         }
-        let hd_full = hvp(model, full_point, &d_full);
+        let hd_full = model
+            .eval_dual_with_scratch(full_point, &d_full, dual_scratch)
+            .2;
         hvps += 1;
 
         let mut dhd = 0.0;
@@ -1841,8 +1920,13 @@ pub fn fit_krylov(
         }
         p
     };
-    let fg = |x: &[f64]| -> (f64, Vec<f64>) {
-        let (v, gr) = model.nll_and_grad(&expand(x));
+    let mut nll_scratch = model.new_scratch();
+    let mut full_buf = full.clone();
+    let mut fg = |x: &[f64]| -> (f64, Vec<f64>) {
+        for (i, &k) in free.iter().enumerate() {
+            full_buf[k] = x[i];
+        }
+        let (v, gr) = model.nll_and_grad_with_scratch(&full_buf, &mut nll_scratch);
         let g_free: Vec<f64> = free.iter().map(|&k| gr[k]).collect();
         if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
             (f64::INFINITY, vec![0.0; free.len()])
@@ -1852,7 +1936,7 @@ pub fn fit_krylov(
     };
 
     if nf == 0 {
-        let (nll, _) = model.nll_and_grad(&full);
+        let (nll, _) = model.nll_and_grad_with_scratch(&full, &mut nll_scratch);
         return Ok(KrylovFitResult {
             names,
             values: Vec::new(),
@@ -1947,6 +2031,8 @@ pub fn fit_krylov(
     let mut converged = false;
     let mut last_neg_curv = false;
 
+    let mut dual_scratch = model.new_dual_scratch();
+
     if f_cur.is_finite() {
         for it in 0..opts.max_outer_iter {
             outer_iters = it + 1;
@@ -1971,6 +2057,7 @@ pub fn fit_krylov(
                 delta,
                 opts.cg_tol_factor,
                 opts.cg_max_iter,
+                &mut dual_scratch,
             );
             total_hvps += st.hvps;
             last_neg_curv = st.neg_curv;
@@ -1996,7 +2083,9 @@ pub fn fit_krylov(
                 for (i, &k) in free.iter().enumerate() {
                     s_full[k] = s[i];
                 }
-                let hs_full = hvp(model, &full_cur, &s_full);
+                let hs_full = model
+                    .eval_dual_with_scratch(&full_cur, &s_full, &mut dual_scratch)
+                    .2;
                 total_hvps += 1;
                 let mut gs = 0.0;
                 let mut shs = 0.0;
@@ -2034,7 +2123,9 @@ pub fn fit_krylov(
                     for (i, &k) in free.iter().enumerate() {
                         s_full[k] = s[i];
                     }
-                    let hs_full = hvp(model, &full_cur, &s_full);
+                    let hs_full = model
+                        .eval_dual_with_scratch(&full_cur, &s_full, &mut dual_scratch)
+                        .2;
                     total_hvps += 1;
                     let mut gs = 0.0;
                     let mut shs = 0.0;

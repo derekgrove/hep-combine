@@ -627,8 +627,13 @@ fn minimize_global_with_bordered_hessian(
             }
             p
         };
-        let fg = |x: &[f64]| {
-            let (v, gr) = model.nll_and_grad(&expand(x));
+        let mut full_buf = full.clone();
+        let mut nll_scratch = model.new_scratch();
+        let mut fg = |x: &[f64]| {
+            for (k, &i) in free_all.iter().enumerate() {
+                full_buf[i] = x[k];
+            }
+            let (v, gr) = model.nll_and_grad_with_scratch(&full_buf, &mut nll_scratch);
             let g_free: Vec<f64> = free_all.iter().map(|&i| gr[i]).collect();
             if !v.is_finite() || g_free.iter().any(|c| !c.is_finite()) {
                 (f64::INFINITY, vec![0.0; free_all.len()])
@@ -641,7 +646,7 @@ fn minimize_global_with_bordered_hessian(
             ..lbfgs::Options::default()
         };
         let out = lbfgs::minimize_preconditioned(
-            &mut |p: &[f64]| fg(p),
+            &mut fg,
             &x0,
             &bounds,
             &lbfgs_opts,
@@ -690,8 +695,9 @@ fn polish_global_minimum(
         return;
     }
     let n = model.names.len();
+    let mut scratch = model.new_scratch();
     for _step in 0..3 {
-        let (cur_nll, grad) = model.nll_and_grad(point);
+        let (cur_nll, grad) = model.nll_and_grad_with_scratch(point, &mut scratch);
         *evals += 1;
         if !cur_nll.is_finite() || grad.iter().any(|g| !g.is_finite()) {
             break;
@@ -775,7 +781,7 @@ fn polish_global_minimum(
                     cand[k] = (point[k] + alpha * pcg.solution[k]).clamp(lo, hi);
                 }
             }
-            let (cand_nll, cand_g) = model.nll_and_grad(&cand);
+            let (cand_nll, cand_g) = model.nll_and_grad_with_scratch(&cand, &mut scratch);
             *evals += 1;
             if !cand_nll.is_finite() {
                 continue;
@@ -1550,6 +1556,7 @@ fn apply_resolved_signal_point(
         }
     }
 
+    m.rebuild_lnn_groups();
     Ok(m)
 }
 
@@ -1927,6 +1934,7 @@ struct WarmProfile<'a> {
     memo: Vec<(f64, f64)>,
     evals: usize,
     diagnostics: Vec<String>,
+    scratch: crate::model::NllScratch,
 }
 
 impl<'a> WarmProfile<'a> {
@@ -1960,6 +1968,7 @@ impl<'a> WarmProfile<'a> {
             memo: vec![(best_r, min_nll)],
             evals: initial_evals,
             diagnostics: Vec::new(),
+            scratch: model.new_scratch(),
         }
     }
 
@@ -1978,6 +1987,7 @@ impl<'a> WarmProfile<'a> {
         let poi_name = model.poi.clone();
         let (lo, hi) = model.bounds[poi_idx];
         let mut evals = 0usize;
+        let mut scratch = model.new_scratch();
 
         let mut tangent_dr: Option<Vec<f64>> = None;
         let mut info_r: Option<f64> = None;
@@ -2018,7 +2028,7 @@ impl<'a> WarmProfile<'a> {
                         if raw_r.is_finite() && raw_r.abs() > 0.0 {
                             for alpha in [1.0_f64, 0.5, 0.25, 0.125] {
                                 let cand = tangent_step(model, theta_b, tan_v, alpha * raw_r);
-                                let v = model.nll(&cand);
+                                let v = model.nll_with_scratch(&cand, &mut scratch);
                                 evals += 1;
                                 if v.is_finite() && (!nll_b.is_finite() || v <= nll_b + 1e-9) {
                                     pred_start = Some(cand);
@@ -2233,6 +2243,7 @@ impl<'a> WarmProfile<'a> {
             memo,
             evals,
             diagnostics: prof_diagnostics,
+            scratch,
         })
     }
 
@@ -2250,7 +2261,7 @@ impl<'a> WarmProfile<'a> {
         if !any_free_nuis {
             let mut pt = self.best_point.clone();
             pt[self.poi_idx] = r;
-            let v = self.model.nll(&pt);
+            let v = self.model.nll_with_scratch(&pt, &mut self.scratch);
             self.evals += 1;
             if v.is_finite() {
                 self.solutions.push((r, pt));
@@ -2272,8 +2283,8 @@ impl<'a> WarmProfile<'a> {
 
         let chosen_start = if let Some(ref tan_v) = self.tangent_dr {
             let tan_cand = tangent_step(self.model, near_pt, tan_v, r - *near_r);
-            let nll_raw = self.model.nll(&raw_start);
-            let nll_tan = self.model.nll(&tan_cand);
+            let nll_raw = self.model.nll_with_scratch(&raw_start, &mut self.scratch);
+            let nll_tan = self.model.nll_with_scratch(&tan_cand, &mut self.scratch);
             self.evals += 2;
             if nll_tan.is_finite() && (!nll_raw.is_finite() || nll_tan < nll_raw) {
                 tan_cand
