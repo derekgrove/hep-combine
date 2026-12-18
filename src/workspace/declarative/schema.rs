@@ -404,7 +404,11 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
             "observables",
         ],
         hs3_type: HS3_DIST_GENERIC,
-        hs3_aliases: &[HS3_DIST_GENERIC],
+        hs3_aliases: &[
+            HS3_DIST_GENERIC,
+            "cms::ggzz_background_dist",
+            "cms::qqzz_background_dist",
+        ],
         hs3_allowed_keys: &[
             "name",
             "type",
@@ -414,6 +418,11 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
             "args",
             "parameters",
             "observables",
+            "m4l",
+            "a1",
+            "a2",
+            "a3",
+            "a4",
         ],
         canonical_fields: &["formula", "dependents"],
     },
@@ -839,7 +848,10 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
             "morph_sums",
         ],
         hs3_type: HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D,
-        hs3_aliases: &[HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D],
+        hs3_aliases: &[
+            HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D,
+            "cms::fastverticalinterphistpdf2d2",
+        ],
         hs3_allowed_keys: &[
             "name",
             "type",
@@ -847,6 +859,7 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
             "y",
             "coefs",
             "coefficients",
+            "coefList",
             "funcs",
             "pdfs",
             "smooth_region",
@@ -1053,6 +1066,7 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
         hs3_aliases: &[
             HS3_DIST_FAST_VERTICAL_INTERP_HIST,
             "fast_vertical_interp_hist_pdf2_dist",
+            "cms::fastverticalinterphistpdf2",
         ],
         hs3_allowed_keys: &[
             "name",
@@ -1060,6 +1074,7 @@ pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
             "x",
             "coefs",
             "coefficients",
+            "coefList",
             "funcs",
             "pdfs",
             "smooth_region",
@@ -1497,14 +1512,24 @@ pub const FUNC_SCHEMAS: &[FuncSchemaSpec] = &[
             "factors",
         ],
         hs3_type: "process_normalization",
-        hs3_aliases: &["process_normalization", "process_norm"],
+        hs3_aliases: &[
+            "process_normalization",
+            "process_norm",
+            "cms::process_normalization",
+        ],
         hs3_allowed_keys: &[
             "name",
             "type",
             "nominal",
+            "nominalValue",
             "sym_log_kappas",
+            "thetaList",
+            "logKappa",
             "asym_log_kappas",
+            "asymmThetaList",
+            "logAsymmKappa",
             "other_factors",
+            "otherFactorList",
         ],
     },
     FuncSchemaSpec {
@@ -1514,8 +1539,16 @@ pub const FUNC_SCHEMAS: &[FuncSchemaSpec] = &[
         toml_aliases: &["asym_pow"],
         toml_allowed_keys: &["name", "kind", "kappa_low", "kappa_high", "theta"],
         hs3_type: "asym_pow",
-        hs3_aliases: &["asym_pow"],
-        hs3_allowed_keys: &["name", "type", "kappa_low", "kappa_high", "theta"],
+        hs3_aliases: &["asym_pow", "cms::asympow"],
+        hs3_allowed_keys: &[
+            "name",
+            "type",
+            "kappa_low",
+            "kappaLow",
+            "kappa_high",
+            "kappaHigh",
+            "theta",
+        ],
     },
     FuncSchemaSpec {
         kind: FuncKind::Spline1D,
@@ -1872,13 +1905,36 @@ pub fn classify_hs3_dialect(root: &JsonValue) -> Hs3Dialect {
     if dists.is_empty() {
         return Hs3Dialect::Empty;
     }
+    let mut main_dist_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut aux_dist_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    if let Some(lhs) = root.get("likelihoods").and_then(JsonValue::as_array) {
+        for lh in lhs {
+            if let Some(arr) = lh.get("distributions").and_then(JsonValue::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        main_dist_names.insert(s);
+                    }
+                }
+            }
+            if let Some(arr) = lh.get("aux_distributions").and_then(JsonValue::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        aux_dist_names.insert(s);
+                    }
+                }
+            }
+        }
+    }
     let mut has_histfactory = false;
     let mut has_non_aux_parametric = false;
     for d in dists {
         let dtype = d.get("type").and_then(JsonValue::as_str).unwrap_or("");
+        let dname = d.get("name").and_then(JsonValue::as_str).unwrap_or("");
         match resolve_hs3_dist_kind(dtype) {
             Some(Hs3DistKind::HistFactory) => has_histfactory = true,
             Some(kind) if kind.is_binned_auxiliary() => {}
+            Some(Hs3DistKind::Parametric(PdfKind::GenericPdf))
+                if aux_dist_names.contains(dname) && !main_dist_names.contains(dname) => {}
             _ => has_non_aux_parametric = true,
         }
     }
