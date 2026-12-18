@@ -1721,8 +1721,8 @@ data = "data"
     );
     assert_eq!(
         v["functions"][0]["expression"].as_str(),
-        Some("-@0"),
-        "exported HS3 must negate lambda via standard generic_function: {exported}"
+        Some("-lam"),
+        "exported HS3 must negate lambda via portable named generic_function: {exported}"
     );
     let ws_rt = parse_hs3_json(&exported, None).expect("re-parse exported HS3");
     assert_eq!(ws_rt.pdf("bkg"), ws_decl.pdf("bkg"));

@@ -211,8 +211,8 @@ fn two_phase_fit_matches_full_budget_raw_nll_and_consistent_edm() {
 
 #[test]
 fn two_phase_offset_invariance_huge_counts_and_extreme_scale_rev19() {
-    // 1. Huge Poisson counts (`n_obs ~ 1e7`, raw NLL ~ -1.5e8): Phase 1 constant shift keeps
-    //    `ftol = 1e-7` offset-independent while `FitResult::nll` remains raw.
+    // 1. Huge Poisson counts (`n_obs ~ 1e7`, raw NLL ~ -1.5e8, >=8 free params so two-phase
+    //    Phase 1 runs): constant shift keeps `ftol = 1e-7` offset-independent while `FitResult::nll` remains raw.
     let huge_card = "\
 imax 2
 jmax 1
@@ -228,15 +228,21 @@ rate         1000000  8900000  1500000  18400000
 ---------------
 lumi   lnN   1.02     1.02     1.02     1.02
 bkg_u  lnN   -        1.05     -        0.97
+s1     lnN   1.01     -        1.02     -
+s2     lnN   -        1.01     -        1.01
+s3     lnN   1.015    -        0.99     -
+s4     lnN   -        0.99     -        1.015
+s5     lnN   1.005    1.005    -        -
 ";
     let huge_model = model_from_text(huge_card);
+    assert!(huge_model.names.len() >= 8);
     let res = fit(&huge_model, &[], None, &quiet).expect("huge-count fit");
     assert!(res.converged, "huge-count fit failed: {}", res.message);
     let raw = huge_model.nll(&res.point);
     assert!((res.nll - raw).abs() <= 1e-11 * raw.abs().max(1.0));
     assert!(res.edm < 1e-6);
 
-    // 2. Extreme-scale rateParam (`1e6` scale): REV-19 curvature rescaling works cleanly in Phase 1.
+    // 2. Extreme-scale rateParam (`1e6` scale, >=8 free params): REV-19 curvature rescaling works cleanly in Phase 1.
     let extreme_card = "\
 imax 2
 jmax 1
@@ -251,9 +257,15 @@ process      0    1      0    1
 rate         1    1      50   1000
 ---------------
 lumi   lnN   1.02 1.02   1.02 1.02
+e1     lnN   1.01 -      1.02 -
+e2     lnN   -    1.01   -    1.02
+e3     lnN   1.01 -      0.99 -
+e4     lnN   -    0.99   -    1.01
+e5     lnN   -    -      1.01 1.01
 k_cr   rateParam cr bkg 100.0 [1.0,1e9]
 ";
     let ext_model = model_from_text(extreme_card);
+    assert!(ext_model.names.len() >= 8);
     let ext_res = fit(&ext_model, &[], None, &quiet).expect("extreme-scale fit");
     assert!(
         ext_res.converged,
