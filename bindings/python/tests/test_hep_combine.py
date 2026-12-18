@@ -244,6 +244,8 @@ class TestModuleMetadata(unittest.TestCase):
         self.assertIn("Model", hep_combine.__all__)
         self.assertIn("FitResult", hep_combine.__all__)
         self.assertIn("Workspace", hep_combine.__all__)
+        self.assertIn("load_binned_hs3", hep_combine.__all__)
+        self.assertIn("load_binned_hs3_json", hep_combine.__all__)
         self.assertEqual(hep_combine.Model.__module__, "hep_combine")
         self.assertEqual(hep_combine.FitResult.__module__, "hep_combine")
         self.assertEqual(hep_combine.Workspace.__module__, "hep_combine")
@@ -540,6 +542,97 @@ class TestWorkspacesAndAutoRebin(unittest.TestCase):
 
             with self.assertRaises(NotImplementedError):
                 ws.envelope_scan(n_points=5)
+
+            hs3_portable = json.loads(ws.export_hs3_json(profile="portable_exact"))
+            self.assertEqual(hs3_portable["metadata"]["hs3_version"], "0.2")
+
+    def test_v21_hs3_interop_and_kink_diagnostics(self) -> None:
+        # 1. Binned portable exact HS3 v0.2 export, warnings, and file/string round-trip
+        model = hep_combine.Model.from_text(CLEAN_CARD, name="clean.txt")
+        fit_ref = model.fit()
+        self.assertEqual(fit_ref.hessian_method, "FdStraddle")
+        self.assertEqual(fit_ref.hessian_method, fit_ref.to_dict()["hessian_method"])
+        self.assertIsInstance(fit_ref.kink_sites, list)
+
+        hs3_json, warnings = model.export_hs3_with_warnings(
+            name="clean_hs3", profile="portable_exact"
+        )
+        self.assertIsInstance(warnings, list)
+        doc = json.loads(hs3_json)
+        self.assertEqual(doc["metadata"]["hs3_version"], "0.2")
+        self.assertIn("hep_combine", doc.get("misc", {}))
+        self.assertEqual(hs3_json, model.export_hs3(name="clean_hs3"))
+
+        # Compact-approx and legacy-inline profiles also succeed; unknown profile raises ValueError
+        compact_json, compact_warn = model.export_hs3_with_warnings(profile="compact_approx")
+        self.assertEqual(json.loads(compact_json)["metadata"]["hs3_version"], "0.2")
+        self.assertIsInstance(compact_warn, list)
+        legacy_json = model.export_hs3(profile="legacy_inline")
+        self.assertEqual(json.loads(legacy_json)["metadata"]["hs3_version"], "0.2")
+        with self.assertRaises(ValueError):
+            model.export_hs3(profile="nonexistent_profile")
+
+        # Round-trip via from_hs3_json, load_binned_hs3_json, Model.load_hs3, and load_binned_hs3
+        rt_mem = hep_combine.Model.from_hs3_json(hs3_json)
+        rt_fn = hep_combine.load_binned_hs3_json(hs3_json)
+        self.assertAlmostEqual(rt_mem.fit().nll, fit_ref.nll, places=9)
+        self.assertAlmostEqual(rt_fn.fit().nll, fit_ref.nll, places=9)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hs3_path = os.path.join(tmp, "clean.hs3.json")
+            with open(hs3_path, "w", encoding="utf-8") as fh:
+                fh.write(hs3_json)
+            rt_disk = hep_combine.load_binned_hs3(hs3_path)
+            rt_cls = hep_combine.Model.load_hs3(hs3_path)
+            self.assertAlmostEqual(rt_disk.fit().nll, fit_ref.nll, places=9)
+            self.assertAlmostEqual(rt_cls.fit().nll, fit_ref.nll, places=9)
+
+        # Workspace portable profile rejects RooMultiPdf with NotImplementedError
+        with tempfile.TemporaryDirectory() as tmp:
+            ws_path = os.path.join(tmp, "multipdf.toml")
+            with open(ws_path, "w", encoding="utf-8") as fh:
+                fh.write(MULTIPDF_WS_TOML)
+            ws = hep_combine.load_workspace(ws_path)
+            with self.assertRaises(NotImplementedError):
+                ws.export_hs3_json(profile="portable_exact")
+            self.assertIn("metadata", json.loads(ws.export_hs3_json(profile="legacy_inline")))
+
+        # 2. Bifurcated-constraint kink reproducer (`alpha param 0.0 -0.5/+1.5`)
+        asym_card = (
+            "imax 1\njmax 1\nkmax *\n---\n"
+            "bin b1\nobservation 100\n---\n"
+            "bin b1 b1\nprocess sig bkg\nprocess 0 1\nrate 10 90\n---\n"
+            "lumi lnN 1.02 1.02\n"
+            "alpha param 0.0 -0.5/+1.5\n"
+            "bkgscale rateParam b1 bkg (1+0.05*@0) alpha\n"
+        )
+        km = hep_combine.Model.from_text(asym_card, name="asym_param.txt")
+        kf = km.fit()
+        self.assertTrue(kf.converged)
+        self.assertEqual(kf.hessian_method, "FdStraddle")
+        i_alpha = kf.names.index("alpha")
+        self.assertAlmostEqual(kf.values[i_alpha], 0.0, places=6)
+        self.assertAlmostEqual(kf.errors[i_alpha], 0.6708, places=3)
+        self.assertTrue(
+            any(s["kind"] == "BifurcatedConstraint" and s["name"] == "alpha" for s in kf.kink_sites),
+            f"Expected BifurcatedConstraint in kink_sites, got {kf.kink_sites}",
+        )
+        self.assertTrue(
+            any("kink" in w and "alpha" in w for w in kf.warnings),
+            f"Expected kink warning in fit.warnings, got {kf.warnings}",
+        )
+
+        # Direct Model.kink_report accepts None, dict mapping, or full sequence
+        sites_default = km.kink_report(tol=1e-5)
+        sites_map = km.kink_report(dict(zip(kf.names, kf.values)), tol=1e-5)
+        sites_away = km.kink_report({"alpha": 0.25}, tol=1e-5)
+        self.assertTrue(any(s["kind"] == "BifurcatedConstraint" for s in sites_default))
+        self.assertTrue(any(s["kind"] == "BifurcatedConstraint" for s in sites_map))
+        self.assertFalse(any(s["kind"] == "BifurcatedConstraint" for s in sites_away))
+        with self.assertRaises(ValueError):
+            km.kink_report({"nonexistent_param": 0.0})
+        with self.assertRaises(ValueError):
+            km.kink_report(tol=-1.0)
 
     def test_auto_rebin_and_apply_map(self) -> None:
         edges = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]

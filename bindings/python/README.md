@@ -7,8 +7,8 @@ Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](ht
 > The underlying Rust engine includes tracked CI oracles against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`) and live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip tests; see the parity summary below. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
 - **CMS Combine likelihood without ROOT:** Reads text datacards (broadest live-Combine parity guarantee), ROOT shape histograms, and the verified binary `RooWorkspace` class subset (including 1D `FastVerticalInterpHistPdf2` from unequal-bin `text2workspace.py` with/without `autoMCStats`, binary `CMSHistSum`, `VerticalInterpPdf`, `CMSHistFunc` horizontal morphing, `RooMultiVarGaussian`, and nested `RooMultiPdf`; experimental for untested/custom C++ classes) directly via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` (CLI option surface tracks `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live Combine `v10.3.1`). `RooWorkspace` files are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
-- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
-- **Typed `v2.0.0` API & provenance:** Optional arguments after the first positional argument are **keyword-only** in `v2.0.0` (with unified `significance` / `api_significance` option ordering and legacy `Py*` aliases dropped from `__all__`). One-shot helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
+- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`, `export_hs3`, `kink_report`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
+- **Typed `v2.1` API, kink diagnostics & portable HS3 `v0.2`:** Optional arguments after the first positional argument are **keyword-only** (unified `significance` / `api_significance` option ordering; legacy `Py*` aliases dropped from `__all__`). `FitResult` exposes `hessian_method` (`"FdStraddle"`) and `kink_sites`, `Model.kink_report(...)` inspects non-smooth likelihood boundaries at any parameter point, and `Model.export_hs3(...)` / `load_binned_hs3(...)` round-trip portable exact HS3 `v0.2` JSON compatible with live `pyhs3` (JAX `x64`) and ROOT `RooJSONFactoryWSTool`. One-shot helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
 - **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
 
 ## Installation
@@ -44,8 +44,15 @@ model = hep_combine.Model.load("card.txt", mass="125")
 print(model.summary())
 
 fit = model.fit()
-print(fit.converged, fit.nll, fit.edm)
+print(fit.converged, fit.nll, fit.edm, fit.hessian_method, fit.kink_sites)
 print(fit.table())
+
+# Portable exact HS3 v0.2 export (pyhs3/JAX & ROOT compatible) and reload
+hs3_json, hs3_warnings = model.export_hs3_with_warnings(name="analysis", profile="portable_exact")
+model_rt = hep_combine.load_binned_hs3_json(hs3_json)
+
+# Inspect non-smooth likelihood kinks (bifurcated constraints, BB clamps, active bounds)
+kinks = model.kink_report(dict(zip(fit.names, fit.values)), tol=1e-5)
 
 lim = model.limits(cl=0.95, qtilde=True, rule="CLs", blind=True)
 sig = model.significance(expected=True)
