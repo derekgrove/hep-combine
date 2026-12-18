@@ -591,48 +591,37 @@ pub fn jeffreys_fisher_info(model: &Model, mu: f64) -> f64 {
     let mut base = model.nominal(mu);
     base[poi_idx] = mu;
 
-    let nu0 = model.bin_yields(&base, true);
-    let t0 = model.mc_error(&model.cell_coeffs(&base));
+    let jac_sparse = model.sparse_yield_jacobian(&base);
+    let nu0 = &jac_sparse.nu_b;
+    let t0 = &jac_sparse.t_b;
     let n_bins = model.bins.len();
     let d = 1 + free_nuis.len();
 
-    // Build Jacobian columns d(nu_b)/d(phi_j) for phi = [poi, free_nuis...].
-    let mut param_indices = Vec::with_capacity(d);
-    param_indices.push(poi_idx);
-    param_indices.extend_from_slice(&free_nuis);
-
-    let mut jac: Vec<Vec<f64>> = Vec::with_capacity(d);
-    for &idx in &param_indices {
-        let h = 1e-5 * base[idx].abs().max(1.0);
-        let (lo, hi) = model.bounds[idx];
-        let can_up = base[idx] + h <= hi;
-        let can_dn = base[idx] - h >= lo;
-        let col = if can_up && can_dn {
-            let mut p_up = base.clone();
-            let mut p_dn = base.clone();
-            p_up[idx] += h;
-            p_dn[idx] -= h;
-            let y_up = model.bin_yields(&p_up, true);
-            let y_dn = model.bin_yields(&p_dn, true);
-            (0..n_bins)
-                .map(|b| (y_up[b] - y_dn[b]) / (2.0 * h))
-                .collect::<Vec<f64>>()
-        } else if can_up {
-            let mut p_up = base.clone();
-            p_up[idx] += h;
-            let y_up = model.bin_yields(&p_up, true);
-            (0..n_bins)
-                .map(|b| (y_up[b] - nu0[b]) / h)
-                .collect::<Vec<f64>>()
-        } else {
-            let mut p_dn = base.clone();
-            p_dn[idx] -= h;
-            let y_dn = model.bin_yields(&p_dn, true);
-            (0..n_bins)
-                .map(|b| (nu0[b] - y_dn[b]) / h)
-                .collect::<Vec<f64>>()
-        };
-        jac.push(col);
+    // Build exact analytic Jacobian columns d(nu_b)/d(phi_j) for phi = [poi, free_nuis...]
+    // directly from `Model::sparse_yield_jacobian` (`PROP-03`).
+    let mut param_to_col: Vec<Option<usize>> = vec![None; model.names.len()];
+    param_to_col[poi_idx] = Some(0);
+    for (local_j, &idx) in free_nuis.iter().enumerate() {
+        param_to_col[idx] = Some(local_j + 1);
+    }
+    let mut jac: Vec<Vec<f64>> = vec![vec![0.0; n_bins]; d];
+    for i in 0..model.cells.len() {
+        let b = model.cell_bin[i];
+        if model.channel_mask[b] {
+            continue;
+        }
+        let shape_i = jac_sparse.shape[i];
+        let nu_c_i = jac_sparse.nu_c[i];
+        for &(k, dn) in &jac_sparse.cell_dnuc[i] {
+            if let Some(col) = param_to_col[k] {
+                jac[col][b] += dn * shape_i;
+            }
+        }
+        for &(k, ds) in &jac_sparse.cell_dshape[i] {
+            if let Some(col) = param_to_col[k] {
+                jac[col][b] += nu_c_i * ds;
+            }
+        }
     }
 
     // Fisher matrix F = J^T W J + F_constraints, with W_b = 1 / (nu_b + T_b^2).
@@ -735,6 +724,9 @@ impl PoiPriorEval {
                 .iter()
                 .map(|&x| 0.5 * jeffreys_fisher_info(model, x).ln())
                 .collect();
+            // Tabulated spline node slopes are intentionally computed by non-uniform finite
+            // differences of the exact log-Fisher curve (analytic differentiation of the
+            // Schur-complement Fisher information would require third-order model derivatives).
             jeffreys_dy = vec![0.0; n_nodes];
             for i in 0..n_nodes {
                 let d = if i == 0 {
@@ -1287,12 +1279,13 @@ fn conditional_mode_and_hessian(
         .map(|(&i, &(lo, hi))| base_params[i].clamp(lo, hi))
         .collect();
 
-    let eval_fg = |x: &[f64]| -> (f64, Vec<f64>) {
-        let mut p = base_params.to_vec();
+    let mut p_buf = base_params.to_vec();
+    let mut scratch = model.new_scratch();
+    let mut eval_fg = |x: &[f64]| -> (f64, Vec<f64>) {
         for (k, &idx) in nuis_indices.iter().enumerate() {
-            p[idx] = x[k];
+            p_buf[idx] = x[k];
         }
-        let (v, g) = model.nll_and_grad(&p);
+        let (v, g) = model.nll_and_grad_with_scratch(&p_buf, &mut scratch);
         let gn: Vec<f64> = nuis_indices.iter().map(|&idx| g[idx]).collect();
         if !v.is_finite() || gn.iter().any(|c| !c.is_finite()) {
             (f64::INFINITY, vec![0.0; d])
@@ -1307,11 +1300,11 @@ fn conditional_mode_and_hessian(
         gtol: 1e-9,
         ..lbfgs::Options::default()
     };
-    let mut fg_mut = |x: &[f64]| eval_fg(x);
-    let outcome = lbfgs::minimize(&mut fg_mut, &x0, &bounds, &lbfgs_opts);
+    let outcome = lbfgs::minimize(&mut eval_fg, &x0, &bounds, &lbfgs_opts);
     let mode = if outcome.f.is_finite() { outcome.x } else { x0 };
 
-    // Exact central-difference Hessian of the analytic gradient at `mode`.
+    // Straddling central-difference Hessian of the analytic gradient at `mode` (FD, kink-safe
+    // across bifurcated constraints).
     let mut h_mat = DMatrix::zeros(d, d);
     let (_, g0) = eval_fg(&mode);
     for j in 0..d {
@@ -3618,7 +3611,8 @@ pub fn markov_chain_mc(
     let prior_eval = PoiPriorEval::new(model, opts.prior, opts.r_min, opts.r_max);
 
     // Find a valid starting point via bounded MLE, then polish the unconstrained MAP u_mode
-    // and compute its exact Hessian M = H_u(u_mode) for preconditioning!
+    // and compute its finite-difference Hessian M = H_u(u_mode) (of the analytic gradient) for
+    // preconditioning.
     let mut bounded = model.clone();
     bounded.bounds[poi_idx] = (opts.r_min, opts.r_max);
     bounded.initial[poi_idx] = bounded.initial[poi_idx].clamp(opts.r_min, opts.r_max);

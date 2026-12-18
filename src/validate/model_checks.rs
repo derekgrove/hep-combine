@@ -436,6 +436,9 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
 fn directions(model: &Model, out: &mut Vec<Finding>) {
     let p = model.nominal(1.0);
     let asimov = model.with_data(Some(model.bin_yields(&p, true)), None, None);
+    // Intentionally uses straddling finite differences (`fit::hessian`) rather than one-sided
+    // exact HVPs so nominal direction checks match `fit()`/`hesse()` across bifurcated-constraint
+    // kinks and parameter bounds (`PROP-03`).
     let grad = |x: &[f64]| asimov.nll_and_grad(x).1;
     let whole: DMatrix<f64> = crate::fit::hessian(&grad, &p, 1e-5, Some(&model.bounds));
     // what the card holds constant (an extArg with [const]) is not a direction of the fit

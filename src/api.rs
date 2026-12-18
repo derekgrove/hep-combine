@@ -1072,6 +1072,12 @@ pub struct FitSummary {
     pub warnings: Vec<String>,
     /// Deterministic run provenance metadata.
     pub provenance: RunProvenance,
+    /// Method used to compute the reported Hessian and covariance matrix (`PROP-03`).
+    #[serde(default)]
+    pub hessian_method: crate::fit::HessianMethod,
+    /// Non-smooth likelihood kink sites detected within `1e-5` of the optimum (`PROP-03`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kink_sites: Vec<crate::model::KinkSite>,
 }
 
 impl FitSummary {
@@ -2190,6 +2196,8 @@ pub fn fit<'a>(
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
+                hessian_method: res.hessian_method,
+                kink_sites: res.kink_sites.clone(),
             })
         }
         ModelRef::Workspace(ws) => {
@@ -2230,6 +2238,8 @@ pub fn fit<'a>(
                 covariance: extract_covariance(&res, opts.include_covariance),
                 warnings: res.warnings.clone(),
                 provenance: prov,
+                hessian_method: res.hessian_method,
+                kink_sites: res.kink_sites.clone(),
             })
         }
     }
@@ -3196,6 +3206,8 @@ mod tests {
             at_bound: Vec::new(),
             seconds: 0.01,
             warnings: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         };
         let params = extract_parameters(&fr).expect("finite value with NaN error is valid");
         assert_eq!(params.len(), 1);

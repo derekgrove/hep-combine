@@ -1132,6 +1132,8 @@ where
             warnings: Vec::new(),
             point: full,
             at_bound: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         });
     }
 
@@ -1423,6 +1425,12 @@ where
         warnings: Vec::new(),
         point,
         at_bound,
+        hessian_method: if eval_h.is_some() {
+            crate::fit::HessianMethod::Exact
+        } else {
+            crate::fit::HessianMethod::FdStraddle
+        },
+        kink_sites: Vec::new(),
     })
 }
 
