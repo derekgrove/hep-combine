@@ -1314,7 +1314,7 @@ fn multi_dim_fit_inner(
         None
     };
 
-    let mut metric = if fast_model.is_none() && opts.track_errors.is_empty() {
+    let mut metric = if fast_model.is_none() {
         Metric::from_model(&work_model, &best_fit.point, &base_fixed)
     } else {
         None
@@ -1446,7 +1446,7 @@ fn multi_dim_fit_inner(
                     best_fit.nll = deep_nll;
                     best_fit.point = deep_full_point;
                 }
-                if fast_model.is_none() && opts.track_errors.is_empty() {
+                if fast_model.is_none() {
                     metric = Metric::from_model(&work_model, &best_fit.point, &base_fixed);
                 }
                 let msg = format!(
@@ -1614,65 +1614,43 @@ impl<'a> EvalContext<'a> {
         }
         fixed.extend(extra_fixed.iter().cloned());
 
-        if self.opts.track_errors.is_empty() {
-            let mut res = fit_minimize(self.model, &fixed, Some(start), self.metric)?;
-            if (!res.converged || !res.nll.is_finite()) && start != best_point {
-                let alt = fit_minimize(self.model, &fixed, Some(best_point), self.metric)?;
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                    res = alt;
-                }
-            }
-            if !res.converged || !res.nll.is_finite() {
-                let alt =
-                    fit_minimize(self.model, &fixed, Some(&self.model.initial), self.metric)?;
-                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                    res = alt;
-                }
-            }
-            let nll = res.nll;
-            let conv = res.converged && nll.is_finite();
-            return Ok((nll, conv, res.point, None));
-        }
-
-        let mut res = fit_with(
-            self.model,
-            &fixed,
-            Some(start),
-            self.opts.tolerance,
-            self.opts.max_newton,
-            &crate::quiet,
-        )?;
-        // Fallback from global best fit (and model.initial) if warm start failed or diverged
+        // Locate the winning converged minimum across warm/best/initial starts using fast
+        // covariance-free `fit_minimize` (with warm `Metric`), then compute `hesse_typed` ONCE
+        // on the winning point when `track_errors` is non-empty (`PROP-06`).
+        let mut res = fit_minimize(self.model, &fixed, Some(start), self.metric)?;
         if (!res.converged || !res.nll.is_finite()) && start != best_point {
-            let alt = fit_with(
-                self.model,
-                &fixed,
-                Some(best_point),
-                self.opts.tolerance,
-                self.opts.max_newton,
-                &crate::quiet,
-            )?;
+            let alt = fit_minimize(self.model, &fixed, Some(best_point), self.metric)?;
             if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
                 res = alt;
             }
         }
         if !res.converged || !res.nll.is_finite() {
-            let alt = fit_with(
-                self.model,
-                &fixed,
-                Some(&self.model.initial),
-                self.opts.tolerance,
-                self.opts.max_newton,
-                &crate::quiet,
-            )?;
+            let alt =
+                fit_minimize(self.model, &fixed, Some(&self.model.initial), self.metric)?;
             if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
                 res = alt;
             }
         }
         let nll = res.nll;
-        let conv = res.converged && nll.is_finite();
-        let point = res.point.clone();
-        Ok((nll, conv, point, Some(res)))
+        let mut conv = res.converged && nll.is_finite();
+        if self.opts.track_errors.is_empty() {
+            return Ok((nll, conv, res.point, None));
+        }
+
+        let mut fr = res.to_fit_result(self.model, &fixed);
+        if nll.is_finite() {
+            let cov_res = crate::fit::hesse_typed(self.model, &res.point, &fixed)?;
+            conv = conv && cov_res.positive_definite;
+            fr.names = cov_res.names;
+            fr.errors = cov_res.errors;
+            fr.covariance = cov_res.covariance;
+            fr.eigenvalues = cov_res.eigenvalues;
+            fr.eigenvectors = cov_res.eigenvectors;
+            fr.at_bound = cov_res.at_bound;
+            fr.converged = conv;
+        }
+        let point = fr.point.clone();
+        Ok((nll, conv, point, Some(fr)))
     }
 }
 
@@ -1743,6 +1721,8 @@ fn initial_global_fit(
             warnings: model.warnings(&p),
             point: p,
             at_bound: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         });
     }
 

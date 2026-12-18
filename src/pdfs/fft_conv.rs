@@ -7,7 +7,7 @@
 //! power-of-2 grid size `n_bins` (default `1024`, safely capped at [`MAX_FFT_BINS`] for `EXT-06`).
 //! The convolved density is interpolated by a positivity-preserving uniform-grid natural cubic
 //! spline with exact $O(1)$ piecewise-quartic integration, exact normalization on `[lo, hi]`,
-//! thread-safe memoization, and accurate central-difference parameter gradients.
+//! thread-safe memoization, and analytic child-derivative convolution parameter gradients.
 
 use std::f64::consts::PI;
 use std::ops::{Add, Mul, Sub};

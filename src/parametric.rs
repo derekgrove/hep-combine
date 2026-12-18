@@ -3331,6 +3331,8 @@ pub fn fit_parametric_with(
             warnings,
             point: full,
             at_bound: Vec::new(),
+            hessian_method: crate::fit::HessianMethod::FdStraddle,
+            kink_sites: Vec::new(),
         });
     }
 
@@ -3761,6 +3763,8 @@ pub fn fit_parametric_with(
         warnings,
         point,
         at_bound,
+        hessian_method: crate::fit::HessianMethod::FdStraddle,
+        kink_sites: Vec::new(),
     })
 }
 

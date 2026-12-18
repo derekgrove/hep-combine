@@ -826,8 +826,32 @@ pub fn channel_compatibility_check(
     for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
         nom_probe[pidx] = 1.0_f64.clamp(g_lo, g_hi);
     }
-    let nu_nom = alt_model.bin_yields(&nom_probe, true);
-    let mc_err_nom = alt_model.mc_error(&alt_model.cell_coeffs(&nom_probe));
+    let jac_nom = alt_model.sparse_yield_jacobian(&nom_probe);
+    let nu_nom = &jac_nom.nu_b;
+    let mc_err_nom = &jac_nom.t_b;
+    let mut param_to_group: Vec<Option<usize>> = vec![None; alt_model.names.len()];
+    for (g_idx, &pidx) in group_param_indices.iter().enumerate() {
+        param_to_group[pidx] = Some(g_idx);
+    }
+    let mut dnu_by_group: Vec<Vec<f64>> = vec![vec![0.0; alt_model.bins.len()]; n_groups];
+    for i in 0..alt_model.cells.len() {
+        let b = alt_model.cell_bin[i];
+        if alt_model.channel_mask[b] {
+            continue;
+        }
+        let shape_i = jac_nom.shape[i];
+        let nu_c_i = jac_nom.nu_c[i];
+        for &(k, dn) in &jac_nom.cell_dnuc[i] {
+            if let Some(g_idx) = param_to_group[k] {
+                dnu_by_group[g_idx][b] += dn * shape_i;
+            }
+        }
+        for &(k, ds) in &jac_nom.cell_dshape[i] {
+            if let Some(g_idx) = param_to_group[k] {
+                dnu_by_group[g_idx][b] += nu_c_i * ds;
+            }
+        }
+    }
 
     let mut channels = Vec::with_capacity(n_groups);
     let mut n_informative = 0usize;
@@ -850,28 +874,14 @@ pub fn channel_compatibility_check(
             0.0
         };
 
-        // Purely model-structural expected Fisher information for group `g_idx` (never reads `n_obs`):
-        let h = 1e-4_f64.min(0.25 * (g_hi - g_lo).abs()).max(1e-7);
-        let mut p_hi = nom_probe.clone();
-        let mut p_lo = nom_probe.clone();
-        let r0_p = nom_probe[pidx];
-        let (dy_scale, y_a, y_b) = if r0_p + h <= g_hi && r0_p - h >= g_lo {
-            p_hi[pidx] = r0_p + h;
-            p_lo[pidx] = r0_p - h;
-            (2.0 * h, alt_model.bin_yields(&p_hi, true), alt_model.bin_yields(&p_lo, true))
-        } else if r0_p + h <= g_hi {
-            p_hi[pidx] = r0_p + h;
-            (h, alt_model.bin_yields(&p_hi, true), nu_nom.clone())
-        } else {
-            p_lo[pidx] = r0_p - h;
-            (h, nu_nom.clone(), alt_model.bin_yields(&p_lo, true))
-        };
+        // Purely model-structural expected Fisher information for group `g_idx` (never reads `n_obs`),
+        // computed analytically from `Model::sparse_yield_jacobian` (`PROP-03`):
         let mut fisher_exp = 0.0;
         for b in 0..alt_model.bins.len() {
             if alt_model.channel_mask[b] {
                 continue;
             }
-            let dnu = (y_a[b] - y_b[b]) / dy_scale;
+            let dnu = dnu_by_group[g_idx][b];
             if dnu == 0.0 || !dnu.is_finite() {
                 continue;
             }

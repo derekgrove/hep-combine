@@ -1797,45 +1797,23 @@ fn correlation(res: &FitResult) -> Value {
 /// Returns `(err_lo, err_hi)` — both non-negative magnitudes (`r_hat - r_lo`, `r_hi - r_hat`) —
 /// clamped to `model.bounds[poi]` if a bound is reached before the profile NLL rises by `rise`.
 pub fn profile_poi_interval(model: &Model, best: &FitResult, rise: f64) -> Result<(f64, f64), String> {
+    let metric = Metric::from_model(model, &best.point, &[]);
+    profile_poi_interval_with_metric(model, best, rise, metric.as_ref())
+}
+
+fn profile_poi_interval_with_metric(
+    model: &Model,
+    best: &FitResult,
+    rise: f64,
+    metric: Option<&Metric>,
+) -> Result<(f64, f64), String> {
     if !(rise.is_finite() && rise > 0.0) {
         return Err(format!("profile_poi_interval: rise must be finite and positive, got {rise}"));
     }
-    let poi = model.poi.clone();
-    if !best.names.iter().any(|n| n == &poi) {
+    let Some(mut scan) = PoiProfile::new(model, best, metric)? else {
         return Ok((0.0, 0.0));
-    }
-    let k = model
-        .names
-        .iter()
-        .position(|n| n == &poi)
-        .ok_or_else(|| format!("profile_poi_interval: POI '{poi}' not found in model"))?;
-    if best.point.len() != model.names.len() {
-        return Err(format!(
-            "profile_poi_interval: FitResult point length {} does not match model parameter count {}",
-            best.point.len(),
-            model.names.len()
-        ));
-    }
-    let x0 = best.point[k];
-    if !x0.is_finite() || !best.nll.is_finite() {
-        return Err("profile_poi_interval: best-fit POI value or NLL is non-finite".into());
-    }
-    let (lo_bound, hi_bound) = model.bounds[k];
-    let mut scan = PoiProfile {
-        model,
-        name: poi,
-        k,
-        best,
-        solutions: vec![(x0, best.point.clone())],
     };
-    let r_lo = scan.crossing(-1.0, rise, lo_bound, hi_bound)?;
-    let r_hi = scan.crossing(1.0, rise, lo_bound, hi_bound)?;
-    if !r_lo.is_finite() || !r_hi.is_finite() {
-        return Err(format!(
-            "profile_poi_interval: non-finite crossing bounds ({r_lo}, {r_hi})"
-        ));
-    }
-    Ok(((x0 - r_lo).max(0.0), (r_hi - x0).max(0.0)))
+    scan.interval(rise)
 }
 
 struct PoiProfile<'a> {
@@ -1843,37 +1821,126 @@ struct PoiProfile<'a> {
     name: String,
     k: usize,
     best: &'a FitResult,
-    solutions: Vec<(f64, Vec<f64>)>,
+    metric: Option<&'a Metric>,
+    solutions: Vec<(f64, f64, Vec<f64>)>,
 }
 
 impl<'a> PoiProfile<'a> {
-    fn at(&mut self, value: f64) -> Result<FitResult, String> {
+    fn new(
+        model: &'a Model,
+        best: &'a FitResult,
+        metric: Option<&'a Metric>,
+    ) -> Result<Option<Self>, String> {
+        let poi = model.poi.clone();
+        if !best.names.iter().any(|n| n == &poi) {
+            return Ok(None);
+        }
+        let k = model
+            .names
+            .iter()
+            .position(|n| n == &poi)
+            .ok_or_else(|| format!("profile_poi_interval: POI '{poi}' not found in model"))?;
+        if best.point.len() != model.names.len() {
+            return Err(format!(
+                "profile_poi_interval: FitResult point length {} does not match model parameter count {}",
+                best.point.len(),
+                model.names.len()
+            ));
+        }
+        let x0 = best.point[k];
+        if !x0.is_finite() || !best.nll.is_finite() {
+            return Err("profile_poi_interval: best-fit POI value or NLL is non-finite".into());
+        }
+        Ok(Some(Self {
+            model,
+            name: poi,
+            k,
+            best,
+            metric,
+            solutions: vec![(x0, best.nll, best.point.clone())],
+        }))
+    }
+
+    fn interval(&mut self, rise: f64) -> Result<(f64, f64), String> {
+        if !(rise.is_finite() && rise > 0.0) {
+            return Err(format!(
+                "profile_poi_interval: rise must be finite and positive, got {rise}"
+            ));
+        }
+        let x0 = self.best.point[self.k];
+        let (lo_bound, hi_bound) = self.model.bounds[self.k];
+        let r_lo = self.crossing(-1.0, rise, lo_bound, hi_bound)?;
+        let r_hi = self.crossing(1.0, rise, lo_bound, hi_bound)?;
+        if !r_lo.is_finite() || !r_hi.is_finite() {
+            return Err(format!(
+                "profile_poi_interval: non-finite crossing bounds ({r_lo}, {r_hi})"
+            ));
+        }
+        Ok(((x0 - r_lo).max(0.0), (r_hi - x0).max(0.0)))
+    }
+
+    /// Evaluate the profiled NLL at `self.name = value` using Hessian-preconditioned covariance-free
+    /// [`minimize`] with the warm [`Metric`], retrying from `best.point` only when needed for
+    /// multi-basin safety and falling back to full [`fit`] only if `!res.converged || !res.nll.is_finite()`
+    /// (`PROP-06`).
+    fn at(&mut self, value: f64) -> Result<f64, String> {
+        if let Some(&(_, nll, _)) = self.solutions.iter().find(|(x, _, _)| *x == value) {
+            return Ok(nll);
+        }
         let mut near = 0;
-        for (i, (x, _)) in self.solutions.iter().enumerate() {
+        for (i, (x, _, _)) in self.solutions.iter().enumerate() {
             if (x - value).abs() < (self.solutions[near].0 - value).abs() {
                 near = i;
             }
         }
         let fixed = [(self.name.clone(), value)];
-        let mut res = fit(
+        let mut res = minimize(
             self.model,
             &fixed,
-            Some(&self.solutions[near].1),
-            &crate::quiet,
+            Some(&self.solutions[near].2),
+            self.metric,
         )?;
         if self.solutions[near].0 != self.best.point[self.k] {
-            let alt = fit(self.model, &fixed, Some(&self.best.point), &crate::quiet)?;
-            if alt.nll < res.nll {
-                res = alt;
+            let cached: Vec<(f64, f64)> =
+                self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
+            if should_retry_from_best(
+                value,
+                Some(res.nll),
+                res.converged,
+                self.best.point[self.k],
+                self.best.nll,
+                &cached,
+            ) {
+                let alt = minimize(self.model, &fixed, Some(&self.best.point), self.metric)?;
+                if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
+                    res = alt;
+                }
+            }
+        }
+        if !res.converged || !res.nll.is_finite() {
+            let start_pt = if res.nll.is_finite() {
+                &res.point
+            } else {
+                &self.best.point
+            };
+            if let Ok(fb) = fit(self.model, &fixed, Some(start_pt), &crate::quiet) {
+                if fb.nll.is_finite() && (!res.nll.is_finite() || fb.nll <= res.nll) {
+                    res.point = fb.point;
+                    res.nll = fb.nll;
+                    res.converged = fb.converged;
+                }
             }
         }
         if res.nll.is_finite() {
-            match self.solutions.iter_mut().find(|(x, _)| *x == value) {
-                Some(entry) => entry.1 = res.point.clone(),
-                None => self.solutions.push((value, res.point.clone())),
+            match self.solutions.iter_mut().find(|(x, _, _)| *x == value) {
+                Some(entry) => {
+                    entry.1 = res.nll;
+                    entry.2 = res.point.clone();
+                }
+                None => self.solutions.push((value, res.nll, res.point.clone())),
             }
         }
-        Ok(res)
+        Ok(res.nll)
     }
 
     fn crossing(&mut self, direction: f64, rise: f64, lo: f64, hi: f64) -> Result<f64, String> {
@@ -1897,14 +1964,14 @@ impl<'a> PoiProfile<'a> {
         let mut a = x0;
         for _ in 0..50 {
             let b = (x0 + direction * step).clamp(lo, hi);
-            let nll_b = self.at(b)?.nll;
+            let nll_b = self.at(b)?;
             if !nll_b.is_finite() {
                 // Stepped outside the finite-NLL domain: bisect back to a finite bracket.
                 let (mut fin, mut inf_pt) = (a, b);
                 let mut hi_fin = None;
                 for _ in 0..40 {
                     let mid = 0.5 * (fin + inf_pt);
-                    let nm = self.at(mid)?.nll;
+                    let nm = self.at(mid)?;
                     if !nm.is_finite() {
                         inf_pt = mid;
                     } else if nm - min_nll - rise > 0.0 {
@@ -1924,9 +1991,9 @@ impl<'a> PoiProfile<'a> {
                             return f64::NAN;
                         }
                         match self.at(v) {
-                            Ok(r) => {
-                                if r.nll.is_finite() {
-                                    r.nll - min_nll - rise
+                            Ok(nll) => {
+                                if nll.is_finite() {
+                                    nll - min_nll - rise
                                 } else {
                                     1e30
                                 }
@@ -1952,9 +2019,9 @@ impl<'a> PoiProfile<'a> {
                         return f64::NAN;
                     }
                     match self.at(v) {
-                        Ok(r) => {
-                            if r.nll.is_finite() {
-                                r.nll - min_nll - rise
+                        Ok(nll) => {
+                            if nll.is_finite() {
+                                nll - min_nll - rise
                             } else {
                                 1e30
                             }
@@ -2325,6 +2392,16 @@ pub fn profile_constrained_nuisances(
     fixed: &[(String, f64)],
     delta_nll: f64,
 ) -> Result<Vec<NuisanceSummary>, String> {
+    profile_constrained_nuisances_with_metric(model, best, fixed, None, delta_nll)
+}
+
+fn profile_constrained_nuisances_with_metric(
+    model: &Model,
+    best: &FitResult,
+    fixed: &[(String, f64)],
+    existing_metric: Option<&Metric>,
+    delta_nll: f64,
+) -> Result<Vec<NuisanceSummary>, String> {
     use rayon::prelude::*;
 
     if !(delta_nll.is_finite() && delta_nll > 0.0) {
@@ -2351,12 +2428,17 @@ pub fn profile_constrained_nuisances(
     if targets.is_empty() {
         return Ok(Vec::new());
     }
-    let metric = Metric::from_model(model, &best.point, fixed);
+    let owned_metric = if existing_metric.is_none() {
+        Metric::from_model(model, &best.point, fixed)
+    } else {
+        None
+    };
+    let metric = existing_metric.or(owned_metric.as_ref());
     targets
         .par_iter()
         .map(|(fit_i, name)| {
             let [lo, value, hi] =
-                profile_parameter_with_metric(model, name, best, fixed, metric.as_ref(), delta_nll)?;
+                profile_parameter_with_metric(model, name, best, fixed, metric, delta_nll)?;
             Ok(NuisanceSummary {
                 name: name.clone(),
                 value,
@@ -2508,6 +2590,7 @@ pub fn fit_diagnostics_profiled(
     let want_poi_profile = profile_opts
         .profile_poi
         .unwrap_or(!options.robust_hesse);
+    let mut fit_s_metric: Option<Metric> = None;
     let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
         let can_profile = if profile_opts.profile_poi == Some(true) {
             fs.result.nll.is_finite()
@@ -2515,9 +2598,23 @@ pub fn fit_diagnostics_profiled(
             fs.result.converged
         };
         if want_poi_profile && can_profile {
-            let (lo68, hi68) = profile_poi_interval(model, &fs.result, DELTA_NLL_68)?;
+            // Build ONE warm curvature `Metric` at `fit_s` and share it across 68% and (optional)
+            // 95% POI profile intervals (keeping independent solution caches so 95% matches a
+            // standalone `profile_poi_interval` call identically, `PROP-06`).
+            fit_s_metric = Metric::from_model(model, &fs.result.point, &[]);
+            let (lo68, hi68) = profile_poi_interval_with_metric(
+                model,
+                &fs.result,
+                DELTA_NLL_68,
+                fit_s_metric.as_ref(),
+            )?;
             if options.do95 {
-                let (lo95, hi95) = profile_poi_interval(model, &fs.result, delta_nll_95())?;
+                let (lo95, hi95) = profile_poi_interval_with_metric(
+                    model,
+                    &fs.result,
+                    delta_nll_95(),
+                    fit_s_metric.as_ref(),
+                )?;
                 (Some(lo68), Some(hi68), Some(lo95), Some(hi95))
             } else {
                 (Some(lo68), Some(hi68), None, None)
@@ -2542,10 +2639,11 @@ pub fn fit_diagnostics_profiled(
         };
         let ps = if let Some(fs) = &fit_s {
             if fs.result.nll.is_finite() {
-                Some(profile_constrained_nuisances(
+                Some(profile_constrained_nuisances_with_metric(
                     model,
                     &fs.result,
                     &[],
+                    fit_s_metric.as_ref(),
                     profile_opts.delta_nll,
                 )?)
             } else {
