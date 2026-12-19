@@ -31,7 +31,7 @@ Run `hep-combine --help` for concise usage, `hep-combine --version` (`-V`) for t
 | `limits` | `hep-combine limits <card> [...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--qtilde 0\|1] [--rule CLs\|Pmu] [--signal-for-expected R] [--single-point R] [--cl 0.95] [--blind] [--ws NAME] [--data NAME] [--json limits.json] [--provenance] [--mass M]` | Asymptotic CLs or `Pmu` upper limits (`-2σ`, `-1σ`, median, `+1σ`, `+2σ`, observed) across one or many cards/workspaces |
 | `significance` | `hep-combine significance <card> [...] [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--ws NAME] [--data NAME] [--json FILE] [--provenance] [--mass M]` | Profile-likelihood discovery significance $Z$ and one-sided $p$-value (observed or Asimov expected) |
 | `signal-grid` | `hep-combine signal-grid <base-card> --grid <grid.json> [--out <results.json>] [--json <results.json>] [--blind] [--r-min X] [--r-max Y] [--no-limits] [--no-significance] [--cl 0.95] [--qtilde 0\|1] [--rule CLs\|Pmu] [--expect-signal R] [--uncapped] [--serial] [--mass M]` | Shared-background multi-signal / multi-mass hypothesis scan reusing a cached B-only fit, Asimov dataset, and factored Hessian across points ([details](#121-shared-background-signal-grid-scans--structural-invariance-contract)) |
-| `diagnostics` | `hep-combine diagnostics <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--toys N] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances] [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots] [--format pdf\|png\|svg] [--mass M]` | Full `FitDiagnostics`: B-only and S+B fits, pulls (optional `--profile-nuisances` profile-likelihood nuisance intervals), correlations, pre/post-fit yields, z-scores, CSVs, and optional stack/pull plots |
+| `diagnostics` | `hep-combine diagnostics <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--r-min R] [--toys N] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances] [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots] [--no-linearity-check] [--format pdf\|png\|svg] [--mass M]` | Full `FitDiagnostics`: B-only and S+B fits, pulls (optional `--profile-nuisances` profile-likelihood nuisance intervals), correlations, pre/post-fit yields, z-scores, CSVs, and optional stack/pull plots. Yield uncertainties are linear unless `--toys N` is given; `diagnostics.json` records which (`yield_uncertainty`) |
 | `impacts` | `hep-combine impacts <card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--poi P1[,P2,...]] [--approx profile\|hesse\|robust\|linear-exact\|linear-newton] [--r-min 0] [--expected [--expect-signal 1]] [--top 30] [--format pdf\|png\|svg] [--mass M]` | `rayon`-parallel single- or multi-POI nuisance impacts (`--poi`) with selectable approximation mode (`profile` exact $\Delta\mathrm{NLL} = 0.5$ intervals, `hesse`, `robust`, `linear-exact`, or exact-HVP `linear-newton`); writes `impacts.json` (CombineHarvester schema) and `impacts.pdf` |
 | `pulls` | `hep-combine pulls <card> [--pull-def relDiffAsymErrs\|diffPullAsym\|unconstPullAsym\|compatAsym] [--combine-bug-compat] [--profile-nuisances] [--sort abs_pull\|constraint\|impact\|name] [--format text\|markdown\|latex\|json] [--top N] [--mass M]` | All four CMS nuisance pull definitions (`diffNuisances.py` replacement with corrected `compatAsym` by default; pass `--combine-bug-compat` to reproduce Combine's historical bug, and `--profile-nuisances` for profiled nuisance intervals) |
 | `breakdown` | `hep-combine breakdown <card> [--groups g1,g2,...] [--mass M] [--json FILE]` | Single-command stat/syst uncertainty breakdown freezing nuisance groups sequentially |
@@ -125,7 +125,7 @@ Passing `--provenance` to native `fit`, `limits`, or `significance` records dete
 
 | Combine / CombineHarvester Step | Native `hep-combine` Equivalent |
 |---|---|
-| `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` | `hep-combine diagnostics` → `diagnostics.json` (fits, pulls, correlations, yields per process and bin) |
+| `combine -M FitDiagnostics --saveShapes --saveWithUncertainties` | `hep-combine diagnostics --toys 2000` → `diagnostics.json` (fits, pulls, correlations, yields per process and bin). `--toys N` is what makes the yield uncertainties Combine's: without it they are propagated linearly (§1.9) |
 | Pre/post-fit CSV and z-score input | `hep-combine diagnostics` → `fitDiagnosticsCSV.csv`, `fitDiagnosticsCSV_zscore.txt` |
 | Per-bin z-scores, saturated $\chi^2$ | `hep-combine diagnostics` → `zscores.txt` |
 | Stacks per region group | `hep-combine diagnostics --groups groups.toml` → `stacks/prefit_*.pdf`, `stacks/fit_b_*.pdf` |
@@ -133,6 +133,38 @@ Passing `--provenance` to native `fit`, `limits`, or `significance` records dete
 | `combine -M AsymptoticLimits` + `combineTool.py -M CollectLimits` | `hep-combine limits cards/*.txt --json limits.json` |
 | `combine -M Significance [-t -1 --expectSignal 1]` | `hep-combine significance [--expected]` |
 | Exclusion map | `hep-combine plot-limits limits.json --xsec xsec.csv` |
+
+### 1.9 Yield Uncertainties: Linear or Draws
+
+`hep-combine diagnostics` has two ways to put an uncertainty on a post-fit yield, and they are not interchangeable:
+
+| | `--toys 0` (default) | `--toys N` |
+|---|---|---|
+| Method | linear propagation, `J C Jᵀ` | `N` draws of the parameters from the fit covariance (clamped to their ranges); RMS of each yield about its fitted value |
+| Combine | none | `FitDiagnostics --saveWithUncertainties` (`--numToysForShapes`, 200 by default) |
+| Result | deterministic, exact to first order | carries the Monte-Carlo noise of the draws: 1.6% per bin at `N = 2000` |
+
+The two agree when every yield is close to linear in the parameters over their uncertainties. They do not when a fit
+determines only a product of parameters: a fake-rate scale factor (`rateParam`) known to 20–40% and 90–99%
+anti-correlated with a lepton-efficiency `lnN` nuisance leaves a first-order variance that is a few percent of its
+terms, and the second-order terms, which the linear method drops, are then of the same size. On control-region fits
+of that kind the linear uncertainty is 5–28% below Combine's in the median bin and up to 60% below in single bins.
+
+In linear mode `diagnostics` therefore repeats the propagation with 1000 draws (seeded by `--seed`) for each
+post-fit fit and compares the two uncertainties of every bin total. When one bin differs by more than 12%, or the
+median bin by more than 4%, it prints a warning, adds it to that fit's `warnings` in `diagnostics.json`, and the
+numbers of the comparison are written under `yield_uncertainty.linearity_check`. `--no-linearity-check` skips this.
+To compare uncertainties, or Z-scores made from them, with Combine, run with `--toys 2000`.
+
+The pre-fit uncertainties follow the same switch and are not part of the check. A log-normal of tens of percent is
+not linear over its own width, so in linear mode the pre-fit uncertainty of a yield with a 30–50% `lnN` is 15–28%
+below what Combine writes; with `--toys N` every constrained nuisance is drawn from its constraint, as Combine does.
+
+`diagnostics.json` always says how its uncertainties were made:
+
+```json
+"yield_uncertainty": {"method": "toys", "toys": 2000, "seed": 1, "linearity_check": {}}
+```
 
 ---
 

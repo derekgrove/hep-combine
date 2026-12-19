@@ -9,6 +9,14 @@
 //!   from a Gaussian with that covariance, and take the RMS of each yield around its central value. With extreme
 //!   lnN factors this can be far larger than the linear value (one draw at theta = 3 of a x2920 factor dominates).
 //!
+//! The two agree where every yield is close to linear in the parameters over their uncertainties. They do not on a
+//! control-region fit whose fake-rate scale factors (`rateParam`, known to 20-40%) are almost fully anti-correlated
+//! with the lepton-efficiency lnN nuisances: the first-order terms cancel to a few percent of their size, the
+//! second-order ones do not, and the linear error comes out 5-28% below Combine's in the median bin. In linear mode
+//! `fit_diagnostics` therefore checks each post-fit fit against [`LINEARITY_CHECK_DRAWS`] draws of the same
+//! covariance and warns ([`LinearityCheck`], `fit_b.warnings`) when the two differ; `diagnostics.json` records which
+//! mode made its numbers (`yield_uncertainty`).
+//!
 //! Bin totals also carry the MC-statistical uncertainty when the card has autoMCStats (T_b times the width of the
 //! bin's Barlow-Beeston parameter: 1 pre-fit, 1 / sqrt(1 + n T^2 / mu^2) post-fit).
 //!
@@ -1466,6 +1474,120 @@ impl FitEntry {
     }
 }
 
+/// Parameter draws of the linear-propagation check ([`LinearityCheck`]): each bin's draw-based error is then
+/// known to 1 / sqrt(2 N) = 2.2%.
+pub const LINEARITY_CHECK_DRAWS: usize = 1000;
+/// The check fails when one bin's draw-based error is further than this (relative) from its linear error: 5.4
+/// standard deviations of the check's own noise.
+pub const LINEARITY_BIN_TOLERANCE: f64 = 0.12;
+/// The check fails when the median over bins of that relative difference is beyond this (the check's own noise
+/// gives 1.5%).
+pub const LINEARITY_MEDIAN_TOLERANCE: f64 = 0.04;
+
+/// Linear mode: how far the linear (J C J^T) uncertainty of each bin's total is from the one
+/// [`LINEARITY_CHECK_DRAWS`] parameter draws of the same covariance give, which is how Combine's
+/// `--saveWithUncertainties` and `--toys` compute it. `rel = sigma_draws / sigma_linear - 1`, over the bins with a
+/// positive total and a positive, finite linear error.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearityCheck {
+    /// Number of parameter draws.
+    pub draws: usize,
+    /// Bins compared.
+    pub n_bins: usize,
+    /// Median of `rel` (positive: the linear error is the smaller one).
+    pub median_rel_diff: f64,
+    /// Median of `|rel|`.
+    pub median_abs_rel_diff: f64,
+    /// `rel` of the bin where it is largest in size.
+    pub worst_rel_diff: f64,
+    /// That bin.
+    pub worst_bin: String,
+    /// Bins with `|rel|` above [`LINEARITY_BIN_TOLERANCE`].
+    pub n_bins_over: usize,
+    /// Neither tolerance exceeded: the linear errors are what draws would give, to the precision of the check.
+    pub adequate: bool,
+}
+
+impl LinearityCheck {
+    /// Compare the per-bin total errors of a linear propagation with those of `draws` parameter draws.
+    /// `None` when no bin can be compared.
+    pub fn compare(bins: &[String], linear: &Yields, drawn: &Yields, draws: usize) -> Option<Self> {
+        let mut rel: Vec<(f64, &String)> = Vec::new();
+        for ((name, l), d) in bins.iter().zip(&linear.bins).zip(&drawn.bins) {
+            let (value, lin, toy) = (l.total[0], l.total[1], d.total[1]);
+            if value > 0.0 && lin.is_finite() && lin > 0.0 && toy.is_finite() {
+                rel.push((toy / lin - 1.0, name));
+            }
+        }
+        if rel.is_empty() {
+            return None;
+        }
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            let m = v.len() / 2;
+            if v.len() % 2 == 1 {
+                v[m]
+            } else {
+                0.5 * (v[m - 1] + v[m])
+            }
+        };
+        let median_rel_diff = median(rel.iter().map(|r| r.0).collect());
+        let median_abs_rel_diff = median(rel.iter().map(|r| r.0.abs()).collect());
+        let (worst_rel_diff, worst_bin) = rel
+            .iter()
+            .fold((0.0_f64, ""), |acc, (r, n)| if r.abs() > acc.0.abs() { (*r, n.as_str()) } else { acc });
+        let n_bins_over = rel.iter().filter(|r| r.0.abs() > LINEARITY_BIN_TOLERANCE).count();
+        Some(Self {
+            draws,
+            n_bins: rel.len(),
+            median_rel_diff,
+            median_abs_rel_diff,
+            worst_rel_diff,
+            worst_bin: worst_bin.to_string(),
+            n_bins_over,
+            adequate: n_bins_over == 0 && median_abs_rel_diff <= LINEARITY_MEDIAN_TOLERANCE,
+        })
+    }
+
+    /// One line with the numbers of the check.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} draws over {} bin(s): the draw-based error is {:+.1}% from the linear one in the median bin (|.| {:.1}%), {:+.1}% in '{}'; {} bin(s) beyond {:.0}%",
+            self.draws,
+            self.n_bins,
+            100.0 * self.median_rel_diff,
+            100.0 * self.median_abs_rel_diff,
+            100.0 * self.worst_rel_diff,
+            self.worst_bin,
+            self.n_bins_over,
+            100.0 * LINEARITY_BIN_TOLERANCE,
+        )
+    }
+
+    /// The warning of a failed check.
+    pub fn warning(&self) -> String {
+        format!(
+            "yield uncertainties are linear (J C J^T) and not what parameter draws give ({}). Combine's --saveWithUncertainties is draw-based: rerun with --toys 2000 before comparing these uncertainties, or Z-scores made from them, with Combine",
+            self.summary()
+        )
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "draws": self.draws,
+            "n_bins": self.n_bins,
+            "median_rel_diff": self.median_rel_diff,
+            "median_abs_rel_diff": self.median_abs_rel_diff,
+            "worst_rel_diff": self.worst_rel_diff,
+            "worst_bin": self.worst_bin,
+            "n_bins_over": self.n_bins_over,
+            "bin_tolerance": LINEARITY_BIN_TOLERANCE,
+            "median_tolerance": LINEARITY_MEDIAN_TOLERANCE,
+            "adequate": self.adequate,
+        })
+    }
+}
+
 /// Configuration for [`fit_diagnostics_options`].
 #[derive(Debug, Clone)]
 pub struct FitDiagnosticsOptions {
@@ -1557,6 +1679,9 @@ pub struct ProfileDiagnosticsOptions {
     pub profile_poi: Option<bool>,
     /// Profile NLL rise used for nuisance intervals (default [`DELTA_NLL_68`] = `0.5`).
     pub delta_nll: f64,
+    /// Linear mode (`base.toys == 0`): check each post-fit fit's linear yield uncertainties against
+    /// [`LINEARITY_CHECK_DRAWS`] parameter draws and warn when they differ (default `true`).
+    pub linearity_check: bool,
 }
 
 impl Default for ProfileDiagnosticsOptions {
@@ -1566,6 +1691,7 @@ impl Default for ProfileDiagnosticsOptions {
             profile_nuisances: false,
             profile_poi: None,
             delta_nll: DELTA_NLL_68,
+            linearity_check: true,
         }
     }
 }
@@ -1619,6 +1745,14 @@ pub struct Diagnostics {
     /// Exact asymmetric 68% CL profile-likelihood intervals for floating constrained nuisances
     /// in the S+B fit (`fit_s`), populated when `ProfileDiagnosticsOptions::profile_nuisances` is enabled.
     pub nuisance_profiles_s: Option<Vec<NuisanceSummary>>,
+    /// Parameter draws behind every yield uncertainty (`0`: linear propagation, J C J^T).
+    pub uncertainty_toys: usize,
+    /// Seed of those draws.
+    pub uncertainty_seed: u64,
+    /// Linear mode: the check of `fit_b`'s yield uncertainties against parameter draws.
+    pub linearity_b: Option<LinearityCheck>,
+    /// Linear mode: the same check of `fit_s`.
+    pub linearity_s: Option<LinearityCheck>,
 }
 
 impl Diagnostics {
@@ -1655,6 +1789,21 @@ impl Diagnostics {
         let mut out = Map::new();
         out.insert("bins".into(), json!(self.bins));
         out.insert("data".into(), Value::Object(data));
+        let mut linearity = Map::new();
+        for (which, check) in [("fit_b", &self.linearity_b), ("fit_s", &self.linearity_s)] {
+            if let Some(c) = check {
+                linearity.insert(which.into(), c.to_json());
+            }
+        }
+        out.insert(
+            "yield_uncertainty".into(),
+            json!({
+                "method": if self.uncertainty_toys > 0 { "toys" } else { "linear" },
+                "toys": self.uncertainty_toys,
+                "seed": self.uncertainty_seed,
+                "linearity_check": linearity,
+            }),
+        );
         out.insert(
             "prefit".into(),
             json!({"bins": self.bins_json(&self.prefit)}),
@@ -2078,8 +2227,9 @@ fn fit_entry_detailed(
     seed: u64,
     scale: f64,
     mut extras: YieldExtras,
+    check_linearity: bool,
     log: &dyn Fn(&str),
-) -> Result<(FitEntry, DetailedYields), String> {
+) -> Result<(FitEntry, DetailedYields, Option<LinearityCheck>), String> {
     let cov = full_covariance(model, &result) * scale;
     extras.allow_nan_covariance = toys == 0;
     let detail = yields_detailed(model, &result.point, &cov, toys, seed, false, scale, extras)
@@ -2105,11 +2255,46 @@ fn fit_entry_detailed(
         let warn_msg = format!("{label}: yield uncertainties are undefined (NaN): {reason}");
         log(&format!("  WARNING: {warn_msg}"));
     }
+    // Linear mode: the same covariance, propagated by draws as Combine does; say so when the two differ.
+    let mut linearity = None;
+    if check_linearity && toys == 0 && detail.cov_valid {
+        match yields_detailed(
+            model,
+            &result.point,
+            &cov,
+            LINEARITY_CHECK_DRAWS,
+            seed,
+            false,
+            scale,
+            YieldExtras::default(),
+        ) {
+            Ok(drawn) => {
+                linearity = LinearityCheck::compare(
+                    &model.bins,
+                    &detail.yields,
+                    &drawn.yields,
+                    LINEARITY_CHECK_DRAWS,
+                );
+                if let Some(check) = &linearity {
+                    if check.adequate {
+                        log(&format!("  linear yield uncertainties checked ({})", check.summary()));
+                    } else {
+                        let msg = check.warning();
+                        log(&format!("  WARNING: {label}: {msg}"));
+                        result.warnings.push(msg);
+                    }
+                }
+            }
+            Err(e) => log(&format!(
+                "  note: {label}: linear yield uncertainties not checked against draws ({e})"
+            )),
+        }
+    }
     let entry = FitEntry {
         result,
         yields: detail.yields.clone(),
     };
-    Ok((entry, detail))
+    Ok((entry, detail, linearity))
 }
 
 /// Pre-fit, background-only and (unless `skip_sb`) signal-plus-background results. `toys` > 0: yield errors from
@@ -2532,7 +2717,7 @@ pub fn fit_diagnostics_profiled(
         crate::robust_hesse::apply(model, &mut fb, log);
     }
     let fb_point = fb.point.clone();
-    let (fit_b, fit_b_detail) = fit_entry_detailed(
+    let (fit_b, fit_b_detail, linearity_b) = fit_entry_detailed(
         model,
         "FitDiagnostics (fit_b)",
         fb,
@@ -2540,8 +2725,10 @@ pub fn fit_diagnostics_profiled(
         options.seed,
         options.cov_scale,
         extras,
+        profile_opts.linearity_check,
         log,
     )?;
+    let mut linearity_s = None;
     let (fit_s, fit_s_detail) = if options.skip_sb {
         (None, None)
     } else {
@@ -2574,7 +2761,7 @@ pub fn fit_diagnostics_profiled(
         if options.robust_hesse {
             crate::robust_hesse::apply(model, &mut fs, log);
         }
-        let (entry, detail) = fit_entry_detailed(
+        let (entry, detail, check) = fit_entry_detailed(
             model,
             "FitDiagnostics (fit_s)",
             fs,
@@ -2582,8 +2769,10 @@ pub fn fit_diagnostics_profiled(
             options.seed,
             options.cov_scale,
             extras,
+            profile_opts.linearity_check,
             log,
         )?;
+        linearity_s = check;
         (Some(entry), Some(detail))
     };
 
@@ -2717,6 +2906,10 @@ pub fn fit_diagnostics_profiled(
         gaussian_nuisances,
         nuisance_profiles_b,
         nuisance_profiles_s,
+        uncertainty_toys: options.toys,
+        uncertainty_seed: options.seed,
+        linearity_b,
+        linearity_s,
     })
 }
 

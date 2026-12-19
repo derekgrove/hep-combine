@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Linear yield uncertainties are checked against parameter draws (`diagnostics`):** with `--toys 0` (the default) the post-fit yield uncertainties are propagated linearly (`J C Jᵀ`), which is not what Combine's `FitDiagnostics --saveWithUncertainties` writes: that is the RMS of each yield about its fitted value over draws of the fit covariance. The two differ wherever a yield is not linear in the parameters over their uncertainties, e.g. a fake-rate `rateParam` known to 20–40% and almost fully anti-correlated with a lepton-efficiency `lnN` (linear 5–28% below Combine in the median bin of such control-region fits, up to 60% in single bins). `fit_diagnostics_profiled` now repeats the propagation with `LINEARITY_CHECK_DRAWS = 1000` draws for `fit_b` and `fit_s`, compares every bin total (`LinearityCheck`), and when one bin differs by more than 12% (`LINEARITY_BIN_TOLERANCE`) or the median bin by more than 4% (`LINEARITY_MEDIAN_TOLERANCE`) pushes a warning into that fit's `warnings`, logs it, and prints it on stderr. Opt out with `ProfileDiagnosticsOptions::linearity_check = false` / `--no-linearity-check`.
+- **`diagnostics.json` records how its yield uncertainties were made:** new top-level `yield_uncertainty` object (`method`: `"linear"` or `"toys"`, `toys`, `seed`, and `linearity_check` with the numbers of the check per fit); new `Diagnostics::{uncertainty_toys, uncertainty_seed, linearity_b, linearity_s}`.
+- `tests/linear_uncertainty_guard.rs`: the warning fires on a synthetic card of that kind and not on near-linear cards with and without `autoMCStats`; the draw-based uncertainty matches the exact RMS about the fitted yield of `sf · κ^θ` for jointly Gaussian `(sf, θ)`.
+
+### Changed
+
+- `docs/CLI_REFERENCE.md`, `docs/MIGRATION_FROM_COMBINE.md`: the equivalent of `--saveWithUncertainties` is `diagnostics --toys N`, not plain `diagnostics`.
+
+---
+
 ## [2.2.0] - 2026-12-19
 
 ### Changed

@@ -73,6 +73,9 @@ options:
   --expect-signal R   the r of that Asimov dataset (default 1)
   --out DIR|FILE      output directory (diagnostics, impacts, batch-script) or file (combine-cards, postfit-shapes, scan, contour, toys, plot-*)
   --toys N            diagnostics (default 0), postfit-shapes (default 0), gof (200), hybrid-limits (500), feldman-cousins (500), toys: number of toys/draws
+                      diagnostics: 0 propagates yield uncertainties linearly (J C J^T); N > 0 takes them from N parameter draws,
+                      as Combine's --saveWithUncertainties does (use 2000 to compare uncertainties or Z-scores with Combine)
+  --no-linearity-check  diagnostics: with --toys 0, do not check the linear yield uncertainties against 1000 parameter draws
   --seed S            diagnostics (default 1), gof, hybrid-limits, feldman-cousins, contour, toys, batch-script: RNG seed
   --groups SPEC       diagnostics: TOML file; breakdown: comma-separated nuisance group list
   --skip-sb           diagnostics: background-only fit only
@@ -286,7 +289,7 @@ const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "diagnostics",
-        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots]",
+        synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots] [--no-linearity-check]",
         options: &[
             ("--mass", true),
             ("--model", true),
@@ -309,6 +312,7 @@ const COMMANDS: &[CommandSpec] = &[
             ("--init-from-bonly", false),
             ("--save-norms", false),
             ("--no-plots", false),
+            ("--no-linearity-check", false),
             ("--format", true),
         ],
         required_options: &["--out"],
@@ -2292,10 +2296,24 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
     let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
         base: opts,
         profile_nuisances: args.flag("--profile-nuisances"),
+        linearity_check: !args.flag("--no-linearity-check"),
         ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
     };
     let diag =
         hep_combine::diagnostics::fit_diagnostics_profiled(&model, &profile_opts, &hep_combine::print)?;
+    if diag.uncertainty_toys > 0 {
+        println!(
+            "yield uncertainties: {} parameter draws (seed {}), the spread about each fitted yield as Combine's --saveWithUncertainties",
+            diag.uncertainty_toys, diag.uncertainty_seed
+        );
+    } else {
+        println!("yield uncertainties: linear propagation (J C J^T); --toys N for Combine's draw-based ones");
+        for (which, check) in [("fit_b", &diag.linearity_b), ("fit_s", &diag.linearity_s)] {
+            if let Some(c) = check.as_ref().filter(|c| !c.adequate) {
+                eprintln!("hep-combine: warning: {which}: {}", c.warning());
+            }
+        }
+    }
     if let (Some(fs), Some(lo68), Some(hi68)) = (&diag.fit_s, diag.r_err_68_lo, diag.r_err_68_hi) {
         let r_hat = fs.result.point[model.primary_poi()];
         if let (Some(lo95), Some(hi95)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
