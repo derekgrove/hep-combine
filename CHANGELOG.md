@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- **`--robust-hesse` / `--robustHesse 1` with `autoMCStats`: the Hessian is over Combine's parameters.** Combine profiles each bin's Barlow–Beeston-lite parameter in closed form while it minimises and switches that off once the fit is done (`CascadeMinimizer`), so its `RobustHesse` finds those parameters among the floating ones (`>> Found N floating parameters` counts them) and steps each with everything else held. `robust_hesse::apply` stepped only the fitted parameters, over a likelihood profiled in the per-bin ones: the same on a parabola, different elsewhere, because the profiled likelihood reaches a rise of 0.1 further out and the finite differences average the curvature over another range. On a 148-bin control-region card with two almost degenerate scale factors (correlation −0.976) that was 4% in their errors (`0.806` / `0.924` against Combine's `0.772` / `0.887`); a profile-likelihood scan had shown both tools to hold the same likelihood to `3e-5`. `apply` now steps the fitted parameters and every active, unfrozen, unmasked bin's parameter (first step 1, range ±7, as Combine's workspace has them) and reports the fitted parameters' block of the inverse. Cards without `autoMCStats` are unchanged to the bit; `McStatModel::GammaBbLite`, which is not Combine's model, keeps its parameters profiled. Cost: NLL evaluations grow from `2 n²` to `2 n² + 4 n · bins` (two bins' parameters share no term of the likelihood, so those pairs are not evaluated), and the matrix that is diagonalised is `n + bins` wide.
+
+### Added
+
+- `robust_hesse::robust_hesse_with_separate_pairs`: Combine's algorithm for a likelihood in which named pairs of parameters share no term.
+- `tests/robust_hesse_full_space.rs`: `apply` against the same algorithm on a card's likelihood written out over all its parameters (agreement to `1e-6`; stepping the fitted parameters alone is 3.7% and 6.5% away on that card).
+
+---
+
 ## [2.1.1] - 2026-12-18
 
 ### Fixed

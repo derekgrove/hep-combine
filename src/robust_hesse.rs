@@ -2,7 +2,16 @@
 //! parameter, chosen so that moving it alone raises the NLL by about 0.1 (RobustHesse.cc). Such a step is about 0.45
 //! conditional standard deviations, so on a likelihood that is not quadratic this is an average curvature over that
 //! range, and the errors differ from the exact local ones (`fit`'s). Combine makes 2n² evaluations one after another;
-//! here they run in parallel, and only for the n parameters the fit floats.
+//! here they run in parallel.
+//!
+//! The parameters are Combine's: those the fit floats and, with `autoMCStats`, each bin's Barlow-Beeston-lite
+//! parameter. Combine profiles those in closed form while it minimises and switches that off once the fit is done
+//! (`CascadeMinimizer`), so its RobustHesse finds them among the floating parameters (">> Found N floating
+//! parameters" counts them) and steps each one with the others held. Stepping only the fitted parameters over a
+//! likelihood profiled in the per-bin ones is the same thing on a parabola and nowhere else: the profiled likelihood
+//! rises more slowly, a rise of 0.1 is reached further out, and the finite differences average the curvature over
+//! another range. On a 148-bin control-region card with two almost degenerate scale factors (correlation -0.976)
+//! that was 4% in their errors (0.806 and 0.924 against Combine's 0.772 and 0.887).
 
 use std::path::Path;
 
@@ -392,6 +401,21 @@ pub fn robust_hesse_with_protected(
     bounds: &[(f64, f64)],
     protected: &[usize],
 ) -> RobustHesse {
+    robust_hesse_with_separate_pairs(nll, x, start, bounds, protected, &|_, _| false)
+}
+
+/// Like [`robust_hesse_with_protected`], for a likelihood in which some pairs of parameters share no term:
+/// `separate(i, j)`, asked for i < j, says so. The mixed derivative of such a pair is zero and is not evaluated
+/// (Combine evaluates it and finds rounding noise). Two bins' Barlow-Beeston-lite parameters are such a pair, and
+/// there are bins² / 2 of them.
+pub fn robust_hesse_with_separate_pairs(
+    nll: &(dyn Fn(&[f64]) -> f64 + Sync),
+    x: &[f64],
+    start: &[f64],
+    bounds: &[(f64, f64)],
+    protected: &[usize],
+    separate: &(dyn Fn(usize, usize) -> bool + Sync),
+) -> RobustHesse {
     let n = x.len();
     let f0 = nll(x);
     if !f0.is_finite() {
@@ -466,7 +490,10 @@ pub fn robust_hesse_with_protected(
         })
         .collect();
     evaluations += 2 * m;
-    let pairs: Vec<(usize, usize)> = (0..m).flat_map(|a| (a + 1..m).map(move |b| (a, b))).collect();
+    let pairs: Vec<(usize, usize)> = (0..m)
+        .flat_map(|a| (a + 1..m).map(move |b| (a, b)))
+        .filter(|&(a, b)| !separate(kept[a], kept[b]))
+        .collect();
     evaluations += 4 * pairs.len();
     let off: Vec<f64> = pairs
         .par_iter()
@@ -584,7 +611,15 @@ pub fn apply_and_capture(
     )
 }
 
-/// Replace a fit's covariance and errors by Combine's `--robustHesse` ones, over the parameters it floated.
+/// The first step Combine's RobustHesse tries for a bin's Barlow-Beeston-lite parameter: its error in the
+/// workspace, which nothing has changed since `ShapeTools.py` set it (`self.out.var(n).setError(1)`), the fit
+/// having held the parameter constant.
+const BB_FIRST_STEP: f64 = 1.0;
+/// The range `CMSHistErrorPropagator` gives such a parameter (`RooRealVar(name, "", 0, -7, 7)`).
+const BB_RANGE: f64 = 7.0;
+
+/// Replace a fit's covariance and errors by Combine's `--robustHesse` ones: those of the parameters it floated,
+/// from the Hessian over them and the bins' Barlow-Beeston-lite parameters (the module's documentation says why).
 pub fn apply(model: &crate::model::Model, result: &mut crate::fit::FitResult, log: &dyn Fn(&str)) -> usize {
     apply_inner(model, result, log).0
 }
@@ -661,19 +696,66 @@ fn apply_inner(
             is_poi.then_some(pos)
         })
         .collect();
+    // The bins' Barlow-Beeston-lite parameters, after the fitted ones: each at the value that is best at the
+    // minimum, stepped like any other parameter with everything else held. (The multiplicative Gamma model is not
+    // Combine's and keeps its parameters profiled.)
+    let n_fitted = active_idx.len();
+    let bb_bins: Vec<usize> = if model.mc_stat_model == crate::model::McStatModel::GaussianBbLite {
+        (0..model.bb.len())
+            .filter(|&j| model.bb[j] && model.bb_frozen[j].is_none() && !model.channel_mask[j])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let bb_best = model.expected(&result.point).1;
+    let mut values = active_values;
+    let mut steps = active_errors;
+    let mut all_bounds = active_bounds;
+    for &j in &bb_bins {
+        let v = bb_best[j];
+        let (lo, hi) = model.bb_bounds[j]
+            .or_else(|| model.bb_range.map(|top| (-top, top)))
+            .unwrap_or((-BB_RANGE, BB_RANGE));
+        values.push(v);
+        steps.push(BB_FIRST_STEP);
+        all_bounds.push((lo.min(v), hi.max(v)));
+    }
+    let mut held_at = model.bb_frozen.clone();
+    for &j in &bb_bins {
+        held_at[j] = Some(bb_best[j]);
+    }
+    let held = model.with_bb_frozen(held_at);
     let point = result.point.clone();
-    let nll = move |x: &[f64]| {
+    let nll = |x: &[f64]| {
         let mut p = point.clone();
         for (k, &i) in active_model.iter().enumerate() {
             p[i] = x[k];
         }
-        model.nll(&p)
+        // (a stencil moves two parameters at most, so two bins' at most)
+        let mut moved: Option<crate::model::Model> = None;
+        for (k, &j) in bb_bins.iter().enumerate() {
+            let v = x[n_fitted + k];
+            if v != bb_best[j] {
+                moved.get_or_insert_with(|| held.clone()).bb_frozen[j] = Some(v);
+            }
+        }
+        moved.as_ref().unwrap_or(&held).nll(&p)
     };
-    let r = robust_hesse_with_protected(&nll, &active_values, &active_errors, &active_bounds, &protected);
+    let r = robust_hesse_with_separate_pairs(&nll, &values, &steps, &all_bounds, &protected, &|a, b| {
+        a >= n_fitted && b >= n_fitted
+    });
     for &pos in &r.removed {
         if let Some(&orig) = active_idx.get(pos) {
             removed_names.push(result.names[orig].clone());
+        } else if let Some(&j) = bb_bins.get(pos - n_fitted) {
+            removed_names.push(model.bb_names[j].clone());
         }
+    }
+    if !bb_bins.is_empty() {
+        log(&format!(
+            "  robust Hessian: over {n_fitted} fitted parameters and the {} bins' MC-statistics parameters, as Combine's",
+            bb_bins.len()
+        ));
     }
     let mut full_cov = DMatrix::zeros(result.names.len(), result.names.len());
     for (ra, &ia) in active_idx.iter().enumerate() {
