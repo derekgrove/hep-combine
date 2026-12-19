@@ -853,6 +853,9 @@ impl SharedBackgroundCache {
         validate_options_and_model(base_model, opts)?;
 
         let mut work_base = base_model.clone();
+        if work_base.lnn_groups().is_none() {
+            work_base.rebuild_lnn_groups();
+        }
         let poi_idx = work_base.primary_poi();
         let poi_name = work_base.poi.clone();
         apply_poi_bounds(&mut work_base, opts.r_min, opts.r_max)?;

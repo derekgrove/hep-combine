@@ -719,8 +719,19 @@ impl ProfileableLikelihood for Model {
             return Ok(crate::stats::asimov_signal(self, mu0));
         }
         let fixed = [(self.poi.clone(), mu0)];
-        let b = minimize_typed(self, &fixed, None, None)?;
-        if !b.nll.is_finite() {
+        let (b_point, b_nll, b_converged) = if self.names.len() <= 400 {
+            match crate::fit::fit(self, &fixed, None, &crate::quiet) {
+                Ok(res) if res.nll.is_finite() => (res.point, res.nll, res.converged),
+                _ => {
+                    let fb = minimize_typed(self, &fixed, None, None)?;
+                    (fb.point, fb.nll, fb.converged)
+                }
+            }
+        } else {
+            let fb = minimize_typed(self, &fixed, None, None)?;
+            (fb.point, fb.nll, fb.converged)
+        };
+        if !b_nll.is_finite() {
             return Err(EngineError::non_finite(
                 "",
                 format!(
@@ -730,7 +741,7 @@ impl ProfileableLikelihood for Model {
                 ),
             ));
         }
-        let (counts, x) = self.expected(&b.point);
+        let (counts, x) = self.expected(&b_point);
         let mut gobs = self.gobs.clone();
         for k in self
             .constraints
@@ -739,19 +750,19 @@ impl ProfileableLikelihood for Model {
             .chain(self.poisson.iter().copied())
         {
             if !self.is_constraint_ignored(k) {
-                gobs[k] = b.point[k].clamp(self.gobs_bounds[k].0, self.gobs_bounds[k].1);
+                gobs[k] = b_point[k].clamp(self.gobs_bounds[k].0, self.gobs_bounds[k].1);
             }
         }
         for ex in &self.exotic_constraints {
             let k = ex.param_idx();
             if !self.is_constraint_ignored(k) {
-                if let Some(g_val) = ex.asimov_gobs_for_param(b.point[k], self.gobs_bounds[k]) {
+                if let Some(g_val) = ex.asimov_gobs_for_param(b_point[k], self.gobs_bounds[k]) {
                     gobs[k] = g_val;
                 }
             }
         }
         let asimov = self.with_data(Some(counts), Some(gobs), Some(x));
-        let status = if b.converged {
+        let status = if b_converged {
             "converged"
         } else {
             "did not converge"
@@ -759,13 +770,13 @@ impl ProfileableLikelihood for Model {
         if mu0 == 0.0 {
             log(&format!(
                 "  Asimov dataset: background-only fit to the data (NLL {:.4}, {status})",
-                b.nll
+                b_nll
             ));
         } else {
             log(&format!(
                 "  Asimov dataset (r = {}): conditional fit to the data (NLL {:.4}, {status})",
                 g(mu0, 4),
-                b.nll
+                b_nll
             ));
         }
         Ok(asimov)
@@ -2954,15 +2965,26 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
         }
         PostfitAsimovFit::BackgroundOnly => {
             let b_fixed = crate::diagnostics::background_only_fixed(model);
-            let b_fit = minimize_typed(model, &b_fixed, None, None)?;
-            if !b_fit.nll.is_finite() {
+            let (b_point, b_nll, b_converged) = if model.names.len() <= 400 {
+                match crate::fit::fit(model, &b_fixed, None, &crate::quiet) {
+                    Ok(res) if res.nll.is_finite() => (res.point, res.nll, res.converged),
+                    _ => {
+                        let fb = minimize_typed(model, &b_fixed, None, None)?;
+                        (fb.point, fb.nll, fb.converged)
+                    }
+                }
+            } else {
+                let fb = minimize_typed(model, &b_fixed, None, None)?;
+                (fb.point, fb.nll, fb.converged)
+            };
+            if !b_nll.is_finite() {
                 return Err(EngineError::non_finite(
                     "asimov",
                     "cannot construct B-only post-fit Asimov dataset: non-finite NLL",
                 ));
             }
             // Extract B-only profiled BB-lite shifts and post-fit global observables.
-            let (_, x_bb) = model.expected(&b_fit.point);
+            let (_, x_bb) = model.expected(&b_point);
             let mut gobs = model.gobs.clone();
             for k in model
                 .constraints
@@ -2971,21 +2993,21 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
                 .chain(model.poisson.iter().copied())
             {
                 if !model.is_constraint_ignored(k) {
-                    gobs[k] = b_fit.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                    gobs[k] = b_point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
                 }
             }
             for ex in &model.exotic_constraints {
                 let k = ex.param_idx();
                 if !model.is_constraint_ignored(k) {
                     if let Some(g_val) =
-                        ex.asimov_gobs_for_param(b_fit.point[k], model.gobs_bounds[k])
+                        ex.asimov_gobs_for_param(b_point[k], model.gobs_bounds[k])
                     {
                         gobs[k] = g_val;
                     }
                 }
             }
             // Inject `opts.expect_signal` at the B-only post-fit nuisance parameters + BB shifts.
-            let mut gen_pt = b_fit.point.clone();
+            let mut gen_pt = b_point;
             gen_pt[model.primary_poi()] = opts.expect_signal;
             let nu_c = model.cell_coeffs(&gen_pt);
             let nu_b = model.sum_by_bin(model.cell_yields(&gen_pt).into_iter());
@@ -2997,7 +3019,7 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
                 })
                 .collect();
             let asimov = model.with_data(Some(counts), Some(gobs), Some(x_bb));
-            let status = if b_fit.converged {
+            let status = if b_converged {
                 "converged"
             } else {
                 "did not converge"
@@ -3006,7 +3028,7 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
                 "  Asimov dataset (B-only post-fit nuisances, injected {} = {}): B-only fit NLL {:.4} ({status})",
                 model.poi,
                 g(opts.expect_signal, 4),
-                b_fit.nll
+                b_nll
             ));
             let mut eval_opts = *opts;
             eval_opts.expected = false;

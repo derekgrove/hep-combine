@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.1.1] - 2026-12-18
+
+### Fixed
+
+- **Post-fit Asimov precision parity across Linux x86_64 and macOS arm64:** `Model::generate_asimov_at_typed` and `expected_significance_postfit_asimov_with_mode_typed` (`src/likelihood.rs`) now use `fit()` (with `minimize_typed` fallback and `> 400`-parameter guard) matching `stats::asimov_fitted` and `SharedBackgroundCache::build` (`EDM ~ 1e-25` vs `~1e-8`), tightening `signal_grid` vs. `AsymptoticLimits` expected-limit parity on `scale_500bin` from `1.75e-6` (Linux x86_64) to `1.1e-9` and further accelerating `AsymptoticLimits`.
+- **`SharedBackgroundCache::build` `LnnGroups` consistency:** Automatically rebuilds `lnn_groups` on the cloned base model when `Model::structure_mut()` invalidated it before `run_signal_grid`.
+
+---
+
 ## [2.1.0] - 2026-12-18
 
 ### Added
