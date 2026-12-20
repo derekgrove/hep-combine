@@ -857,11 +857,10 @@ fn fit_diagnostics_toys(
             let fb_opt = if o.skip_b {
                 None
             } else {
-                let mut fb = fit(&toy_m, &b_fixed, None, &crate::quiet)?;
-                if o.robust_hesse {
-                    crate::robust_hesse::apply(&toy_m, &mut fb, &crate::quiet);
-                }
-                Some(fb)
+                // Only `fb.nll`, `fb.point`, `fb.converged`, and `fb.names` are written to
+                // `tree_fit_b` in toy mode; `fb.covariance` and `fb.errors` are never read, so
+                // `robust_hesse::apply` is not needed here (it still runs on `fs` below for `rErr`).
+                Some(fit(&toy_m, &b_fixed, None, &crate::quiet)?)
             };
             let b_unfitted = match &fb_opt {
                 Some(fb) => only_r_floats(&toy_m, o, &fb.names)?,

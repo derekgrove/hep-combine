@@ -3473,17 +3473,21 @@ impl Model {
             };
         }
         if tj <= 0.0 {
-            let cond_var = match self.mc_stat_model {
-                McStatModel::GaussianBbLite => 1.0,
-                McStatModel::GammaBbLite => 0.0,
-            };
-            return BbBinSens {
-                x: 0.0,
-                dx_dv: 0.0,
-                dx_dt: 0.0,
-                cond_var,
-                active: false,
-                pinned_zero: false,
+            return match self.mc_stat_model {
+                McStatModel::GaussianBbLite => {
+                    let (lo, hi) = self.bb_effective_bounds(j);
+                    let x = if lo <= hi { g.clamp(lo, hi) } else { g };
+                    let cond_var = if (hi - lo) <= 0.0 { 0.0 } else { 1.0 };
+                    BbBinSens {
+                        x,
+                        dx_dv: 0.0,
+                        dx_dt: 0.0,
+                        cond_var,
+                        active: false,
+                        pinned_zero: false,
+                    }
+                }
+                McStatModel::GammaBbLite => BbBinSens::ZERO,
             };
         }
         let (lo, hi) = self.bb_effective_bounds(j);
@@ -6119,6 +6123,11 @@ impl NllScratch {
         s.bb_eval.bb_gobs_sigma.reserve(n_bins);
         s.ye_vals.reserve(model.structure.yield_exprs.len());
         s
+    }
+
+    /// Per-bin expected yields `(nu_b, t_b)` populated by the most recent [`Model::nll_with_scratch`] call.
+    pub(crate) fn last_bin_yields(&self) -> (&[f64], &[f64]) {
+        (&self.fwd.nu_b, &self.fwd.t_b)
     }
 }
 
