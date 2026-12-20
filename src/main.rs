@@ -2308,9 +2308,16 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         );
     } else {
         println!("yield uncertainties: linear propagation (J C J^T); --toys N for Combine's draw-based ones");
-        for (which, check) in [("fit_b", &diag.linearity_b), ("fit_s", &diag.linearity_s)] {
-            if let Some(c) = check.as_ref().filter(|c| !c.adequate) {
-                eprintln!("hep-combine: warning: {which}: {}", c.warning());
+        for (which, entry) in [("fit_b", Some(&diag.fit_b)), ("fit_s", diag.fit_s.as_ref())] {
+            if let Some(entry) = entry {
+                for w in entry
+                    .result
+                    .warnings
+                    .iter()
+                    .filter(|w| w.starts_with("yield uncertainties are linear"))
+                {
+                    eprintln!("hep-combine: warning: {which}: {w}");
+                }
             }
         }
     }
@@ -2639,6 +2646,7 @@ fn pulls_cmd(args: &Args) -> Result<u8, String> {
     let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
         base: hep_combine::diagnostics::FitDiagnosticsOptions::default(),
         profile_nuisances: args.flag("--profile-nuisances"),
+        linearity_check: false,
         ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
     };
     let diag =

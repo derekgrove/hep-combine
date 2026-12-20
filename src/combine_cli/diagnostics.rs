@@ -581,6 +581,7 @@ fn fit_diagnostics_skip_b(
         process_covariances: false,
         toy_predictions: fd_opts.save_predictions_per_toy,
         allow_nan_covariance: false,
+        bin_totals_only: false,
     };
     let (prefit, norm_prefit, prefit_toys) = if need_prefit {
         let prior = diagnostics::prior_covariance(model);
@@ -1160,7 +1161,15 @@ pub(super) fn fit_diagnostics(
         // while keeping normal fit_b and prefit yields identical.
         let mut opts_no_rh = fd_opts.clone();
         opts_no_rh.robust_hesse = false;
-        let mut d = diagnostics::fit_diagnostics_options(&m, &opts_no_rh, &combine_warn_log)?;
+        let mut d = diagnostics::fit_diagnostics_profiled(
+            &m,
+            &diagnostics::ProfileDiagnosticsOptions {
+                base: opts_no_rh,
+                linearity_check: false,
+                ..diagnostics::ProfileDiagnosticsOptions::default()
+            },
+            &combine_warn_log,
+        )?;
         if let Some(fs) = d.fit_s.as_mut() {
             if let Some(load_path) = &o.robust_hesse_load {
                 let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
@@ -1179,6 +1188,7 @@ pub(super) fn fit_diagnostics(
                 process_covariances: true,
                 toy_predictions: fd_opts.save_predictions_per_toy,
                 allow_nan_covariance: fd_opts.toys == 0,
+                bin_totals_only: false,
             };
             let detail = diagnostics::yields_detailed(
                 &m,
@@ -1210,7 +1220,18 @@ pub(super) fn fit_diagnostics(
             predictions_per_toy: d.predictions_per_toy,
         }
     } else {
-        let d = diagnostics::fit_diagnostics_options(&m, &fd_opts, &combine_warn_log)?;
+        // Combine's `FitDiagnostics` either computes toy shape uncertainties (`--saveShapes
+        // --saveWithUncertainties`, `toys > 0`) or writes zero shape uncertainties (`errors = false`)
+        // and never writes `diagnostics.json`, so skip the native linear-mode check here.
+        let d = diagnostics::fit_diagnostics_profiled(
+            &m,
+            &diagnostics::ProfileDiagnosticsOptions {
+                base: fd_opts.clone(),
+                linearity_check: false,
+                ..diagnostics::ProfileDiagnosticsOptions::default()
+            },
+            &combine_warn_log,
+        )?;
         CliDiagnostics {
             bins: d.bins,
             masked_bins: d.masked_bins,
@@ -1232,6 +1253,7 @@ pub(super) fn fit_diagnostics(
             process_covariances: false,
             toy_predictions: false,
             allow_nan_covariance: false,
+            bin_totals_only: false,
         };
         let prior = diagnostics::prior_covariance(&nominal_model);
         let pre = diagnostics::yields_detailed(

@@ -957,6 +957,7 @@ fn build_stage_shapes(
         process_covariances: options.covariance,
         toy_predictions: false,
         allow_nan_covariance: false,
+        bin_totals_only: false,
     };
     let detail = yields_detailed(
         eff_model,

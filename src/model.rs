@@ -3332,10 +3332,21 @@ impl Model {
         }
     }
 
+    /// Apply template shape morphing and per-process MC-stat factors (`cell_shapes`) to already
+    /// computed `coeffs` (`cell_coeffs(params)`). Returns `None` when the model has neither shape
+    /// templates nor per-process `cell_stats`, meaning `coeffs` are already the exact cell yields.
+    pub(crate) fn cell_yields_from_coeffs(&self, params: &[f64], coeffs: &[f64]) -> Option<Vec<f64>> {
+        if self.templates.is_empty() && self.cell_stats.is_empty() {
+            return None;
+        }
+        let shapes = self.cell_shapes(params);
+        Some(coeffs.iter().zip(shapes).map(|(c, f)| c * f).collect())
+    }
+
     /// The expected yield of every cell at `params`.
     pub fn cell_yields(&self, params: &[f64]) -> Vec<f64> {
-        let shapes = self.cell_shapes(params);
-        self.cell_coeffs(params).iter().zip(shapes).map(|(c, f)| c * f).collect()
+        let coeffs = self.cell_coeffs(params);
+        self.cell_yields_from_coeffs(params, &coeffs).unwrap_or(coeffs)
     }
 
     /// The expected yield of every bin at `params` (without signal if `signal` is false).
