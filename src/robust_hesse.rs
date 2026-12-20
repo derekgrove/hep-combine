@@ -12,6 +12,16 @@
 //! rises more slowly, a rise of 0.1 is reached further out, and the finite differences average the curvature over
 //! another range. On a 148-bin control-region card with two almost degenerate scale factors (correlation -0.976)
 //! that was 4% in their errors (0.806 and 0.924 against Combine's 0.772 and 0.887).
+//!
+//! How close to Combine this can be. Started at Combine's fitted point with Combine's first steps (both read from
+//! `combine -v 2`), [`apply`] ends every one of that card's 200 stencils where Combine does and gives its Hessian to
+//! 2.5e-8 and its errors to 1.3e-6. Started from this crate's own fit it differs by up to 1.4% (0.4% rms), which is
+//! what the algorithm leaves open. A stencil may end anywhere between a rise of 0.095 and 0.105, and the first step
+//! decides where: Combine's first steps are Minuit's errors (up to 23% from its robust ones on that card), not the
+//! exact ones used here, and scaling these by 0.9 to 1.1 moves single errors by up to 2.2%. Combine's fit also stops
+//! 5e-5 in NLL above the minimum, which moves the degenerate pair's errors by 0.9%. The Hessian's condition number
+//! is 2e4 there, so a change of 1e-5 in its elements is up to 0.7% in an error; Combine's own two fits of the card,
+//! with Minuit's strategy 0 and 1, are 3.5% apart. The CHANGELOG has the other cards.
 
 use std::path::Path;
 
@@ -611,9 +621,13 @@ pub fn apply_and_capture(
     )
 }
 
-/// The first step Combine's RobustHesse tries for a bin's Barlow-Beeston-lite parameter: its error in the
-/// workspace, which nothing has changed since `ShapeTools.py` set it (`self.out.var(n).setError(1)`), the fit
-/// having held the parameter constant.
+/// The first step tried for a bin's Barlow-Beeston-lite parameter. Combine's is the parameter's error when its
+/// RobustHesse starts: `CascadeMinimizer::hesse` has by then minimised once more with these parameters floating and
+/// run Minuit's Hesse, so it is their error from that fit, a little below the 1 the workspace gave them (0.88 to
+/// 1.00 on the 148-bin card of the module's documentation, read from Combine's `-v 2` printout). The first step
+/// only decides where in the band of 0.095 to 0.105 a stencil ends, and along its own axis such a parameter's
+/// likelihood is close to a parabola: on that card 1 and Combine's own value give errors of the fitted parameters
+/// that differ by 2e-6 of themselves at most.
 const BB_FIRST_STEP: f64 = 1.0;
 /// The range `CMSHistErrorPropagator` gives such a parameter (`RooRealVar(name, "", 0, -7, 7)`).
 const BB_RANGE: f64 = 7.0;
