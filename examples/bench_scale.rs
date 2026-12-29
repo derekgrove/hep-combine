@@ -400,7 +400,10 @@ fn run() -> Result<(), String> {
     // ------------------------------------------------------------------------
     let mut grid_model = model.clone();
     grid_model.bounds[poi_idx] = (0.0, 2.0);
-    let grid_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(args.grid_points).with_align_edges(true);
+    let grid_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_points(args.grid_points)
+        .with_align_edges(true);
     let t5 = Instant::now();
     let grid_res = multi_dim_fit(&grid_model, &grid_opts, &quiet)?;
     let grid_wall_ms = t5.elapsed().as_secs_f64() * 1e3;
@@ -427,7 +430,13 @@ fn run() -> Result<(), String> {
         println!("[6/6] HybridNew        :  SKIPPED (--skip-hybrid)");
         json!({ "skipped": true })
     } else {
-        let hyb_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(args.hybrid_toys).with_seed(HYBRID_SEED).with_full_b_toys(false);
+        let hyb_opts = HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(args.hybrid_toys)
+            .with_seed(HYBRID_SEED)
+            .with_full_b_toys(false);
         let t6 = Instant::now();
         let pt = eval_hypo_test(&model, HYBRID_R, &hyb_opts)?;
         let hybrid_wall_ms = t6.elapsed().as_secs_f64() * 1e3;

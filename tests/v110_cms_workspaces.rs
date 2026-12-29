@@ -38,11 +38,13 @@ use hep_combine::pdfs::{
 };
 use hep_combine::quiet;
 use hep_combine::workspace::compile::{compile_workspace, CompileOptions};
-use hep_combine::workspace::declarative::{export_hs3_json, summarize_workspace, validate_workspace};
+use hep_combine::workspace::declarative::{
+    export_hs3_json, summarize_workspace, validate_workspace,
+};
 use hep_combine::workspace::graph::{
     extract_workspace_objects, RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef,
-    RooModelConfigDef,
-    RooPdfDef, RooVarDef, RooWorkspaceGraph, MAX_BINNING_BINS, MAX_MORPH_PARAMS, MAX_SPLINE_KNOTS,
+    RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph, MAX_BINNING_BINS, MAX_MORPH_PARAMS,
+    MAX_SPLINE_KNOTS,
 };
 use hep_combine::workspace::read_rooworkspace;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
@@ -61,10 +63,7 @@ fn decode_b64(input: &str) -> Vec<u8> {
             _ => None,
         }
     }
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
     for chunk in clean.chunks(4) {
         if chunk.len() < 2 {
@@ -178,7 +177,13 @@ fn audit_leaf_pdf(
                 .unwrap()
                 * dx;
         }
-        assert_close(num_int, 1.0, 2e-4, 0.0, &format!("{label} numeric norm == 1.0"));
+        assert_close(
+            num_int,
+            1.0,
+            2e-4,
+            0.0,
+            &format!("{label} numeric norm == 1.0"),
+        );
     }
 
     // 3. Pointwise eval_norm_and_grad analytic vs FD gradient (< tol).
@@ -193,20 +198,10 @@ fn audit_leaf_pdf(
             p_hi[j] += h;
             p_lo[j] -= h;
             let mut gtmp = vec![0.0; params.len()];
-            let v_hi = pdf
-                .eval_norm_and_grad(x, domain, &p_hi, &mut gtmp)
-                .unwrap();
-            let v_lo = pdf
-                .eval_norm_and_grad(x, domain, &p_lo, &mut gtmp)
-                .unwrap();
+            let v_hi = pdf.eval_norm_and_grad(x, domain, &p_hi, &mut gtmp).unwrap();
+            let v_lo = pdf.eval_norm_and_grad(x, domain, &p_lo, &mut gtmp).unwrap();
             let fd = (v_hi - v_lo) / (2.0 * h);
-            assert_close(
-                g[j],
-                fd,
-                tol,
-                tol,
-                &format!("{label} dp/dp[{j}] at {x:?}"),
-            );
+            assert_close(g[j], fd, tol, tol, &format!("{label} dp/dp[{j}] at {x:?}"));
         }
     }
 }
@@ -324,7 +319,14 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
 
     // --- RooUniform (1D and 2D) ---
     let uni1 = Pdf::Uniform(Uniform::new_1d(0));
-    audit_leaf_pdf("Uniform1D", &uni1, &[(-3.0, 7.0)], &[vec![0.0], vec![4.5]], &[], 1e-10);
+    audit_leaf_pdf(
+        "Uniform1D",
+        &uni1,
+        &[(-3.0, 7.0)],
+        &[vec![0.0], vec![4.5]],
+        &[],
+        1e-10,
+    );
     let mut g0 = vec![];
     assert_close(
         uni1.eval_norm_and_grad(&[2.0], &[(-3.0, 7.0)], &[], &mut g0)
@@ -366,7 +368,13 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
     let mut gg = vec![0.0; 3];
     let u_gam = gam.eval_unnorm_and_grad(&[6.0], &[3.0, 2.0, 1.0], &mut gg);
     let expected_gam = 0.5 * 2.5_f64.powi(2) * (-2.5_f64).exp() / 2.0;
-    assert_close(u_gam, expected_gam, 1e-12, 1e-12, "Gamma matches TMath::GammaDist");
+    assert_close(
+        u_gam,
+        expected_gam,
+        1e-12,
+        1e-12,
+        "Gamma matches TMath::GammaDist",
+    );
 
     // Asimov closure for Gamma:
     {
@@ -435,7 +443,13 @@ fn leaf_pdfs_bifurgauss_uniform_gamma_poisson_paramhist_norm_grad_and_asimov() {
             .eval_norm_and_grad(&[k as f64 + 0.5], &[(0.0, 30.0)], &[6.5], &mut gp)
             .unwrap();
     }
-    assert_close(sum_p, 1.0, 1e-12, 1e-12, "PoissonDiscrete sum over integer bins == 1.0");
+    assert_close(
+        sum_p,
+        1.0,
+        1e-12,
+        1e-12,
+        "PoissonDiscrete sum over integer bins == 1.0",
+    );
 
     let pois_cont = Pdf::Poisson(Poisson {
         obs_idx: 0,
@@ -599,8 +613,20 @@ fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
     let fit = fit_parametric(model, &[], None, &quiet).expect("fit_parametric on t2w autoMCStats");
     assert!(fit.converged, "t2w autoMCStats fit failed to converge");
     assert_close(fit.values[i_r], 1.5896499356, 1e-5, 1e-5, "t2w best-fit r");
-    assert_close(fit.values[i_lumi], -0.0014332269, 1e-5, 1e-5, "t2w best-fit lumi");
-    assert_close(fit.values[i_jes], 0.3276597415, 1e-5, 1e-5, "t2w best-fit jes");
+    assert_close(
+        fit.values[i_lumi],
+        -0.0014332269,
+        1e-5,
+        1e-5,
+        "t2w best-fit lumi",
+    );
+    assert_close(
+        fit.values[i_jes],
+        0.3276597415,
+        1e-5,
+        1e-5,
+        "t2w best-fit jes",
+    );
     assert_close(
         fit.nll - nll_base,
         -1.178322649034,
@@ -623,7 +649,13 @@ fn real_root_t2w_automcstats_decode_compile_nll_grad_and_hep_combine_parity() {
         let idx = model
             .index(pname)
             .unwrap_or_else(|| panic!("missing autoMCStats parameter {pname}"));
-        assert_close(fit.values[idx], exp_val, 1e-4, 1e-4, &format!("t2w pull {pname}"));
+        assert_close(
+            fit.values[idx],
+            exp_val,
+            1e-4,
+            1e-4,
+            &format!("t2w pull {pname}"),
+        );
     }
 }
 
@@ -801,7 +833,10 @@ fn real_root_bifurgauss_gamma_uniform_poisson_decode_compile_and_fit() {
         graph.pdf("pdf_bg"),
         Some(RooPdfDef::BifurGauss { .. })
     ));
-    assert!(matches!(graph.pdf("pdf_gam"), Some(RooPdfDef::Gamma { .. })));
+    assert!(matches!(
+        graph.pdf("pdf_gam"),
+        Some(RooPdfDef::Gamma { .. })
+    ));
     assert!(matches!(
         graph.pdf("pdf_uni"),
         Some(RooPdfDef::Uniform { .. })
@@ -956,8 +991,10 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
         edges: vec![200.0, 350.0, 550.0, 800.0],
     });
     g.variables.insert("met".into(), x);
-    g.variables.insert("r".into(), make_var("r", 1.0, 0.0, 5.0, false));
-    g.variables.insert("jes".into(), make_var("jes", 0.0, -5.0, 5.0, false));
+    g.variables
+        .insert("r".into(), make_var("r", 1.0, 0.0, 5.0, false));
+    g.variables
+        .insert("jes".into(), make_var("jes", 0.0, -5.0, 5.0, false));
     g.variables
         .insert("jes_In".into(), make_var("jes_In", 0.0, -5.0, 5.0, true));
     g.variables
@@ -1007,7 +1044,8 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
     );
 
     // SR parametric hist with vertical morphs (2 morphs to also exercise M >= 2 path!)
-    g.variables.insert("jer".into(), make_var("jer", 0.0, -5.0, 5.0, false));
+    g.variables
+        .insert("jer".into(), make_var("jer", 0.0, -5.0, 5.0, false));
     g.variables
         .insert("jer_In".into(), make_var("jer_In", 0.0, -5.0, 5.0, true));
     g.pdfs.insert(
@@ -1080,7 +1118,10 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
         "sim".into(),
         RooPdfDef::Simultaneous {
             index_cat: "ch".into(),
-            channel_pdfs: vec![("cr".into(), "pdf_cr".into()), ("sr".into(), "pdf_sr".into())],
+            channel_pdfs: vec![
+                ("cr".into(), "pdf_cr".into()),
+                ("sr".into(), "pdf_sr".into()),
+            ],
         },
     );
     g.pdfs.insert(
@@ -1108,7 +1149,13 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
         pdf: Some("model_s".into()),
         observables: vec!["met".into(), "ch".into()],
         pois: vec!["r".into()],
-        nuisances: vec!["b0".into(), "b1".into(), "b2".into(), "jes".into(), "jer".into()],
+        nuisances: vec![
+            "b0".into(),
+            "b1".into(),
+            "b2".into(),
+            "jes".into(),
+            "jer".into(),
+        ],
         global_observables: vec!["jes_In".into(), "jer_In".into()],
     });
 
@@ -1122,10 +1169,34 @@ fn parametric_hist_transfer_factor_and_vertical_morphs() {
 
     let fit = fit_parametric(model, &[], None, &quiet).expect("fit monojet tf");
     assert!(fit.converged);
-    assert_close(fit.values[model.index("r").unwrap()], 1.5, 1e-4, 1e-4, "monojet r_hat");
-    assert_close(fit.values[model.index("b0").unwrap()], 100.0, 1e-4, 1e-4, "monojet b0_hat");
-    assert_close(fit.values[model.index("b1").unwrap()], 50.0, 1e-4, 1e-4, "monojet b1_hat");
-    assert_close(fit.values[model.index("b2").unwrap()], 20.0, 1e-4, 1e-4, "monojet b2_hat");
+    assert_close(
+        fit.values[model.index("r").unwrap()],
+        1.5,
+        1e-4,
+        1e-4,
+        "monojet r_hat",
+    );
+    assert_close(
+        fit.values[model.index("b0").unwrap()],
+        100.0,
+        1e-4,
+        1e-4,
+        "monojet b0_hat",
+    );
+    assert_close(
+        fit.values[model.index("b1").unwrap()],
+        50.0,
+        1e-4,
+        1e-4,
+        "monojet b1_hat",
+    );
+    assert_close(
+        fit.values[model.index("b2").unwrap()],
+        20.0,
+        1e-4,
+        1e-4,
+        "monojet b2_hat",
+    );
 }
 
 #[test]
@@ -1141,11 +1212,14 @@ fn cms_hist_func_log_quad_linear_and_wrapper_exact_equivalence() {
         hi: 3.0,
     });
     g.variables.insert("x".into(), x);
-    g.variables.insert("r".into(), make_var("r", 1.2, 0.0, 5.0, false));
+    g.variables
+        .insert("r".into(), make_var("r", 1.2, 0.0, 5.0, false));
     g.variables
         .insert("shape".into(), make_var("shape", 0.3, -4.0, 4.0, false));
-    g.variables
-        .insert("shape_In".into(), make_var("shape_In", 0.0, -4.0, 4.0, true));
+    g.variables.insert(
+        "shape_In".into(),
+        make_var("shape_In", 0.0, -4.0, 4.0, true),
+    );
     g.variables
         .insert("bb0".into(), make_var("bb0", 0.2, -5.0, 5.0, false));
     g.variables
@@ -1262,14 +1336,24 @@ fn cms_hist_func_log_quad_linear_and_wrapper_exact_equivalence() {
     g.pdfs.insert(
         "m_prop".into(),
         RooPdfDef::ProdPdf {
-            pdfs: vec!["pdf_prop".into(), "c_shape".into(), "c_bb0".into(), "c_g1".into()],
+            pdfs: vec![
+                "pdf_prop".into(),
+                "c_shape".into(),
+                "c_bb0".into(),
+                "c_g1".into(),
+            ],
             conditional_obs: Vec::new(),
         },
     );
     g.pdfs.insert(
         "m_wrap".into(),
         RooPdfDef::ProdPdf {
-            pdfs: vec!["pdf_wrap".into(), "c_shape".into(), "c_bb0".into(), "c_g1".into()],
+            pdfs: vec![
+                "pdf_wrap".into(),
+                "c_shape".into(),
+                "c_bb0".into(),
+                "c_g1".into(),
+            ],
             conditional_obs: Vec::new(),
         },
     );
@@ -1306,8 +1390,18 @@ fn cms_hist_func_log_quad_linear_and_wrapper_exact_equivalence() {
     )
     .expect("compile m_wrap");
 
-    audit_model_gradient("cms_logquad_prop", &c_prop.model, &c_prop.model.initial, 1e-6);
-    audit_model_gradient("cms_logquad_wrap", &c_wrap.model, &c_wrap.model.initial, 1e-6);
+    audit_model_gradient(
+        "cms_logquad_prop",
+        &c_prop.model,
+        &c_prop.model.initial,
+        1e-6,
+    );
+    audit_model_gradient(
+        "cms_logquad_wrap",
+        &c_wrap.model,
+        &c_wrap.model.initial,
+        1e-6,
+    );
 
     // Evaluate both models at the exact same parameter values -> MUST match to 1e-12!
     let mut p_wrap = vec![0.0; c_wrap.model.initial.len()];
@@ -1331,21 +1425,28 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
     // 1. RooBifurGauss with x=gobs, mean=theta (swapped widths!), RooUniform flat prior,
     //    RooPoisson constraint, and RooGamma Pattern 2 (beta(theta)) + Pattern 3 (variable gamma)!
     let mut g = empty_graph("w_constraints");
-    g.variables.insert("x".into(), make_var("x", 10.0, 0.0, 20.0, false));
-    g.variables.insert("mu".into(), make_var("mu", 10.0, 2.0, 18.0, false));
-    g.variables.insert("sig".into(), make_var("sig", 2.0, 0.5, 5.0, false));
+    g.variables
+        .insert("x".into(), make_var("x", 10.0, 0.0, 20.0, false));
+    g.variables
+        .insert("mu".into(), make_var("mu", 10.0, 2.0, 18.0, false));
+    g.variables
+        .insert("sig".into(), make_var("sig", 2.0, 0.5, 5.0, false));
     g.variables
         .insert("gobs_mu".into(), make_var("gobs_mu", 10.0, 0.0, 20.0, true));
     g.variables
         .insert("n_ctrl".into(), make_var("n_ctrl", 20.0, 0.0, 100.0, true));
     g.variables
         .insert("scale".into(), make_var("scale", 2.0, 0.2, 10.0, false));
-    g.variables
-        .insert("gobs_gam".into(), make_var("gobs_gam", 8.0, 0.0, 100.0, true));
+    g.variables.insert(
+        "gobs_gam".into(),
+        make_var("gobs_gam", 8.0, 0.0, 100.0, true),
+    );
     g.variables
         .insert("gshape".into(), make_var("gshape", 4.0, 1.2, 15.0, false));
-    g.variables
-        .insert("gobs_gam3".into(), make_var("gobs_gam3", 6.0, 0.0, 100.0, true));
+    g.variables.insert(
+        "gobs_gam3".into(),
+        make_var("gobs_gam3", 6.0, 0.0, 100.0, true),
+    );
     g.functions.insert("sl".into(), RooFuncDef::Const(0.4));
     g.functions.insert("sr".into(), RooFuncDef::Const(1.2));
     g.functions.insert("c_g2".into(), RooFuncDef::Const(4.0));
@@ -1464,8 +1565,20 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
         .iter()
         .find(|c| c.index == i_mu)
         .expect("mu constraint");
-    assert_close(c_bg.sigma_down, 1.2, 1e-12, 1e-12, "swapped BifurGauss sigma_down");
-    assert_close(c_bg.sigma_up, 0.4, 1e-12, 1e-12, "swapped BifurGauss sigma_up");
+    assert_close(
+        c_bg.sigma_down,
+        1.2,
+        1e-12,
+        1e-12,
+        "swapped BifurGauss sigma_down",
+    );
+    assert_close(
+        c_bg.sigma_up,
+        0.4,
+        1e-12,
+        1e-12,
+        "swapped BifurGauss sigma_up",
+    );
 
     // Audit gradients across ALL constraints (BifurGauss + Poisson + Gamma P2 + Gamma P3!)
     let mut probe = m.initial.clone();
@@ -1476,7 +1589,8 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
 
     // Multi-event RooPoisson observable PDF fit (MLE == sample mean = 7.0)!
     let mut gp = empty_graph("w_pois_multi");
-    gp.variables.insert("k".into(), make_var("k", 5.0, 0.0, 50.0, false));
+    gp.variables
+        .insert("k".into(), make_var("k", 5.0, 0.0, 50.0, false));
     gp.variables
         .insert("lam".into(), make_var("lam", 4.0, 0.1, 40.0, false));
     gp.pdfs.insert(
@@ -1513,7 +1627,13 @@ fn constraints_sign_flip_gamma_patterns_poisson_and_uniform_prior() {
     audit_model_gradient("multi_event_poisson", &cp.model, &[5.5], 1e-6);
     let fit_p = fit_parametric(&cp.model, &[], None, &quiet).expect("fit multi-event RooPoisson");
     assert!(fit_p.converged);
-    assert_close(fit_p.values[0], 7.0, 1e-4, 1e-4, "multi-event RooPoisson MLE");
+    assert_close(
+        fit_p.values[0],
+        7.0,
+        1e-4,
+        1e-4,
+        "multi-event RooPoisson MLE",
+    );
 }
 
 #[test]
@@ -1521,9 +1641,12 @@ fn spline1d_addition_and_scalar_histfunc_in_realsum_and_formula() {
     // RooSpline1D combined inside RooAddition + RooProduct scaling an extended Gaussian,
     // plus RooHistFunc evaluated as a scalar function inside a RooFormulaVar!
     let mut g = empty_graph("w_spline_add_histfunc");
-    g.variables.insert("x".into(), make_var("x", 0.0, -5.0, 5.0, false));
-    g.variables.insert("mh".into(), make_var("mh", 125.0, 120.0, 130.0, false));
-    g.variables.insert("r".into(), make_var("r", 1.0, 0.1, 5.0, false));
+    g.variables
+        .insert("x".into(), make_var("x", 0.0, -5.0, 5.0, false));
+    g.variables
+        .insert("mh".into(), make_var("mh", 125.0, 120.0, 130.0, false));
+    g.variables
+        .insert("r".into(), make_var("r", 1.0, 0.1, 5.0, false));
     g.variables
         .insert("bin_x".into(), make_var("bin_x", 1.5, 0.0, 3.0, true));
     g.functions.insert("zero".into(), RooFuncDef::Const(0.0));
@@ -1632,7 +1755,13 @@ fn spline1d_addition_and_scalar_histfunc_in_realsum_and_formula() {
     m_fixed.constant.push(i_mh);
     let fit = fit_parametric(&m_fixed, &[], None, &quiet).expect("fit spline yield");
     assert!(fit.converged);
-    assert_close(fit.values[i_r], 2.0 / 1.0125, 1e-6, 1e-6, "spline+histfunc r_hat");
+    assert_close(
+        fit.values[i_r],
+        2.0 / 1.0125,
+        1e-6,
+        1e-6,
+        "spline+histfunc r_hat",
+    );
 }
 
 // =============================================================================
@@ -1669,14 +1798,17 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
             .with("N_bins", Value::Int(0x7FFF_FFFF));
         ph.bases.push(Object::new("RooAbsPdf", 1));
         r.objects = vec![Some(x_var), Some(ph)];
-        let all = Object::new("RooArgSet", 1)
-            .with("_list", Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]));
+        let all = Object::new("RooArgSet", 1).with(
+            "_list",
+            Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]),
+        );
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_ph".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
         let err = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
-            err.contains("RooParametricHist::N_bins") && err.contains(&MAX_BINNING_BINS.to_string()),
+            err.contains("RooParametricHist::N_bins")
+                && err.contains(&MAX_BINNING_BINS.to_string()),
             "expected N_bins cap error, got: {err}"
         );
     }
@@ -1695,8 +1827,10 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
             .with("type_", Value::Str("CSPLINE".into()));
         sp.bases.push(Object::new("RooAbsReal", 1));
         r.objects = vec![Some(x_var), Some(sp)];
-        let all = Object::new("RooArgSet", 1)
-            .with("_list", Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]));
+        let all = Object::new("RooArgSet", 1).with(
+            "_list",
+            Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]),
+        );
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_sp".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
@@ -1709,7 +1843,8 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
         // Oversized RooSpline1D knot array (> MAX_SPLINE_KNOTS) -> clean Err!
         if let Some(Some(obj)) = r.objects.get_mut(1) {
             obj.members.retain(|(k, _)| k != "x_");
-            obj.members.push(("x_".into(), Value::Doubles(vec![0.0; MAX_SPLINE_KNOTS + 1])));
+            obj.members
+                .push(("x_".into(), Value::Doubles(vec![0.0; MAX_SPLINE_KNOTS + 1])));
         }
         let err_cap = extract_workspace_objects(&r, &ws, "").unwrap_err();
         assert!(
@@ -1732,8 +1867,10 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
             .with("idx_", Value::Int(0x7FFF_FFFF));
         wrap.bases.push(Object::new("RooAbsReal", 1));
         r.objects = vec![Some(x_var), Some(wrap)];
-        let all = Object::new("RooArgSet", 1)
-            .with("_list", Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]));
+        let all = Object::new("RooArgSet", 1).with(
+            "_list",
+            Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]),
+        );
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_bad_wrap".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));
@@ -1779,17 +1916,27 @@ fn ext06_checked_counts_and_cms_rebin_decoding_in_graph() {
             .with("cache_", cache)
             .with("rebin_cache_", rebin_cache)
             .with("binerrors_", make_ft(vec![0.5, 0.7]))
-            .with("storage_", Value::Array(vec![make_ft(vec![2.0, 4.0, 6.0, 8.0])]))
+            .with(
+                "storage_",
+                Value::Array(vec![make_ft(vec![2.0, 4.0, 6.0, 8.0])]),
+            )
             .with("rebin_", Value::Bool(true))
             .with(
                 "rebin_scheme_",
-                Value::Array(vec![Value::UInt(0), Value::UInt(0), Value::UInt(1), Value::UInt(1)]),
+                Value::Array(vec![
+                    Value::UInt(0),
+                    Value::UInt(0),
+                    Value::UInt(1),
+                    Value::UInt(1),
+                ]),
             )
             .with("divide_by_width_", Value::Bool(true));
         cms.bases.push(Object::new("RooAbsReal", 1));
         r.objects = vec![Some(x_var), Some(cms)];
-        let all = Object::new("RooArgSet", 1)
-            .with("_list", Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]));
+        let all = Object::new("RooArgSet", 1).with(
+            "_list",
+            Value::Array(vec![Value::Pointer(0), Value::Pointer(1)]),
+        );
         let ws = Object::new("RooWorkspace", 8)
             .with("fName", Value::Str("w_rebin".into()))
             .with("_allOwnedNodes", Value::Object(Box::new(all)));

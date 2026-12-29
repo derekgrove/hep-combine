@@ -49,9 +49,17 @@ fn parse_model_bkg_only(text: &str) -> Model {
 fn assert_hvp_matches_fd(model: &Model, params: &[f64], rel_tol: f64, label: &str) {
     let n = params.len();
     let (nll0, grad0) = model.nll_and_grad(params);
-    assert!(nll0.is_finite(), "{label}: base NLL not finite at {params:?}");
+    assert!(
+        nll0.is_finite(),
+        "{label}: base NLL not finite at {params:?}"
+    );
 
-    let h_fd = hessian_fg(&|p| model.nll_and_grad(p), params, 1e-5, Some(&model.bounds));
+    let h_fd = hessian_fg(
+        &|p| model.nll_and_grad(p),
+        params,
+        1e-5,
+        Some(&model.bounds),
+    );
 
     let mut rng = Rng::new(0x5EED_4A01);
     for trial in 0..4 {
@@ -392,9 +400,7 @@ sys    lnN   0.93/1.09 -     1.06  -       0.95/1.07 1.04
     let kl = m_hh
         .add_parameter("kl", 1.0, (-10.0, 10.0))
         .expect("add kl");
-    let kt = m_hh
-        .add_parameter("kt", 1.0, (-3.0, 3.0))
-        .expect("add kt");
+    let kt = m_hh.add_parameter("kt", 1.0, (-3.0, 3.0)).expect("add kt");
     let e_hh = m_hh
         .add_yield_expr(
             "hh_xs",
@@ -511,9 +517,8 @@ bkg_n  lnN   -     -     1.12  -     -     1.10  -     -     1.14
     assert!(dense_fit.converged);
 
     let full_cov = full_covariance(&model, &dense_fit);
-    let poi_cov_mf =
-        poi_covariance_matrix_free(&model, &dense_fit.point, &[], &model.pois, 1e-10)
-            .expect("matrix-free POI cov");
+    let poi_cov_mf = poi_covariance_matrix_free(&model, &dense_fit.point, &[], &model.pois, 1e-10)
+        .expect("matrix-free POI cov");
     assert_eq!(poi_cov_mf.shape(), (2, 2));
     for (a, &pa) in model.pois.iter().enumerate() {
         for (b, &pb) in model.pois.iter().enumerate() {
@@ -606,7 +611,7 @@ sym  lnN    1.8/1.8
     let m_sad = parse_model_bkg_only(saddle_card);
     let r_idx = m_sad.index("r").unwrap();
     let start = vec![1e-4, 1.0]; // right next to the unstable saddle theta = 0
-    // Verify negative curvature is detected by hinv_solve right at theta = 0
+                                 // Verify negative curvature is detected by hinv_solve right at theta = 0
     let pcg_sad = hinv_solve(&m_sad, &[0.0, 1.0], &[r_idx], &[1.0, 0.0], 1e-8, 50)
         .expect("hinv_solve at saddle");
     assert!(
@@ -794,7 +799,13 @@ fn build_mega_scale_model(n_bins: usize, n_nuis: usize) -> Model {
 
     let cell_yield_scale: Vec<YieldScale> = is_signal
         .iter()
-        .map(|&s| if s { YieldScale::Param(r_idx) } else { YieldScale::One })
+        .map(|&s| {
+            if s {
+                YieldScale::Param(r_idx)
+            } else {
+                YieldScale::One
+            }
+        })
         .collect();
 
     let bb_names: Vec<String> = (0..n_bins)
@@ -971,11 +982,8 @@ theo_grp  group = theory mcB scaleA
     // Check observed (non-Asimov) data, pre-fit Asimov, AND exact post-fit Asimov dataset
     let dense_obs = fit(&model, &[], None, &hep_combine::quiet).expect("obs dense fit");
     let (obs_counts, obs_x) = model.expected(&dense_obs.point);
-    let exact_postfit_asimov = model.with_data(
-        Some(obs_counts),
-        Some(dense_obs.point.clone()),
-        Some(obs_x),
-    );
+    let exact_postfit_asimov =
+        model.with_data(Some(obs_counts), Some(dense_obs.point.clone()), Some(obs_x));
     for (tag, test_model) in [
         ("observed", model.clone()),
         ("asimov_prefit", asimov_signal(&model, 1.0)),
@@ -1257,9 +1265,24 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
             );
         }
     }
-    assert!(prop_dense.get("SR_total").expect("SR_total").from_masked_channel);
-    assert!(prop_dense.get("TF_SR_over_CR").expect("TF").from_masked_channel);
-    assert!(!prop_dense.get("CR_bkg").expect("CR_bkg").from_masked_channel);
+    assert!(
+        prop_dense
+            .get("SR_total")
+            .expect("SR_total")
+            .from_masked_channel
+    );
+    assert!(
+        prop_dense
+            .get("TF_SR_over_CR")
+            .expect("TF")
+            .from_masked_channel
+    );
+    assert!(
+        !prop_dense
+            .get("CR_bkg")
+            .expect("CR_bkg")
+            .from_masked_channel
+    );
 
     // 2. Verify against explicit augmented (theta, x_CR, x_SR) Hessian inverse (no BB profiling!)
     //    Parameters: [lumi, tf_sys, bkg_nf, x_CR, x_SR] (r fixed at 1.0)
@@ -1362,7 +1385,10 @@ bkg_nf rateParam * bkg 1.0 [0.1,5.0]
         let prop_mut =
             propagate_masked_observables(&mutated, &fit_mut.point, &fixed_r, None, &specs)
                 .expect("mutated propagate");
-        assert_eq!(fit_mut.point, fit_cr.point, "SR n_obs={fake_sr_obs} leaked into fit!");
+        assert_eq!(
+            fit_mut.point, fit_cr.point,
+            "SR n_obs={fake_sr_obs} leaked into fit!"
+        );
         for (i, spec) in specs.iter().enumerate() {
             assert_eq!(
                 prop_mut.observables[i].value.to_bits(),

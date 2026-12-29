@@ -866,7 +866,11 @@ impl RooWorkspaceGraph {
 
     /// Record a named range `[lo, hi]` on variable `var_name` (`RooRealVar::setRange`).
     pub fn add_named_range(&mut self, var_name: &str, range_name: &str, lo: f64, hi: f64) {
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo || var_name.is_empty() || range_name.is_empty()
+        if !lo.is_finite()
+            || !hi.is_finite()
+            || hi <= lo
+            || var_name.is_empty()
+            || range_name.is_empty()
         {
             return;
         }
@@ -1435,7 +1439,11 @@ fn find_alt_binning<'r>(
     Ok(None)
 }
 
-fn extract_named_range(r: &Reader, var: &Object, range_name: &str) -> DecodeResult<Option<(f64, f64)>> {
+fn extract_named_range(
+    r: &Reader,
+    var: &Object,
+    range_name: &str,
+) -> DecodeResult<Option<(f64, f64)>> {
     let Some(bin_obj) = find_alt_binning(r, var, range_name)? else {
         return Ok(None);
     };
@@ -1657,7 +1665,9 @@ fn extract_pdf<'r>(
                     if let Some(proxy) = r.pointee(item, "RooSimultaneous::_pdfProxyList")? {
                         let ch_label = req_str(proxy, "fName")?;
                         if let Some(arg_val) = proxy.get("_arg") {
-                            if let Some(pdf_obj) = r.pointee(arg_val, "RooSimultaneous proxy::_arg")? {
+                            if let Some(pdf_obj) =
+                                r.pointee(arg_val, "RooSimultaneous proxy::_arg")?
+                            {
                                 let pdf_name = record_arg_name(pdf_obj, aux_consts);
                                 channel_pdfs.push((ch_label, pdf_name));
                             }
@@ -1695,8 +1705,18 @@ fn extract_pdf<'r>(
     if cls == "RooRealSumPdf" || o.is("RooRealSumPdf") {
         let funcs = proxy_list_names(r, o, "_funcList", aux_consts)?;
         let coeffs = proxy_list_names(r, o, "_coefList", aux_consts)?;
-        checked_count_usize(funcs.len(), MAX_MORPH_PARAMS, None, "RooRealSumPdf::_funcList")?;
-        checked_count_usize(coeffs.len(), MAX_MORPH_PARAMS, None, "RooRealSumPdf::_coefList")?;
+        checked_count_usize(
+            funcs.len(),
+            MAX_MORPH_PARAMS,
+            None,
+            "RooRealSumPdf::_funcList",
+        )?;
+        checked_count_usize(
+            coeffs.len(),
+            MAX_MORPH_PARAMS,
+            None,
+            "RooRealSumPdf::_coefList",
+        )?;
         let extended = o.get_bool("_extended").unwrap_or(false);
         let do_floor = o.get_bool("_doFloor").unwrap_or(false);
         return Ok(RooPdfDef::RealSumPdf {
@@ -1828,7 +1848,8 @@ fn extract_pdf<'r>(
             if !ref_range.is_empty() {
                 // Validate resolution first, then fail closed because range-restricted Chebyshev
                 // polynomial scaling is not yet supported (`WS-13`).
-                if x_obj.class != "RooRealVar" || extract_named_range(r, x_obj, &ref_range)?.is_none()
+                if x_obj.class != "RooRealVar"
+                    || extract_named_range(r, x_obj, &ref_range)?.is_none()
                 {
                     return Err(format!(
                         "RooChebychev '{}': requested reference range '{ref_range}' not found on observable '{x}'",
@@ -2032,12 +2053,7 @@ fn extract_pdf<'r>(
                     observables.push(single);
                 }
             }
-            checked_count_usize(
-                observables.len(),
-                MAX_MORPH_PARAMS,
-                None,
-                "RooUniform::x",
-            )?;
+            checked_count_usize(observables.len(), MAX_MORPH_PARAMS, None, "RooUniform::x")?;
             Ok(RooPdfDef::Uniform { observables })
         }
         "RooGamma" => Ok(RooPdfDef::Gamma {
@@ -2051,9 +2067,12 @@ fn extract_pdf<'r>(
             let x = record_arg_name(x_obj, aux_consts);
             let pars = proxy_list_names(r, o, "pars", aux_consts)?;
             let n_bins_decl = match o.get_i64("N_bins") {
-                Some(raw) if raw >= 0 => {
-                    Some(checked_count(raw, MAX_BINNING_BINS, None, "RooParametricHist::N_bins")?)
-                }
+                Some(raw) if raw >= 0 => Some(checked_count(
+                    raw,
+                    MAX_BINNING_BINS,
+                    None,
+                    "RooParametricHist::N_bins",
+                )?),
                 Some(raw) => {
                     return Err(format!(
                         "RooParametricHist {} has negative N_bins {raw}",
@@ -2062,7 +2081,12 @@ fn extract_pdf<'r>(
                 }
                 None => None,
             };
-            checked_count_usize(pars.len(), MAX_BINNING_BINS, None, "RooParametricHist::pars")?;
+            checked_count_usize(
+                pars.len(),
+                MAX_BINNING_BINS,
+                None,
+                "RooParametricHist::pars",
+            )?;
 
             let mut bin_edges = extract_f64_vec(
                 o.get("bins"),
@@ -2320,8 +2344,11 @@ fn extract_pdf<'r>(
             }
             let smooth_algo = o.get_i64("_smoothAlgo").unwrap_or(1) as i32;
             let conditional = o.get_bool("_conditional").unwrap_or(false);
-            let (inline_x_edges, inline_y_edges, inline_nominal) =
-                extract_fast_histo_2d(r, o.get("_cacheNominal"), "FastVerticalInterpHistPdf2D2::_cacheNominal")?;
+            let (inline_x_edges, inline_y_edges, inline_nominal) = extract_fast_histo_2d(
+                r,
+                o.get("_cacheNominal"),
+                "FastVerticalInterpHistPdf2D2::_cacheNominal",
+            )?;
             let (inline_morph_diffs, inline_morph_sums) =
                 extract_fast_morphs(r, o.get("_morphs"), "FastVerticalInterpHistPdf2D2::_morphs")?;
             if inline_morph_diffs.len() != coefs.len() {
@@ -2521,12 +2548,7 @@ fn extract_pdf<'r>(
                 .len()
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(1))
-                .ok_or_else(|| {
-                    format!(
-                        "{cls} {}: _funcList count overflow",
-                        obj_name(o)
-                    )
-                })?;
+                .ok_or_else(|| format!("{cls} {}: _funcList count overflow", obj_name(o)))?;
             if funcs.len() != expected_funcs {
                 return Err(format!(
                     "{cls} {}: _funcList length ({}) != 1 + 2 * _coefList length ({expected_funcs})",
@@ -2568,7 +2590,10 @@ fn extract_pdf<'r>(
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(1))
                 .ok_or_else(|| {
-                    format!("VerticalInterpPdf {}: _funcList count overflow", obj_name(o))
+                    format!(
+                        "VerticalInterpPdf {}: _funcList count overflow",
+                        obj_name(o)
+                    )
                 })?;
             if funcs.len() != expected_funcs {
                 return Err(format!(
@@ -2800,12 +2825,7 @@ fn extract_func<'r>(
             let func = req_proxy_name(r, o, "func_", aux_consts)?;
             let err = req_proxy_name(r, o, "err_", aux_consts)?;
             let idx_raw = o.get_i64("idx_").unwrap_or(0);
-            let idx = checked_count(
-                idx_raw,
-                MAX_MORPH_PARAMS,
-                None,
-                "CMSHistFuncWrapper::idx_",
-            )?;
+            let idx = checked_count(idx_raw, MAX_MORPH_PARAMS, None, "CMSHistFuncWrapper::idx_")?;
             Ok(RooFuncDef::CmsHistFuncWrapper { x, func, err, idx })
         }
         "CMSHistErrorPropagator" => {
@@ -2904,11 +2924,7 @@ fn extract_fast_template_with_active(
     })
 }
 
-fn extract_fast_template(
-    r: &Reader,
-    val: Option<&Value>,
-    context: &str,
-) -> DecodeResult<Vec<f64>> {
+fn extract_fast_template(r: &Reader, val: Option<&Value>, context: &str) -> DecodeResult<Vec<f64>> {
     Ok(extract_fast_template_with_active(r, val, context)?.values)
 }
 
@@ -3116,11 +3132,7 @@ fn extract_cms_hist_func(
         )?;
         storage.reserve(items.len());
         for item in items {
-            let tpl = extract_fast_template_with_active(
-                r,
-                Some(item),
-                "CMSHistFunc::storage_[i]",
-            )?;
+            let tpl = extract_fast_template_with_active(r, Some(item), "CMSHistFunc::storage_[i]")?;
             if let Some(ab) = tpl.active_bins {
                 storage_active_bins = Some(storage_active_bins.map_or(ab, |cur| cur.min(ab)));
             }
@@ -3204,7 +3216,12 @@ fn extract_cms_hist_func(
         for hp in 0..n_hp {
             let base = hp * stride;
             let nom_hp = if use_rebin {
-                apply_cms_rebin(&storage[base], &cache.bin_widths, &rebin_scheme, &bin_widths)?
+                apply_cms_rebin(
+                    &storage[base],
+                    &cache.bin_widths,
+                    &rebin_scheme,
+                    &bin_widths,
+                )?
             } else {
                 storage[base].clone()
             };
@@ -3346,9 +3363,24 @@ fn extract_cms_hist_sum(
     let morphpars = proxy_list_names(r, o, "morphpars_", aux_consts)?;
     let coeffpars = proxy_list_names(r, o, "coeffpars_", aux_consts)?;
     let binpars = proxy_list_names(r, o, "binpars_", aux_consts)?;
-    checked_count_usize(morphpars.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::morphpars_")?;
-    checked_count_usize(coeffpars.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::coeffpars_")?;
-    checked_count_usize(binpars.len(), MAX_BINNING_BINS, None, "CMSHistSum::binpars_")?;
+    checked_count_usize(
+        morphpars.len(),
+        MAX_MORPH_PARAMS,
+        None,
+        "CMSHistSum::morphpars_",
+    )?;
+    checked_count_usize(
+        coeffpars.len(),
+        MAX_MORPH_PARAMS,
+        None,
+        "CMSHistSum::coeffpars_",
+    )?;
+    checked_count_usize(
+        binpars.len(),
+        MAX_BINNING_BINS,
+        None,
+        "CMSHistSum::binpars_",
+    )?;
 
     let n_procs = match o.get_i64("n_procs_") {
         Some(raw) => checked_count(raw, MAX_MORPH_PARAMS, None, "CMSHistSum::n_procs_")?,
@@ -3378,7 +3410,12 @@ fn extract_cms_hist_sum(
     let mut storage = Vec::new();
     let mut storage_active_bins: Option<usize> = None;
     if let Some(Value::Array(items)) = o.get("storage_") {
-        checked_count_usize(items.len(), MAX_MORPH_PARAMS.saturating_mul(4), None, "CMSHistSum::storage_")?;
+        checked_count_usize(
+            items.len(),
+            MAX_MORPH_PARAMS.saturating_mul(4),
+            None,
+            "CMSHistSum::storage_",
+        )?;
         for item in items {
             let tpl = extract_fast_template_with_active(r, Some(item), "CMSHistSum::storage_[i]")?;
             if let Some(ab) = tpl.active_bins {
@@ -3388,8 +3425,11 @@ fn extract_cms_hist_sum(
         }
     }
     let active_bins = storage_active_bins.or(cache.active_bins);
-    let process_fields =
-        extract_i32_vec(o.get("process_fields_"), MAX_MORPH_PARAMS, "CMSHistSum::process_fields_")?;
+    let process_fields = extract_i32_vec(
+        o.get("process_fields_"),
+        MAX_MORPH_PARAMS,
+        "CMSHistSum::process_fields_",
+    )?;
     let vmorph_fields = extract_i32_vec(
         o.get("vmorph_fields_"),
         MAX_MORPH_PARAMS.saturating_mul(16),
@@ -3397,7 +3437,12 @@ fn extract_cms_hist_sum(
     )?;
     let mut bin_errors = Vec::new();
     if let Some(Value::Array(items)) = o.get("binerrors_") {
-        checked_count_usize(items.len(), MAX_MORPH_PARAMS, None, "CMSHistSum::binerrors_")?;
+        checked_count_usize(
+            items.len(),
+            MAX_MORPH_PARAMS,
+            None,
+            "CMSHistSum::binerrors_",
+        )?;
         for item in items {
             let mut errs = extract_fast_template(r, Some(item), "CMSHistSum::binerrors_[i]")?;
             if let Some(ab) = active_bins {
@@ -3409,8 +3454,11 @@ fn extract_cms_hist_sum(
         }
     }
     let vtype = extract_i32_vec(o.get("vtype_"), MAX_MORPH_PARAMS, "CMSHistSum::vtype_")?;
-    let vsmooth_par =
-        extract_f64_vec(o.get("vsmooth_par_"), MAX_MORPH_PARAMS, "CMSHistSum::vsmooth_par_")?;
+    let vsmooth_par = extract_f64_vec(
+        o.get("vsmooth_par_"),
+        MAX_MORPH_PARAMS,
+        "CMSHistSum::vsmooth_par_",
+    )?;
     let bintypes = extract_vec_vec_u32(
         o.get("bintypes_"),
         MAX_BINNING_BINS,
@@ -3459,11 +3507,7 @@ fn extract_matrix_sym_f64(
     let Some(obj) = r.pointee(v, context)? else {
         return Ok(Vec::new());
     };
-    let elems = extract_f64_vec(
-        obj.get("fElements"),
-        MAX_2D_TEMPLATE_BINS,
-        context,
-    )?;
+    let elems = extract_f64_vec(obj.get("fElements"), MAX_2D_TEMPLATE_BINS, context)?;
     if elems.is_empty() {
         return Ok(Vec::new());
     }
@@ -3479,11 +3523,7 @@ fn extract_matrix_sym_f64(
     Ok(elems)
 }
 
-fn extract_i32_vec(
-    val: Option<&Value>,
-    max_cap: usize,
-    context: &str,
-) -> DecodeResult<Vec<i32>> {
+fn extract_i32_vec(val: Option<&Value>, max_cap: usize, context: &str) -> DecodeResult<Vec<i32>> {
     match val {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
@@ -3518,11 +3558,7 @@ fn extract_i32_vec(
     }
 }
 
-fn extract_f64_vec(
-    val: Option<&Value>,
-    max_cap: usize,
-    context: &str,
-) -> DecodeResult<Vec<f64>> {
+fn extract_f64_vec(val: Option<&Value>, max_cap: usize, context: &str) -> DecodeResult<Vec<f64>> {
     match val {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Doubles(v)) => {
@@ -3554,11 +3590,7 @@ fn extract_f64_vec(
     }
 }
 
-fn extract_u32_vec(
-    val: Option<&Value>,
-    max_cap: usize,
-    context: &str,
-) -> DecodeResult<Vec<u32>> {
+fn extract_u32_vec(val: Option<&Value>, max_cap: usize, context: &str) -> DecodeResult<Vec<u32>> {
     match val {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
@@ -3700,7 +3732,16 @@ fn extract_data_set<S: ByteSource>(
         });
     };
 
-    extract_store_data(r, &name, store, &vars_set, weight_var_on_ds.as_deref(), file, dir, 0)
+    extract_store_data(
+        r,
+        &name,
+        store,
+        &vars_set,
+        weight_var_on_ds.as_deref(),
+        file,
+        dir,
+        0,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3740,7 +3781,9 @@ fn extract_store_data<S: ByteSource>(
                             .flatten()
                             .map(obj_name)
                             .ok_or_else(|| {
-                                format!("RooDataSet {ds_name}: RealVector missing variable reference")
+                                format!(
+                                    "RooDataSet {ds_name}: RealVector missing variable reference"
+                                )
                             })?;
                         let vec_data = match col.get("_vec") {
                             Some(Value::Doubles(d)) => d.clone(),
@@ -3958,9 +4001,9 @@ fn extract_store_data<S: ByteSource>(
                 ));
             };
 
-            let tree = root_file
-                .tree_at(&tree_path)
-                .map_err(|e| format!("RooDataSet {ds_name}: failed to read tree {tree_path}: {e}"))?;
+            let tree = root_file.tree_at(&tree_path).map_err(|e| {
+                format!("RooDataSet {ds_name}: failed to read tree {tree_path}: {e}")
+            })?;
             let n_entries = checked_count(
                 tree.entries,
                 MAX_DATASET_ENTRIES,
@@ -4008,9 +4051,9 @@ fn extract_store_data<S: ByteSource>(
                 let branch = tree.branch(wn).ok_or_else(|| {
                     format!("RooDataSet {ds_name}: missing weight branch {wn} in tree {tree_path}")
                 })?;
-                let vals = root_file
-                    .read_range(branch, 0, tree.entries)
-                    .map_err(|e| format!("RooDataSet {ds_name}: reading weight branch {wn}: {e}"))?;
+                let vals = root_file.read_range(branch, 0, tree.entries).map_err(|e| {
+                    format!("RooDataSet {ds_name}: reading weight branch {wn}: {e}")
+                })?;
                 Some(values_to_f64(&vals)?)
             } else {
                 None
@@ -4166,11 +4209,8 @@ fn extract_store_data<S: ByteSource>(
                         ));
                     }
                     // Align by observable name when sub-stores carry the same observables in different order.
-                    let mut sub_by_name: HashMap<String, Vec<f64>> = sub
-                        .observables
-                        .into_iter()
-                        .zip(sub.columns)
-                        .collect();
+                    let mut sub_by_name: HashMap<String, Vec<f64>> =
+                        sub.observables.into_iter().zip(sub.columns).collect();
                     for (name, dst) in merged_obs.iter().zip(merged_cols.iter_mut()) {
                         let Some(src) = sub_by_name.remove(name) else {
                             return Err(format!(
@@ -4455,7 +4495,10 @@ fn first_leaf_class(r: &Reader, branch: &Object) -> Option<String> {
     None
 }
 
-fn inline_branch_baskets<'r>(r: &'r Reader, branch: &'r Object) -> DecodeResult<Vec<(usize, &'r [u8])>> {
+fn inline_branch_baskets<'r>(
+    r: &'r Reader,
+    branch: &'r Object,
+) -> DecodeResult<Vec<(usize, &'r [u8])>> {
     let mut out = Vec::new();
     let Some(Value::Object(baskets)) = branch.get("fBaskets") else {
         return Ok(out);
@@ -4492,11 +4535,13 @@ fn decode_be_f64_basket(
 ) -> DecodeResult<()> {
     match leaf_class {
         "TLeafD" => {
-            let need = nev
-                .checked_mul(8)
-                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} doubles"))?;
+            let need = nev.checked_mul(8).ok_or_else(|| {
+                format!("inline branch {bname}: basket size overflow for {nev} doubles")
+            })?;
             if buf.len() < need {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} doubles"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} doubles"
+                ));
             }
             for chunk in buf[..need].chunks_exact(8) {
                 let mut a = [0u8; 8];
@@ -4505,11 +4550,13 @@ fn decode_be_f64_basket(
             }
         }
         "TLeafF" => {
-            let need = nev
-                .checked_mul(4)
-                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} floats"))?;
+            let need = nev.checked_mul(4).ok_or_else(|| {
+                format!("inline branch {bname}: basket size overflow for {nev} floats")
+            })?;
             if buf.len() < need {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} floats"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} floats"
+                ));
             }
             for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
@@ -4518,11 +4565,13 @@ fn decode_be_f64_basket(
             }
         }
         "TLeafI" => {
-            let need = nev
-                .checked_mul(4)
-                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i32s"))?;
+            let need = nev.checked_mul(4).ok_or_else(|| {
+                format!("inline branch {bname}: basket size overflow for {nev} i32s")
+            })?;
             if buf.len() < need {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} i32s"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} i32s"
+                ));
             }
             for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
@@ -4548,11 +4597,13 @@ fn decode_be_i32_basket(
 ) -> DecodeResult<()> {
     match leaf_class {
         "TLeafI" => {
-            let need = nev
-                .checked_mul(4)
-                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i32s"))?;
+            let need = nev.checked_mul(4).ok_or_else(|| {
+                format!("inline branch {bname}: basket size overflow for {nev} i32s")
+            })?;
             if buf.len() < need {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} i32s"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} i32s"
+                ));
             }
             for chunk in buf[..need].chunks_exact(4) {
                 let mut a = [0u8; 4];
@@ -4561,11 +4612,13 @@ fn decode_be_i32_basket(
             }
         }
         "TLeafS" => {
-            let need = nev
-                .checked_mul(2)
-                .ok_or_else(|| format!("inline branch {bname}: basket size overflow for {nev} i16s"))?;
+            let need = nev.checked_mul(2).ok_or_else(|| {
+                format!("inline branch {bname}: basket size overflow for {nev} i16s")
+            })?;
             if buf.len() < need {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} i16s"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} i16s"
+                ));
             }
             for chunk in buf[..need].chunks_exact(2) {
                 let mut a = [0u8; 2];
@@ -4575,7 +4628,9 @@ fn decode_be_i32_basket(
         }
         "TLeafB" | "TLeafO" => {
             if buf.len() < nev {
-                return Err(format!("inline branch {bname}: basket shorter than {nev} bytes"));
+                return Err(format!(
+                    "inline branch {bname}: basket shorter than {nev} bytes"
+                ));
             }
             for &b in &buf[..nev] {
                 out.push(b as i8 as i32);

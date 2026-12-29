@@ -63,9 +63,10 @@ impl PhysicsModelSpec {
         if let Some(rest) = trimmed.strip_prefix("declarative:") {
             return rest;
         }
-        if Path::new(trimmed).extension().is_some_and(|e| {
-            e.eq_ignore_ascii_case("toml") || e.eq_ignore_ascii_case("json")
-        }) {
+        if Path::new(trimmed)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml") || e.eq_ignore_ascii_case("json"))
+        {
             return trimmed;
         }
         trimmed.rsplit(':').next().unwrap_or(trimmed)
@@ -113,9 +114,10 @@ pub fn apply_physics_model(
         let decl = declarative::DeclarativeModel::load(Path::new(path_str))?;
         return decl.apply(model);
     }
-    if Path::new(raw).extension().is_some_and(|e| {
-        e.eq_ignore_ascii_case("toml") || e.eq_ignore_ascii_case("json")
-    }) {
+    if Path::new(raw)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml") || e.eq_ignore_ascii_case("json"))
+    {
         let decl = declarative::DeclarativeModel::load(Path::new(raw))?;
         return decl.apply(model);
     }
@@ -229,15 +231,14 @@ pub(crate) fn parse_var_spec(
     let parts: Vec<&str> = inside.split(',').map(str::trim).collect();
     match parts.as_slice() {
         [val_s] => {
-            let v = parse_f64_or_inf(val_s)
-                .map_err(|e| format!("bad value in '{raw}': {e}"))?;
+            let v = parse_f64_or_inf(val_s).map_err(|e| format!("bad value in '{raw}': {e}"))?;
             Ok((name.to_string(), Some((v, (v, v), true))))
         }
         [lo_s, hi_s] => {
-            let lo = parse_f64_or_inf(lo_s)
-                .map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
-            let hi = parse_f64_or_inf(hi_s)
-                .map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
+            let lo =
+                parse_f64_or_inf(lo_s).map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
+            let hi =
+                parse_f64_or_inf(hi_s).map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
             if lo > hi {
                 return Err(format!("inverted bounds [{lo},{hi}] in '{raw}'"));
             }
@@ -257,10 +258,10 @@ pub(crate) fn parse_var_spec(
         [init_s, lo_s, hi_s] => {
             let init = parse_f64_or_inf(init_s)
                 .map_err(|e| format!("bad initial value in '{raw}': {e}"))?;
-            let lo = parse_f64_or_inf(lo_s)
-                .map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
-            let hi = parse_f64_or_inf(hi_s)
-                .map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
+            let lo =
+                parse_f64_or_inf(lo_s).map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
+            let hi =
+                parse_f64_or_inf(hi_s).map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
             if lo > hi {
                 return Err(format!("inverted bounds [{lo},{hi}] in '{raw}'"));
             }
@@ -290,7 +291,9 @@ pub(crate) fn parse_range_pair(raw: &str) -> Result<(f64, f64), String> {
     let sep = if cleaned.contains(':') { ':' } else { ',' };
     let parts: Vec<&str> = cleaned.split(sep).map(str::trim).collect();
     if parts.len() != 2 {
-        return Err(format!("expected 2-value range 'lo,hi' or 'lo:hi', got '{raw}'"));
+        return Err(format!(
+            "expected 2-value range 'lo,hi' or 'lo:hi', got '{raw}'"
+        ));
     }
     let lo = parse_f64_or_inf(parts[0])?;
     let hi = parse_f64_or_inf(parts[1])?;
@@ -486,7 +489,9 @@ fn remap_arg_zero(expr: &Expr, target_slot: usize) -> Expr {
         ),
         Expr::Call(name, list) => Expr::Call(
             name.clone(),
-            list.iter().map(|e| remap_arg_zero(e, target_slot)).collect(),
+            list.iter()
+                .map(|e| remap_arg_zero(e, target_slot))
+                .collect(),
         ),
     }
 }
@@ -540,8 +545,7 @@ fn expand_helpers(
     while i < bytes.len() {
         let c = bytes[i];
         // Skip numeric literals (including scientific notation like 1.2e-3)
-        if c.is_ascii_digit()
-            || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        if c.is_ascii_digit() || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
         {
             let start = i;
             i = scan_number(bytes, i);
@@ -598,8 +602,7 @@ fn rewrite_params_to_positional(
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i];
-        if c.is_ascii_digit()
-            || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
+        if c.is_ascii_digit() || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
         {
             let start = i;
             i = scan_number(bytes, i);
@@ -665,8 +668,7 @@ fn scan_number(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() {
         let d = bytes[i];
-        let exp_sign =
-            (d == b'+' || d == b'-') && i > start && matches!(bytes[i - 1], b'e' | b'E');
+        let exp_sign = (d == b'+' || d == b'-') && i > start && matches!(bytes[i - 1], b'e' | b'E');
         if d.is_ascii_digit() || d == b'.' || d == b'e' || d == b'E' || exp_sign {
             i += 1;
         } else {

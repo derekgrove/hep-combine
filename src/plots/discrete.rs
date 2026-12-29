@@ -554,7 +554,12 @@ fn render_pull_histogram(
     out_path: &Path,
     opts: &BiasPlotOptions,
 ) -> Result<(), String> {
-    let finite: Vec<f64> = cell.pulls.iter().copied().filter(|v| v.is_finite()).collect();
+    let finite: Vec<f64> = cell
+        .pulls
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
     if finite.is_empty() {
         return Err(format!(
             "plot_bias_study: cell ({} -> {}) has no finite pulls to histogram",
@@ -742,15 +747,7 @@ fn render_pull_histogram(
     }
     // Two compact legend rows (Toys histogram + Unit Gaussian).
     let sw = pt(16.0);
-    c.rect(
-        bx + pad,
-        y - pt(4.0),
-        sw,
-        pt(8.0),
-        "#5b8ec9",
-        0.55,
-        false,
-    );
+    c.rect(bx + pad, y - pt(4.0), sw, pt(8.0), "#5b8ec9", 0.55, false);
     c.text(
         bx + pad + sw + pt(5.0),
         y,
@@ -932,7 +929,11 @@ fn render_bias_heatmap(
                     "N/A".to_string()
                 };
                 let sub_text = if cell.pull_width.is_finite() {
-                    format!("w={:.2} | {:.0}%", cell.pull_width, cell.coverage_68 * 100.0)
+                    format!(
+                        "w={:.2} | {:.0}%",
+                        cell.pull_width,
+                        cell.coverage_68 * 100.0
+                    )
                 } else {
                     format!("{}/{}", cell.n_converged, cell.n_toys)
                 };
@@ -1024,7 +1025,15 @@ fn render_bias_heatmap(
         let (col_hex, _) = bias_severity_color(val, threshold);
         let y0 = cax.top + cax.height * (1.0 - (i + 1) as f64 / n_cb as f64);
         let y1 = cax.top + cax.height * (1.0 - i as f64 / n_cb as f64);
-        c.rect(cax.left, y0, cax.width, (y1 - y0).max(0.5), &col_hex, 1.0, true);
+        c.rect(
+            cax.left,
+            y0,
+            cax.width,
+            (y1 - y0).max(0.5),
+            &col_hex,
+            1.0,
+            true,
+        );
     }
     cax.frame(&mut c);
     // Threshold marker line across colorbar.

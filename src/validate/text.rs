@@ -29,7 +29,13 @@ pub fn split(line: &str, sep: impl Fn(char) -> bool) -> Vec<Word> {
                     w.text.push(c);
                     w.last = i + 1;
                 }
-                None => current = Some(Word { text: c.to_string(), first: i + 1, last: i + 1 }),
+                None => {
+                    current = Some(Word {
+                        text: c.to_string(),
+                        first: i + 1,
+                        last: i + 1,
+                    })
+                }
             }
         }
     }
@@ -54,6 +60,11 @@ mod tests {
     #[test]
     fn words_and_columns() {
         let w = split("  lumi\tlnN  1.1", python_space);
-        assert_eq!(w.iter().map(|w| (w.text.as_str(), w.first, w.last)).collect::<Vec<_>>(), [("lumi", 3, 6), ("lnN", 8, 10), ("1.1", 13, 15)]);
+        assert_eq!(
+            w.iter()
+                .map(|w| (w.text.as_str(), w.first, w.last))
+                .collect::<Vec<_>>(),
+            [("lumi", 3, 6), ("lnN", 8, 10), ("1.1", 13, 15)]
+        );
     }
 }

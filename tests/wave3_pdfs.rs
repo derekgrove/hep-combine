@@ -41,12 +41,7 @@ fn assert_rel_close(label: &str, got: f64, expected: f64, rtol: f64, atol: f64) 
     );
 }
 
-fn central_fd<F: FnMut(&[f64]) -> f64>(
-    params: &[f64],
-    idx: usize,
-    step: f64,
-    mut f: F,
-) -> f64 {
+fn central_fd<F: FnMut(&[f64]) -> f64>(params: &[f64], idx: usize, step: f64, mut f: F) -> f64 {
     let mut p_plus = params.to_vec();
     let mut p_minus = params.to_vec();
     p_plus[idx] += step;
@@ -230,20 +225,8 @@ fn special_faddeeva_matches_live_root_and_exact_derivative() {
 
     for &(re, im, ref_re, ref_im) in &cases {
         let (wr, wi) = faddeeva(re, im);
-        assert_rel_close(
-            &format!("faddeeva({re},{im}).re"),
-            wr,
-            ref_re,
-            1e-13,
-            1e-15,
-        );
-        assert_rel_close(
-            &format!("faddeeva({re},{im}).im"),
-            wi,
-            ref_im,
-            1e-13,
-            1e-15,
-        );
+        assert_rel_close(&format!("faddeeva({re},{im}).re"), wr, ref_re, 1e-13, 1e-15);
+        assert_rel_close(&format!("faddeeva({re},{im}).im"), wi, ref_im, 1e-13, 1e-15);
 
         // Cauchy-Riemann check of exact derivative w'(z) = dw/dx = -i dw/dy
         let (_, (dwr, dwi)) = faddeeva_and_deriv(re, im);
@@ -258,7 +241,13 @@ fn special_faddeeva_matches_live_root_and_exact_derivative() {
 
     // Real-axis accuracy even at x = 7.6 (where ROOT's RooMath::faddeeva loses sign):
     let (wr_76, _) = faddeeva(7.6, 0.0);
-    assert_rel_close("faddeeva(7.6,0).re", wr_76, (-7.6_f64 * 7.6).exp(), 1e-14, 0.0);
+    assert_rel_close(
+        "faddeeva(7.6,0).re",
+        wr_76,
+        (-7.6_f64 * 7.6).exp(),
+        1e-14,
+        0.0,
+    );
 }
 
 #[test]
@@ -268,7 +257,13 @@ fn special_erfcx_exp_integral_landau_and_quadrature() {
         let v = erfcx(x);
         assert!(v.is_finite() && v > 0.0);
         if x < 4.0 {
-            assert_rel_close(&format!("erfcx({x})"), v, (x * x).exp() * erfc(x), 1e-13, 1e-15);
+            assert_rel_close(
+                &format!("erfcx({x})"),
+                v,
+                (x * x).exp() * erfc(x),
+                1e-13,
+                1e-15,
+            );
         } else {
             // Asymptotic check: erfcx(x) ~ 1/(sqrt(pi)*x) * (1 - 1/(2x^2) + ...)
             let (wr, _) = faddeeva(0.0, x);
@@ -291,7 +286,13 @@ fn special_erfcx_exp_integral_landau_and_quadrature() {
         );
         if delta == 0.0 {
             assert_rel_close("exp_integral(0)", f, 1.5, 1e-14, 1e-15);
-            assert_rel_close("exp_integral_deriv(0)", df, 0.5 * (2.7 * 2.7 - 1.2 * 1.2), 1e-14, 1e-15);
+            assert_rel_close(
+                "exp_integral_deriv(0)",
+                df,
+                0.5 * (2.7 * 2.7 - 1.2 * 1.2),
+                1e-14,
+                1e-15,
+            );
         }
     }
 
@@ -332,19 +333,13 @@ fn special_erfcx_exp_integral_landau_and_quadrature() {
     assert_rel_close("GL64 vs adaptive", i64, iad, 1e-13, 1e-15);
 
     // Adaptive vector quadrature on peaked Lorentzian + derivative
-    let (v, dv) = adaptive_integrate_vec(
-        -50.0,
-        50.0,
-        1,
-        QuadConfig::default(),
-        &[0.0],
-        |x, out| {
+    let (v, dv) =
+        adaptive_integrate_vec(-50.0, 50.0, 1, QuadConfig::default(), &[0.0], |x, out| {
             let g = 1.0 / (x * x + 0.01);
             out[0] = -g * g;
             g
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     let exact_v = 20.0 * (500.0_f64).atan();
     assert_rel_close("adaptive_vec peaked Lorentzian", v, exact_v, 1e-11, 1e-12);
     assert!(dv[0] < 0.0 && dv[0].is_finite());
@@ -365,15 +360,33 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         sigma: ParamRef::Param(1),
     });
     let pg = [125.3, 2.4];
-    assert_rel_close("RooGaussian Z", g.integral(&dom, &pg).unwrap(), 6.0159078591144004, 1e-13, 0.0);
+    assert_rel_close(
+        "RooGaussian Z",
+        g.integral(&dom, &pg).unwrap(),
+        6.0159078591144004,
+        1e-13,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (118.0, 0.009795148611162008, 0.0016282078849199576),
         (125.3, 1.0, 0.16622595016726363),
         (128.0, 0.5310959910353446, 0.08828193573987468),
         (140.0, 7.138147842919319e-9, 1.1865454076236671e-9),
     ] {
-        assert_rel_close("RooGaussian unnorm", g.eval_unnorm(&[xv], &pg), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooGaussian norm", g.eval_norm(&[xv], &dom, &pg).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooGaussian unnorm",
+            g.eval_unnorm(&[xv], &pg),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooGaussian norm",
+            g.eval_norm(&[xv], &dom, &pg).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     // 2a. RooCBShape (alpha > 0: left tail; note ROOT RooCBShape uses ApproxErf ~1.5e-11)
@@ -385,7 +398,13 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         n: ParamRef::Param(3),
     });
     let pcb_pos = [125.3, 2.4, 1.5, 3.2];
-    assert_rel_close("RooCBShape(+) Z", cb.integral(&dom, &pcb_pos).unwrap(), 6.349784725050947, 1e-10, 0.0);
+    assert_rel_close(
+        "RooCBShape(+) Z",
+        cb.integral(&dom, &pcb_pos).unwrap(),
+        6.349784725050947,
+        1e-10,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (110.0, 0.007218374502527882, 0.0011367904291385194),
         (120.0, 0.1297097385901103, 0.0204274230082768),
@@ -393,13 +412,31 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         (130.0, 0.14696883489131893, 0.023145483076221884),
         (145.0, 2.3406024168967985e-15, 3.686113023112006e-16),
     ] {
-        assert_rel_close("RooCBShape(+) unnorm", cb.eval_unnorm(&[xv], &pcb_pos), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooCBShape(+) norm", cb.eval_norm(&[xv], &dom, &pcb_pos).unwrap(), ref_n, 1e-10, 0.0);
+        assert_rel_close(
+            "RooCBShape(+) unnorm",
+            cb.eval_unnorm(&[xv], &pcb_pos),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooCBShape(+) norm",
+            cb.eval_norm(&[xv], &dom, &pcb_pos).unwrap(),
+            ref_n,
+            1e-10,
+            0.0,
+        );
     }
 
     // 2b. RooCBShape (alpha < 0: right tail)
     let pcb_neg = [125.3, 2.4, -1.4, 3.2];
-    assert_rel_close("RooCBShape(-) Z", cb.integral(&dom, &pcb_neg).unwrap(), 6.451733902523195, 1e-10, 0.0);
+    assert_rel_close(
+        "RooCBShape(-) Z",
+        cb.integral(&dom, &pcb_neg).unwrap(),
+        6.451733902523195,
+        1e-10,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (110.0, 1.4962370710439565e-9, 2.319123965200729e-10),
         (122.0, 0.38855812751236474, 0.06022538024396889),
@@ -407,20 +444,50 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         (132.0, 0.08194793853456257, 0.01270169225400225),
         (150.0, 0.0023365412607726952, 0.00036215710320273785),
     ] {
-        assert_rel_close("RooCBShape(-) unnorm", cb.eval_unnorm(&[xv], &pcb_neg), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooCBShape(-) norm", cb.eval_norm(&[xv], &dom, &pcb_neg).unwrap(), ref_n, 1e-10, 0.0);
+        assert_rel_close(
+            "RooCBShape(-) unnorm",
+            cb.eval_unnorm(&[xv], &pcb_neg),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooCBShape(-) norm",
+            cb.eval_norm(&[xv], &dom, &pcb_neg).unwrap(),
+            ref_n,
+            1e-10,
+            0.0,
+        );
     }
 
     // 2c. RooCBShape (n = 1.0 exactly)
     let pcb_n1 = [125.3, 2.4, 1.5, 1.0];
-    assert_rel_close("RooCBShape(n=1) Z", cb.integral(&dom, &pcb_n1).unwrap(), 7.005306394216404, 1e-10, 0.0);
+    assert_rel_close(
+        "RooCBShape(n=1) Z",
+        cb.integral(&dom, &pcb_n1).unwrap(),
+        7.005306394216404,
+        1e-10,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (110.0, 0.039055935922808996, 0.005575193107192808),
         (121.0, 0.22584519468406963, 0.03223916014159322),
         (125.3, 1.0, 0.14274893112820905),
     ] {
-        assert_rel_close("RooCBShape(n=1) unnorm", cb.eval_unnorm(&[xv], &pcb_n1), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooCBShape(n=1) norm", cb.eval_norm(&[xv], &dom, &pcb_n1).unwrap(), ref_n, 1e-10, 0.0);
+        assert_rel_close(
+            "RooCBShape(n=1) unnorm",
+            cb.eval_unnorm(&[xv], &pcb_n1),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooCBShape(n=1) norm",
+            cb.eval_norm(&[xv], &dom, &pcb_n1).unwrap(),
+            ref_n,
+            1e-10,
+            0.0,
+        );
     }
 
     // 3. RooDoubleCBFast (exact 15-digit parity with CMS Combine RooDoubleCBFast!)
@@ -434,7 +501,13 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         n_r: ParamRef::Param(5),
     });
     let pdcb = [125.3, 2.4, 1.35, 4.5, 1.85, 6.2];
-    assert_rel_close("RooDoubleCBFast Z", dcb.integral(&dom, &pdcb).unwrap(), 6.479296315161008, 1e-13, 0.0);
+    assert_rel_close(
+        "RooDoubleCBFast Z",
+        dcb.integral(&dom, &pdcb).unwrap(),
+        6.479296315161008,
+        1e-13,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (105.0, 0.0023590616733467633, 0.0003640922653632552),
         (120.0, 0.1433716163999193, 0.02212765236009376),
@@ -442,8 +515,20 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         (131.0, 0.07327467364202593, 0.011309048093782864),
         (150.0, 7.397799587506766e-5, 1.141759726314189e-5),
     ] {
-        assert_rel_close("RooDoubleCBFast unnorm", dcb.eval_unnorm(&[xv], &pdcb), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooDoubleCBFast norm", dcb.eval_norm(&[xv], &dom, &pdcb).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooDoubleCBFast unnorm",
+            dcb.eval_unnorm(&[xv], &pdcb),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooDoubleCBFast norm",
+            dcb.eval_norm(&[xv], &dom, &pdcb).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     // 3b. RooDoubleCBFast with ParamRef::Expr systematic shifts: mean = MH + dm, sigma = s0 * (1 + unc)
@@ -457,13 +542,25 @@ fn roofit_oracle_gaussian_cb_doublecb() {
         n_r: ParamRef::Param(7),
     });
     let psys = [125.0, 0.35, 1.6, 0.08, 1.4, 3.5, 1.9, 5.0];
-    assert_rel_close("DCB(Expr) Z", dcb_sys.integral(&dom, &psys).unwrap(), 4.686257212670185, 1e-11, 0.0);
+    assert_rel_close(
+        "DCB(Expr) Z",
+        dcb_sys.integral(&dom, &psys).unwrap(),
+        4.686257212670185,
+        1e-11,
+        0.0,
+    );
     for &(xv, ref_n) in &[
         (115.0, 0.0020853685772037585),
         (125.35, 0.21338990896537013),
         (133.0, 0.0012124640480849617),
     ] {
-        assert_rel_close("DCB(Expr) norm", dcb_sys.eval_norm(&[xv], &dom, &psys).unwrap(), ref_n, 1e-11, 0.0);
+        assert_rel_close(
+            "DCB(Expr) norm",
+            dcb_sys.eval_norm(&[xv], &dom, &psys).unwrap(),
+            ref_n,
+            1e-11,
+            0.0,
+        );
     }
 }
 
@@ -522,7 +619,13 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
     ] {
         let got = voigt.eval_norm(&[xv], &dom_z, &pv_w0).unwrap();
         let exact_g = g_equiv.eval_norm(&[xv], &dom_z, &[]).unwrap();
-        assert_rel_close(&format!("Voigtian(width=0) vs exact Gaussian({xv})"), got, exact_g, 1e-14, 0.0);
+        assert_rel_close(
+            &format!("Voigtian(width=0) vs exact Gaussian({xv})"),
+            got,
+            exact_g,
+            1e-14,
+            0.0,
+        );
         assert_rel_close(
             &format!("RooVoigtian(width=0) norm({xv})"),
             got,
@@ -539,7 +642,13 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         width: ParamRef::Param(1),
     });
     let pbw = [91.1876, 2.4952];
-    assert_rel_close("RooBreitWigner Z", bw.integral(&dom_z, &pbw).unwrap(), 2.4513763419397225, 1e-12, 0.0);
+    assert_rel_close(
+        "RooBreitWigner Z",
+        bw.integral(&dom_z, &pbw).unwrap(),
+        2.4513763419397225,
+        1e-12,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (70.0, 0.002219899223380581, 0.0009055725901409415),
         (88.0, 0.08534389671383924, 0.034814685633421924),
@@ -547,8 +656,20 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         (94.5, 0.07981801798400849, 0.03256049127114043),
         (110.0, 0.0028132331147648665, 0.001147613716684079),
     ] {
-        assert_rel_close("RooBreitWigner unnorm", bw.eval_unnorm(&[xv], &pbw), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooBreitWigner norm", bw.eval_norm(&[xv], &dom_z, &pbw).unwrap(), ref_n, 1e-12, 0.0);
+        assert_rel_close(
+            "RooBreitWigner unnorm",
+            bw.eval_unnorm(&[xv], &pbw),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooBreitWigner norm",
+            bw.eval_norm(&[xv], &dom_z, &pbw).unwrap(),
+            ref_n,
+            1e-12,
+            0.0,
+        );
     }
 
     // 6. RooLandau (mpv=12.5, sigma=2.3 on [0, 80])
@@ -559,7 +680,13 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         sigma: ParamRef::Param(1),
     });
     let pl = [12.5, 2.3];
-    assert_rel_close("RooLandau Z", landau.integral(&dom_l, &pl).unwrap(), 2.213482419812681, 1e-6, 0.0);
+    assert_rel_close(
+        "RooLandau Z",
+        landau.integral(&dom_l, &pl).unwrap(),
+        2.213482419812681,
+        1e-6,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (5.0, 8.475159358375304e-5, 3.8288803572664136e-5),
         (10.0, 0.14408491244815652, 0.06509422038253636),
@@ -567,8 +694,20 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         (20.0, 0.06795038240588593, 0.030698406184602234),
         (50.0, 0.004562822400760858, 0.0020613772939506755),
     ] {
-        assert_rel_close("RooLandau unnorm", landau.eval_unnorm(&[xv], &pl), ref_u, 1e-6, 0.0);
-        assert_rel_close("RooLandau norm", landau.eval_norm(&[xv], &dom_l, &pl).unwrap(), ref_n, 1e-6, 0.0);
+        assert_rel_close(
+            "RooLandau unnorm",
+            landau.eval_unnorm(&[xv], &pl),
+            ref_u,
+            1e-6,
+            0.0,
+        );
+        assert_rel_close(
+            "RooLandau norm",
+            landau.eval_norm(&[xv], &dom_l, &pl).unwrap(),
+            ref_n,
+            1e-6,
+            0.0,
+        );
     }
 
     // 7. RooArgusBG (p = 0.5 and p = 0.75 on [5.20, 5.30]; note ROOT falls back to numeric integration
@@ -584,8 +723,20 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
     let pa1 = [5.289, -20.0, 0.5];
     let exact_z_argus_half = 0.038683107623522665;
     let got_z_argus_half = argus.integral(&dom_a, &pa1).unwrap();
-    assert_rel_close("RooArgusBG(p=0.5) Z (exact analytic)", got_z_argus_half, exact_z_argus_half, 1e-14, 0.0);
-    assert_rel_close("RooArgusBG(p=0.5) Z (live ROOT)", got_z_argus_half, 0.03868350234479432, 2e-5, 0.0);
+    assert_rel_close(
+        "RooArgusBG(p=0.5) Z (exact analytic)",
+        got_z_argus_half,
+        exact_z_argus_half,
+        1e-14,
+        0.0,
+    );
+    assert_rel_close(
+        "RooArgusBG(p=0.5) Z (live ROOT)",
+        got_z_argus_half,
+        0.03868350234479432,
+        2e-5,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (5.21, 0.4958075630523382, 12.817028784857676),
         (5.25, 0.4743447359023794, 12.262197245596933),
@@ -596,8 +747,20 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
         // Note: ROOT's RooArgusBG computes 1 - (x/m0)^2 directly, incurring 1.37e-13 cancellation
         // error at x = 5.288 (exact 50-digit value is 0.10205045162418695; our cancellation-free
         // ((m0 - x)/m0)*(1 + x/m0) formula hits 4e-16 relative error).
-        assert_rel_close("RooArgusBG(0.5) unnorm", argus.eval_unnorm(&[xv], &pa1), ref_u, 2e-13, 0.0);
-        assert_rel_close("RooArgusBG(0.5) norm", argus.eval_norm(&[xv], &dom_a, &pa1).unwrap(), ref_n, 2e-5, 0.0);
+        assert_rel_close(
+            "RooArgusBG(0.5) unnorm",
+            argus.eval_unnorm(&[xv], &pa1),
+            ref_u,
+            2e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooArgusBG(0.5) norm",
+            argus.eval_norm(&[xv], &dom_a, &pa1).unwrap(),
+            ref_n,
+            2e-5,
+            0.0,
+        );
     }
     assert_rel_close(
         "RooArgusBG(0.5) unnorm at x=5.288 (exact 50-digit)",
@@ -609,9 +772,21 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
     let pa2 = [5.289, -20.0, 0.75];
     let exact_z_argus_075 = 0.01381150961218748;
     let got_z_argus_075 = argus.integral(&dom_a, &pa2).unwrap();
-    assert_rel_close("RooArgusBG(p=0.75) Z (exact)", got_z_argus_075, exact_z_argus_075, 1e-11, 0.0);
+    assert_rel_close(
+        "RooArgusBG(p=0.75) Z (exact)",
+        got_z_argus_075,
+        exact_z_argus_075,
+        1e-11,
+        0.0,
+    );
     // ROOT's RooIntegrator1D integrates across the x = m0 = 5.289 cutoff kink inside [5.20, 5.30] (~5.4e-4 err)
-    assert_rel_close("RooArgusBG(p=0.75) Z (live ROOT)", got_z_argus_075, 0.013804117064842861, 1e-3, 0.0);
+    assert_rel_close(
+        "RooArgusBG(p=0.75) Z (live ROOT)",
+        got_z_argus_075,
+        0.013804117064842861,
+        1e-3,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (5.21, 0.20574065610274922, 14.904296677310978),
         (5.25, 0.16514799470746258, 11.963676773509203),
@@ -619,8 +794,20 @@ fn roofit_oracle_voigtian_bw_landau_argus() {
     ] {
         // ROOT's RooArgusBG incurs 2.07e-13 cancellation at x = 5.288 for p = 0.75; our
         // cancellation-free formula achieves 4.9e-16 relative error vs exact 50-digit reference.
-        assert_rel_close("RooArgusBG(0.75) unnorm", argus.eval_unnorm(&[xv], &pa2), ref_u, 3e-13, 0.0);
-        assert_rel_close("RooArgusBG(0.75) norm", argus.eval_norm(&[xv], &dom_a, &pa2).unwrap(), ref_n, 1e-3, 0.0);
+        assert_rel_close(
+            "RooArgusBG(0.75) unnorm",
+            argus.eval_unnorm(&[xv], &pa2),
+            ref_u,
+            3e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooArgusBG(0.75) norm",
+            argus.eval_norm(&[xv], &dom_a, &pa2).unwrap(),
+            ref_n,
+            1e-3,
+            0.0,
+        );
     }
     assert_rel_close(
         "RooArgusBG(0.75) unnorm at x=5.288 (exact 50-digit)",
@@ -641,14 +828,32 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         lambda: ParamRef::Param(0),
     });
     let pe = [-0.045];
-    assert_rel_close("RooExponential Z", exp_pdf.integral(&dom, &pe).unwrap(), 0.23027579399701395, 1e-13, 0.0);
+    assert_rel_close(
+        "RooExponential Z",
+        exp_pdf.integral(&dom, &pe).unwrap(),
+        0.23027579399701395,
+        1e-13,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (105.0, 0.008870713909928258, 0.0385221292952888),
         (125.0, 0.0036065631360157305, 0.015661929000068926),
         (155.0, 0.0009349663674165822, 0.004060202556195316),
     ] {
-        assert_rel_close("RooExponential unnorm", exp_pdf.eval_unnorm(&[xv], &pe), ref_u, 1e-13, 0.0);
-        assert_rel_close("RooExponential norm", exp_pdf.eval_norm(&[xv], &dom, &pe).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooExponential unnorm",
+            exp_pdf.eval_unnorm(&[xv], &pe),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "RooExponential norm",
+            exp_pdf.eval_norm(&[xv], &dom, &pe).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     // 9. SumExp (vs exact analytic value to 1e-13 AND live ROOT RooGenericPdf numeric integrator to 1e-9)
@@ -664,13 +869,25 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         + 0.3 * ((-0.015_f64 * 160.0).exp() - (-0.015_f64 * 100.0).exp()) / (-0.015);
     let got_z_se = sumexp.integral(&dom, &pse).unwrap();
     assert_rel_close("SumExp Z (exact)", got_z_se, exact_z_se, 1e-14, 0.0);
-    assert_rel_close("SumExp Z (live ROOT RooGenericPdf)", got_z_se, 2.737878918456637, 1e-9, 0.0);
+    assert_rel_close(
+        "SumExp Z (live ROOT RooGenericPdf)",
+        got_z_se,
+        2.737878918456637,
+        1e-9,
+        0.0,
+    );
     for &(xv, ref_n) in &[
         (105.0, 0.024024265003235033),
         (125.0, 0.017297261624533013),
         (155.0, 0.010824639758179794),
     ] {
-        assert_rel_close("SumExp norm", sumexp.eval_norm(&[xv], &dom, &pse).unwrap(), ref_n, 1e-9, 0.0);
+        assert_rel_close(
+            "SumExp norm",
+            sumexp.eval_norm(&[xv], &dom, &pse).unwrap(),
+            ref_n,
+            1e-9,
+            0.0,
+        );
     }
 
     // 10. PowerLaw (exact analytic to 1e-14 AND live ROOT RooGenericPdf("pow(@0,@1)") to ROOT's 1e-7 integrator tol)
@@ -682,14 +899,32 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
     let exact_z_pl = (160.0_f64.powf(-2.7) - 100.0_f64.powf(-2.7)) / (-2.7);
     let got_z_pl = pl.integral(&dom, &ppl).unwrap();
     assert_rel_close("PowerLaw Z (exact)", got_z_pl, exact_z_pl, 1e-14, 0.0);
-    assert_rel_close("PowerLaw Z (live ROOT RooGenericPdf)", got_z_pl, 1.0599827033333052e-6, 1e-7, 0.0);
+    assert_rel_close(
+        "PowerLaw Z (live ROOT RooGenericPdf)",
+        got_z_pl,
+        1.0599827033333052e-6,
+        1e-7,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (105.0, 3.3235299244967585e-8, 0.03135456752308622),
         (125.0, 1.7435441613225654e-8, 0.016448798228873726),
         (155.0, 7.866340057170012e-9, 0.007421196621824959),
     ] {
-        assert_rel_close("PowerLaw unnorm", pl.eval_unnorm(&[xv], &ppl), ref_u, 1e-12, 0.0);
-        assert_rel_close("PowerLaw norm", pl.eval_norm(&[xv], &dom, &ppl).unwrap(), ref_n, 1e-7, 0.0);
+        assert_rel_close(
+            "PowerLaw unnorm",
+            pl.eval_unnorm(&[xv], &ppl),
+            ref_u,
+            1e-12,
+            0.0,
+        );
+        assert_rel_close(
+            "PowerLaw norm",
+            pl.eval_norm(&[xv], &dom, &ppl).unwrap(),
+            ref_n,
+            1e-7,
+            0.0,
+        );
     }
 
     // 11. RooBernstein (deg 3)
@@ -706,7 +941,13 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         squared_coeffs: false,
     });
     let pb = [1.0, 0.65, 0.32, 0.18];
-    assert_rel_close("RooBernstein Z", bern.integral(&dom, &pb).unwrap(), 32.25, 1e-14, 0.0);
+    assert_rel_close(
+        "RooBernstein Z",
+        bern.integral(&dom, &pb).unwrap(),
+        32.25,
+        1e-14,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (100.0, 1.0, 0.031007751937984496),
         (115.0, 0.74390625, 0.023066860465116284),
@@ -714,8 +955,20 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         (148.0, 0.28544, 0.008850852713178295),
         (160.0, 0.18, 0.005581395348837209),
     ] {
-        assert_rel_close("RooBernstein unnorm", bern.eval_unnorm(&[xv], &pb), ref_u, 1e-14, 0.0);
-        assert_rel_close("RooBernstein norm", bern.eval_norm(&[xv], &dom, &pb).unwrap(), ref_n, 1e-14, 0.0);
+        assert_rel_close(
+            "RooBernstein unnorm",
+            bern.eval_unnorm(&[xv], &pb),
+            ref_u,
+            1e-14,
+            0.0,
+        );
+        assert_rel_close(
+            "RooBernstein norm",
+            bern.eval_norm(&[xv], &dom, &pb).unwrap(),
+            ref_n,
+            1e-14,
+            0.0,
+        );
     }
 
     // 12. RooChebychev (deg 3)
@@ -726,7 +979,13 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         coeffs: vec![ParamRef::Param(0), ParamRef::Param(1), ParamRef::Param(2)],
     });
     let pc = [-0.42, 0.15, -0.05];
-    assert_rel_close("RooChebychev Z", cheb.integral(&dom, &pc).unwrap(), 57.0, 1e-14, 0.0);
+    assert_rel_close(
+        "RooChebychev Z",
+        cheb.integral(&dom, &pc).unwrap(),
+        57.0,
+        1e-14,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (100.0, 1.62, 0.028421052631578944),
         (115.0, 1.085, 0.019035087719298245),
@@ -734,8 +993,20 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         (148.0, 0.7528, 0.013207017543859648),
         (160.0, 0.68, 0.011929824561403509),
     ] {
-        assert_rel_close("RooChebychev unnorm", cheb.eval_unnorm(&[xv], &pc), ref_u, 1e-14, 0.0);
-        assert_rel_close("RooChebychev norm", cheb.eval_norm(&[xv], &dom, &pc).unwrap(), ref_n, 1e-14, 0.0);
+        assert_rel_close(
+            "RooChebychev unnorm",
+            cheb.eval_unnorm(&[xv], &pc),
+            ref_u,
+            1e-14,
+            0.0,
+        );
+        assert_rel_close(
+            "RooChebychev norm",
+            cheb.eval_norm(&[xv], &dom, &pc).unwrap(),
+            ref_n,
+            1e-14,
+            0.0,
+        );
     }
 
     // 13. Laurent (CMS diphoton powers [4, 3, 5] on [100, 180]: exact analytic + live ROOT RooGenericPdf)
@@ -744,21 +1015,42 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         0,
         vec![ParamRef::Param(0), ParamRef::Param(1), ParamRef::Param(2)],
     ));
-    assert_eq!(Laurent::cms_default_powers(6), vec![4.0, 3.0, 5.0, 2.0, 6.0, 1.0]);
+    assert_eq!(
+        Laurent::cms_default_powers(6),
+        vec![4.0, 3.0, 5.0, 2.0, 6.0, 1.0]
+    );
     let plaur = [1.0, 0.008, 120.0];
     let exact_z_laur = (100.0_f64.powi(-3) - 180.0_f64.powi(-3)) / 3.0
         + 0.008 * (100.0_f64.powi(-2) - 180.0_f64.powi(-2)) / 2.0
         + 120.0 * (100.0_f64.powi(-4) - 180.0_f64.powi(-4)) / 4.0;
     let got_z_laur = laur.integral(&dom_l, &plaur).unwrap();
     assert_rel_close("Laurent Z (exact)", got_z_laur, exact_z_laur, 1e-14, 0.0);
-    assert_rel_close("Laurent Z (live ROOT RooGenericPdf)", got_z_laur, 8.241427865773542e-7, 1e-6, 0.0);
+    assert_rel_close(
+        "Laurent Z (live ROOT RooGenericPdf)",
+        got_z_laur,
+        8.241427865773542e-7,
+        1e-6,
+        0.0,
+    );
     for &(xv, ref_u, ref_n) in &[
         (105.0, 2.454003953379214e-8, 0.029776441574774135),
         (125.0, 1.212416e-8, 0.014711237175722128),
         (160.0, 4.6234130859375e-9, 0.005609966089903458),
     ] {
-        assert_rel_close("Laurent unnorm", laur.eval_unnorm(&[xv], &plaur), ref_u, 1e-13, 0.0);
-        assert_rel_close("Laurent norm", laur.eval_norm(&[xv], &dom_l, &plaur).unwrap(), ref_n, 1e-6, 0.0);
+        assert_rel_close(
+            "Laurent unnorm",
+            laur.eval_unnorm(&[xv], &plaur),
+            ref_u,
+            1e-13,
+            0.0,
+        );
+        assert_rel_close(
+            "Laurent norm",
+            laur.eval_norm(&[xv], &dom_l, &plaur).unwrap(),
+            ref_n,
+            1e-6,
+            0.0,
+        );
     }
 
     // 14. Dijet (4-param CMS EXO on [1000, 7000] GeV, sqrt_s = 13000)
@@ -777,7 +1069,13 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
     let z_gl32 = dijet_inner.integral_gl32(1000.0, 7000.0, &pjj).unwrap();
     let dijet = Pdf::Dijet(dijet_inner);
     let z_jj = dijet.integral(&dom_jj, &pjj).unwrap();
-    assert_rel_close("Dijet Z (live ROOT RooGenericPdf)", z_jj, 24507440.97564198, 1e-6, 0.0);
+    assert_rel_close(
+        "Dijet Z (live ROOT RooGenericPdf)",
+        z_jj,
+        24507440.97564198,
+        1e-6,
+        0.0,
+    );
     assert_rel_close("Dijet GL32 vs adaptive", z_gl32, z_jj, 1e-11, 0.0);
     for &(xv, ref_u, ref_n) in &[
         (1200.0, 39893.27815460395, 0.0016278026822243088),
@@ -785,8 +1083,20 @@ fn roofit_oracle_exp_power_bernstein_chebychev_laurent_dijet() {
         (3500.0, 105.56537203159559, 4.30748245549249e-6),
         (5500.0, 2.1051620125644992, 8.589889146960819e-8),
     ] {
-        assert_rel_close("Dijet unnorm", dijet.eval_unnorm(&[xv], &pjj), ref_u, 1e-12, 0.0);
-        assert_rel_close("Dijet norm", dijet.eval_norm(&[xv], &dom_jj, &pjj).unwrap(), ref_n, 1e-6, 0.0);
+        assert_rel_close(
+            "Dijet unnorm",
+            dijet.eval_unnorm(&[xv], &pjj),
+            ref_u,
+            1e-12,
+            0.0,
+        );
+        assert_rel_close(
+            "Dijet norm",
+            dijet.eval_norm(&[xv], &dom_jj, &pjj).unwrap(),
+            ref_n,
+            1e-6,
+            0.0,
+        );
     }
 }
 
@@ -805,9 +1115,27 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
     let pgen = [-3.7];
     let exact_z_gen = (160.0_f64.powf(-2.7) - 100.0_f64.powf(-2.7)) / (-2.7);
     let got_z_gen = gen.integral(&dom, &pgen).unwrap();
-    assert_rel_close("RooGenericPdf Z (exact)", got_z_gen, exact_z_gen, 1e-12, 0.0);
-    assert_rel_close("RooGenericPdf Z (live ROOT)", got_z_gen, 1.0599827033333052e-6, 1e-7, 0.0);
-    assert_rel_close("RooGenericPdf norm(125)", gen.eval_norm(&[125.0], &dom, &pgen).unwrap(), 0.016448798228873726, 1e-7, 0.0);
+    assert_rel_close(
+        "RooGenericPdf Z (exact)",
+        got_z_gen,
+        exact_z_gen,
+        1e-12,
+        0.0,
+    );
+    assert_rel_close(
+        "RooGenericPdf Z (live ROOT)",
+        got_z_gen,
+        1.0599827033333052e-6,
+        1e-7,
+        0.0,
+    );
+    assert_rel_close(
+        "RooGenericPdf norm(125)",
+        gen.eval_norm(&[125.0], &dom, &pgen).unwrap(),
+        0.016448798228873726,
+        1e-7,
+        0.0,
+    );
 
     // 16. RooHistPdf (uniform binning order 0 & order 1 vs live ROOT)
     let dom_h = [(100.0, 150.0)];
@@ -825,8 +1153,20 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         bin_contents: contents_u,
         interpolation: HistInterpolation::Linear,
     });
-    assert_rel_close("RooHistPdf(0) Z", hp0.integral(&dom_h, &[]).unwrap(), 125.0, 1e-14, 0.0);
-    assert_rel_close("RooHistPdf(1) Z", hp1.integral(&dom_h, &[]).unwrap(), 125.0, 1e-14, 0.0);
+    assert_rel_close(
+        "RooHistPdf(0) Z",
+        hp0.integral(&dom_h, &[]).unwrap(),
+        125.0,
+        1e-14,
+        0.0,
+    );
+    assert_rel_close(
+        "RooHistPdf(1) Z",
+        hp1.integral(&dom_h, &[]).unwrap(),
+        125.0,
+        1e-14,
+        0.0,
+    );
     for &(xv, r0, r1) in &[
         (102.0, 0.0096, 0.0096),
         (110.0, 0.028, 0.0188),
@@ -834,8 +1174,20 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (132.5, 0.0176, 0.0228),
         (147.0, 0.0064, 0.0064),
     ] {
-        assert_rel_close("RooHistPdf(0) norm", hp0.eval_norm(&[xv], &dom_h, &[]).unwrap(), r0, 1e-14, 0.0);
-        assert_rel_close("RooHistPdf(1) norm", hp1.eval_norm(&[xv], &dom_h, &[]).unwrap(), r1, 1e-14, 0.0);
+        assert_rel_close(
+            "RooHistPdf(0) norm",
+            hp0.eval_norm(&[xv], &dom_h, &[]).unwrap(),
+            r0,
+            1e-14,
+            0.0,
+        );
+        assert_rel_close(
+            "RooHistPdf(1) norm",
+            hp1.eval_norm(&[xv], &dom_h, &[]).unwrap(),
+            r1,
+            1e-14,
+            0.0,
+        );
     }
 
     // 17. RooAddPdf (fraction, 3-rec, 3-nonrec, extended vs live ROOT)
@@ -873,7 +1225,13 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (125.3, 0.053145422855137514),
         (145.0, 0.004775748858329683),
     ] {
-        assert_rel_close("RooAddPdf(frac)", add_frac.eval_norm(&[xv], &dom, &padd).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooAddPdf(frac)",
+            add_frac.eval_norm(&[xv], &dom, &padd).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     let add_rec = Pdf::Add(AddPdf {
@@ -886,7 +1244,13 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (125.3, 0.0543900888688019),
         (145.0, 0.006478016460880569),
     ] {
-        assert_rel_close("RooAddPdf(3-rec)", add_rec.eval_norm(&[xv], &dom, &padd).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooAddPdf(3-rec)",
+            add_rec.eval_norm(&[xv], &dom, &padd).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     let add_nonrec = Pdf::Add(AddPdf {
@@ -899,7 +1263,13 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (125.3, 0.05416668727660573),
         (145.0, 0.006172481250166307),
     ] {
-        assert_rel_close("RooAddPdf(3-nonrec)", add_nonrec.eval_norm(&[xv], &dom, &padd).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooAddPdf(3-nonrec)",
+            add_nonrec.eval_norm(&[xv], &dom, &padd).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
 
     let add_ext = Pdf::Add(AddPdf {
@@ -912,7 +1282,13 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (125.3, 0.0340404935832258),
         (145.0, 0.0055826105375907965),
     ] {
-        assert_rel_close("RooAddPdf(ext)", add_ext.eval_norm(&[xv], &dom, &padd).unwrap(), ref_n, 1e-13, 0.0);
+        assert_rel_close(
+            "RooAddPdf(ext)",
+            add_ext.eval_norm(&[xv], &dom, &padd).unwrap(),
+            ref_n,
+            1e-13,
+            0.0,
+        );
     }
     let mut g_exp = vec![0.0; padd.len()];
     assert_rel_close(
@@ -999,7 +1375,13 @@ fn roofit_oracle_combinators_generic_hist_add_prod_pbin() {
         (0.14010930395582558, 0.005837887664826066),
     ];
     for (b, &(ref_prob, ref_dens)) in ref_bins.iter().enumerate() {
-        assert_rel_close(&format!("ParametricShapeBin prob[{b}]"), probs[b], ref_prob, 1e-13, 0.0);
+        assert_rel_close(
+            &format!("ParametricShapeBin prob[{b}]"),
+            probs[b],
+            ref_prob,
+            1e-13,
+            0.0,
+        );
         let xc = 0.5 * (var_edges[b] + var_edges[b + 1]);
         assert_rel_close(
             &format!("ParametricShapeBin norm_density[{b}]"),
@@ -1046,10 +1428,37 @@ fn gradient_audit_all_analytic_pdfs() {
         alpha: ParamRef::Param(2),
         n: ParamRef::Param(3),
     });
-    audit_pdf_gradients("CrystalBall(+,tail)", &cb, &[125.3, 2.4, 1.5, 3.2], &dom, &[115.0], xs_col, Some(&edges), true);
-    audit_pdf_gradients("CrystalBall(+,core)", &cb, &[125.3, 2.4, 1.5, 3.2], &dom, &[127.0], xs_col, Some(&edges), true);
+    audit_pdf_gradients(
+        "CrystalBall(+,tail)",
+        &cb,
+        &[125.3, 2.4, 1.5, 3.2],
+        &dom,
+        &[115.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
+    audit_pdf_gradients(
+        "CrystalBall(+,core)",
+        &cb,
+        &[125.3, 2.4, 1.5, 3.2],
+        &dom,
+        &[127.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
     // CrystalBall (alpha < 0, right tail)
-    audit_pdf_gradients("CrystalBall(-,tail)", &cb, &[125.3, 2.4, -1.4, 2.8], &dom, &[135.0], xs_col, Some(&edges), true);
+    audit_pdf_gradients(
+        "CrystalBall(-,tail)",
+        &cb,
+        &[125.3, 2.4, -1.4, 2.8],
+        &dom,
+        &[135.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
 
     // DoubleCrystalBall (tested in left tail, core, right tail, and with ParamRef::Expr!)
     let dcb = Pdf::DoubleCrystalBall(DoubleCrystalBall {
@@ -1062,9 +1471,36 @@ fn gradient_audit_all_analytic_pdfs() {
         n_r: ParamRef::Param(5),
     });
     let pdcb = [125.3, 2.4, 1.35, 4.5, 1.85, 6.2];
-    audit_pdf_gradients("DCB(left)", &dcb, &pdcb, &dom, &[112.0], xs_col, Some(&edges), true);
-    audit_pdf_gradients("DCB(core)", &dcb, &pdcb, &dom, &[126.1], xs_col, Some(&edges), true);
-    audit_pdf_gradients("DCB(right)", &dcb, &pdcb, &dom, &[138.0], xs_col, Some(&edges), true);
+    audit_pdf_gradients(
+        "DCB(left)",
+        &dcb,
+        &pdcb,
+        &dom,
+        &[112.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
+    audit_pdf_gradients(
+        "DCB(core)",
+        &dcb,
+        &pdcb,
+        &dom,
+        &[126.1],
+        xs_col,
+        Some(&edges),
+        true,
+    );
+    audit_pdf_gradients(
+        "DCB(right)",
+        &dcb,
+        &pdcb,
+        &dom,
+        &[138.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
 
     // DCB with ParamRef::Expr systematic shifts
     let dcb_expr = Pdf::DoubleCrystalBall(DoubleCrystalBall {
@@ -1204,7 +1640,11 @@ fn gradient_audit_all_analytic_pdfs() {
     // Bernstein (both standard and squared_coeffs = true!)
     for squared in [false, true] {
         audit_pdf_gradients(
-            if squared { "Bernstein(sq)" } else { "Bernstein" },
+            if squared {
+                "Bernstein(sq)"
+            } else {
+                "Bernstein"
+            },
             &Pdf::Bernstein(Bernstein {
                 obs_idx: 0,
                 x_min: 100.0,
@@ -1298,7 +1738,16 @@ fn gradient_audit_all_combinators() {
         )
         .unwrap(),
     );
-    audit_pdf_gradients("GenericPdf(1D)", &gen1d, &[-0.03, -0.25], &dom, &[121.0], xs_col, Some(&edges), true);
+    audit_pdf_gradients(
+        "GenericPdf(1D)",
+        &gen1d,
+        &[-0.03, -0.25],
+        &dom,
+        &[121.0],
+        xs_col,
+        Some(&edges),
+        true,
+    );
 
     // 2. GenericPdf 2D
     let gen2d = Pdf::Generic(
@@ -1589,12 +2038,28 @@ fn edge_cases_smooth_limits_and_introspection() {
     });
     let dom_z = [(60.0, 120.0)];
     let p_s_zero = voigt.eval_norm(&[88.0], &dom_z, &[91.2, 2.5, 0.0]).unwrap();
-    let p_s_tiny = voigt.eval_norm(&[88.0], &dom_z, &[91.2, 2.5, 1e-5]).unwrap();
-    assert_rel_close("Voigtian sigma->0 continuity", p_s_tiny, p_s_zero, 1e-7, 1e-10);
+    let p_s_tiny = voigt
+        .eval_norm(&[88.0], &dom_z, &[91.2, 2.5, 1e-5])
+        .unwrap();
+    assert_rel_close(
+        "Voigtian sigma->0 continuity",
+        p_s_tiny,
+        p_s_zero,
+        1e-7,
+        1e-10,
+    );
 
     let p_w_zero = voigt.eval_norm(&[88.0], &dom_z, &[91.2, 0.0, 2.0]).unwrap();
-    let p_w_tiny = voigt.eval_norm(&[88.0], &dom_z, &[91.2, 1e-6, 2.0]).unwrap();
-    assert_rel_close("Voigtian width->0 continuity", p_w_tiny, p_w_zero, 1e-5, 1e-9);
+    let p_w_tiny = voigt
+        .eval_norm(&[88.0], &dom_z, &[91.2, 1e-6, 2.0])
+        .unwrap();
+    assert_rel_close(
+        "Voigtian width->0 continuity",
+        p_w_tiny,
+        p_w_zero,
+        1e-5,
+        1e-9,
+    );
 
     // active_params & n_free_shape_params (for RooMultiPdf inactive-parameter freezing)
     let mix = Pdf::Add(AddPdf {
@@ -1630,21 +2095,32 @@ fn edge_cases_smooth_limits_and_introspection() {
     assert_rel_close("ParamRef::eval_grad d/dp3", sparse[1].1, 8.0, 1e-14, 0.0);
 
     // Invalid inputs return clean Err (no panics)
-    assert!(cb.integral(&[(160.0, 100.0)], &[125.0, 2.0, 1.5, 3.0]).is_err());
+    assert!(cb
+        .integral(&[(160.0, 100.0)], &[125.0, 2.0, 1.5, 3.0])
+        .is_err());
     // PDF-13: RooCBShape mirrors tail for negative sigma (so sigma = -1.0 is valid, sigma = 0.0 errors).
     assert!(cb.integral(&dom, &[125.0, 0.0, 1.5, 3.0]).is_err());
     assert!(cb.integral(&dom, &[125.0, -1.0, 1.5, 3.0]).is_ok());
     assert!(cb.integral(&dom, &[125.0, 2.0, 0.0, 3.0]).is_err());
     assert!(pl.integral(&[(-5.0, 10.0)], &[-2.0]).is_err());
     assert!(voigt.integral(&dom_z, &[91.2, 0.0, 0.0]).is_err());
-    assert!(exp_pdf.eval_log_norm_batch(&[], &dom, &[-0.04], None, &mut []).is_err());
+    assert!(exp_pdf
+        .eval_log_norm_batch(&[], &dom, &[-0.04], None, &mut [])
+        .is_err());
 }
 
 // ============================================================================
 // 5. Sampling Determinism & Pearson Chi-Squared Goodness-of-Fit Tests
 // ============================================================================
 
-fn assert_sampling_chi2(name: &str, pdf: &Pdf, domain: &[(f64, f64)], params: &[f64], edges: &[f64], seed: u64) {
+fn assert_sampling_chi2(
+    name: &str,
+    pdf: &Pdf,
+    domain: &[(f64, f64)],
+    params: &[f64],
+    edges: &[f64],
+    seed: u64,
+) {
     let n = 25_000usize;
     let mut rng1 = Rng::new(seed);
     let cols1 = pdf
@@ -1665,7 +2141,11 @@ fn assert_sampling_chi2(name: &str, pdf: &Pdf, domain: &[(f64, f64)], params: &[
     for &x in &cols1[0] {
         assert!(x >= lo && x <= hi, "{name} sample {x} out of [{lo}, {hi}]");
         let idx = edges.partition_point(|&e| e <= x);
-        let b = if idx == 0 { 0 } else { (idx - 1).min(n_bins - 1) };
+        let b = if idx == 0 {
+            0
+        } else {
+            (idx - 1).min(n_bins - 1)
+        };
         counts[b] += 1;
     }
 
@@ -1734,7 +2214,9 @@ fn sampling_chi2_goodness_of_fit_all_families() {
         }),
         &dom,
         &[125.3, 2.4, 1.35, 4.5, 1.85, 6.2],
-        &[100.0, 114.0, 119.0, 122.0, 124.0, 125.5, 127.0, 129.0, 132.0, 138.0, 160.0],
+        &[
+            100.0, 114.0, 119.0, 122.0, 124.0, 125.5, 127.0, 129.0, 132.0, 138.0, 160.0,
+        ],
         103,
     );
 
@@ -1748,7 +2230,9 @@ fn sampling_chi2_goodness_of_fit_all_families() {
         }),
         &[(60.0, 120.0)],
         &[91.2, 2.5, 1.8],
-        &[60.0, 78.0, 85.0, 88.5, 90.2, 91.2, 92.2, 94.0, 97.5, 105.0, 120.0],
+        &[
+            60.0, 78.0, 85.0, 88.5, 90.2, 91.2, 92.2, 94.0, 97.5, 105.0, 120.0,
+        ],
         104,
     );
 
@@ -1761,7 +2245,9 @@ fn sampling_chi2_goodness_of_fit_all_families() {
         }),
         &[(60.0, 120.0)],
         &[91.2, 3.0],
-        &[60.0, 78.0, 85.0, 88.5, 90.2, 91.2, 92.2, 94.0, 97.5, 105.0, 120.0],
+        &[
+            60.0, 78.0, 85.0, 88.5, 90.2, 91.2, 92.2, 94.0, 97.5, 105.0, 120.0,
+        ],
         105,
     );
 
@@ -1836,15 +2322,13 @@ fn sampling_chi2_goodness_of_fit_all_families() {
         &Pdf::Dijet(Dijet {
             obs_idx: 0,
             sqrt_s: 13000.0,
-            params: vec![
-                ParamRef::Param(0),
-                ParamRef::Param(1),
-                ParamRef::Param(2),
-            ],
+            params: vec![ParamRef::Param(0), ParamRef::Param(1), ParamRef::Param(2)],
         }),
         &[(1000.0, 5000.0)],
         &[6.5, -5.2, -0.25],
-        &[1000.0, 1150.0, 1350.0, 1600.0, 1950.0, 2400.0, 3100.0, 5000.0],
+        &[
+            1000.0, 1150.0, 1350.0, 1600.0, 1950.0, 2400.0, 3100.0, 5000.0,
+        ],
         111,
     );
 
@@ -1934,7 +2418,12 @@ fn sampling_chi2_goodness_of_fit_all_families() {
     ]));
     let mut rng = Rng::new(2026);
     let cols = prod_cond
-        .sample(&[(80.0, 170.0), (0.5, 6.0)], &[125.0, 2.2, 0.5], 30_000, &mut rng)
+        .sample(
+            &[(80.0, 170.0), (0.5, 6.0)],
+            &[125.0, 2.2, 0.5],
+            30_000,
+            &mut rng,
+        )
         .unwrap();
     assert_eq!(cols.len(), 2);
     // E[y] ~ 2.2, E[x] ~ 125.0, Var(x) = E[y^2] = 2.2^2 + 0.5^2 = 5.09

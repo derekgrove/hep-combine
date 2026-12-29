@@ -71,7 +71,11 @@ pub struct Snapshot {
 }
 
 fn bound_end_to_json(v: f64) -> Value {
-    if v.is_finite() { json!(v) } else { Value::Null }
+    if v.is_finite() {
+        json!(v)
+    } else {
+        Value::Null
+    }
 }
 
 fn bound_pair_to_json((lo, hi): (f64, f64)) -> Value {
@@ -179,11 +183,7 @@ impl Snapshot {
             bb_gobs: model.bb_gobs.clone(),
             bb_bounds: model.bb_bounds.clone(),
             bb_frozen: model.bb_frozen.clone(),
-            pois: model
-                .pois
-                .iter()
-                .map(|&k| model.names[k].clone())
-                .collect(),
+            pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
             ignored_constraints: model
                 .ignored_constraints
                 .iter()
@@ -194,11 +194,7 @@ impl Snapshot {
     }
 
     /// Capture the current pre-fit / working state of `model` without running a fit (Combine's `"clean"` snapshot).
-    pub fn capture_state(
-        model: &Model,
-        label: impl Into<String>,
-        mass: Option<f64>,
-    ) -> Self {
+    pub fn capture_state(model: &Model, label: impl Into<String>, mass: Option<f64>) -> Self {
         let values = model.initial.clone();
         let frozen: Vec<bool> = (0..model.names.len())
             .map(|k| model.constant.contains(&k))
@@ -223,11 +219,7 @@ impl Snapshot {
             bb_gobs: model.bb_gobs.clone(),
             bb_bounds: model.bb_bounds.clone(),
             bb_frozen: model.bb_frozen.clone(),
-            pois: model
-                .pois
-                .iter()
-                .map(|&k| model.names[k].clone())
-                .collect(),
+            pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
             ignored_constraints: model
                 .ignored_constraints
                 .iter()
@@ -326,7 +318,12 @@ impl Snapshot {
 
     /// Serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`).
     pub fn to_json(&self) -> Value {
-        let bounds: Vec<Value> = self.bounds.iter().copied().map(bound_pair_to_json).collect();
+        let bounds: Vec<Value> = self
+            .bounds
+            .iter()
+            .copied()
+            .map(bound_pair_to_json)
+            .collect();
         let bb_bounds: Vec<Value> = self
             .bb_bounds
             .iter()
@@ -512,8 +509,7 @@ impl Snapshot {
     /// Read and validate a `hep_combine_snapshot_v1` JSON file from `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_json(&val).map_err(|e| format!("{}: {e}", path.display()))
@@ -545,7 +541,9 @@ impl Snapshot {
         let mut new_constant = Vec::new();
         for (i, name) in self.names.iter().enumerate() {
             let Some(k) = model.names.iter().position(|n| n == name) else {
-                return Err(format!("snapshot: unknown parameter '{name}' in target model"));
+                return Err(format!(
+                    "snapshot: unknown parameter '{name}' in target model"
+                ));
             };
             model.initial[k] = self.values[i];
             model.bounds[k] = self.bounds[i];

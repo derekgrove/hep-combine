@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use super::axes::{auto_ticks, draw_ticks, grid, labelled, xlabel, ylabel, Axes, Scale, Side, TickStyle};
+use super::axes::{
+    auto_ticks, draw_ticks, grid, labelled, xlabel, ylabel, Axes, Scale, Side, TickStyle,
+};
 use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
 use super::grid::{contour as marching_contour, TriGrid};
 use super::viridis;
@@ -426,7 +428,8 @@ fn build_display_field(result: &MultiDimResult) -> Result<DisplayField, String> 
                                             / radius;
                                         if u < 1.0 && z[iy * fnx + ix].is_finite() {
                                             let w = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
-                                            z[iy * fnx + ix] = (z[iy * fnx + ix] + diff * w).max(0.0);
+                                            z[iy * fnx + ix] =
+                                                (z[iy * fnx + ix] + diff * w).max(0.0);
                                         }
                                     }
                                 }
@@ -860,9 +863,7 @@ pub fn plot_contour_2d(
         let (tw, _, _) = measure(title, title_size);
         let center_x = ax.left + 0.5 * ax.width;
         let left_limit = cms_bounds.map(|b| b.2 + pt(10.0)).unwrap_or(ax.left);
-        let right_limit = lumi_bounds
-            .map(|b| b.0 - pt(10.0))
-            .unwrap_or(ax.right());
+        let right_limit = lumi_bounds.map(|b| b.0 - pt(10.0)).unwrap_or(ax.right());
         let fits_inline = center_x - 0.5 * tw >= left_limit && center_x + 0.5 * tw <= right_limit;
         let ty = if fits_inline {
             header_y

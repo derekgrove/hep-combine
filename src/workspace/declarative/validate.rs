@@ -162,9 +162,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                         ));
                     }
                     if !lo.is_finite() || !hi.is_finite() {
-                        return Err(format!(
-                            "process_norm '{fname}': non-finite asym log_kappa"
-                        ));
+                        return Err(format!("process_norm '{fname}': non-finite asym log_kappa"));
                     }
                 }
                 for fac in other_factors {
@@ -216,9 +214,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
             } => {
                 for obs in observables {
                     if !is_any_arg(graph, obs) {
-                        return Err(format!(
-                            "hist_func '{fname}': unknown observable '{obs}'"
-                        ));
+                        return Err(format!("hist_func '{fname}': unknown observable '{obs}'"));
                     }
                 }
                 if !data_hist.is_empty() && !graph.data_hists.contains_key(data_hist) {
@@ -229,9 +225,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
             }
             RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
                 if !is_real_arg(graph, x) {
-                    return Err(format!(
-                        "cms_hist_func '{fname}': unknown observable '{x}'"
-                    ));
+                    return Err(format!("cms_hist_func '{fname}': unknown observable '{x}'"));
                 }
                 for m in vmorphs {
                     if !is_real_arg(graph, m) {
@@ -307,16 +301,12 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                 }
                 for mp in morphpars {
                     if !is_real_arg(graph, mp) {
-                        return Err(format!(
-                            "cms_hist_sum '{fname}': unknown morphpar '{mp}'"
-                        ));
+                        return Err(format!("cms_hist_sum '{fname}': unknown morphpar '{mp}'"));
                     }
                 }
                 for cp in coeffpars {
                     if !is_real_arg(graph, cp) {
-                        return Err(format!(
-                            "cms_hist_sum '{fname}': unknown coeffpar '{cp}'"
-                        ));
+                        return Err(format!("cms_hist_sum '{fname}': unknown coeffpar '{cp}'"));
                     }
                 }
                 for bp in binpars {
@@ -638,9 +628,7 @@ fn validate_single_pdf(
                         coeffs.len()
                     ));
                 }
-            } else if pdfs.len() > 1
-                && coeffs.len() + 1 != pdfs.len()
-                && coeffs.len() != pdfs.len()
+            } else if pdfs.len() > 1 && coeffs.len() + 1 != pdfs.len() && coeffs.len() != pdfs.len()
             {
                 return Err(format!(
                     "add pdf '{pname}': fractional mode with {} pdfs requires {} (or {}) coeffs, got {}",
@@ -945,9 +933,7 @@ fn validate_single_pdf(
                 check_real("m", mv)?;
             }
         }
-        RooPdfDef::PowerLawPdf {
-            x, exponent, m, ..
-        } => {
+        RooPdfDef::PowerLawPdf { x, exponent, m, .. } => {
             check_real("x", x)?;
             check_real("exponent", exponent)?;
             if let Some(mv) = m {
@@ -1245,10 +1231,7 @@ fn validate_model_configs_and_discrete(graph: &RooWorkspaceGraph) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn reachable_pdfs(
-    root: &str,
-    pdfs: &BTreeMap<String, RooPdfDef>,
-) -> HashSet<String> {
+pub(super) fn reachable_pdfs(root: &str, pdfs: &BTreeMap<String, RooPdfDef>) -> HashSet<String> {
     let mut visited = HashSet::new();
     let mut stack = vec![root.to_string()];
     while let Some(cur) = stack.pop() {

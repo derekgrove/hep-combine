@@ -14,8 +14,8 @@ use rayon::prelude::*;
 
 use crate::lbfgs;
 use crate::model::{
-    eval_expr_grad_dual, BbBinEval, BbBinSens, Dual, DualScratch, McStatModel, Model,
-    YieldForward, YieldReverseScratch,
+    eval_expr_grad_dual, BbBinEval, BbBinSens, Dual, DualScratch, McStatModel, Model, YieldForward,
+    YieldReverseScratch,
 };
 use crate::pyfmt::g;
 
@@ -110,7 +110,14 @@ pub fn directional_decomposition(
     // 6–7. Shared generic-scalar Barlow–Beeston-lite (Gaussian or Gamma) & data NLL adjoints in Dual
     let mut bb_eval = BbBinEval::<Dual>::default();
     if model
-        .eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, &model.n_obs, &model.bb_gobs, false, &mut bb_eval)
+        .eval_bb_bins_scalar_into(
+            &fwd.nu_b,
+            &fwd.t_b,
+            &model.n_obs,
+            &model.bb_gobs,
+            false,
+            &mut bb_eval,
+        )
         .is_err()
     {
         return zero_decomp(f64::INFINITY);
@@ -153,15 +160,36 @@ pub fn directional_decomposition(
             &mut grad_pin_dual,
         );
         let full_quad: f64 = (0..n_params)
-            .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
+            .map(|k| {
+                if v[k] != 0.0 {
+                    v[k] * grad_dual[k].d
+                } else {
+                    0.0
+                }
+            })
             .sum();
         let pinned_hess_quad: f64 = (0..n_params)
-            .map(|k| if v[k] != 0.0 { v[k] * grad_pin_dual[k].d } else { 0.0 })
+            .map(|k| {
+                if v[k] != 0.0 {
+                    v[k] * grad_pin_dual[k].d
+                } else {
+                    0.0
+                }
+            })
             .sum();
-        (full_quad - pinned_hess_quad, pinned_hess_quad - pinned_gn_quad)
+        (
+            full_quad - pinned_hess_quad,
+            pinned_hess_quad - pinned_gn_quad,
+        )
     } else {
         let quad: f64 = (0..n_params)
-            .map(|k| if v[k] != 0.0 { v[k] * grad_dual[k].d } else { 0.0 })
+            .map(|k| {
+                if v[k] != 0.0 {
+                    v[k] * grad_dual[k].d
+                } else {
+                    0.0
+                }
+            })
             .sum();
         (quad, 0.0)
     };
@@ -486,9 +514,8 @@ pub fn exact_hessian_with_data(
                 |(scratch, e), j| {
                     let k_j = free_indices[j];
                     e[k_j] = 1.0;
-                    let (val, g_full, hv_full) = model.eval_dual_with_data_and_scratch(
-                        params, e, n_obs, gobs, bb_gobs, scratch,
-                    );
+                    let (val, g_full, hv_full) = model
+                        .eval_dual_with_data_and_scratch(params, e, n_obs, gobs, bb_gobs, scratch);
                     e[k_j] = 0.0;
                     let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
                     let g_sub = if j == 0 {
@@ -508,7 +535,12 @@ pub fn exact_hessian_with_data(
                 let k_j = free_indices[j];
                 e[k_j] = 1.0;
                 let (val, g_full, hv_full) = model.eval_dual_with_data_and_scratch(
-                    params, &e, n_obs, gobs, bb_gobs, &mut scratch,
+                    params,
+                    &e,
+                    n_obs,
+                    gobs,
+                    bb_gobs,
+                    &mut scratch,
                 );
                 e[k_j] = 0.0;
                 let col: Vec<f64> = free_indices.iter().map(|&k| hv_full[k]).collect();
@@ -702,7 +734,11 @@ fn estimate_spd_extremal_eigs(
     // Deterministic non-trivial seed vector emphasizing smallest/largest diagonals
     let mut u_max = DVector::from_fn(n, |i, _| {
         let dii = sym[(i, i)];
-        if dii > 0.0 { dii.sqrt() } else { 1.0 }
+        if dii > 0.0 {
+            dii.sqrt()
+        } else {
+            1.0
+        }
     });
     let u_max_norm = u_max.norm();
     if u_max_norm > 0.0 {
@@ -830,10 +866,7 @@ impl FactoredHessian {
 
         let min_eigenvalue = raw_eigs[0];
         let max_eigenvalue = raw_eigs[n - 1];
-        let max_abs = raw_eigs
-            .iter()
-            .map(|v| v.abs())
-            .fold(0.0_f64, f64::max);
+        let max_abs = raw_eigs.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         let min_abs = raw_eigs
             .iter()
             .map(|v| v.abs())
@@ -1164,7 +1197,8 @@ pub fn hessian_diag(model: &Model, params: &[f64]) -> Vec<f64> {
             }
             dv_bin[b] += d_nuc * jac.shape[i] + jac.nu_c[i] * d_shape;
             if model.bb[b] && jac.t_b[b] > 0.0 && model.rel_err[i] != 0.0 && d_nuc != 0.0 {
-                dt_bin[b] += (model.rel_err[i] * model.rel_err[i] * jac.nu_c[i] / jac.t_b[b]) * d_nuc;
+                dt_bin[b] +=
+                    (model.rel_err[i] * model.rel_err[i] * jac.nu_c[i] / jac.t_b[b]) * d_nuc;
             }
         }
         let mut d_k = 0.0;
@@ -1869,7 +1903,9 @@ pub fn fit_krylov(
         } else if let Some(bin_idx) = model.bb_index(name) {
             bb_overrides.push((bin_idx, *val));
         } else {
-            return Err(format!("fit_krylov: cannot fix '{name}': no such parameter"));
+            return Err(format!(
+                "fit_krylov: cannot fix '{name}': no such parameter"
+            ));
         }
     }
     let overridden;
@@ -2008,7 +2044,11 @@ pub fn fit_krylov(
         .iter()
         .map(|&k| {
             let d = diag_full[k];
-            if d.is_finite() && d > 1e-30 { d } else { 1.0 }
+            if d.is_finite() && d > 1e-30 {
+                d
+            } else {
+                1.0
+            }
         })
         .collect();
 
@@ -2116,7 +2156,8 @@ pub fn fit_krylov(
                 };
                 for _ in 0..16 {
                     for i in 0..nf {
-                        x_trial[i] = (x[i] + step_len * d_cauchy[i]).clamp(bounds[i].0, bounds[i].1);
+                        x_trial[i] =
+                            (x[i] + step_len * d_cauchy[i]).clamp(bounds[i].0, bounds[i].1);
                         s[i] = x_trial[i] - x[i];
                     }
                     let mut s_full = vec![0.0; n_all];
@@ -2223,7 +2264,12 @@ pub fn fit_krylov(
 
             // Trust-region radius update
             if rho < 0.25 {
-                let next_d = 0.25 * if s_m_norm > 0.0 { s_m_norm.min(delta) } else { delta };
+                let next_d = 0.25
+                    * if s_m_norm > 0.0 {
+                        s_m_norm.min(delta)
+                    } else {
+                        delta
+                    };
                 delta = next_d;
             } else if rho > 0.75 && (st.hit_boundary || s_m_norm >= 0.9 * delta) {
                 delta = (2.0 * delta).min(1e6);

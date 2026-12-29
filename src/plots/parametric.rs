@@ -188,7 +188,13 @@ pub fn plot_parametric_fit(
             let nb = opts.n_bins;
             let width = (x_hi - x_lo) / nb as f64;
             let edges: Vec<f64> = (0..=nb)
-                .map(|i| if i == nb { x_hi } else { x_lo + width * i as f64 })
+                .map(|i| {
+                    if i == nb {
+                        x_hi
+                    } else {
+                        x_lo + width * i as f64
+                    }
+                })
                 .collect();
             let mut counts = vec![0.0_f64; nb];
             let mut sumw2 = vec![0.0_f64; nb];
@@ -481,7 +487,11 @@ pub fn plot_parametric_fit(
         // Vertical error bar.
         c.line((px, ax.py(y_low)), (px, ax.py(y_high)), &err_stroke);
         // Horizontal bin bar.
-        c.line((ax.px(edges[b]), py), (ax.px(edges[b + 1]), py), &err_stroke);
+        c.line(
+            (ax.px(edges[b]), py),
+            (ax.px(edges[b + 1]), py),
+            &err_stroke,
+        );
         // Crisp circular marker.
         c.marker(px, py, 5.2, "black");
     }
@@ -505,7 +515,13 @@ pub fn plot_parametric_fit(
     if opts.show_pull_panel {
         upper_x_style.labels = false;
     }
-    let upper_below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &upper_x_style);
+    let upper_below = draw_ticks(
+        &mut c,
+        &ax,
+        Side::Bottom,
+        &labelled(&xticks),
+        &upper_x_style,
+    );
     let y_tick_style = cms_ticks();
     let upper_left = if opts.log_y {
         draw_ticks(
@@ -605,11 +621,7 @@ pub fn plot_parametric_fit(
             } else {
                 (y0, (yp - y0).max(0.5))
             };
-            let fill = if pv.abs() > 2.0 {
-                "#d62728"
-            } else {
-                "#4c78a8"
-            };
+            let fill = if pv.abs() > 2.0 { "#d62728" } else { "#4c78a8" };
             c.rect(bx, top, bw, h, fill, 0.78, true);
         }
         pax.end_clip_helper(&mut c);

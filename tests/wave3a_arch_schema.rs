@@ -85,7 +85,11 @@ fn assert_close(got: f64, want: f64, tol: f64, label: &str) {
 fn pdf_and_func_schema_registry_exhaustive_integrity() {
     // All 42 RooPdfDef variants & all 16 RooFuncDef variants must be registered.
     assert_eq!(PDF_SCHEMAS.len(), 42, "expected 42 RooPdfDef schema specs");
-    assert_eq!(FUNC_SCHEMAS.len(), 16, "expected 16 RooFuncDef schema specs");
+    assert_eq!(
+        FUNC_SCHEMAS.len(),
+        16,
+        "expected 16 RooFuncDef schema specs"
+    );
 
     let mut seen_pdf_kinds: HashSet<PdfKind> = HashSet::new();
     let mut seen_toml_kinds: HashSet<&str> = HashSet::new();
@@ -99,7 +103,12 @@ fn pdf_and_func_schema_registry_exhaustive_integrity() {
             "duplicate PdfKind {:?} in PDF_SCHEMAS",
             spec.kind
         );
-        assert_eq!(spec.kind.spec(), spec, "PdfKind::spec() mismatch for {:?}", spec.kind);
+        assert_eq!(
+            spec.kind.spec(),
+            spec,
+            "PdfKind::spec() mismatch for {:?}",
+            spec.kind
+        );
         assert!(!spec.display_name.is_empty());
         assert!(!spec.toml_kind.is_empty());
         assert!(!spec.hs3_type.is_empty());
@@ -146,7 +155,10 @@ fn pdf_and_func_schema_registry_exhaustive_integrity() {
         for &alias in spec.toml_aliases {
             let key = alias.to_ascii_lowercase();
             if let Some(prev) = seen_toml_aliases.insert(key.clone(), spec.kind) {
-                panic!("TOML alias '{key}' collides between {prev:?} and {:?}", spec.kind);
+                panic!(
+                    "TOML alias '{key}' collides between {prev:?} and {:?}",
+                    spec.kind
+                );
             }
             assert_eq!(PdfKind::from_toml_kind(alias), Some(spec.kind));
         }
@@ -162,7 +174,10 @@ fn pdf_and_func_schema_registry_exhaustive_integrity() {
         for &alias in spec.hs3_aliases {
             let key = alias.to_ascii_lowercase();
             if let Some(prev) = seen_hs3_aliases.insert(key.clone(), spec.kind) {
-                panic!("HS3 alias '{key}' collides between {prev:?} and {:?}", spec.kind);
+                panic!(
+                    "HS3 alias '{key}' collides between {prev:?} and {:?}",
+                    spec.kind
+                );
             }
             assert_eq!(PdfKind::from_hs3_type(alias), Some(spec.kind));
             assert_eq!(
@@ -179,10 +194,18 @@ fn pdf_and_func_schema_registry_exhaustive_integrity() {
     }
 
     // Check structural category distribution sanity.
-    assert!(PDF_SCHEMAS.iter().any(|s| s.category == PdfCategory::Analytic));
-    assert!(PDF_SCHEMAS.iter().any(|s| s.category == PdfCategory::BinnedTemplate));
-    assert!(PDF_SCHEMAS.iter().any(|s| s.category == PdfCategory::Composite));
-    assert!(PDF_SCHEMAS.iter().any(|s| s.category == PdfCategory::Unsupported));
+    assert!(PDF_SCHEMAS
+        .iter()
+        .any(|s| s.category == PdfCategory::Analytic));
+    assert!(PDF_SCHEMAS
+        .iter()
+        .any(|s| s.category == PdfCategory::BinnedTemplate));
+    assert!(PDF_SCHEMAS
+        .iter()
+        .any(|s| s.category == PdfCategory::Composite));
+    assert!(PDF_SCHEMAS
+        .iter()
+        .any(|s| s.category == PdfCategory::Unsupported));
 
     // Verify all 14 FuncSchemaSpecs for uniqueness and collision-free resolution.
     let mut seen_func_kinds: HashSet<FuncKind> = HashSet::new();
@@ -329,7 +352,8 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
     );
 
     // ALL 14 RooFuncDef variants
-    ws.functions.insert("f_const".to_string(), RooFuncDef::Const(2.5));
+    ws.functions
+        .insert("f_const".to_string(), RooFuncDef::Const(2.5));
     ws.functions.insert(
         "f_formula".to_string(),
         RooFuncDef::Formula {
@@ -580,10 +604,7 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
             "p_sumexp",
             RooPdfDef::SumExp {
                 x: "x".into(),
-                terms: vec![
-                    ("c0".into(), "lam".into()),
-                    ("c1".into(), "lam2".into()),
-                ],
+                terms: vec![("c0".into(), "lam".into()), ("c1".into(), "lam2".into())],
             },
         ),
         (
@@ -903,9 +924,17 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
 
     // Confirm our test fixture covers EVERY SINGLE PdfKind & FuncKind variant!
     let covered_pdfs: HashSet<PdfKind> = pdfs_all.iter().map(|(_, p)| PdfKind::of_def(p)).collect();
-    assert_eq!(covered_pdfs.len(), PDF_SCHEMAS.len(), "test fixture must cover all 34 PdfKinds");
+    assert_eq!(
+        covered_pdfs.len(),
+        PDF_SCHEMAS.len(),
+        "test fixture must cover all 34 PdfKinds"
+    );
     let covered_funcs: HashSet<FuncKind> = ws.functions.values().map(FuncKind::of_def).collect();
-    assert_eq!(covered_funcs.len(), FUNC_SCHEMAS.len(), "test fixture must cover all 14 FuncKinds");
+    assert_eq!(
+        covered_funcs.len(),
+        FUNC_SCHEMAS.len(),
+        "test fixture must cover all 14 FuncKinds"
+    );
 
     for (name, def) in &pdfs_all {
         ws.pdfs.insert((*name).to_string(), def.clone());
@@ -939,7 +968,11 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
             .pdfs
             .get(name)
             .unwrap_or_else(|| panic!("TOML round-trip dropped PDF '{name}'"));
-        assert_eq!(PdfKind::of_def(rt), PdfKind::of_def(orig), "TOML kind mismatch for '{name}'");
+        assert_eq!(
+            PdfKind::of_def(rt),
+            PdfKind::of_def(orig),
+            "TOML kind mismatch for '{name}'"
+        );
     }
     assert_eq!(ws_from_toml.functions.len(), ws.functions.len());
     for (name, orig) in &ws.functions {
@@ -947,7 +980,11 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
             .functions
             .get(name)
             .unwrap_or_else(|| panic!("TOML round-trip dropped function '{name}'"));
-        assert_eq!(FuncKind::of_def(rt), FuncKind::of_def(orig), "TOML func kind mismatch for '{name}'");
+        assert_eq!(
+            FuncKind::of_def(rt),
+            FuncKind::of_def(orig),
+            "TOML func kind mismatch for '{name}'"
+        );
     }
 
     // 2) Workspace (from TOML) -> HS3 JSON -> Workspace -> validate
@@ -961,14 +998,22 @@ fn all_34_pdf_variants_and_all_14_func_variants_full_toml_and_hs3_roundtrip() {
             .pdfs
             .get(name)
             .unwrap_or_else(|| panic!("HS3 round-trip dropped PDF '{name}'"));
-        assert_eq!(PdfKind::of_def(rt), PdfKind::of_def(orig), "HS3 kind mismatch for '{name}'");
+        assert_eq!(
+            PdfKind::of_def(rt),
+            PdfKind::of_def(orig),
+            "HS3 kind mismatch for '{name}'"
+        );
     }
     for (name, orig) in &ws.functions {
         let rt = ws_from_hs3
             .functions
             .get(name)
             .unwrap_or_else(|| panic!("HS3 round-trip dropped function '{name}'"));
-        assert_eq!(FuncKind::of_def(rt), FuncKind::of_def(orig), "HS3 func kind mismatch for '{name}'");
+        assert_eq!(
+            FuncKind::of_def(rt),
+            FuncKind::of_def(orig),
+            "HS3 func kind mismatch for '{name}'"
+        );
     }
 
     // 3) Inspect summary renders cleanly, including WS-21 RealSumPdf function lookup
@@ -1239,8 +1284,14 @@ fn shared_hs3_registry_and_cross_dialect_routing_parity() {
     let shared_types = [
         (HS3_DIST_HISTFACTORY, Some(Hs3DistKind::HistFactory)),
         (HS3_DIST_LOGNORMAL, Some(Hs3DistKind::LogNormal)),
-        (HS3_DIST_GAUSSIAN, Some(Hs3DistKind::Parametric(PdfKind::Gaussian))),
-        (HS3_DIST_NORMAL, Some(Hs3DistKind::Parametric(PdfKind::Gaussian))),
+        (
+            HS3_DIST_GAUSSIAN,
+            Some(Hs3DistKind::Parametric(PdfKind::Gaussian)),
+        ),
+        (
+            HS3_DIST_NORMAL,
+            Some(Hs3DistKind::Parametric(PdfKind::Gaussian)),
+        ),
         (
             HS3_DIST_BIFURCATED_GAUSSIAN,
             Some(Hs3DistKind::Parametric(PdfKind::BifurGauss)),
@@ -1249,21 +1300,36 @@ fn shared_hs3_registry_and_cross_dialect_routing_parity() {
             HS3_DIST_BIFURKATED_GAUSSIAN,
             Some(Hs3DistKind::Parametric(PdfKind::BifurGauss)),
         ),
-        (HS3_DIST_POISSON, Some(Hs3DistKind::Parametric(PdfKind::Poisson))),
-        (HS3_DIST_GAMMA, Some(Hs3DistKind::Parametric(PdfKind::Gamma))),
-        (HS3_DIST_UNIFORM, Some(Hs3DistKind::Parametric(PdfKind::Uniform))),
+        (
+            HS3_DIST_POISSON,
+            Some(Hs3DistKind::Parametric(PdfKind::Poisson)),
+        ),
+        (
+            HS3_DIST_GAMMA,
+            Some(Hs3DistKind::Parametric(PdfKind::Gamma)),
+        ),
+        (
+            HS3_DIST_UNIFORM,
+            Some(Hs3DistKind::Parametric(PdfKind::Uniform)),
+        ),
         (
             HS3_DIST_EXPONENTIAL,
             Some(Hs3DistKind::Parametric(PdfKind::Exponential)),
         ),
-        (HS3_DIST_MIXTURE, Some(Hs3DistKind::Parametric(PdfKind::AddPdf))),
+        (
+            HS3_DIST_MIXTURE,
+            Some(Hs3DistKind::Parametric(PdfKind::AddPdf)),
+        ),
         (HS3_DIST_SUM, Some(Hs3DistKind::Parametric(PdfKind::AddPdf))),
         (
             HS3_DIST_CRYSTALBALL_DOUBLESIDED,
             Some(Hs3DistKind::Parametric(PdfKind::DoubleCrystalBall)),
         ),
         ("ARGUS_dist", Some(Hs3DistKind::Parametric(PdfKind::Argus))),
-        (HS3_DIST_GENERIC, Some(Hs3DistKind::Parametric(PdfKind::GenericPdf))),
+        (
+            HS3_DIST_GENERIC,
+            Some(Hs3DistKind::Parametric(PdfKind::GenericPdf)),
+        ),
         ("unknown_made_up_dist", None),
     ];
 
@@ -1303,8 +1369,14 @@ bkg_s  param 0.0    -0.8/+1.2
     let binned_hs3 = export_model_to_hs3_json(&binned_model, "binned_test").expect("export binned");
     let binned_val: Value = serde_json::from_str(&binned_hs3).expect("parse binned JSON");
 
-    assert_eq!(hs3_classify_dialect(&binned_val), Hs3Dialect::BinnedHistFactory);
-    assert_eq!(decl_classify_dialect(&binned_val), Hs3Dialect::BinnedHistFactory);
+    assert_eq!(
+        hs3_classify_dialect(&binned_val),
+        Hs3Dialect::BinnedHistFactory
+    );
+    assert_eq!(
+        decl_classify_dialect(&binned_val),
+        Hs3Dialect::BinnedHistFactory
+    );
 
     // Parametric HS3 document
     let param_hs3 = json!({
@@ -1334,8 +1406,14 @@ bkg_s  param 0.0    -0.8/+1.2
             "sigma": "sigma"
         }]
     });
-    assert_eq!(hs3_classify_dialect(&param_hs3), Hs3Dialect::ParametricWorkspace);
-    assert_eq!(decl_classify_dialect(&param_hs3), Hs3Dialect::ParametricWorkspace);
+    assert_eq!(
+        hs3_classify_dialect(&param_hs3),
+        Hs3Dialect::ParametricWorkspace
+    );
+    assert_eq!(
+        decl_classify_dialect(&param_hs3),
+        Hs3Dialect::ParametricWorkspace
+    );
 
     // Hybrid & Empty classification
     let hybrid_hs3 = json!({
@@ -1345,7 +1423,10 @@ bkg_s  param 0.0    -0.8/+1.2
         ]
     });
     assert_eq!(hs3_classify_dialect(&hybrid_hs3), Hs3Dialect::Hybrid);
-    assert_eq!(hs3_classify_dialect(&json!({ "distributions": [] })), Hs3Dialect::Empty);
+    assert_eq!(
+        hs3_classify_dialect(&json!({ "distributions": [] })),
+        Hs3Dialect::Empty
+    );
 
     // Handing parametric HS3 to binned importer gives clear cross-dialect diagnostic!
     let err_binned = import_model_from_hs3_json(&param_hs3.to_string())
@@ -1390,8 +1471,14 @@ bkg_s  param 0.0    -0.8/+1.2
             rewrote_bifur = true;
         }
     }
-    assert!(rewrote_gauss, "expected gaussian_dist in exported binned HS3");
-    assert!(rewrote_bifur, "expected bifurcated_gaussian_dist in exported legacy binned HS3");
+    assert!(
+        rewrote_gauss,
+        "expected gaussian_dist in exported binned HS3"
+    );
+    assert!(
+        rewrote_bifur,
+        "expected bifurcated_gaussian_dist in exported legacy binned HS3"
+    );
 
     let mut norm_portable_val = binned_val.clone();
     norm_portable_val.as_object_mut().unwrap().remove("misc");
@@ -1404,9 +1491,24 @@ bkg_s  param 0.0    -0.8/+1.2
     let f_canon = fit(&m_canon, &[], None, &hep_combine::quiet).expect("fit canonical");
     let f_alias = fit(&m_alias, &[], None, &hep_combine::quiet).expect("fit aliased");
     let f_norm = fit(&m_norm, &[], None, &hep_combine::quiet).expect("fit normative portable");
-    assert_close(f_alias.nll, f_canon.nll, 1e-10, "aliased constraint NLL parity");
-    assert_close(f_alias.values[0], f_canon.values[0], 1e-8, "aliased constraint MLE parity");
-    assert_close(f_norm.nll, f_canon.nll, 1e-10, "portable generic_dist constraint NLL parity");
+    assert_close(
+        f_alias.nll,
+        f_canon.nll,
+        1e-10,
+        "aliased constraint NLL parity",
+    );
+    assert_close(
+        f_alias.values[0],
+        f_canon.values[0],
+        1e-8,
+        "aliased constraint MLE parity",
+    );
+    assert_close(
+        f_norm.nll,
+        f_canon.nll,
+        1e-10,
+        "portable generic_dist constraint NLL parity",
+    );
 }
 
 // ============================================================================
@@ -1502,10 +1604,16 @@ nuisances = ["nbkg", "lam"]
         "likelihoods",
         "analyses",
     ] {
-        assert!(pdoc.get(key).is_some(), "parametric HS3 missing required top-level '{key}'");
+        assert!(
+            pdoc.get(key).is_some(),
+            "parametric HS3 missing required top-level '{key}'"
+        );
     }
     assert_eq!(pdoc["domains"][0]["type"].as_str(), Some("product_domain"));
-    assert_eq!(pdoc["parameter_points"][0]["name"].as_str(), Some("default_values"));
+    assert_eq!(
+        pdoc["parameter_points"][0]["name"].as_str(),
+        Some("default_values")
+    );
     let model_dist = pdoc["distributions"]
         .as_array()
         .unwrap()
@@ -1540,7 +1648,8 @@ mc_gmn gmN 50 -     1.9
 "#;
     let card = parse_datacard("struct_binned.txt", card_txt).expect("parse_datacard");
     let model = Model::new(&card, None).expect("Model::new");
-    let binned_json_str = export_model_to_hs3_json(&model, "hs3_struct_binned").expect("export binned");
+    let binned_json_str =
+        export_model_to_hs3_json(&model, "hs3_struct_binned").expect("export binned");
     let bdoc: Value = serde_json::from_str(&binned_json_str).expect("parse binned JSON");
 
     assert_eq!(bdoc["metadata"]["hs3_version"].as_str(), Some("0.2"));
@@ -1553,7 +1662,10 @@ mc_gmn gmN 50 -     1.9
         "likelihoods",
         "analyses",
     ] {
-        assert!(bdoc.get(key).is_some(), "binned HS3 missing required top-level '{key}'");
+        assert!(
+            bdoc.get(key).is_some(),
+            "binned HS3 missing required top-level '{key}'"
+        );
     }
 
     // Collect all declared domain axes and const parameters in default_values.
@@ -1573,8 +1685,7 @@ mc_gmn gmN 50 -     1.9
         .unwrap()
         .iter()
         .find(|pp| pp["name"].as_str() == Some("default_values"))
-        .expect("default_values")
-        ["parameters"]
+        .expect("default_values")["parameters"]
         .as_array()
         .unwrap()
         .iter()
@@ -1599,7 +1710,9 @@ mc_gmn gmN 50 -     1.9
             HS3_DIST_GAUSSIAN | HS3_DIST_BIFURCATED_GAUSSIAN | HS3_DIST_POISSON
         ) {
             saw_aux += 1;
-            let aux_x = d["x"].as_str().expect("aux dist x must be named observable");
+            let aux_x = d["x"]
+                .as_str()
+                .expect("aux dist x must be named observable");
             assert!(
                 domain_axes.contains(aux_x),
                 "aux observable '{aux_x}' missing from domains[0].axes"
@@ -1612,7 +1725,10 @@ mc_gmn gmN 50 -     1.9
         }
     }
     assert!(saw_hf, "expected at least one histfactory_dist");
-    assert!(saw_aux >= 3, "expected >=3 auxiliary constraints (gaussian, bifur, poisson), got {saw_aux}");
+    assert!(
+        saw_aux >= 3,
+        "expected >=3 auxiliary constraints (gaussian, bifur, poisson), got {saw_aux}"
+    );
 }
 
 // ============================================================================
@@ -1734,17 +1850,16 @@ nuisances = ["nbkg", "lam"]
 "#;
     let ws_a = parse_declarative_toml(toml_src, None).expect("parse toml");
     let hs3_a = export_hs3_json(&ws_a).expect("export_hs3_json");
-    let compiled_a = compile_workspace(&ws_a, &CompileOptions::default()).expect("compile_workspace");
+    let compiled_a =
+        compile_workspace(&ws_a, &CompileOptions::default()).expect("compile_workspace");
 
-    let eval_rust_nll = |compiled: &hep_combine::workspace::CompiledWorkspace,
-                         nsig_v: f64,
-                         nbkg_v: f64|
-     -> f64 {
-        let mut p = compiled.model.initial.clone();
-        p[compiled.model.param_index("nsig").expect("nsig idx")] = nsig_v;
-        p[compiled.model.param_index("nbkg").expect("nbkg idx")] = nbkg_v;
-        compiled.model.nll(&p)
-    };
+    let eval_rust_nll =
+        |compiled: &hep_combine::workspace::CompiledWorkspace, nsig_v: f64, nbkg_v: f64| -> f64 {
+            let mut p = compiled.model.initial.clone();
+            p[compiled.model.param_index("nsig").expect("nsig idx")] = nsig_v;
+            p[compiled.model.param_index("nbkg").expect("nbkg idx")] = nbkg_v;
+            compiled.model.nll(&p)
+        };
     let rust_nll_1 = eval_rust_nll(&compiled_a, 20.0, 100.0);
     let rust_nll_2 = eval_rust_nll(&compiled_a, 35.0, 85.0);
     let rust_dnll = rust_nll_2 - rust_nll_1;
@@ -1948,7 +2063,11 @@ print(json.dumps({
             .pdfs
             .get(pname)
             .unwrap_or_else(|| panic!("missing ROOT PDF '{pname}'"));
-        assert_eq!(PdfKind::of_def(pdef), want_kind, "ROOT PDF '{pname}' kind mismatch");
+        assert_eq!(
+            PdfKind::of_def(pdef),
+            want_kind,
+            "ROOT PDF '{pname}' kind mismatch"
+        );
     }
 
     // Attach ModelConfig for `model` and verify hep-combine delta-NLL matches live ROOT to < 1e-9!

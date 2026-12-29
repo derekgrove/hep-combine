@@ -463,7 +463,9 @@ fn apply_multi_signal(
                 }
             }
             Some(MultiTarget::Param(pname)) => {
-                let idx = model.index(pname).ok_or_else(|| format!("multiSignalModel: unknown parameter '{pname}'"))?;
+                let idx = model
+                    .index(pname)
+                    .ok_or_else(|| format!("multiSignalModel: unknown parameter '{pname}'"))?;
                 model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
                 if verbose {
                     notes.push(format!("Will scale {ch_key} by {pname}"));
@@ -495,11 +497,10 @@ fn apply_multi_signal(
     let mut final_pois: Vec<usize> = if let Some(explicit) = poi_only_list {
         let mut out = Vec::with_capacity(explicit.len());
         for name in explicit {
-            let idx = model
-                .names
-                .iter()
-                .position(|n| n == &name)
-                .ok_or_else(|| format!("multiSignalModel: poiOnly parameter '{name}' not found"))?;
+            let idx =
+                model.names.iter().position(|n| n == &name).ok_or_else(|| {
+                    format!("multiSignalModel: poiOnly parameter '{name}' not found")
+                })?;
             out.push(idx);
         }
         out
@@ -575,11 +576,10 @@ fn parse_combine_factory_or_named_expr(
             .collect();
         let mut arg_indices = Vec::with_capacity(arg_names.len());
         for a in &arg_names {
-            let idx = model
-                .names
-                .iter()
-                .position(|n| n == a)
-                .ok_or_else(|| format!("unknown parameter '{a}' in factory expression '{raw}'"))?;
+            let idx =
+                model.names.iter().position(|n| n == a).ok_or_else(|| {
+                    format!("unknown parameter '{a}' in factory expression '{raw}'")
+                })?;
             arg_indices.push(idx);
         }
         let expr = crate::formula::parse(&formula_str)
@@ -607,7 +607,9 @@ fn split_quoted_formula(inner: &str) -> Result<(String, String), String> {
         i += 1;
     }
     if i >= bytes.len() {
-        return Err(format!("unterminated quote in factory expression '{inner}'"));
+        return Err(format!(
+            "unterminated quote in factory expression '{inner}'"
+        ));
     }
     let formula = inner[1..i].to_string();
     let rest = inner[i + 1..].trim().trim_start_matches(',').trim();
@@ -651,7 +653,10 @@ fn apply_interference(
             verbose = true;
         } else if let Some(v) = po.strip_prefix("scalingData=") {
             scaling_data_path = Some(v.to_string());
-        } else if let Some(v) = po.strip_prefix("POIs=").or_else(|| po.strip_prefix("pois=")) {
+        } else if let Some(v) = po
+            .strip_prefix("POIs=")
+            .or_else(|| po.strip_prefix("pois="))
+        {
             explicit_pois_raw = Some(v.to_string());
         } else if let Some(v) = po.strip_prefix("mode=") {
             mode = Some(v.to_ascii_lowercase());
@@ -742,7 +747,11 @@ fn apply_interference(
                     .cells
                     .iter()
                     .any(|(_, p)| p.ends_with("_sbi") || p.ends_with("_SBI"));
-                if has_sbi { "sbi" } else { "hh" }
+                if has_sbi {
+                    "sbi"
+                } else {
+                    "hh"
+                }
             }
         };
         match effective_mode {
@@ -905,9 +914,9 @@ fn apply_interference_json(
 
     let helpers: HashMap<String, String> = HashMap::new();
     for item in items {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| "interferenceModel: each scalingData entry must be an object".to_string())?;
+        let obj = item.as_object().ok_or_else(|| {
+            "interferenceModel: each scalingData entry must be an object".to_string()
+        })?;
         let channel = obj
             .get("channel")
             .and_then(Value::as_str)
@@ -919,11 +928,15 @@ fn apply_interference_json(
         let params_arr = obj
             .get("parameters")
             .and_then(Value::as_array)
-            .ok_or_else(|| format!("interferenceModel: missing 'parameters' for {channel}/{process}"))?;
+            .ok_or_else(|| {
+                format!("interferenceModel: missing 'parameters' for {channel}/{process}")
+            })?;
         let scaling_arr = obj
             .get("scaling")
             .and_then(Value::as_array)
-            .ok_or_else(|| format!("interferenceModel: missing 'scaling' for {channel}/{process}"))?;
+            .ok_or_else(|| {
+                format!("interferenceModel: missing 'scaling' for {channel}/{process}")
+            })?;
 
         let mut a_exprs = Vec::with_capacity(params_arr.len());
         for pv in params_arr {
@@ -1106,8 +1119,14 @@ fn apply_interference_hh_diagrams(
     added_params: &mut Vec<String>,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (kl_idx, add_kl) =
-        ensure_parameter(model, "kl", 1.0_f64.clamp(kl_range.0, kl_range.1), kl_range, false, true)?;
+    let (kl_idx, add_kl) = ensure_parameter(
+        model,
+        "kl",
+        1.0_f64.clamp(kl_range.0, kl_range.1),
+        kl_range,
+        false,
+        true,
+    )?;
     if add_kl {
         added_params.push("kl".into());
     }
@@ -1164,7 +1183,11 @@ fn apply_interference_hh_diagrams(
         }
     }
 
-    let pois = if fix_kt { vec![kl_idx] } else { vec![kl_idx, kt_idx] };
+    let pois = if fix_kt {
+        vec![kl_idx]
+    } else {
+        vec![kl_idx, kt_idx]
+    };
     model.redefine_pois(pois)?;
     Ok(())
 }
@@ -1182,8 +1205,14 @@ fn apply_interference_hh_samples(
     added_params: &mut Vec<String>,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (kl_idx, add_kl) =
-        ensure_parameter(model, "kl", 1.0_f64.clamp(kl_range.0, kl_range.1), kl_range, false, true)?;
+    let (kl_idx, add_kl) = ensure_parameter(
+        model,
+        "kl",
+        1.0_f64.clamp(kl_range.0, kl_range.1),
+        kl_range,
+        false,
+        true,
+    )?;
     if add_kl {
         added_params.push("kl".into());
     }
@@ -1223,8 +1252,12 @@ fn apply_interference_hh_samples(
         );
         let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
         let (scale, _) = expr_to_yield_scale(model, format!("hh_sample_{m}"), expr, args)?;
-        let re = Regex::new(&format!("^(?:{})$", samples[m].0))
-            .map_err(|e| format!("interferenceModel: invalid sample regex '{}': {e}", samples[m].0))?;
+        let re = Regex::new(&format!("^(?:{})$", samples[m].0)).map_err(|e| {
+            format!(
+                "interferenceModel: invalid sample regex '{}': {e}",
+                samples[m].0
+            )
+        })?;
         compiled.push((re, scale, km));
     }
 
@@ -1244,7 +1277,11 @@ fn apply_interference_hh_samples(
         model.structure_mut().cell_yield_scale[i] = assigned;
     }
 
-    let pois = if fix_kt { vec![kl_idx] } else { vec![kl_idx, kt_idx] };
+    let pois = if fix_kt {
+        vec![kl_idx]
+    } else {
+        vec![kl_idx, kt_idx]
+    };
     model.redefine_pois(pois)?;
     Ok(())
 }
@@ -1276,7 +1313,8 @@ fn apply_interference_sbi(
 
     let helpers = HashMap::new();
     let (e_sbi, a_sbi) = compile_named_expr(&format!("sqrt({poi_name})"), &helpers, model)?;
-    let (e_s, a_s) = compile_named_expr(&format!("{poi_name} - sqrt({poi_name})"), &helpers, model)?;
+    let (e_s, a_s) =
+        compile_named_expr(&format!("{poi_name} - sqrt({poi_name})"), &helpers, model)?;
     let (e_b, a_b) = compile_named_expr(&format!("1.0 - sqrt({poi_name})"), &helpers, model)?;
     let (sc_sbi, _) = expr_to_yield_scale(model, "interf_sbi", e_sbi, a_sbi)?;
     let (sc_s, _) = expr_to_yield_scale(model, "interf_s", e_s, a_s)?;
@@ -1428,9 +1466,8 @@ impl MonotoneCubicSpline {
             ms[0] = m0;
 
             let last = n - 2;
-            let mut mn =
-                ((2.0 * h[last] + h[last - 1]) * d[last] - h[last] * d[last - 1])
-                    / (h[last] + h[last - 1]);
+            let mut mn = ((2.0 * h[last] + h[last - 1]) * d[last] - h[last] * d[last - 1])
+                / (h[last] + h[last - 1]);
             if mn * d[last] <= 0.0 {
                 mn = 0.0;
             } else if d[last] * d[last - 1] <= 0.0 && mn.abs() > 3.0 * d[last].abs() {
@@ -1522,12 +1559,8 @@ impl MonotoneCubicSpline {
         let inner = self.build_bst_expr(arg_idx, 0, n - 2);
         // Smooth C^1 linear continuation outside [x_0, x_{n-1}]
         let left_branch = Self::linear_expr(arg_idx, self.xs[0], self.ys[0], self.ms[0]);
-        let right_branch = Self::linear_expr(
-            arg_idx,
-            self.xs[n - 1],
-            self.ys[n - 1],
-            self.ms[n - 1],
-        );
+        let right_branch =
+            Self::linear_expr(arg_idx, self.xs[n - 1], self.ys[n - 1], self.ms[n - 1]);
         let with_right = Expr::Ternary(
             Box::new(Expr::Compare(
                 CmpOp::Gt,
@@ -1552,7 +1585,11 @@ impl MonotoneCubicSpline {
         if m0 == 0.0 {
             return Expr::Number(y0);
         }
-        let u = Expr::Binary('-', Box::new(Expr::Arg(arg_idx)), Box::new(Expr::Number(x0)));
+        let u = Expr::Binary(
+            '-',
+            Box::new(Expr::Arg(arg_idx)),
+            Box::new(Expr::Number(x0)),
+        );
         Expr::Binary(
             '+',
             Box::new(Expr::Number(y0)),
@@ -1562,7 +1599,13 @@ impl MonotoneCubicSpline {
 
     fn cubic_expr(&self, arg_idx: usize, i: usize) -> Expr {
         let (c0, c1, c2, c3) = self.interval_coeffs(i);
-        let u = || Expr::Binary('-', Box::new(Expr::Arg(arg_idx)), Box::new(Expr::Number(self.xs[i])));
+        let u = || {
+            Expr::Binary(
+                '-',
+                Box::new(Expr::Arg(arg_idx)),
+                Box::new(Expr::Number(self.xs[i])),
+            )
+        };
         // Horner form: ((c3 * u + c2) * u + c1) * u + c0
         let t1 = Expr::Binary(
             '+',
@@ -1616,10 +1659,9 @@ const YR4_MASS_MIN: f64 = 120.0;
 const YR4_MASS_MAX: f64 = 130.0;
 
 const YR4_MASS_KNOTS: [f64; 37] = [
-    120.00, 120.50, 121.00, 121.50, 122.00, 122.50, 123.00, 123.50, 124.00,
-    124.10, 124.20, 124.30, 124.40, 124.50, 124.60, 124.70, 124.80, 124.90,
-    125.00, 125.09, 125.20, 125.30, 125.40, 125.50, 125.60, 125.70, 125.80,
-    125.90, 126.00, 126.50, 127.00, 127.50, 128.00, 128.50, 129.00, 129.50,
+    120.00, 120.50, 121.00, 121.50, 122.00, 122.50, 123.00, 123.50, 124.00, 124.10, 124.20, 124.30,
+    124.40, 124.50, 124.60, 124.70, 124.80, 124.90, 125.00, 125.09, 125.20, 125.30, 125.40, 125.50,
+    125.60, 125.70, 125.80, 125.90, 126.00, 126.50, 127.00, 127.50, 128.00, 128.50, 129.00, 129.50,
     130.00,
 ];
 
@@ -1656,18 +1698,16 @@ const YR4_BR_HCC: [f64; 37] = [
     2.476e-2,
 ];
 const YR4_BR_HSS: [f64; 37] = [
-    2.79e-4, 2.76e-4, 2.73e-4, 2.70e-4, 2.67e-4, 2.64e-4, 2.61e-4, 2.58e-4, 2.55e-4,
-    2.54e-4, 2.54e-4, 2.53e-4, 2.52e-4, 2.52e-4, 2.51e-4, 2.50e-4, 2.50e-4, 2.49e-4,
-    2.48e-4, 2.48e-4, 2.47e-4, 2.46e-4, 2.46e-4, 2.45e-4, 2.44e-4, 2.44e-4, 2.43e-4,
-    2.42e-4, 2.42e-4, 2.39e-4, 2.35e-4, 2.32e-4, 2.28e-4, 2.24e-4, 2.20e-4, 2.17e-4,
-    2.13e-4,
+    2.79e-4, 2.76e-4, 2.73e-4, 2.70e-4, 2.67e-4, 2.64e-4, 2.61e-4, 2.58e-4, 2.55e-4, 2.54e-4,
+    2.54e-4, 2.53e-4, 2.52e-4, 2.52e-4, 2.51e-4, 2.50e-4, 2.50e-4, 2.49e-4, 2.48e-4, 2.48e-4,
+    2.47e-4, 2.46e-4, 2.46e-4, 2.45e-4, 2.44e-4, 2.44e-4, 2.43e-4, 2.42e-4, 2.42e-4, 2.39e-4,
+    2.35e-4, 2.32e-4, 2.28e-4, 2.24e-4, 2.20e-4, 2.17e-4, 2.13e-4,
 ];
 const YR4_BR_HGLUGLU: [f64; 37] = [
-    8.41e-2, 8.40e-2, 8.39e-2, 8.39e-2, 8.36e-2, 8.34e-2, 8.31e-2, 8.29e-2, 8.26e-2,
-    8.25e-2, 8.24e-2, 8.24e-2, 8.23e-2, 8.22e-2, 8.22e-2, 8.21e-2, 8.20e-2, 8.19e-2,
-    8.19e-2, 8.18e-2, 8.17e-2, 8.16e-2, 8.15e-2, 8.15e-2, 8.14e-2, 8.13e-2, 8.12e-2,
-    8.11e-2, 8.10e-2, 8.06e-2, 8.01e-2, 7.96e-2, 7.90e-2, 7.84e-2, 7.77e-2, 7.71e-2,
-    7.64e-2,
+    8.41e-2, 8.40e-2, 8.39e-2, 8.39e-2, 8.36e-2, 8.34e-2, 8.31e-2, 8.29e-2, 8.26e-2, 8.25e-2,
+    8.24e-2, 8.24e-2, 8.23e-2, 8.22e-2, 8.22e-2, 8.21e-2, 8.20e-2, 8.19e-2, 8.19e-2, 8.18e-2,
+    8.17e-2, 8.16e-2, 8.15e-2, 8.15e-2, 8.14e-2, 8.13e-2, 8.12e-2, 8.11e-2, 8.10e-2, 8.06e-2,
+    8.01e-2, 7.96e-2, 7.90e-2, 7.84e-2, 7.77e-2, 7.71e-2, 7.64e-2,
 ];
 const YR4_BR_HGG: [f64; 37] = [
     2.218e-3, 2.226e-3, 2.235e-3, 2.242e-3, 2.248e-3, 2.253e-3, 2.258e-3, 2.262e-3, 2.266e-3,
@@ -1698,27 +1738,24 @@ const YR4_BR_HZZ: [f64; 37] = [
     3.955e-2,
 ];
 const YR4_GAMMA_TOT_GEV: [f64; 37] = [
-    3.53e-3, 3.58e-3, 3.62e-3, 3.62e-3, 3.72e-3, 3.78e-3, 3.84e-3, 3.90e-3, 3.96e-3,
-    3.97e-3, 3.98e-3, 4.00e-3, 4.01e-3, 4.02e-3, 4.03e-3, 4.05e-3, 4.06e-3, 4.07e-3,
-    4.09e-3, 4.10e-3, 4.11e-3, 4.13e-3, 4.14e-3, 4.16e-3, 4.17e-3, 4.19e-3, 4.20e-3,
-    4.21e-3, 4.23e-3, 4.31e-3, 4.38e-3, 4.47e-3, 4.55e-3, 4.64e-3, 4.73e-3, 4.83e-3,
-    4.92e-3,
+    3.53e-3, 3.58e-3, 3.62e-3, 3.62e-3, 3.72e-3, 3.78e-3, 3.84e-3, 3.90e-3, 3.96e-3, 3.97e-3,
+    3.98e-3, 4.00e-3, 4.01e-3, 4.02e-3, 4.03e-3, 4.05e-3, 4.06e-3, 4.07e-3, 4.09e-3, 4.10e-3,
+    4.11e-3, 4.13e-3, 4.14e-3, 4.16e-3, 4.17e-3, 4.19e-3, 4.20e-3, 4.21e-3, 4.23e-3, 4.31e-3,
+    4.38e-3, 4.47e-3, 4.55e-3, 4.64e-3, 4.73e-3, 4.83e-3, 4.92e-3,
 ];
 
 // SM Higgs production cross sections [pb] at 7 TeV (`data/lhc-hxswg/sm/xs/7TeV/*.txt`)
 const YR4_XS_7TEV_GGH: [f64; 37] = [
-    1.831e1, 1.816e1, 1.800e1, 1.785e1, 1.771e1, 1.756e1, 1.741e1, 1.727e1, 1.713e1,
-    1.710e1, 1.707e1, 1.704e1, 1.702e1, 1.699e1, 1.696e1, 1.693e1, 1.690e1, 1.688e1,
-    1.685e1, 1.682e1, 1.679e1, 1.677e1, 1.674e1, 1.671e1, 1.668e1, 1.666e1, 1.663e1,
-    1.660e1, 1.658e1, 1.644e1, 1.631e1, 1.618e1, 1.605e1, 1.592e1, 1.580e1, 1.567e1,
-    1.555e1,
+    1.831e1, 1.816e1, 1.800e1, 1.785e1, 1.771e1, 1.756e1, 1.741e1, 1.727e1, 1.713e1, 1.710e1,
+    1.707e1, 1.704e1, 1.702e1, 1.699e1, 1.696e1, 1.693e1, 1.690e1, 1.688e1, 1.685e1, 1.682e1,
+    1.679e1, 1.677e1, 1.674e1, 1.671e1, 1.668e1, 1.666e1, 1.663e1, 1.660e1, 1.658e1, 1.644e1,
+    1.631e1, 1.618e1, 1.605e1, 1.592e1, 1.580e1, 1.567e1, 1.555e1,
 ];
 const YR4_XS_7TEV_QQH: [f64; 37] = [
-    1.302e0, 1.296e0, 1.289e0, 1.283e0, 1.277e0, 1.271e0, 1.265e0, 1.259e0, 1.253e0,
-    1.252e0, 1.251e0, 1.250e0, 1.249e0, 1.247e0, 1.246e0, 1.245e0, 1.244e0, 1.243e0,
-    1.241e0, 1.240e0, 1.239e0, 1.238e0, 1.237e0, 1.236e0, 1.235e0, 1.233e0, 1.232e0,
-    1.231e0, 1.230e0, 1.224e0, 1.218e0, 1.213e0, 1.207e0, 1.201e0, 1.196e0, 1.190e0,
-    1.185e0,
+    1.302e0, 1.296e0, 1.289e0, 1.283e0, 1.277e0, 1.271e0, 1.265e0, 1.259e0, 1.253e0, 1.252e0,
+    1.251e0, 1.250e0, 1.249e0, 1.247e0, 1.246e0, 1.245e0, 1.244e0, 1.243e0, 1.241e0, 1.240e0,
+    1.239e0, 1.238e0, 1.237e0, 1.236e0, 1.235e0, 1.233e0, 1.232e0, 1.231e0, 1.230e0, 1.224e0,
+    1.218e0, 1.213e0, 1.207e0, 1.201e0, 1.196e0, 1.190e0, 1.185e0,
 ];
 const YR4_XS_7TEV_WH: [f64; 37] = [
     6.625e-1, 6.532e-1, 6.439e-1, 6.349e-1, 6.264e-1, 6.180e-1, 6.097e-1, 6.012e-1, 5.931e-1,
@@ -1766,18 +1803,16 @@ const YR4_XS_7TEV_THW: [f64; 3] = [2.230e-3, 2.230e-3, 2.230e-3];
 
 // SM Higgs production cross sections [pb] at 8 TeV (`data/lhc-hxswg/sm/xs/8TeV/*.txt`)
 const YR4_XS_8TEV_GGH: [f64; 37] = [
-    2.322e1, 2.303e1, 2.285e1, 2.266e1, 2.248e1, 2.230e1, 2.212e1, 2.194e1, 2.177e1,
-    2.173e1, 2.170e1, 2.166e1, 2.163e1, 2.159e1, 2.156e1, 2.153e1, 2.149e1, 2.146e1,
-    2.142e1, 2.139e1, 2.136e1, 2.132e1, 2.129e1, 2.126e1, 2.122e1, 2.119e1, 2.116e1,
-    2.112e1, 2.109e1, 2.092e1, 2.076e1, 2.060e1, 2.044e1, 2.028e1, 2.013e1, 1.998e1,
-    1.982e1,
+    2.322e1, 2.303e1, 2.285e1, 2.266e1, 2.248e1, 2.230e1, 2.212e1, 2.194e1, 2.177e1, 2.173e1,
+    2.170e1, 2.166e1, 2.163e1, 2.159e1, 2.156e1, 2.153e1, 2.149e1, 2.146e1, 2.142e1, 2.139e1,
+    2.136e1, 2.132e1, 2.129e1, 2.126e1, 2.122e1, 2.119e1, 2.116e1, 2.112e1, 2.109e1, 2.092e1,
+    2.076e1, 2.060e1, 2.044e1, 2.028e1, 2.013e1, 1.998e1, 1.982e1,
 ];
 const YR4_XS_8TEV_QQH: [f64; 37] = [
-    1.676e0, 1.668e0, 1.661e0, 1.653e0, 1.645e0, 1.638e0, 1.631e0, 1.623e0, 1.616e0,
-    1.614e0, 1.613e0, 1.611e0, 1.610e0, 1.609e0, 1.607e0, 1.606e0, 1.604e0, 1.603e0,
-    1.601e0, 1.600e0, 1.598e0, 1.597e0, 1.596e0, 1.594e0, 1.593e0, 1.591e0, 1.590e0,
-    1.588e0, 1.587e0, 1.580e0, 1.573e0, 1.566e0, 1.559e0, 1.552e0, 1.545e0, 1.538e0,
-    1.531e0,
+    1.676e0, 1.668e0, 1.661e0, 1.653e0, 1.645e0, 1.638e0, 1.631e0, 1.623e0, 1.616e0, 1.614e0,
+    1.613e0, 1.611e0, 1.610e0, 1.609e0, 1.607e0, 1.606e0, 1.604e0, 1.603e0, 1.601e0, 1.600e0,
+    1.598e0, 1.597e0, 1.596e0, 1.594e0, 1.593e0, 1.591e0, 1.590e0, 1.588e0, 1.587e0, 1.580e0,
+    1.573e0, 1.566e0, 1.559e0, 1.552e0, 1.545e0, 1.538e0, 1.531e0,
 ];
 const YR4_XS_8TEV_WH: [f64; 37] = [
     8.054e-1, 7.943e-1, 7.832e-1, 7.724e-1, 7.620e-1, 7.518e-1, 7.414e-1, 7.314e-1, 7.218e-1,
@@ -1825,25 +1860,22 @@ const YR4_XS_8TEV_THW: [f64; 3] = [3.510e-3, 3.510e-3, 3.510e-3];
 
 // SM Higgs production cross sections [pb] at 13 TeV (`data/lhc-hxswg/sm/xs/13TeV/*.txt`)
 const YR4_XS_13TEV_GGH: [f64; 37] = [
-    5.222e1, 5.184e1, 5.146e1, 5.108e1, 5.071e1, 5.035e1, 4.998e1, 4.963e1, 4.927e1,
-    4.920e1, 4.913e1, 4.906e1, 4.899e1, 4.892e1, 4.885e1, 4.878e1, 4.871e1, 4.864e1,
-    4.858e1, 4.852e1, 4.844e1, 4.837e1, 4.830e1, 4.823e1, 4.816e1, 4.810e1, 4.803e1,
-    4.796e1, 4.789e1, 4.756e1, 4.723e1, 4.690e1, 4.658e1, 4.625e1, 4.594e1, 4.562e1,
-    4.531e1,
+    5.222e1, 5.184e1, 5.146e1, 5.108e1, 5.071e1, 5.035e1, 4.998e1, 4.963e1, 4.927e1, 4.920e1,
+    4.913e1, 4.906e1, 4.899e1, 4.892e1, 4.885e1, 4.878e1, 4.871e1, 4.864e1, 4.858e1, 4.852e1,
+    4.844e1, 4.837e1, 4.830e1, 4.823e1, 4.816e1, 4.810e1, 4.803e1, 4.796e1, 4.789e1, 4.756e1,
+    4.723e1, 4.690e1, 4.658e1, 4.625e1, 4.594e1, 4.562e1, 4.531e1,
 ];
 const YR4_XS_13TEV_QQH: [f64; 37] = [
-    3.935e0, 3.919e0, 3.904e0, 3.888e0, 3.873e0, 3.858e0, 3.842e0, 3.827e0, 3.812e0,
-    3.809e0, 3.806e0, 3.803e0, 3.800e0, 3.797e0, 3.794e0, 3.791e0, 3.788e0, 3.785e0,
-    3.782e0, 3.779e0, 3.776e0, 3.773e0, 3.770e0, 3.767e0, 3.764e0, 3.761e0, 3.758e0,
-    3.755e0, 3.752e0, 3.738e0, 3.723e0, 3.708e0, 3.694e0, 3.680e0, 3.665e0, 3.651e0,
-    3.637e0,
+    3.935e0, 3.919e0, 3.904e0, 3.888e0, 3.873e0, 3.858e0, 3.842e0, 3.827e0, 3.812e0, 3.809e0,
+    3.806e0, 3.803e0, 3.800e0, 3.797e0, 3.794e0, 3.791e0, 3.788e0, 3.785e0, 3.782e0, 3.779e0,
+    3.776e0, 3.773e0, 3.770e0, 3.767e0, 3.764e0, 3.761e0, 3.758e0, 3.755e0, 3.752e0, 3.738e0,
+    3.723e0, 3.708e0, 3.694e0, 3.680e0, 3.665e0, 3.651e0, 3.637e0,
 ];
 const YR4_XS_13TEV_WH: [f64; 37] = [
-    1.565e0, 1.545e0, 1.525e0, 1.505e0, 1.485e0, 1.466e0, 1.446e0, 1.427e0, 1.408e0,
-    1.404e0, 1.401e0, 1.398e0, 1.394e0, 1.390e0, 1.387e0, 1.383e0, 1.380e0, 1.376e0,
-    1.373e0, 1.369e0, 1.365e0, 1.362e0, 1.358e0, 1.355e0, 1.351e0, 1.347e0, 1.344e0,
-    1.341e0, 1.337e0, 1.320e0, 1.304e0, 1.287e0, 1.271e0, 1.255e0, 1.239e0, 1.224e0,
-    1.209e0,
+    1.565e0, 1.545e0, 1.525e0, 1.505e0, 1.485e0, 1.466e0, 1.446e0, 1.427e0, 1.408e0, 1.404e0,
+    1.401e0, 1.398e0, 1.394e0, 1.390e0, 1.387e0, 1.383e0, 1.380e0, 1.376e0, 1.373e0, 1.369e0,
+    1.365e0, 1.362e0, 1.358e0, 1.355e0, 1.351e0, 1.347e0, 1.344e0, 1.341e0, 1.337e0, 1.320e0,
+    1.304e0, 1.287e0, 1.271e0, 1.255e0, 1.239e0, 1.224e0, 1.209e0,
 ];
 const YR4_XS_13TEV_ZH: [f64; 37] = [
     9.939e-1, 9.829e-1, 9.705e-1, 9.591e-1, 9.485e-1, 9.371e-1, 9.266e-1, 9.157e-1, 9.051e-1,
@@ -1884,32 +1916,28 @@ const YR4_XS_13TEV_THW: [f64; 3] = [1.517e-2, 1.517e-2, 1.517e-2];
 
 // SM Higgs production cross sections [pb] at 14 TeV (`data/lhc-hxswg/sm/xs/14TeV/*.txt`)
 const YR4_XS_14TEV_GGH: [f64; 37] = [
-    5.871e1, 5.829e1, 5.787e1, 5.745e1, 5.704e1, 5.664e1, 5.624e1, 5.584e1, 5.545e1,
-    5.537e1, 5.529e1, 5.521e1, 5.514e1, 5.506e1, 5.498e1, 5.490e1, 5.483e1, 5.475e1,
-    5.467e1, 5.461e1, 5.452e1, 5.445e1, 5.437e1, 5.429e1, 5.422e1, 5.414e1, 5.407e1,
-    5.399e1, 5.392e1, 5.355e1, 5.318e1, 5.282e1, 5.246e1, 5.210e1, 5.175e1, 5.140e1,
-    5.105e1,
+    5.871e1, 5.829e1, 5.787e1, 5.745e1, 5.704e1, 5.664e1, 5.624e1, 5.584e1, 5.545e1, 5.537e1,
+    5.529e1, 5.521e1, 5.514e1, 5.506e1, 5.498e1, 5.490e1, 5.483e1, 5.475e1, 5.467e1, 5.461e1,
+    5.452e1, 5.445e1, 5.437e1, 5.429e1, 5.422e1, 5.414e1, 5.407e1, 5.399e1, 5.392e1, 5.355e1,
+    5.318e1, 5.282e1, 5.246e1, 5.210e1, 5.175e1, 5.140e1, 5.105e1,
 ];
 const YR4_XS_14TEV_QQH: [f64; 37] = [
-    4.448e0, 4.431e0, 4.414e0, 4.396e0, 4.379e0, 4.362e0, 4.345e0, 4.328e0, 4.311e0,
-    4.308e0, 4.305e0, 4.301e0, 4.298e0, 4.295e0, 4.291e0, 4.288e0, 4.285e0, 4.281e0,
-    4.278e0, 4.275e0, 4.272e0, 4.268e0, 4.265e0, 4.262e0, 4.258e0, 4.255e0, 4.252e0,
-    4.249e0, 4.245e0, 4.229e0, 4.213e0, 4.196e0, 4.180e0, 4.164e0, 4.148e0, 4.133e0,
-    4.117e0,
+    4.448e0, 4.431e0, 4.414e0, 4.396e0, 4.379e0, 4.362e0, 4.345e0, 4.328e0, 4.311e0, 4.308e0,
+    4.305e0, 4.301e0, 4.298e0, 4.295e0, 4.291e0, 4.288e0, 4.285e0, 4.281e0, 4.278e0, 4.275e0,
+    4.272e0, 4.268e0, 4.265e0, 4.262e0, 4.258e0, 4.255e0, 4.252e0, 4.249e0, 4.245e0, 4.229e0,
+    4.213e0, 4.196e0, 4.180e0, 4.164e0, 4.148e0, 4.133e0, 4.117e0,
 ];
 const YR4_XS_14TEV_WH: [f64; 37] = [
-    1.724e0, 1.702e0, 1.680e0, 1.657e0, 1.636e0, 1.615e0, 1.595e0, 1.572e0, 1.553e0,
-    1.549e0, 1.545e0, 1.542e0, 1.537e0, 1.534e0, 1.530e0, 1.526e0, 1.521e0, 1.517e0,
-    1.513e0, 1.510e0, 1.506e0, 1.502e0, 1.498e0, 1.494e0, 1.490e0, 1.487e0, 1.483e0,
-    1.479e0, 1.476e0, 1.456e0, 1.437e0, 1.420e0, 1.401e0, 1.384e0, 1.367e0, 1.350e0,
-    1.333e0,
+    1.724e0, 1.702e0, 1.680e0, 1.657e0, 1.636e0, 1.615e0, 1.595e0, 1.572e0, 1.553e0, 1.549e0,
+    1.545e0, 1.542e0, 1.537e0, 1.534e0, 1.530e0, 1.526e0, 1.521e0, 1.517e0, 1.513e0, 1.510e0,
+    1.506e0, 1.502e0, 1.498e0, 1.494e0, 1.490e0, 1.487e0, 1.483e0, 1.479e0, 1.476e0, 1.456e0,
+    1.437e0, 1.420e0, 1.401e0, 1.384e0, 1.367e0, 1.350e0, 1.333e0,
 ];
 const YR4_XS_14TEV_ZH: [f64; 37] = [
-    1.106e0, 1.094e0, 1.081e0, 1.069e0, 1.057e0, 1.045e0, 1.032e0, 1.020e0, 1.009e0,
-    1.006e0, 1.004e0, 1.002e0, 9.989e-1, 9.974e-1, 9.945e-1, 9.928e-1, 9.900e-1, 9.876e-1,
-    9.861e-1, 9.836e-1, 9.815e-1, 9.794e-1, 9.770e-1, 9.745e-1, 9.727e-1, 9.701e-1, 9.676e-1,
-    9.656e-1, 9.626e-1, 9.526e-1, 9.422e-1, 9.317e-1, 9.207e-1, 9.114e-1, 9.019e-1, 8.913e-1,
-    8.805e-1,
+    1.106e0, 1.094e0, 1.081e0, 1.069e0, 1.057e0, 1.045e0, 1.032e0, 1.020e0, 1.009e0, 1.006e0,
+    1.004e0, 1.002e0, 9.989e-1, 9.974e-1, 9.945e-1, 9.928e-1, 9.900e-1, 9.876e-1, 9.861e-1,
+    9.836e-1, 9.815e-1, 9.794e-1, 9.770e-1, 9.745e-1, 9.727e-1, 9.701e-1, 9.676e-1, 9.656e-1,
+    9.626e-1, 9.526e-1, 9.422e-1, 9.317e-1, 9.207e-1, 9.114e-1, 9.019e-1, 8.913e-1, 8.805e-1,
 ];
 const YR4_XS_14TEV_GGZH: [f64; 37] = [
     1.523e-1, 1.517e-1, 1.505e-1, 1.502e-1, 1.491e-1, 1.481e-1, 1.473e-1, 1.464e-1, 1.461e-1,
@@ -1949,33 +1977,93 @@ const YR4_RVBF_14TEV: [f64; 3] = [0.3649764151, 0.3653374233, 0.3655502392];
 
 // Loop partial-width coupling ratios at [123..129] GeV (`data/lhc-hxswg/couplings/Gamma_H*.txt`)
 const YR4_HGLUGLU_COEFFS: [[f64; 7]; 3] = [
-    [1.113237058, 1.112305225, 1.111385465, 1.110471156, 1.109564189, 1.108663766, 1.107775663],
-    [1.21736221e-2, 1.186383935e-2, 1.156395457e-2, 1.12736478e-2, 1.099182783e-2, 1.071899652e-2, 1.045447756e-2],
-    [-1.254106798e-1, -1.241690646e-1, -1.229494194e-1, -1.217448033e-1, -1.205560165e-1, -1.193827622e-1, -1.182301408e-1],
+    [
+        1.113237058,
+        1.112305225,
+        1.111385465,
+        1.110471156,
+        1.109564189,
+        1.108663766,
+        1.107775663,
+    ],
+    [
+        1.21736221e-2,
+        1.186383935e-2,
+        1.156395457e-2,
+        1.12736478e-2,
+        1.099182783e-2,
+        1.071899652e-2,
+        1.045447756e-2,
+    ],
+    [
+        -1.254106798e-1,
+        -1.241690646e-1,
+        -1.229494194e-1,
+        -1.217448033e-1,
+        -1.205560165e-1,
+        -1.193827622e-1,
+        -1.182301408e-1,
+    ],
 ];
 const YR4_HGG_COEFFS: [[f64; 7]; 10] = [
-    [7.2602e-2, 7.2048e-2, 7.1482e-2, 7.0904e-2, 7.0312e-2, 6.9708e-2, 6.9090e-2],
-    [2.0885e-5, 2.0152e-5, 1.9444e-5, 1.8760e-5, 1.8099e-5, 1.7460e-5, 1.6842e-5],
+    [
+        7.2602e-2, 7.2048e-2, 7.1482e-2, 7.0904e-2, 7.0312e-2, 6.9708e-2, 6.9090e-2,
+    ],
+    [
+        2.0885e-5, 2.0152e-5, 1.9444e-5, 1.8760e-5, 1.8099e-5, 1.7460e-5, 1.6842e-5,
+    ],
     [1.5934, 1.5911, 1.5887, 1.5863, 1.5838, 1.5812, 1.5785],
-    [-1.8391e-3, -1.8029e-3, -1.7672e-3, -1.7319e-3, -1.6970e-3, -1.6625e-3, -1.6283e-3],
-    [-0.68026, -0.67717, -0.67400, -0.67074, -0.66741, -0.66399, -0.66048],
-    [8.6351e-3, 8.4914e-3, 8.3495e-3, 8.2093e-3, 8.0708e-3, 7.9339e-3, 7.7984e-3],
-    [2.5148e-5, 2.4292e-5, 2.3464e-5, 2.2663e-5, 2.1888e-5, 2.1138e-5, 2.0411e-5],
-    [-1.9851e-3, -1.9461e-3, -1.9077e-3, -1.8696e-3, -1.8321e-3, -1.7949e-3, -1.7581e-3],
-    [4.5838e-5, 4.4253e-5, 4.2720e-5, 4.1239e-5, 3.9806e-5, 3.8421e-5, 3.7079e-5],
-    [9.3221e-3, 9.1672e-3, 9.0143e-3, 8.8634e-3, 8.7144e-3, 8.5671e-3, 8.4215e-3],
+    [
+        -1.8391e-3, -1.8029e-3, -1.7672e-3, -1.7319e-3, -1.6970e-3, -1.6625e-3, -1.6283e-3,
+    ],
+    [
+        -0.68026, -0.67717, -0.67400, -0.67074, -0.66741, -0.66399, -0.66048,
+    ],
+    [
+        8.6351e-3, 8.4914e-3, 8.3495e-3, 8.2093e-3, 8.0708e-3, 7.9339e-3, 7.7984e-3,
+    ],
+    [
+        2.5148e-5, 2.4292e-5, 2.3464e-5, 2.2663e-5, 2.1888e-5, 2.1138e-5, 2.0411e-5,
+    ],
+    [
+        -1.9851e-3, -1.9461e-3, -1.9077e-3, -1.8696e-3, -1.8321e-3, -1.7949e-3, -1.7581e-3,
+    ],
+    [
+        4.5838e-5, 4.4253e-5, 4.2720e-5, 4.1239e-5, 3.9806e-5, 3.8421e-5, 3.7079e-5,
+    ],
+    [
+        9.3221e-3, 9.1672e-3, 9.0143e-3, 8.8634e-3, 8.7144e-3, 8.5671e-3, 8.4215e-3,
+    ],
 ];
 const YR4_HZG_COEFFS: [[f64; 7]; 10] = [
-    [3.5351e-3, 3.5022e-3, 3.4687e-3, 3.4346e-3, 3.3999e-3, 3.3646e-3, 3.3287e-3],
-    [3.1992e-6, 3.1193e-6, 3.0408e-6, 2.9638e-6, 2.8880e-6, 2.8136e-6, 2.7405e-6],
+    [
+        3.5351e-3, 3.5022e-3, 3.4687e-3, 3.4346e-3, 3.3999e-3, 3.3646e-3, 3.3287e-3,
+    ],
+    [
+        3.1992e-6, 3.1193e-6, 3.0408e-6, 2.9638e-6, 2.8880e-6, 2.8136e-6, 2.7405e-6,
+    ],
     [1.1191, 1.1185, 1.1180, 1.1174, 1.1168, 1.1162, 1.1156],
-    [-1.8283e-4, -1.7978e-4, -1.7675e-4, -1.7373e-4, -1.7071e-4, -1.6771e-4, -1.6471e-4],
-    [-0.12580, -0.12518, -0.12455, -0.12390, -0.12324, -0.12257, -0.12188],
-    [3.2560e-3, 3.2160e-3, 3.1761e-3, 3.1364e-3, 3.0968e-3, 3.0574e-3, 3.0180e-3],
-    [2.5076e-9, 2.4436e-9, 2.3809e-9, 2.3193e-9, 2.2589e-9, 2.1995e-9, 2.1412e-9],
-    [-5.4629e-6, -5.3689e-6, -5.2753e-6, -5.1822e-6, -5.0895e-6, -4.9972e-6, -4.9053e-6],
-    [1.7769e-7, 1.7321e-7, 1.6882e-7, 1.6450e-7, 1.6027e-7, 1.5610e-7, 1.5201e-7],
-    [9.7264e-5, 9.6014e-5, 9.4771e-5, 9.3535e-5, 9.2304e-5, 9.1079e-5, 8.9859e-5],
+    [
+        -1.8283e-4, -1.7978e-4, -1.7675e-4, -1.7373e-4, -1.7071e-4, -1.6771e-4, -1.6471e-4,
+    ],
+    [
+        -0.12580, -0.12518, -0.12455, -0.12390, -0.12324, -0.12257, -0.12188,
+    ],
+    [
+        3.2560e-3, 3.2160e-3, 3.1761e-3, 3.1364e-3, 3.0968e-3, 3.0574e-3, 3.0180e-3,
+    ],
+    [
+        2.5076e-9, 2.4436e-9, 2.3809e-9, 2.3193e-9, 2.2589e-9, 2.1995e-9, 2.1412e-9,
+    ],
+    [
+        -5.4629e-6, -5.3689e-6, -5.2753e-6, -5.1822e-6, -5.0895e-6, -4.9972e-6, -4.9053e-6,
+    ],
+    [
+        1.7769e-7, 1.7321e-7, 1.6882e-7, 1.6450e-7, 1.6027e-7, 1.5610e-7, 1.5201e-7,
+    ],
+    [
+        9.7264e-5, 9.6014e-5, 9.4771e-5, 9.3535e-5, 9.2304e-5, 9.1079e-5, 8.9859e-5,
+    ],
 ];
 
 const YR4_SM_BR_ORDER: &[(&str, &[f64; 37])] = &[
@@ -2177,11 +2265,7 @@ pub fn sm_higgs_xs(production: &str, energy: &str, mass: f64) -> Result<f64, Str
 }
 
 /// Build an exact differentiable [`Expr`] for `XS(production, energy; MH)` (pb) referencing `Expr::Arg(mh_arg_idx)`.
-pub fn sm_higgs_xs_expr(
-    production: &str,
-    energy: &str,
-    mh_arg_idx: usize,
-) -> Result<Expr, String> {
+pub fn sm_higgs_xs_expr(production: &str, energy: &str, mh_arg_idx: usize) -> Result<Expr, String> {
     let prod = canonical_xs_prod(production)?;
     if prod == "VH" {
         let w = sm_higgs_xs_expr("WH", energy, mh_arg_idx)?;
@@ -2193,8 +2277,16 @@ pub fn sm_higgs_xs_expr(
         let e14 = sm_higgs_xs_expr(prod, "14TeV", mh_arg_idx)?;
         return Ok(Expr::Binary(
             '+',
-            Box::new(Expr::Binary('*', Box::new(Expr::Number(0.4)), Box::new(e13))),
-            Box::new(Expr::Binary('*', Box::new(Expr::Number(0.6)), Box::new(e14))),
+            Box::new(Expr::Binary(
+                '*',
+                Box::new(Expr::Number(0.4)),
+                Box::new(e13),
+            )),
+            Box::new(Expr::Binary(
+                '*',
+                Box::new(Expr::Number(0.6)),
+                Box::new(e14),
+            )),
         ));
     }
     let (xs, ys) = xs_table_for_energy(prod, energy)?;
@@ -2219,12 +2311,7 @@ pub const YR4_BRU_THU_GROUPS: &[(&str, &[&str])] = &[
 ];
 
 /// YR4 parametric partial-width uncertainty nuisance names matching Combine `SMHiggsBuilder.py:294-295`.
-pub const YR4_BRU_PARAM_NAMES: &[&str] = &[
-    "param_alphaS",
-    "param_mB",
-    "param_mC",
-    "param_mt",
-];
+pub const YR4_BRU_PARAM_NAMES: &[&str] = &["param_alphaS", "param_mB", "param_mC", "param_mt"];
 
 /// Parse a `BRU=` or `doBRU=` physics option (`true/1/yes` or `false/0/no`).
 fn parse_bru_option(po: &str) -> Option<Result<bool, String>> {
@@ -2290,15 +2377,19 @@ fn setup_yr4_bru_nuisances(
         } else {
             canonical
         };
-        let (_idx, added) =
-            ensure_constrained_nuisance(model, chosen, 0.0, (-7.0, 7.0), 0.0, 1.0)?;
+        let (_idx, added) = ensure_constrained_nuisance(model, chosen, 0.0, (-7.0, 7.0), 0.0, 1.0)?;
         if added {
             added_params.push(chosen.to_string());
         }
         Ok(chosen.to_string())
     };
 
-    let p_as = resolve_param(model, added_params, "param_alphaS", "HiggsDecayWidth_alphaS")?;
+    let p_as = resolve_param(
+        model,
+        added_params,
+        "param_alphaS",
+        "HiggsDecayWidth_alphaS",
+    )?;
     let p_mb = resolve_param(model, added_params, "param_mB", "HiggsDecayWidth_mb")?;
     let p_mc = resolve_param(model, added_params, "param_mC", "HiggsDecayWidth_mc")?;
     let p_mt = resolve_param(model, added_params, "param_mt", "HiggsDecayWidth_mt")?;
@@ -2543,7 +2634,11 @@ const KNOWN_DECAYS: &[&str] = &[
 
 /// Extract `(production, optional_decay, energy)` from `(channel, process)` following Combine's
 /// `getHiggsProdDecMode` without depending on datacard filenames!
-fn parse_higgs_prod_dec(channel: &str, process: &str, default_energy: &str) -> Result<(String, Option<String>, String), String> {
+fn parse_higgs_prod_dec(
+    channel: &str,
+    process: &str,
+    default_energy: &str,
+) -> Result<(String, Option<String>, String), String> {
     let prod_raw = process.split('_').next().unwrap_or(process);
     let prod = match prod_raw {
         "WPlusH" | "WMinusH" => "WH".to_string(),
@@ -2886,7 +2981,9 @@ fn bind_higgs_cells(
         )?;
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {energy}) -> {formula}"));
+            notes.push(format!(
+                "{ch}/{proc_name} ({prod}, {decay}, {energy}) -> {formula}"
+            ));
         }
     }
     Ok(())
@@ -2970,9 +3067,15 @@ fn apply_cvcf(
             mass = parse_f64_or_inf(v)?;
         } else if let Some(v) = po.strip_prefix("energy=") {
             energy = v.to_string();
-        } else if let Some(v) = po.strip_prefix("kVRange=").or_else(|| po.strip_prefix("cVRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("kVRange=")
+            .or_else(|| po.strip_prefix("cVRange="))
+        {
             kv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("kFRange=").or_else(|| po.strip_prefix("cFRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("kFRange=")
+            .or_else(|| po.strip_prefix("cFRange="))
+        {
             kf_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
@@ -3028,7 +3131,8 @@ fn apply_cvcf(
         None
     };
     let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -3290,7 +3394,8 @@ fn apply_kappas(
     };
 
     let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -3444,8 +3549,14 @@ fn apply_floating_xs_higgs(
     for m in &modes {
         let pname = format!("r_{m}");
         let bounds = ranges.get(m).copied().unwrap_or((0.0, 20.0));
-        let (idx, added) =
-            ensure_parameter(model, &pname, 1.0_f64.clamp(bounds.0, bounds.1), bounds, false, true)?;
+        let (idx, added) = ensure_parameter(
+            model,
+            &pname,
+            1.0_f64.clamp(bounds.0, bounds.1),
+            bounds,
+            false,
+            true,
+        )?;
         if added {
             added_params.push(pname);
         }
@@ -3527,7 +3638,8 @@ fn apply_floating_xs_higgs(
     };
 
     if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -3570,9 +3682,15 @@ fn apply_rvrf(model: &mut Model, options: &[String]) -> Result<PhysicsModelSumma
     for po in options {
         if po == "verbose" {
             verbose = true;
-        } else if let Some(v) = po.strip_prefix("RVRange=").or_else(|| po.strip_prefix("rVRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("RVRange=")
+            .or_else(|| po.strip_prefix("rVRange="))
+        {
             rv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RFRange=").or_else(|| po.strip_prefix("rFRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("RFRange=")
+            .or_else(|| po.strip_prefix("rFRange="))
+        {
             rf_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
@@ -3622,7 +3740,8 @@ fn apply_rvrf(model: &mut Model, options: &[String]) -> Result<PhysicsModelSumma
 
     let mut pois = vec![rv_idx, rf_idx];
     if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -3668,9 +3787,15 @@ fn apply_rwzrz(
     for po in options {
         if po == "verbose" {
             verbose = true;
-        } else if let Some(v) = po.strip_prefix("RwzRange=").or_else(|| po.strip_prefix("rWZRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("RwzRange=")
+            .or_else(|| po.strip_prefix("rWZRange="))
+        {
             rwz_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RhzzRange=").or_else(|| po.strip_prefix("rZRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("RhzzRange=")
+            .or_else(|| po.strip_prefix("rZRange="))
+        {
             rz_range = parse_range_pair(v)?;
         } else if po == "poi=Rwz" {
             single_poi = true;
@@ -3794,7 +3919,8 @@ fn apply_rwzrz(
         vec![rwz_idx, rz_idx]
     };
     if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -3928,8 +4054,7 @@ impl EftPoly {
         let mut linear = Vec::new();
         for p in poi_names {
             let ps = p.as_str();
-            let a = ap.get(ps).copied().unwrap_or(0.0)
-                + ad.get(ps).copied().unwrap_or(0.0)
+            let a = ap.get(ps).copied().unwrap_or(0.0) + ad.get(ps).copied().unwrap_or(0.0)
                 - at.get(ps).copied().unwrap_or(0.0);
             if a.abs() > 1e-15 {
                 linear.push((p.clone(), a));
@@ -3974,18 +4099,52 @@ impl EftPoly {
 
 fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     let pois = vec![
-        EftPoiSpec { name: "cHG".into(), initial: 0.0, bounds: (-5.0, 5.0), exponent: 2 },
-        EftPoiSpec { name: "cHW".into(), initial: 0.0, bounds: (-5.0, 5.0), exponent: 1 },
-        EftPoiSpec { name: "cHB".into(), initial: 0.0, bounds: (-5.0, 5.0), exponent: 1 },
-        EftPoiSpec { name: "cHbox".into(), initial: 0.0, bounds: (-10.0, 10.0), exponent: 0 },
-        EftPoiSpec { name: "cuH".into(), initial: 0.0, bounds: (-10.0, 10.0), exponent: 0 },
-        EftPoiSpec { name: "cdH".into(), initial: 0.0, bounds: (-10.0, 10.0), exponent: 0 },
+        EftPoiSpec {
+            name: "cHG".into(),
+            initial: 0.0,
+            bounds: (-5.0, 5.0),
+            exponent: 2,
+        },
+        EftPoiSpec {
+            name: "cHW".into(),
+            initial: 0.0,
+            bounds: (-5.0, 5.0),
+            exponent: 1,
+        },
+        EftPoiSpec {
+            name: "cHB".into(),
+            initial: 0.0,
+            bounds: (-5.0, 5.0),
+            exponent: 1,
+        },
+        EftPoiSpec {
+            name: "cHbox".into(),
+            initial: 0.0,
+            bounds: (-10.0, 10.0),
+            exponent: 0,
+        },
+        EftPoiSpec {
+            name: "cuH".into(),
+            initial: 0.0,
+            bounds: (-10.0, 10.0),
+            exponent: 0,
+        },
+        EftPoiSpec {
+            name: "cdH".into(),
+            initial: 0.0,
+            bounds: (-10.0, 10.0),
+            exponent: 0,
+        },
     ];
     let mut production = HashMap::new();
     production.insert(
         "ggH".into(),
         EftPoly {
-            linear: vec![("cHG".into(), 19.6), ("cHbox".into(), 0.12), ("cuH".into(), -0.125)],
+            linear: vec![
+                ("cHG".into(), 19.6),
+                ("cHbox".into(), 0.12),
+                ("cuH".into(), -0.125),
+            ],
             quadratic: vec![
                 ("cHG".into(), "cHG".into(), 96.0),
                 ("cHG".into(), "cuH".into(), -1.22),
@@ -3996,7 +4155,11 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     production.insert(
         "qqH".into(),
         EftPoly {
-            linear: vec![("cHW".into(), 1.85), ("cHB".into(), 0.42), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHW".into(), 1.85),
+                ("cHB".into(), 0.42),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![
                 ("cHW".into(), "cHW".into(), 0.92),
                 ("cHW".into(), "cHB".into(), 0.31),
@@ -4014,7 +4177,11 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     production.insert(
         "ZH".into(),
         EftPoly {
-            linear: vec![("cHW".into(), 2.20), ("cHB".into(), 0.85), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHW".into(), 2.20),
+                ("cHB".into(), 0.85),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![
                 ("cHW".into(), "cHW".into(), 1.35),
                 ("cHW".into(), "cHB".into(), 0.72),
@@ -4025,14 +4192,22 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     production.insert(
         "VH".into(),
         EftPoly {
-            linear: vec![("cHW".into(), 2.60), ("cHB".into(), 0.35), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHW".into(), 2.60),
+                ("cHB".into(), 0.35),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![("cHW".into(), "cHW".into(), 1.75)],
         },
     );
     production.insert(
         "ttH".into(),
         EftPoly {
-            linear: vec![("cuH".into(), -0.122), ("cHG".into(), 1.40), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cuH".into(), -0.122),
+                ("cHG".into(), 1.40),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![
                 ("cuH".into(), "cuH".into(), 0.0038),
                 ("cHG".into(), "cHG".into(), 1.80),
@@ -4044,7 +4219,11 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     decay.insert(
         "hgg".into(),
         EftPoly {
-            linear: vec![("cHW".into(), -2.10), ("cHB".into(), -7.05), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHW".into(), -2.10),
+                ("cHB".into(), -7.05),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![
                 ("cHW".into(), "cHW".into(), 1.15),
                 ("cHW".into(), "cHB".into(), 7.40),
@@ -4055,7 +4234,11 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     decay.insert(
         "hzz".into(),
         EftPoly {
-            linear: vec![("cHW".into(), -0.45), ("cHB".into(), -0.18), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHW".into(), -0.45),
+                ("cHB".into(), -0.18),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![("cHW".into(), "cHW".into(), 0.09)],
         },
     );
@@ -4083,7 +4266,11 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     decay.insert(
         "hgluglu".into(),
         EftPoly {
-            linear: vec![("cHG".into(), 19.6), ("cuH".into(), -0.125), ("cHbox".into(), 0.12)],
+            linear: vec![
+                ("cHG".into(), 19.6),
+                ("cuH".into(), -0.125),
+                ("cHbox".into(), 0.12),
+            ],
             quadratic: vec![("cHG".into(), "cHG".into(), 96.0)],
         },
     );
@@ -4109,35 +4296,55 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_0J.*".into(),
                 poly: EftPoly {
-                    linear: vec![("cHG".into(), 19.6), ("cuH".into(), -0.125), ("cHbox".into(), 0.12)],
+                    linear: vec![
+                        ("cHG".into(), 19.6),
+                        ("cuH".into(), -0.125),
+                        ("cHbox".into(), 0.12),
+                    ],
                     quadratic: vec![("cHG".into(), "cHG".into(), 96.0)],
                 },
             });
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_1J.*".into(),
                 poly: EftPoly {
-                    linear: vec![("cHG".into(), 19.8), ("cuH".into(), -0.122), ("cHbox".into(), 0.12)],
+                    linear: vec![
+                        ("cHG".into(), 19.8),
+                        ("cuH".into(), -0.122),
+                        ("cHbox".into(), 0.12),
+                    ],
                     quadratic: vec![("cHG".into(), "cHG".into(), 98.0)],
                 },
             });
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_GE2J.*".into(),
                 poly: EftPoly {
-                    linear: vec![("cHG".into(), 20.4), ("cuH".into(), -0.118), ("cHbox".into(), 0.12)],
+                    linear: vec![
+                        ("cHG".into(), 20.4),
+                        ("cuH".into(), -0.118),
+                        ("cHbox".into(), 0.12),
+                    ],
                     quadratic: vec![("cHG".into(), "cHG".into(), 104.0)],
                 },
             });
             bins.push(EftBinEntry {
                 pattern: ".*/ggH_PTH_GT200.*".into(),
                 poly: EftPoly {
-                    linear: vec![("cHG".into(), 24.5), ("cuH".into(), -0.105), ("cHbox".into(), 0.12)],
+                    linear: vec![
+                        ("cHG".into(), 24.5),
+                        ("cuH".into(), -0.105),
+                        ("cHbox".into(), 0.12),
+                    ],
                     quadratic: vec![("cHG".into(), "cHG".into(), 150.0)],
                 },
             });
             bins.push(EftBinEntry {
                 pattern: ".*/qqH_GE2J.*".into(),
                 poly: EftPoly {
-                    linear: vec![("cHW".into(), 2.30), ("cHB".into(), 0.55), ("cHbox".into(), 0.12)],
+                    linear: vec![
+                        ("cHW".into(), 2.30),
+                        ("cHB".into(), 0.55),
+                        ("cHbox".into(), 0.12),
+                    ],
                     quadratic: vec![("cHW".into(), "cHW".into(), 1.45)],
                 },
             });
@@ -4208,11 +4415,13 @@ fn parse_eft_poly(obj: &serde_json::Map<String, Value>) -> Result<EftPoly, Strin
             }
         } else if let Some(arr) = quad_v.as_array() {
             for entry in arr {
-                let triple = entry
-                    .as_array()
-                    .ok_or_else(|| "STXS/EFT: quadratic array items must be [p1, p2, coeff]".to_string())?;
+                let triple = entry.as_array().ok_or_else(|| {
+                    "STXS/EFT: quadratic array items must be [p1, p2, coeff]".to_string()
+                })?;
                 if triple.len() != 3 {
-                    return Err("STXS/EFT: quadratic entry must have 3 elements [p1, p2, coeff]".into());
+                    return Err(
+                        "STXS/EFT: quadratic entry must have 3 elements [p1, p2, coeff]".into(),
+                    );
                 }
                 let p1 = triple[0]
                     .as_str()
@@ -4233,9 +4442,9 @@ fn parse_eft_poly(obj: &serde_json::Map<String, Value>) -> Result<EftPoly, Strin
 }
 
 fn parse_eft_json(root: &Value) -> Result<EftParametrization, String> {
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "STXS/EFT parameterization must be a JSON object / TOML table".to_string())?;
+    let obj = root.as_object().ok_or_else(|| {
+        "STXS/EFT parameterization must be a JSON object / TOML table".to_string()
+    })?;
 
     let mut pois = Vec::new();
     let poi_arr = obj
@@ -4279,7 +4488,11 @@ fn parse_eft_json(root: &Value) -> Result<EftParametrization, String> {
     }
 
     let mut bins = Vec::new();
-    if let Some(arr) = obj.get("bin").or_else(|| obj.get("bins")).and_then(Value::as_array) {
+    if let Some(arr) = obj
+        .get("bin")
+        .or_else(|| obj.get("bins"))
+        .and_then(Value::as_array)
+    {
         for (idx, bv) in arr.iter().enumerate() {
             let b = bv
                 .as_object()
@@ -4378,17 +4591,17 @@ fn apply_stxs_eft(
             .or_else(|| po.strip_prefix("parametrisation="))
             .or_else(|| po.strip_prefix("parameterisation="))
         {
-            if Path::new(v).exists()
-                || v.ends_with(".json")
-                || v.ends_with(".toml")
-            {
+            if Path::new(v).exists() || v.ends_with(".json") || v.ends_with(".toml") {
                 param_file = Some(v.to_string());
             } else {
                 preset_name = Some(v.to_string());
             }
         } else if let Some(v) = po.strip_prefix("preset=") {
             preset_name = Some(v.to_string());
-        } else if let Some(v) = po.strip_prefix("pois=").or_else(|| po.strip_prefix("POIs=")) {
+        } else if let Some(v) = po
+            .strip_prefix("pois=")
+            .or_else(|| po.strip_prefix("POIs="))
+        {
             active_pois_filter = Some(
                 v.split(',')
                     .map(str::trim)
@@ -4457,14 +4670,8 @@ fn apply_stxs_eft(
         let is_selected = active_pois_filter
             .as_ref()
             .is_none_or(|list| list.iter().any(|s| s == &p.name));
-        let (idx, added) = ensure_parameter(
-            model,
-            &p.name,
-            p.initial,
-            p.bounds,
-            !is_selected,
-            true,
-        )?;
+        let (idx, added) =
+            ensure_parameter(model, &p.name, p.initial, p.bounds, !is_selected, true)?;
         if added {
             added_params.push(p.name.clone());
         }
@@ -4604,12 +4811,8 @@ fn apply_stxs_eft(
 
         if let Some(formula) = matched_formula {
             let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
-            let (scale, _) = expr_to_yield_scale(
-                model,
-                format!("eft_{ch}_{proc_name}"),
-                expr,
-                args,
-            )?;
+            let (scale, _) =
+                expr_to_yield_scale(model, format!("eft_{ch}_{proc_name}"), expr, args)?;
             model.structure_mut().cell_yield_scale[i] = scale;
             if verbose {
                 notes.push(format!("STXS/EFT: {key} -> {formula}"));
@@ -4623,7 +4826,8 @@ fn apply_stxs_eft(
     }
 
     if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -4700,11 +4904,13 @@ fn apply_twohdm(
             .strip_prefix("thdmtype=")
             .or_else(|| po.strip_prefix("type="))
         {
-            thdm_type = v
-                .parse::<u8>()
-                .map_err(|_| format!("twoHiggs: invalid thdmtype '{v}' (expected 1, 2, 3, or 4)"))?;
+            thdm_type = v.parse::<u8>().map_err(|_| {
+                format!("twoHiggs: invalid thdmtype '{v}' (expected 1, 2, 3, or 4)")
+            })?;
             if !(1..=4).contains(&thdm_type) {
-                return Err(format!("twoHiggs: thdmtype must be 1, 2, 3, or 4, got {thdm_type}"));
+                return Err(format!(
+                    "twoHiggs: thdmtype must be 1, 2, 3, or 4, got {thdm_type}"
+                ));
             }
         } else if let Some(v) = po.strip_prefix("cosbmaRange=") {
             cosbma_range = parse_range_pair(v)?;
@@ -4752,7 +4958,8 @@ fn apply_twohdm(
 
     let mut pois = vec![c_idx, tb_idx];
     let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -4862,8 +5069,16 @@ fn apply_higgs_plus_bsm(
         ("mu_SM", "mu_BSM")
     };
 
-    let mut sm_range = if combine_twohiggs_names { (0.0, 4.0) } else { (0.0, 10.0) };
-    let mut bsm_range = if combine_twohiggs_names { (0.0, 4.0) } else { (0.0, 10.0) };
+    let mut sm_range = if combine_twohiggs_names {
+        (0.0, 4.0)
+    } else {
+        (0.0, 10.0)
+    };
+    let mut bsm_range = if combine_twohiggs_names {
+        (0.0, 4.0)
+    } else {
+        (0.0, 10.0)
+    };
     let mut fix_sm = combine_twohiggs_names;
     let mut sm_as_poi = !combine_twohiggs_names;
     let mut sm_re_str: Option<String> = None;
@@ -4881,9 +5096,15 @@ fn apply_higgs_plus_bsm(
         } else if po == "muSMAsPOI" {
             fix_sm = false;
             sm_as_poi = true;
-        } else if let Some(v) = po.strip_prefix("muSMRange=").or_else(|| po.strip_prefix("rSMRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("muSMRange=")
+            .or_else(|| po.strip_prefix("rSMRange="))
+        {
             sm_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("muBSMRange=").or_else(|| po.strip_prefix("rRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("muBSMRange=")
+            .or_else(|| po.strip_prefix("rRange="))
+        {
             bsm_range = parse_range_pair(v)?;
         } else if let Some(v) = po
             .strip_prefix("smPattern=")
@@ -5043,7 +5264,9 @@ fn apply_singlet_mixing(
         } else if po == "verbose" {
             verbose = true;
         } else if po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI" {
-            return Err(format!("singletMixing: option '{po}' is not yet implemented"));
+            return Err(format!(
+                "singletMixing: option '{po}' is not yet implemented"
+            ));
         } else {
             return Err(format!("singletMixing: unknown physics option '{po}'"));
         }
@@ -5291,7 +5514,8 @@ fn apply_lambdas_l1(
         pois.push(idx);
     }
     let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) = ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
+        let (mh_idx, am) =
+            ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
         if am {
             added_params.push("MH".into());
         }
@@ -5454,7 +5678,9 @@ fn apply_lambdas_l1(
         )?;
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"));
+            notes.push(format!(
+                "{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"
+            ));
         }
     }
 
@@ -5617,13 +5843,10 @@ fn apply_floating_higgs_mass(
                 }
             }
             let formula = factors.join(" * ");
-            let (expr, args) = compile_named_expr_with_ast(&formula, &helpers, &ast_helpers, model)?;
-            let (scale, _) = expr_to_yield_scale(
-                model,
-                format!("fhm_{prod}_{cell_energy}_{i}"),
-                expr,
-                args,
-            )?;
+            let (expr, args) =
+                compile_named_expr_with_ast(&formula, &helpers, &ast_helpers, model)?;
+            let (scale, _) =
+                expr_to_yield_scale(model, format!("fhm_{prod}_{cell_energy}_{i}"), expr, args)?;
             model.structure_mut().cell_yield_scale[i] = scale;
             if verbose {
                 notes.push(format!(
@@ -5990,7 +6213,10 @@ fn apply_double_ratio_higgs(
             );
         } else if let Some(v) = po.strip_prefix("rhoRange=") {
             rho_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RvfRange=").or_else(|| po.strip_prefix("rvfRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("RvfRange=")
+            .or_else(|| po.strip_prefix("rvfRange="))
+        {
             rvf_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("rfRange=") {
             rf_range = parse_range_pair(v)?;
@@ -6008,11 +6234,9 @@ fn apply_double_ratio_higgs(
             if detected.len() == 2 {
                 detected
             } else {
-                return Err(
-                    "doubleRatioHiggs: must provide --PO modes=decay1,decay2 \
+                return Err("doubleRatioHiggs: must provide --PO modes=decay1,decay2 \
                      (could not auto-detect exactly 2 signal decay modes)"
-                        .into(),
-                );
+                    .into());
             }
         }
     };
@@ -6024,10 +6248,22 @@ fn apply_double_ratio_higgs(
     }
     let (d0, d1) = (modes[0].clone(), modes[1].clone());
 
-    let (rho_idx, a1) =
-        ensure_parameter(model, "rho", 1.0_f64.clamp(rho_range.0, rho_range.1), rho_range, false, true)?;
-    let (rvf_idx, a2) =
-        ensure_parameter(model, "Rvf", 1.0_f64.clamp(rvf_range.0, rvf_range.1), rvf_range, false, true)?;
+    let (rho_idx, a1) = ensure_parameter(
+        model,
+        "rho",
+        1.0_f64.clamp(rho_range.0, rho_range.1),
+        rho_range,
+        false,
+        true,
+    )?;
+    let (rvf_idx, a2) = ensure_parameter(
+        model,
+        "Rvf",
+        1.0_f64.clamp(rvf_range.0, rvf_range.1),
+        rvf_range,
+        false,
+        true,
+    )?;
     let rf_name = format!("rf_{d0}");
     let (rf_idx, a3) = ensure_parameter(
         model,
@@ -6069,9 +6305,17 @@ fn apply_double_ratio_higgs(
         })?;
         let is_f = is_fermion_prod(&prod)?;
         let scale = if decay == d0 {
-            if is_f { YieldScale::Param(rf_idx) } else { s_rv0 }
+            if is_f {
+                YieldScale::Param(rf_idx)
+            } else {
+                s_rv0
+            }
         } else if decay == d1 {
-            if is_f { s_rf1 } else { s_rv1 }
+            if is_f {
+                s_rf1
+            } else {
+                s_rv1
+            }
         } else {
             let w = format!(
                 "WARNING: doubleRatioHiggs: extra decay '{decay}' in {ch}/{proc_name} kept at SM BR"
@@ -6079,7 +6323,11 @@ fn apply_double_ratio_higgs(
             if !notes.contains(&w) {
                 notes.push(w);
             }
-            if is_f { YieldScale::One } else { YieldScale::Param(rvf_idx) }
+            if is_f {
+                YieldScale::One
+            } else {
+                YieldScale::Param(rvf_idx)
+            }
         };
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
@@ -6209,8 +6457,11 @@ fn apply_ratio_br_sm_higgs(
         }
         pois.push(idx);
         let (ef, af) = compile_named_expr(&format!("{rf_den_name} * {poi_name}"), &helpers, model)?;
-        let (ev, av) =
-            compile_named_expr(&format!("r_VF * {rf_den_name} * {poi_name}"), &helpers, model)?;
+        let (ev, av) = compile_named_expr(
+            &format!("r_VF * {rf_den_name} * {poi_name}"),
+            &helpers,
+            model,
+        )?;
         let (sf, _) = expr_to_yield_scale(model, format!("r_F_{num}"), ef, af)?;
         let (sv, _) = expr_to_yield_scale(model, format!("r_V_{num}"), ev, av)?;
         scale_f.insert(num.clone(), sf);
@@ -6232,18 +6483,26 @@ fn apply_ratio_br_sm_higgs(
         let is_f = is_fermion_prod(&prod)?;
         let scale = if is_f {
             scale_f.get(&decay).copied().ok_or_else(|| {
-                format!("ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes")
+                format!(
+                    "ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes"
+                )
             })?
         } else {
             scale_v.get(&decay).copied().ok_or_else(|| {
-                format!("ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes")
+                format!(
+                    "ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes"
+                )
             })?
         };
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!(
                 "{ch}/{proc_name} ({prod}, {decay}) -> {}",
-                if is_f { format!("r_F_{decay}") } else { format!("r_V_{decay}") }
+                if is_f {
+                    format!("r_F_{decay}")
+                } else {
+                    format!("r_V_{decay}")
+                }
             ));
         }
     }
@@ -6317,7 +6576,13 @@ fn apply_rvf_br_higgs(
         None => {
             let det = detect_signal_decays(model)?;
             if det.is_empty() {
-                vec!["hbb".into(), "htt".into(), "hgg".into(), "hww".into(), "hzz".into()]
+                vec![
+                    "hbb".into(),
+                    "htt".into(),
+                    "hgg".into(),
+                    "hww".into(),
+                    "hzz".into(),
+                ]
             } else {
                 det
             }
@@ -6359,13 +6624,15 @@ fn apply_rvf_br_higgs(
         })?;
         let is_f = is_fermion_prod(&prod)?;
         let scale = if is_f {
-            scale_f.get(&decay).copied().ok_or_else(|| {
-                format!("rVFBRHiggs: decay '{decay}' not in configured modes")
-            })?
+            scale_f
+                .get(&decay)
+                .copied()
+                .ok_or_else(|| format!("rVFBRHiggs: decay '{decay}' not in configured modes"))?
         } else {
-            scale_v.get(&decay).copied().ok_or_else(|| {
-                format!("rVFBRHiggs: decay '{decay}' not in configured modes")
-            })?
+            scale_v
+                .get(&decay)
+                .copied()
+                .ok_or_else(|| format!("rVFBRHiggs: decay '{decay}' not in configured modes"))?
         };
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
@@ -6437,7 +6704,13 @@ fn apply_theta_vf_br_higgs(
         None => {
             let det = detect_signal_decays(model)?;
             if det.is_empty() {
-                vec!["hbb".into(), "htt".into(), "hgg".into(), "hww".into(), "hzz".into()]
+                vec![
+                    "hbb".into(),
+                    "htt".into(),
+                    "hgg".into(),
+                    "hww".into(),
+                    "hzz".into(),
+                ]
             } else {
                 det
             }
@@ -6487,15 +6760,16 @@ fn apply_theta_vf_br_higgs(
             format!("thetaVFBRHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
         })?;
         let is_f = is_fermion_prod(&prod)?;
-        let scale = if is_f {
-            scale_f.get(&decay).copied().ok_or_else(|| {
-                format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
-            })?
-        } else {
-            scale_v.get(&decay).copied().ok_or_else(|| {
-                format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
-            })?
-        };
+        let scale =
+            if is_f {
+                scale_f.get(&decay).copied().ok_or_else(|| {
+                    format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
+                })?
+            } else {
+                scale_v.get(&decay).copied().ok_or_else(|| {
+                    format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
+                })?
+            };
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
             notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
@@ -6694,9 +6968,8 @@ fn apply_stxs_stage0(
         if po == "verbose" {
             verbose = true;
         } else if let Some(v) = po.strip_prefix("denominator=") {
-            let d = cms_to_lhchcg_decay(v.trim()).ok_or_else(|| {
-                format!("STXSModels:stage0: unknown denominator decay '{v}'")
-            })?;
+            let d = cms_to_lhchcg_decay(v.trim())
+                .ok_or_else(|| format!("STXSModels:stage0: unknown denominator decay '{v}'"))?;
             denom_opt = Some(d.to_string());
         } else if po == "ratioMode=1" || po == "ratioMode=true" || po == "ratioMode" {
             if denom_opt.is_none() {
@@ -6733,7 +7006,10 @@ fn apply_stxs_stage0(
         } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
             mh_range = Some(parse_range_pair(v)?);
         } else if let Some((k, v)) = po.split_once("Range=") {
-            if matches!(k, "ggH" | "qqH" | "VH" | "WH" | "ZH" | "ggZH" | "ttH" | "bbH" | "tH") {
+            if matches!(
+                k,
+                "ggH" | "qqH" | "VH" | "WH" | "ZH" | "ggZH" | "ttH" | "bbH" | "tH"
+            ) {
                 per_mode_range.insert(k.to_string(), parse_range_pair(v)?);
             } else {
                 return Err(format!("STXSModels:stage0: unknown range option '{po}'"));
@@ -6802,7 +7078,8 @@ fn apply_stxs_stage0(
             } else {
                 let br_name = format!("mu_BR_{dec}_r_BR_{denom}");
                 if !poi_map.contains_key(&br_name) {
-                    let (idx, added) = ensure_parameter(model, &br_name, 1.0, (0.0, 5.0), false, true)?;
+                    let (idx, added) =
+                        ensure_parameter(model, &br_name, 1.0, (0.0, 5.0), false, true)?;
                     if added {
                         added_params.push(br_name.clone());
                     }
@@ -6811,12 +7088,8 @@ fn apply_stxs_stage0(
                 }
                 let (expr, args) =
                     compile_named_expr(&format!("{xs_name} * {br_name}"), &helpers, model)?;
-                let (scale, _) = expr_to_yield_scale(
-                    model,
-                    format!("stxs0_{group}_{dec}"),
-                    expr,
-                    args,
-                )?;
+                let (scale, _) =
+                    expr_to_yield_scale(model, format!("stxs0_{group}_{dec}"), expr, args)?;
                 model.structure_mut().cell_yield_scale[i] = scale;
                 if verbose {
                     notes.push(format!("{ch}/{proc_name} -> {xs_name} * {br_name}"));
@@ -7073,13 +7346,34 @@ const STXS_STAGE1_2_FINE_MAP: &[(&str, &str)] = &[
     ("ggZH_nunu_PTV_150_250_GE1J", "ggZH_lep_PTV_150_250_GE1J"),
     ("ggZH_ll_PTV_GT250", "ggZH_lep_PTV_GT250"),
     ("ggZH_nunu_PTV_GT250", "ggZH_lep_PTV_GT250"),
-    ("ggZH_had_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25", "ggH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25"),
-    ("ggZH_had_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_GT25", "ggH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_GT25"),
-    ("ggZH_had_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_0_25", "ggH_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_0_25"),
-    ("ggZH_had_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_GT25", "ggH_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_GT25"),
-    ("ggZH_had_GE2J_MJJ_0_350_PTH_0_60", "ggH_GE2J_MJJ_0_350_PTH_0_60"),
-    ("ggZH_had_GE2J_MJJ_0_350_PTH_60_120", "ggH_GE2J_MJJ_0_350_PTH_60_120"),
-    ("ggZH_had_GE2J_MJJ_0_350_PTH_120_200", "ggH_GE2J_MJJ_0_350_PTH_120_200"),
+    (
+        "ggZH_had_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25",
+        "ggH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_GT25",
+        "ggH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_GT25",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_0_25",
+        "ggH_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_0_25",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_GT25",
+        "ggH_GE2J_MJJ_GT700_PTH_0_200_PTHJJ_GT25",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_0_350_PTH_0_60",
+        "ggH_GE2J_MJJ_0_350_PTH_0_60",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_0_350_PTH_60_120",
+        "ggH_GE2J_MJJ_0_350_PTH_60_120",
+    ),
+    (
+        "ggZH_had_GE2J_MJJ_0_350_PTH_120_200",
+        "ggH_GE2J_MJJ_0_350_PTH_120_200",
+    ),
     ("ggZH_had_1J_PTH_0_60", "ggH_1J_PTH_0_60"),
     ("ggZH_had_1J_PTH_60_120", "ggH_1J_PTH_60_120"),
     ("ggZH_had_1J_PTH_120_200", "ggH_1J_PTH_120_200"),
@@ -7132,8 +7426,8 @@ fn resolve_stage1_2_bin(stripped: &str, fine: bool) -> Option<String> {
 
     // 3. Fallback for inclusive Stage-0 / unsplit processes (e.g. `ttH_hgg`, `ggH_hzz`, `VH_had_hbb`)
     let inclusive = [
-        "ggZH_lep", "WH_lep", "ZH_lep", "VH_had", "WH_had", "ZH_had", "WPlusH", "WMinusH",
-        "ggZH", "ggH", "qqH", "ttH", "WH", "ZH", "VH", "bbH", "tHq", "tHW", "tH",
+        "ggZH_lep", "WH_lep", "ZH_lep", "VH_had", "WH_had", "ZH_had", "WPlusH", "WMinusH", "ggZH",
+        "ggH", "qqH", "ttH", "WH", "ZH", "VH", "bbH", "tHq", "tHW", "tH",
     ];
     for &inc in &inclusive {
         if stripped == inc {
@@ -7203,7 +7497,9 @@ fn apply_stxs_stage1_2(
             }
             merge_rules.push((poi_trimmed.to_string(), regexes));
         } else {
-            return Err(format!("STXSModels:stage1_2: unknown physics option '{po}'"));
+            return Err(format!(
+                "STXSModels:stage1_2: unknown physics option '{po}'"
+            ));
         }
     }
 
@@ -7366,10 +7662,7 @@ fn classify_higgs_width_proc(proc_name: &str, is_signal: bool) -> HiggsWidthRole
     }
 }
 
-fn apply_higgs_width(
-    model: &mut Model,
-    options: &[String],
-) -> Result<PhysicsModelSummary, String> {
+fn apply_higgs_width(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
     let old_pois = model.pois.clone();
     let ye_before = model.yield_exprs.len();
     let fc_before = model.formula_constraints.len();
@@ -7459,8 +7752,14 @@ fn apply_higgs_width(
     };
     let kbkg_const = !kbkg_preexisting && !float_kbkg;
 
-    let (r_cap_idx, a_r) =
-        ensure_parameter(model, "R", 1.0_f64.clamp(r_range.0, r_range.1), r_range, r_const, true)?;
+    let (r_cap_idx, a_r) = ensure_parameter(
+        model,
+        "R",
+        1.0_f64.clamp(r_range.0, r_range.1),
+        r_range,
+        r_const,
+        true,
+    )?;
     let (rv_cap_idx, a_rv) = ensure_parameter(
         model,
         "RV",
@@ -7884,9 +8183,15 @@ fn apply_trilinear_kvkf(
             mass = parse_f64_or_inf(v)?;
         } else if let Some(v) = po.strip_prefix("energy=") {
             energy = v.to_string();
-        } else if let Some(v) = po.strip_prefix("kVRange=").or_else(|| po.strip_prefix("cVRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("kVRange=")
+            .or_else(|| po.strip_prefix("cVRange="))
+        {
             kv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("kFRange=").or_else(|| po.strip_prefix("cFRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("kFRange=")
+            .or_else(|| po.strip_prefix("cFRange="))
+        {
             kf_range = parse_range_pair(v)?;
         } else if let Some(v) = po
             .strip_prefix("klRange=")
@@ -8156,7 +8461,9 @@ fn apply_trilinear_kvkf(
         )?;
         model.structure_mut().cell_yield_scale[i] = scale;
         if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"));
+            notes.push(format!(
+                "{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"
+            ));
         }
     }
 
@@ -8203,7 +8510,11 @@ fn parse_hh_num_token(raw: &str) -> Result<f64, String> {
 
 /// Canonical bit key for deduplicating floating-point coupling tuples across channels/decays.
 fn f64_key(v: f64) -> u64 {
-    let clean = if v == 0.0 { 0.0 } else { (v * 1e9).round() * 1e-9 };
+    let clean = if v == 0.0 {
+        0.0
+    } else {
+        (v * 1e9).round() * 1e-9
+    };
     clean.to_bits()
 }
 
@@ -8228,9 +8539,8 @@ fn classify_hh_process(
     }
     let lower = proc_name.to_ascii_lowercase();
     let is_ggf = lower.starts_with("gghh") || lower.starts_with("ggf_hh");
-    let is_vbf = lower.starts_with("qqhh")
-        || lower.starts_with("vbfhh")
-        || lower.starts_with("vbf_hh");
+    let is_vbf =
+        lower.starts_with("qqhh") || lower.starts_with("vbfhh") || lower.starts_with("vbf_hh");
 
     if is_ggf {
         // Direct diagram templates
@@ -8336,9 +8646,7 @@ fn hh_final_state_suffix(proc_name: &str, is_explicit: bool) -> String {
         if fl == "gghh" || fl == "qqhh" || fl == "vbfhh" {
             idx = 1;
         } else if (fl == "ggf" || fl == "vbf")
-            && tokens
-                .get(1)
-                .is_some_and(|s| s.eq_ignore_ascii_case("hh"))
+            && tokens.get(1).is_some_and(|s| s.eq_ignore_ascii_case("hh"))
         {
             idx = 2;
         }
@@ -8410,11 +8718,7 @@ fn invert_hh_design_matrix(
     }
     let m = DMatrix::from_row_slice(n, k, &flat);
     let svd = m.svd(true, true);
-    let s_max = svd
-        .singular_values
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
+    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
     let s_min = svd
         .singular_values
         .iter()
@@ -8464,9 +8768,15 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
             kl_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("ktRange=") {
             kt_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("C2VRange=").or_else(|| po.strip_prefix("c2vRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("C2VRange=")
+            .or_else(|| po.strip_prefix("c2vRange="))
+        {
             c2v_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("CVRange=").or_else(|| po.strip_prefix("cvRange=")) {
+        } else if let Some(v) = po
+            .strip_prefix("CVRange=")
+            .or_else(|| po.strip_prefix("cvRange="))
+        {
             cv_range = parse_range_pair(v)?;
         } else if let Some(v) = po.strip_prefix("pois=") {
             let list: Vec<String> = v
@@ -8745,7 +9055,9 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
             )
         })?;
         if fixed_overrides.contains_key(pname) {
-            return Err(format!("HHModel: parameter '{pname}' cannot be both POI and fixed"));
+            return Err(format!(
+                "HHModel: parameter '{pname}' cannot be both POI and fixed"
+            ));
         }
         pois.push(idx);
     }
@@ -8765,9 +9077,9 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         };
         let (label_tag, formula) = match kind {
             HhCellKind::GgfSample { kl, kt } => {
-                let gkey = group_opt.as_ref().ok_or_else(|| {
-                    "HHModel: internal error: missing ggF cell group".to_string()
-                })?;
+                let gkey = group_opt
+                    .as_ref()
+                    .ok_or_else(|| "HHModel: internal error: missing ggF cell group".to_string())?;
                 let (gid, pinv, key_to_col) = ggf_solved.get(gkey).ok_or_else(|| {
                     "HHModel: internal error: missing ggF pseudoinverse for group".to_string()
                 })?;
@@ -8793,9 +9105,9 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
                 (format!("ggHH_{diag}"), expr)
             }
             HhCellKind::VbfSample { cv, c2v, kl } => {
-                let gkey = group_opt.as_ref().ok_or_else(|| {
-                    "HHModel: internal error: missing VBF cell group".to_string()
-                })?;
+                let gkey = group_opt
+                    .as_ref()
+                    .ok_or_else(|| "HHModel: internal error: missing VBF cell group".to_string())?;
                 let (gid, pinv, key_to_col) = vbf_solved.get(gkey).ok_or_else(|| {
                     "HHModel: internal error: missing VBF pseudoinverse for group".to_string()
                 })?;

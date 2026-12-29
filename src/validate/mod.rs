@@ -164,7 +164,9 @@ pub enum Value {
 impl Value {
     fn to_json(&self) -> Json {
         match self {
-            Value::Number(x) => serde_json::Number::from_f64(*x).map(Json::Number).unwrap_or(Json::Null),
+            Value::Number(x) => serde_json::Number::from_f64(*x)
+                .map(Json::Number)
+                .unwrap_or(Json::Null),
             Value::Integer(i) => json!(i),
             Value::Text(s) => json!(s),
         }
@@ -186,7 +188,13 @@ impl Finding {
     /// A finding of `rule` with no location or values yet.
     pub fn new(rule: &'static str, severity: Severity, message: impl Into<String>) -> Finding {
         debug_assert!(rule_of(rule).is_some(), "unknown rule {rule}");
-        Finding { rule, severity, at: Location::default(), values: Vec::new(), message: message.into() }
+        Finding {
+            rule,
+            severity,
+            at: Location::default(),
+            values: Vec::new(),
+            message: message.into(),
+        }
     }
     pub fn channel(mut self, c: &str) -> Self {
         self.at.channel = Some(c.to_string());
@@ -256,7 +264,11 @@ impl Finding {
         if let Some((first, last)) = a.columns {
             at.insert("columns".into(), json!([first, last]));
         }
-        let values: Map<String, Json> = self.values.iter().map(|(n, v)| (n.to_string(), v.to_json())).collect();
+        let values: Map<String, Json> = self
+            .values
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_json()))
+            .collect();
         json!({
             "rule": self.rule,
             "severity": self.severity.as_str(),
@@ -285,7 +297,13 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { check_uncert_over: 0.1, report_sig_under: 0.001, report_bin_err_over: 2.0, mass: "120".into(), max_kappa: 3.0 }
+        Options {
+            check_uncert_over: 0.1,
+            report_sig_under: 0.001,
+            report_bin_err_over: 2.0,
+            mass: "120".into(),
+            max_kappa: 3.0,
+        }
     }
 }
 
@@ -316,8 +334,17 @@ pub fn validate(card_path: &str, options: &Options) -> Report {
     let text = match std::fs::read_to_string(card_path) {
         Ok(t) => t,
         Err(e) => {
-            findings.push(Finding::new("unreadableCard", Severity::Error, format!("{card_path}: {e}")));
-            return Report { card: card_path.into(), options: options.clone(), findings, shape_card: false };
+            findings.push(Finding::new(
+                "unreadableCard",
+                Severity::Error,
+                format!("{card_path}: {e}"),
+            ));
+            return Report {
+                card: card_path.into(),
+                options: options.clone(),
+                findings,
+                shape_card: false,
+            };
         }
     };
     let mut files = hists::Files::default();
@@ -338,7 +365,9 @@ pub fn validate(card_path: &str, options: &Options) -> Report {
             findings.push(Finding::new(
                 "unreadableCard",
                 Severity::Error,
-                format!("internal error parsing structure of {card_path} ({what}); please report it"),
+                format!(
+                    "internal error parsing structure of {card_path} ({what}); please report it"
+                ),
             ));
             structure::Card::default()
         }
@@ -378,14 +407,26 @@ pub fn validate(card_path: &str, options: &Options) -> Report {
             findings.push(Finding::new(
                 "modelNotBuilt",
                 Severity::Warning,
-                format!("internal error running model checks on {card_path} ({what}); please report it"),
+                format!(
+                    "internal error running model checks on {card_path} ({what}); please report it"
+                ),
             ));
         }
     }
 
-    let order = |f: &Finding| RULES.iter().position(|r| r.code == f.rule).unwrap_or(RULES.len());
+    let order = |f: &Finding| {
+        RULES
+            .iter()
+            .position(|r| r.code == f.rule)
+            .unwrap_or(RULES.len())
+    };
     findings.sort_by_key(order); // stable: each rule's findings keep the order they were found in
-    Report { card: card_path.into(), options: options.clone(), findings, shape_card }
+    Report {
+        card: card_path.into(),
+        options: options.clone(),
+        findings,
+        shape_card,
+    }
 }
 
 impl Report {
@@ -412,7 +453,11 @@ impl Report {
     }
 
     fn official_tree(&self) -> output::Tree {
-        output::official_tree(self.findings.iter().filter(|f| f.layer() == Layer::Official))
+        output::official_tree(
+            self.findings
+                .iter()
+                .filter(|f| f.layer() == Layer::Official),
+        )
     }
 
     /// Everything: the card, the options, a count per rule and every finding.
@@ -455,8 +500,15 @@ mod tests {
     #[test]
     fn every_rule_has_one_entry() {
         for (i, r) in RULES.iter().enumerate() {
-            assert!(RULES[..i].iter().all(|o| o.code != r.code), "{} twice", r.code);
+            assert!(
+                RULES[..i].iter().all(|o| o.code != r.code),
+                "{} twice",
+                r.code
+            );
         }
-        assert_eq!(RULES.iter().filter(|r| r.layer == Layer::Official).count(), 11);
+        assert_eq!(
+            RULES.iter().filter(|r| r.layer == Layer::Official).count(),
+            11
+        );
     }
 }

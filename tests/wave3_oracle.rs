@@ -63,11 +63,12 @@ fn unique_temp_dir(tag: &str) -> PathBuf {
 }
 
 fn fit_val(res: &hep_combine::fit::FitResult, name: &str) -> (f64, f64) {
-    let pos = res
-        .names
-        .iter()
-        .position(|n| n == name)
-        .unwrap_or_else(|| panic!("parameter '{name}' missing from FitResult ({:?})", res.names));
+    let pos = res.names.iter().position(|n| n == name).unwrap_or_else(|| {
+        panic!(
+            "parameter '{name}' missing from FitResult ({:?})",
+            res.names
+        )
+    });
     (res.values[pos], res.errors[pos])
 }
 
@@ -342,13 +343,7 @@ fn oracle_w3_o2_hs3_v02_full_discrete_roundtrip_parity() {
                 .zip(ph.per_combo_delta_2nll.iter())
                 .enumerate()
             {
-                assert_close(
-                    vh,
-                    vr,
-                    1e-9,
-                    1e-9,
-                    &format!("{tag} scan[{i}] combo[{c}]"),
-                );
+                assert_close(vh, vr, 1e-9, 1e-9, &format!("{tag} scan[{i}] combo[{c}]"));
             }
         }
         if let (Some((lr, hr)), Some((lh, hh))) = (env_r.interval_68, env_h.interval_68) {
@@ -498,7 +493,9 @@ fn oracle_w3_o2_hs3_v02_full_discrete_roundtrip_parity() {
         assert_close(mu0_h, 125.0, 1e-12, 1e-12, "simul_2d HS3 snapshot mu0");
         assert_close(mu0_h, mu0_r, 1e-12, 1e-12, "simul_2d HS3 vs ROOT mu0");
 
-        let sig_opts = SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(125.0);
+        let sig_opts = SignificanceOptions::default()
+            .with_uncapped(true)
+            .with_signal_for_significance(125.0);
         assert_discrete_roundtrip(
             "simul_2d_ws",
             &dm_root,
@@ -526,7 +523,14 @@ fn sample_truncated_exp(rng: &mut Rng, lam: f64, lo: f64, hi: f64, n: usize) -> 
         .collect()
 }
 
-fn sample_truncated_gauss(rng: &mut Rng, mean: f64, sigma: f64, lo: f64, hi: f64, n: usize) -> Vec<f64> {
+fn sample_truncated_gauss(
+    rng: &mut Rng,
+    mean: f64,
+    sigma: f64,
+    lo: f64,
+    hi: f64,
+    n: usize,
+) -> Vec<f64> {
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
         let v = rng.normal(mean, sigma);
@@ -929,10 +933,28 @@ data = "data_obs"
         exh.candidates_evaluated
     );
 
-    assert_eq!(bnb.best_combo, exh.best_combo, "B&B vs Exhaustive best_combo");
-    assert_eq!(cd.best_combo, exh.best_combo, "CoordDescent vs Exhaustive best_combo");
-    assert_close(bnb.penalized_nll, exh.penalized_nll, 1e-8, 1e-8, "B&B vs Exhaustive pen_nll");
-    assert_close(cd.penalized_nll, exh.penalized_nll, 1e-8, 1e-8, "CD vs Exhaustive pen_nll");
+    assert_eq!(
+        bnb.best_combo, exh.best_combo,
+        "B&B vs Exhaustive best_combo"
+    );
+    assert_eq!(
+        cd.best_combo, exh.best_combo,
+        "CoordDescent vs Exhaustive best_combo"
+    );
+    assert_close(
+        bnb.penalized_nll,
+        exh.penalized_nll,
+        1e-8,
+        1e-8,
+        "B&B vs Exhaustive pen_nll",
+    );
+    assert_close(
+        cd.penalized_nll,
+        exh.penalized_nll,
+        1e-8,
+        1e-8,
+        "CD vs Exhaustive pen_nll",
+    );
     let (r_exh, r_err_full) = fit_val(&exh.best_fit, "r");
     let (r_bnb, _) = fit_val(&bnb.best_fit, "r");
     let (r_cd, _) = fit_val(&cd.best_fit, "r");
@@ -943,7 +965,11 @@ data = "data_obs"
     //    while keeping ALL 3 discrete slots and unconstrained background shape/yield params floating!
     let stat_fixed = dm.freeze_constrained_nuisances_keeping_discrete();
     let stat_names: Vec<&str> = stat_fixed.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(stat_names.len(), 4, "expected 4 constrained nuisances: {stat_names:?}");
+    assert_eq!(
+        stat_names.len(),
+        4,
+        "expected 4 constrained nuisances: {stat_names:?}"
+    );
     for expected_nuis in ["lumi", "eff_cat0", "eff_cat1", "eff_cat2"] {
         assert!(
             stat_names.contains(&expected_nuis),
@@ -954,7 +980,8 @@ data = "data_obs"
     assert!(!stat_names.contains(&"lam0"));
     assert!(!stat_names.contains(&"nbkg0"));
 
-    let stat_fit = fit_discrete(&dm, &stat_fixed, EnvelopeStrategy::BranchAndBound, &quiet).unwrap();
+    let stat_fit =
+        fit_discrete(&dm, &stat_fixed, EnvelopeStrategy::BranchAndBound, &quiet).unwrap();
     assert!(stat_fit.best_fit.converged);
     // Verify discrete slots are STILL floating (all 3 slots have active_indices.len() == 3)!
     assert!(dm.slots.iter().all(|s| s.frozen_index.is_none()));
@@ -1096,17 +1123,34 @@ data = "data_obs"
     )
     .unwrap();
     assert_eq!(scan.points.len(), scan_grid.len());
-    assert!(scan.interval_68.is_some(), "expected finite 68% envelope interval");
+    assert!(
+        scan.interval_68.is_some(),
+        "expected finite 68% envelope interval"
+    );
     let scan_json: serde_json::Value =
         serde_json::from_str(&scan.to_json()).expect("valid EnvelopeScanResult JSON");
     assert_eq!(scan_json["poi"], "r");
-    assert_eq!(scan_json["points"].as_array().unwrap().len(), scan_grid.len());
+    assert_eq!(
+        scan_json["points"].as_array().unwrap().len(),
+        scan_grid.len()
+    );
 
     // Deterministic 3x3 (+ envelope = 12 cells) M x M bias study!
-    let bias_cfg = BiasStudyConfig::default().with_truth_combos(Vec::new()).with_fit_fixed_combos(true).with_injected_signals(vec![1.0]).with_n_toys(30).with_seed(20260606).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.35);
+    let bias_cfg = BiasStudyConfig::default()
+        .with_truth_combos(Vec::new())
+        .with_fit_fixed_combos(true)
+        .with_injected_signals(vec![1.0])
+        .with_n_toys(30)
+        .with_seed(20260606)
+        .with_strategy(EnvelopeStrategy::Exhaustive)
+        .with_pull_threshold(0.35);
     let study = run_bias_study(&dm1, &bias_cfg, &quiet).unwrap();
     assert_eq!(study.poi, "r");
-    assert_eq!(study.cells.len(), 12, "3 truths x (3 fixed + 1 envelope) = 12 cells");
+    assert_eq!(
+        study.cells.len(),
+        12,
+        "3 truths x (3 fixed + 1 envelope) = 12 cells"
+    );
 
     // Check convergence, pull closure on diagonal & envelope cells, and JSON output.
     for cell in &study.cells {
@@ -1152,10 +1196,20 @@ data = "data_obs"
     assert!(!study.summary_table().is_empty());
 
     // Verify deterministic bit-exact repeatability for a 2-toy check.
-    let small_cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(3).with_seed(99999).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.5);
+    let small_cfg = BiasStudyConfig::default()
+        .with_truth_combos(vec![vec![0]])
+        .with_fit_fixed_combos(false)
+        .with_injected_signals(vec![1.0])
+        .with_n_toys(3)
+        .with_seed(99999)
+        .with_strategy(EnvelopeStrategy::Exhaustive)
+        .with_pull_threshold(0.5);
     let rep1 = run_bias_study(&dm1, &small_cfg, &quiet).unwrap();
     let rep2 = run_bias_study(&dm1, &small_cfg, &quiet).unwrap();
-    assert_eq!(rep1.cells[0].pulls, rep2.cells[0].pulls, "bias-study must be bit-deterministic");
+    assert_eq!(
+        rep1.cells[0].pulls, rep2.cells[0].pulls,
+        "bias-study must be bit-deterministic"
+    );
 
     // 5. Render PNG / SVG / PDF plots via plot_parametric_fit, plot_envelope_scan, and plot_bias_study!
     #[cfg(feature = "plots")]
@@ -1165,7 +1219,11 @@ data = "data_obs"
         let mut bonly_fixed = inactive_fixed;
         bonly_fixed.push(("r".into(), 0.0));
         let bonly_fit = fit_parametric(&mat_best, &bonly_fixed, None, &quiet).unwrap();
-        assert!(bonly_fit.converged, "bonly_fit failed: {}", bonly_fit.message);
+        assert!(
+            bonly_fit.converged,
+            "bonly_fit failed: {}",
+            bonly_fit.message
+        );
 
         let fit_plot_opts = ParametricPlotOptions {
             title: Some("Wave 3 H->gg MultiPdf Fit".into()),
@@ -1261,7 +1319,11 @@ fn oracle_w3_o3_2d_conditional_h4l_and_sumw2_weighted_eml() {
 
         // Analytic gradient audit (< 1e-6) on BOTH live and snapshot-compiled 2D conditional models.
         audit_gradient("simul_2d live", &cw_live.model, &cw_live.model.initial);
-        audit_gradient("simul_2d prefit_snap", &cw_snap.model, &cw_snap.model.initial);
+        audit_gradient(
+            "simul_2d prefit_snap",
+            &cw_snap.model,
+            &cw_snap.model.initial,
+        );
 
         let sim_offset = 8.6_f64 * 2.0_f64.ln();
         assert_close(
@@ -1452,13 +1514,29 @@ data = "data_w"
 
     // Exact initial NLL & analytic gradient audit (< 1e-6) through Voigtian + FormulaVar + conditional ProdPdf!
     let init_nll = cw_h4l.model.nll(&cw_h4l.model.initial);
-    assert_close(init_nll, -375.959459680888, 1e-5, 1e-6, "O3 init NLL vs RooFit");
-    audit_gradient("O3 H4l 2D conditional", &cw_h4l.model, &cw_h4l.model.initial);
+    assert_close(
+        init_nll,
+        -375.959459680888,
+        1e-5,
+        1e-6,
+        "O3 init NLL vs RooFit",
+    );
+    audit_gradient(
+        "O3 H4l 2D conditional",
+        &cw_h4l.model,
+        &cw_h4l.model.initial,
+    );
 
     // 1. Standard Hesse weighted fit vs live RooFit Minuit2(eps=1e-9) SumW2Error(False).
     let fit_h = fit_parametric(&cw_h4l.model, &[], None, &quiet).unwrap();
     assert!(fit_h.converged, "O3 Hesse fit failed: {}", fit_h.message);
-    assert_close(fit_h.nll, -380.574999293555, 1e-5, 1e-6, "O3 minNll vs RooFit");
+    assert_close(
+        fit_h.nll,
+        -380.574999293555,
+        1e-5,
+        1e-6,
+        "O3 minNll vs RooFit",
+    );
     let (m0_h, m0_eh) = fit_val(&fit_h, "m0");
     let (nsig_h, nsig_eh) = fit_val(&fit_h, "nsig");
     let (nbkg_h, nbkg_eh) = fit_val(&fit_h, "nbkg");
@@ -1468,7 +1546,13 @@ data = "data_w"
     assert_close(nsig_eh, 16.9509940003, 1e-2, 1e-3, "O3 Hesse nsig_err");
     assert_close(nbkg_h, 181.7869149069, 1e-3, 1e-5, "O3 Hesse nbkg");
     assert_close(nbkg_eh, 16.5101264575, 1e-2, 1e-3, "O3 Hesse nbkg_err");
-    assert_close(nsig_h + nbkg_h, sum_w, 1e-6, 1e-7, "O3 extended MLE nsig+nbkg == sum_w");
+    assert_close(
+        nsig_h + nbkg_h,
+        sum_w,
+        1e-6,
+        1e-7,
+        "O3 extended MLE nsig+nbkg == sum_w",
+    );
 
     // 2. Exact RooFit SumW2Error(true) 3x3 covariance (`H_1^-1 H_2 H_1^-1`) vs live RooFit 6.30!
     // Note: Because signal events (w ~ [0.4, 2.4]) and background events (w ~ [0.3, 2.1]) have
@@ -1481,16 +1565,44 @@ data = "data_w"
         ..ParametricFitOptions::default()
     };
     let fit_sw2 = fit_parametric_with(&cw_h4l.model, &[], None, &sw2_opts, &quiet).unwrap();
-    assert!(fit_sw2.converged, "O3 SumW2 fit failed: {}", fit_sw2.message);
+    assert!(
+        fit_sw2.converged,
+        "O3 SumW2 fit failed: {}",
+        fit_sw2.message
+    );
     let (nll2_val, _) = cw_h4l.model.nll_and_grad_weight_squared(&fit_sw2.point);
-    assert_close(nll2_val, -615.5251234125235, 1e-4, 1e-6, "O3 NLL2 at MLE vs RooFit");
+    assert_close(
+        nll2_val,
+        -615.5251234125235,
+        1e-4,
+        1e-6,
+        "O3 NLL2 at MLE vs RooFit",
+    );
 
     let (_, m0_esw2) = fit_val(&fit_sw2, "m0");
     let (_, nsig_esw2) = fit_val(&fit_sw2, "nsig");
     let (_, nbkg_esw2) = fit_val(&fit_sw2, "nbkg");
-    assert_close(m0_esw2, 0.2323362594, 1e-5, 5e-5, "O3 SumW2 m0_err vs exact RooFit");
-    assert_close(nbkg_esw2, 19.4378777287, 1e-4, 5e-5, "O3 SumW2 nbkg_err vs exact RooFit");
-    assert_close(nsig_esw2, 21.4791678827, 1e-4, 5e-5, "O3 SumW2 nsig_err vs exact RooFit");
+    assert_close(
+        m0_esw2,
+        0.2323362594,
+        1e-5,
+        5e-5,
+        "O3 SumW2 m0_err vs exact RooFit",
+    );
+    assert_close(
+        nbkg_esw2,
+        19.4378777287,
+        1e-4,
+        5e-5,
+        "O3 SumW2 nbkg_err vs exact RooFit",
+    );
+    assert_close(
+        nsig_esw2,
+        21.4791678827,
+        1e-4,
+        5e-5,
+        "O3 SumW2 nsig_err vs exact RooFit",
+    );
 
     // Assert ALL 9 entries of the 3x3 SumW2 covariance matrix match exact RooFit V1 * H2 * V1!
     let n_free = fit_sw2.names.len();
@@ -1528,7 +1640,13 @@ data = "data_w"
     let var_ntot_sw2 = fit_sw2.covariance[(i_s2, i_s2)]
         + fit_sw2.covariance[(i_b2, i_b2)]
         + 2.0 * fit_sw2.covariance[(i_s2, i_b2)];
-    assert_close(var_ntot_sw2, sum_w2, 1e-3, 1e-5, "O3 SumW2 Var(nsig+nbkg) == sum(w^2)");
+    assert_close(
+        var_ntot_sw2,
+        sum_w2,
+        1e-3,
+        1e-5,
+        "O3 SumW2 Var(nsig+nbkg) == sum(w^2)",
+    );
 
     // 3. Also verify empirical score sandwich_covariance (`H^-1 J H^-1`) gives positive-definite
     //    3x3 matrix matching total-yield variance Var(nsig + nbkg) = sum(w^2) to < 5e-4!
@@ -1544,7 +1662,13 @@ data = "data_w"
     let i_nsig = fit_h.names.iter().position(|n| n == "nsig").unwrap();
     let i_nbkg = fit_h.names.iter().position(|n| n == "nbkg").unwrap();
     let var_ntot = sand[(i_nsig, i_nsig)] + sand[(i_nbkg, i_nbkg)] + 2.0 * sand[(i_nsig, i_nbkg)];
-    assert_close(var_ntot, sum_w2, 1e-2, 5e-4, "O3 sandwich Var(nsig+nbkg) == sum(w^2)");
+    assert_close(
+        var_ntot,
+        sum_w2,
+        1e-2,
+        5e-4,
+        "O3 sandwich Var(nsig+nbkg) == sum(w^2)",
+    );
 }
 
 // =============================================================================
@@ -1568,7 +1692,13 @@ fn oracle_w3_o1_hgg_multipdf_t2w_full_pipeline() {
         assert!(fit.best_fit.converged, "t2w discrete fit failed");
         let (r_hat, _) = fit_val(&fit.best_fit, "r");
         // Live Combine MultiDimFit on t2w_parametric_ws.root: r = +0.256
-        assert_close(r_hat, 0.255861, 5e-4, 2e-3, "t2w binary discrete r_hat vs Combine");
+        assert_close(
+            r_hat,
+            0.255861,
+            5e-4,
+            2e-3,
+            "t2w binary discrete r_hat vs Combine",
+        );
 
         let sig = envelope_significance(
             &dm,
@@ -1578,7 +1708,13 @@ fn oracle_w3_o1_hgg_multipdf_t2w_full_pipeline() {
         )
         .unwrap();
         // Live Combine -M Significance on t2w_parametric_ws.root: Z = 2.32348
-        assert_close(sig.significance, 2.32348, 1e-3, 2e-3, "t2w binary envelope Z vs Combine");
+        assert_close(
+            sig.significance,
+            2.32348,
+            1e-3,
+            2e-3,
+            "t2w binary envelope Z vs Combine",
+        );
 
         let lim = envelope_limits(
             &dm,
@@ -1588,10 +1724,22 @@ fn oracle_w3_o1_hgg_multipdf_t2w_full_pipeline() {
         )
         .unwrap();
         // Live Combine continuous-Asimov limits on t2w_parametric_ws.root
-        assert_close(lim.observed.unwrap(), 0.6661, 2e-3, 5e-3, "t2w binary envelope CLs obs");
+        assert_close(
+            lim.observed.unwrap(),
+            0.6661,
+            2e-3,
+            5e-3,
+            "t2w binary envelope CLs obs",
+        );
         let exp_ref = [0.1467, 0.2158, 0.3477, 0.5791, 0.9292];
         for (q, &er) in exp_ref.iter().enumerate() {
-            assert_close(lim.expected[q], er, 3e-3, 1e-2, &format!("t2w binary envelope CLs exp[{q}]"));
+            assert_close(
+                lim.expected[q],
+                er,
+                3e-3,
+                1e-2,
+                &format!("t2w binary envelope CLs exp[{q}]"),
+            );
         }
     }
 
@@ -1605,7 +1753,13 @@ fn oracle_w3_o1_hgg_multipdf_t2w_full_pipeline() {
     events.extend(sample_truncated_exp(&mut rng, -0.013, lo, hi, 315));
     assert_eq!(events.len(), 800);
     let checksum: f64 = events.iter().sum();
-    assert_close(checksum, 98445.049780557238, 1e-9, 1e-12, "O1 800-event checksum");
+    assert_close(
+        checksum,
+        98445.049780557238,
+        1e-9,
+        1e-12,
+        "O1 800-event checksum",
+    );
 
     let mut rows_str = String::from("[");
     for (i, &x) in events.iter().enumerate() {
@@ -1771,13 +1925,41 @@ data = "data_obs"
     // 1. Global discrete fit vs live Combine FitDiagnostics / MultiDimFit!
     let fit_o1 = fit_discrete(&dm_o1, &[], EnvelopeStrategy::Exhaustive, &quiet).unwrap();
     assert!(fit_o1.best_fit.converged, "O1 fit_discrete failed");
-    assert_eq!(fit_o1.best_combo, vec![3], "bkg_pow (index 3) must win globally");
+    assert_eq!(
+        fit_o1.best_combo,
+        vec![3],
+        "bkg_pow (index 3) must win globally"
+    );
     assert_eq!(fit_o1.best_labels, vec!["bkg_pow".to_string()]);
-    assert_close(fit_o1.penalty, 1.0, 1e-12, 1e-12, "O1 penalty vs Combine RooMultiPdf::getCorrection");
-    assert_close(fit_o1.penalized_nll, -1500.53794491, 1e-4, 1e-6, "O1 penalized_nll vs live RooFit");
-    assert_close(fit_o1.raw_nll, -1501.53794491, 1e-4, 1e-6, "O1 raw_nll vs live RooFit");
+    assert_close(
+        fit_o1.penalty,
+        1.0,
+        1e-12,
+        1e-12,
+        "O1 penalty vs Combine RooMultiPdf::getCorrection",
+    );
+    assert_close(
+        fit_o1.penalized_nll,
+        -1500.53794491,
+        1e-4,
+        1e-6,
+        "O1 penalized_nll vs live RooFit",
+    );
+    assert_close(
+        fit_o1.raw_nll,
+        -1501.53794491,
+        1e-4,
+        1e-6,
+        "O1 raw_nll vs live RooFit",
+    );
     let (r_best, _) = fit_val(&fit_o1.best_fit, "r");
-    assert_close(r_best, 1.21094762, 5e-4, 1e-3, "O1 global best r_hat vs Combine");
+    assert_close(
+        r_best,
+        1.21094762,
+        5e-4,
+        1e-3,
+        "O1 global best r_hat vs Combine",
+    );
 
     // Per-candidate global 2*(pen_k - pen_best) vs live Combine/RooFit (and exact Bern2 == Cheb2!).
     let ref_global_2dnll = [2.17892237, 6.62531745, 6.62531746, 0.0];
@@ -1831,7 +2013,8 @@ data = "data_obs"
     )
     .unwrap();
     assert_eq!(scan.points.len(), 17);
-    for (i, (pt, &(ref_2dnll, ref_idx))) in scan.points.iter().zip(combine_grid.iter()).enumerate() {
+    for (i, (pt, &(ref_2dnll, ref_idx))) in scan.points.iter().zip(combine_grid.iter()).enumerate()
+    {
         assert_eq!(
             pt.winning_combo,
             vec![ref_idx],
@@ -1887,8 +2070,20 @@ data = "data_obs"
 
     // Exact 68% envelope interval vs live Combine `MultiDimFit --algo singles`!
     let (lo68, hi68) = scan.interval_68.expect("O1 68% envelope interval");
-    assert_close(lo68, 0.94636786, 1e-3, 2e-3, "O1 68% interval lo vs Combine singles");
-    assert_close(hi68, 1.49501526, 1e-3, 2e-3, "O1 68% interval hi vs Combine singles");
+    assert_close(
+        lo68,
+        0.94636786,
+        1e-3,
+        2e-3,
+        "O1 68% interval lo vs Combine singles",
+    );
+    assert_close(
+        hi68,
+        1.49501526,
+        1e-3,
+        2e-3,
+        "O1 68% interval hi vs Combine singles",
+    );
     assert!(scan.best_fit.bma_free_energy() < scan.best_fit.penalized_nll);
 
     // 3. Discovery significance crossing the switching point (`idx=0` at r=0, `idx=3` at r_hat)!
@@ -1899,7 +2094,13 @@ data = "data_obs"
         &quiet,
     )
     .unwrap();
-    assert_close(sig_o1.significance, 5.05682, 2e-3, 1e-3, "O1 envelope Significance vs Combine");
+    assert_close(
+        sig_o1.significance,
+        5.05682,
+        2e-3,
+        1e-3,
+        "O1 envelope Significance vs Combine",
+    );
 
     // 4. AsymptoticLimits (observed + all 5 expected quantiles) vs live Combine!
     let lim_o1 = envelope_limits(
@@ -1909,7 +2110,13 @@ data = "data_obs"
         &quiet,
     )
     .unwrap();
-    assert_close(lim_o1.observed.unwrap(), 1.6874, 2e-3, 3e-3, "O1 envelope CLs obs vs Combine");
+    assert_close(
+        lim_o1.observed.unwrap(),
+        1.6874,
+        2e-3,
+        3e-3,
+        "O1 envelope CLs obs vs Combine",
+    );
     let exp_o1_ref = [0.2450, 0.3490, 0.5059, 0.7196, 0.9786];
     for (q, &er) in exp_o1_ref.iter().enumerate() {
         assert_close(
@@ -2109,24 +2316,73 @@ data = "data_obs"
     let (lumi_dj, elumi_dj) = fit_val(&fit_dj, "lumi");
     assert_close(r_dj, 1.0360929939, 5e-4, 5e-4, "O4 Dijet r_hat vs Combine");
     assert_close(er_dj, 0.4031291987, 1e-3, 3e-3, "O4 Dijet r_err vs Combine");
-    assert_close(p1_dj, 12.3825794893, 3e-2, 3e-3, "O4 Dijet p1_hat vs Combine");
+    assert_close(
+        p1_dj,
+        12.3825794893,
+        3e-2,
+        3e-3,
+        "O4 Dijet p1_hat vs Combine",
+    );
     // Note: p1 = 12.4 +/- 9.3 sits 1.3 sigma from bounds [0.1, 25.0], where Minuit2's internal
     // sin() transform compresses the reported error to 8.49; widening p1 bounds in live RooFit
     // (Strategy 2 Hesse) gives 9.3118, matching hep-combine's exact observed Hessian (9.3437) to 0.3%!
-    assert_close(ep1_dj, 9.3117987843, 5e-2, 5e-3, "O4 Dijet p1_err vs live RooFit exact Hesse");
-    assert_close(p2_dj, -3.5052815995, 5e-3, 2e-3, "O4 Dijet p2_hat vs Combine");
-    assert_close(ep2_dj, 0.7676548610, 5e-3, 5e-3, "O4 Dijet p2_err vs live RooFit exact Hesse");
-    assert_close(nb_dj, 1268.3628437329, 5e-2, 5e-4, "O4 Dijet nbkg_hat vs Combine");
-    assert_close(enb_dj, 39.3526883026, 5e-2, 3e-3, "O4 Dijet nbkg_err vs Combine");
+    assert_close(
+        ep1_dj,
+        9.3117987843,
+        5e-2,
+        5e-3,
+        "O4 Dijet p1_err vs live RooFit exact Hesse",
+    );
+    assert_close(
+        p2_dj,
+        -3.5052815995,
+        5e-3,
+        2e-3,
+        "O4 Dijet p2_hat vs Combine",
+    );
+    assert_close(
+        ep2_dj,
+        0.7676548610,
+        5e-3,
+        5e-3,
+        "O4 Dijet p2_err vs live RooFit exact Hesse",
+    );
+    assert_close(
+        nb_dj,
+        1268.3628437329,
+        5e-2,
+        5e-4,
+        "O4 Dijet nbkg_hat vs Combine",
+    );
+    assert_close(
+        enb_dj,
+        39.3526883026,
+        5e-2,
+        3e-3,
+        "O4 Dijet nbkg_err vs Combine",
+    );
     assert_close(lumi_dj, 0.0, 1e-3, 1e-3, "O4 Dijet lumi_hat vs Combine");
     assert_close(elumi_dj, 1.0, 2e-3, 2e-3, "O4 Dijet lumi_err vs Combine");
 
-    let sig_dj = significance_parametric(&m_dijet, &SignificanceOptions::default(), &quiet).unwrap();
-    assert_close(sig_dj.significance, 2.7048, 2e-3, 1e-3, "O4 Dijet Significance vs Combine");
+    let sig_dj =
+        significance_parametric(&m_dijet, &SignificanceOptions::default(), &quiet).unwrap();
+    assert_close(
+        sig_dj.significance,
+        2.7048,
+        2e-3,
+        1e-3,
+        "O4 Dijet Significance vs Combine",
+    );
 
     let lim_dj = asymptotic_limits_parametric(&m_dijet, &LimitsOptions::default(), &quiet).unwrap();
     // Exact 11-bin RooFit Asimov oracle (avoids Combine RooBinSamplingPdf variable-bin last-bin drop).
-    assert_close(lim_dj.observed.unwrap(), 1.727497, 2e-3, 2e-3, "O4 Dijet CLs obs vs live Combine/RooFit");
+    assert_close(
+        lim_dj.observed.unwrap(),
+        1.727497,
+        2e-3,
+        2e-3,
+        "O4 Dijet CLs obs vs live Combine/RooFit",
+    );
     let exp_dj_ref = [0.403937, 0.541303, 0.759209, 1.073561, 1.458392];
     for (q, &er) in exp_dj_ref.iter().enumerate() {
         assert_close(
@@ -2144,19 +2400,60 @@ data = "data_obs"
     // the exact live RooFit/Combine oracle below, matching hep-combine's closed-form Laurent
     // integral to < 1e-6 on r_hat!
     let fit_laur = fit_parametric(&m_laurent, &[], None, &quiet).unwrap();
-    assert!(fit_laur.converged, "O4 Laurent fit failed: {}", fit_laur.message);
+    assert!(
+        fit_laur.converged,
+        "O4 Laurent fit failed: {}",
+        fit_laur.message
+    );
     let (r_l, er_l) = fit_val(&fit_laur, "r");
     let (c1_l, ec1_l) = fit_val(&fit_laur, "c1");
     let (nb_l, enb_l) = fit_val(&fit_laur, "nbkg");
     assert_close(r_l, 1.2907937331, 1e-4, 1e-4, "O4 Laurent r_hat vs Combine");
-    assert_close(er_l, 0.3754219298, 1e-3, 2e-3, "O4 Laurent r_err vs Combine");
-    assert_close(c1_l, 1000.0296337795, 0.5, 1e-3, "O4 Laurent c1_hat vs Combine");
-    assert_close(ec1_l, 524.0189849535, 2.0, 5e-3, "O4 Laurent c1_err vs Combine");
-    assert_close(nb_l, 1256.9143373869, 2e-2, 2e-4, "O4 Laurent nbkg_hat vs Combine");
-    assert_close(enb_l, 38.4681588989, 5e-2, 2e-3, "O4 Laurent nbkg_err vs Combine");
+    assert_close(
+        er_l,
+        0.3754219298,
+        1e-3,
+        2e-3,
+        "O4 Laurent r_err vs Combine",
+    );
+    assert_close(
+        c1_l,
+        1000.0296337795,
+        0.5,
+        1e-3,
+        "O4 Laurent c1_hat vs Combine",
+    );
+    assert_close(
+        ec1_l,
+        524.0189849535,
+        2.0,
+        5e-3,
+        "O4 Laurent c1_err vs Combine",
+    );
+    assert_close(
+        nb_l,
+        1256.9143373869,
+        2e-2,
+        2e-4,
+        "O4 Laurent nbkg_hat vs Combine",
+    );
+    assert_close(
+        enb_l,
+        38.4681588989,
+        5e-2,
+        2e-3,
+        "O4 Laurent nbkg_err vs Combine",
+    );
 
-    let sig_laur = significance_parametric(&m_laurent, &SignificanceOptions::default(), &quiet).unwrap();
-    assert_close(sig_laur.significance, 3.7667, 2e-3, 1e-3, "O4 Laurent Significance vs Combine");
+    let sig_laur =
+        significance_parametric(&m_laurent, &SignificanceOptions::default(), &quiet).unwrap();
+    assert_close(
+        sig_laur.significance,
+        3.7667,
+        2e-3,
+        1e-3,
+        "O4 Laurent Significance vs Combine",
+    );
 
     // --- 4B. Binary `.root` BinnedParametric (`hgg_multipdf_ws.root` `data_hist`) ---
     let ws_bin = read_rooworkspace(&fixture_path("wave3/hgg_multipdf_ws.root"), Some("w")).unwrap();
@@ -2182,9 +2479,19 @@ data = "data_obs"
             .bin_integrals_and_grad(bin_edges, &cw_bin.model.initial)
             .unwrap();
         let psum: f64 = probs.iter().sum();
-        assert_close(psum, 1.0, 1e-12, 1e-12, "O4 binary .root data_hist bin integral sum");
+        assert_close(
+            psum,
+            1.0,
+            1e-12,
+            1e-12,
+            "O4 binary .root data_hist bin integral sum",
+        );
     }
-    audit_gradient("O4 binary .root data_hist", &cw_bin.model, &cw_bin.model.initial);
+    audit_gradient(
+        "O4 binary .root data_hist",
+        &cw_bin.model,
+        &cw_bin.model.initial,
+    );
     let sig_fixed = vec![
         ("MH".to_string(), 125.0),
         ("sig_sigma".to_string(), 1.5),
@@ -2194,7 +2501,11 @@ data = "data_obs"
         ("sig_n2".to_string(), 4.5),
     ];
     let fit_bin = fit_parametric(&cw_bin.model, &sig_fixed, None, &quiet).unwrap();
-    assert!(fit_bin.converged, "O4 binary .root data_hist fit failed: {}", fit_bin.message);
+    assert!(
+        fit_bin.converged,
+        "O4 binary .root data_hist fit failed: {}",
+        fit_bin.message
+    );
 }
 
 // =============================================================================
@@ -2244,8 +2555,14 @@ A autoMCStats 10
         .expect("compile hybrid_o5.txt");
     let mut model = cw.model;
     assert_eq!(model.channels.len(), 2);
-    assert!(matches!(model.channels[0], ParametricChannel::Unbinned { .. }));
-    assert!(matches!(model.channels[1], ParametricChannel::BinnedTemplate { .. }));
+    assert!(matches!(
+        model.channels[0],
+        ParametricChannel::Unbinned { .. }
+    ));
+    assert!(matches!(
+        model.channels[1],
+        ParametricChannel::BinnedTemplate { .. }
+    ));
     assert_eq!(model.channels[0].name(), "ch_hgg");
     assert_eq!(model.channels[1].name(), "A");
 
@@ -2264,9 +2581,16 @@ A autoMCStats 10
     for cname in ["lumi", "bnorm", "jes"] {
         let cidx = model.index(cname).unwrap();
         let count = model.constraints.iter().filter(|c| c.index == cidx).count();
-        assert_eq!(count, 1, "constraint '{cname}' must appear exactly once, got {count}");
+        assert_eq!(
+            count, 1,
+            "constraint '{cname}' must appear exactly once, got {count}"
+        );
     }
-    assert_eq!(model.constraints.len(), 3, "expected exactly 3 canonical Gaussian constraints (lumi, bnorm, jes)");
+    assert_eq!(
+        model.constraints.len(),
+        3,
+        "expected exactly 3 canonical Gaussian constraints (lumi, bnorm, jes)"
+    );
     if let ParametricChannel::BinnedTemplate {
         model: ref bm,
         ref skip_constraints,
@@ -2292,7 +2616,11 @@ A autoMCStats 10
 
     // 3. Combined MLE & Hesse errors vs live Combine `FitDiagnostics` (`status=0, covQual=3`)!
     let fit_comb = fit_parametric(&model, &[], None, &quiet).unwrap();
-    assert!(fit_comb.converged, "O5 hybrid fit failed: {}", fit_comb.message);
+    assert!(
+        fit_comb.converged,
+        "O5 hybrid fit failed: {}",
+        fit_comb.message
+    );
     let (r_hat, r_err) = fit_val(&fit_comb, "r");
     let (lumi_hat, lumi_err) = fit_val(&fit_comb, "lumi");
     let (bnorm_hat, bnorm_err) = fit_val(&fit_comb, "bnorm");
@@ -2300,18 +2628,90 @@ A autoMCStats 10
     let (bscale_hat, bscale_err) = fit_val(&fit_comb, "bkg_scale");
     let (lam_hat, lam_err) = fit_val(&fit_comb, "bkg_exp_lam");
 
-    assert_close(r_hat, 0.7387670960, 5e-4, 1e-3, "O5 hybrid r_hat vs Combine");
-    assert_close(r_err, 0.4346545340, 2e-3, 5e-3, "O5 hybrid r_err vs Combine");
-    assert_close(lumi_hat, 0.2008584558, 2e-3, 5e-3, "O5 hybrid lumi_hat vs Combine");
-    assert_close(lumi_err, 0.9439482126, 3e-3, 5e-3, "O5 hybrid lumi_err vs Combine");
-    assert_close(bnorm_hat, 0.3936215327, 2e-3, 5e-3, "O5 hybrid bnorm_hat vs Combine");
-    assert_close(bnorm_err, 0.7848558811, 3e-3, 5e-3, "O5 hybrid bnorm_err vs Combine");
-    assert_close(jes_hat, -0.3819333217, 2e-3, 5e-3, "O5 hybrid jes_hat vs Combine");
-    assert_close(jes_err, 0.7341330088, 3e-3, 5e-3, "O5 hybrid jes_err vs Combine");
-    assert_close(bscale_hat, 0.6808973136, 1e-3, 2e-3, "O5 hybrid bkg_scale_hat vs Combine");
-    assert_close(bscale_err, 0.2740851371, 2e-3, 5e-3, "O5 hybrid bkg_scale_err vs Combine");
-    assert_close(lam_hat, -0.0053685927, 5e-4, 5e-3, "O5 hybrid bkg_exp_lam_hat vs Combine");
-    assert_close(lam_err, 0.0162314946, 8.5e-4, 3e-2, "O5 hybrid bkg_exp_lam_err vs Combine");
+    assert_close(
+        r_hat,
+        0.7387670960,
+        5e-4,
+        1e-3,
+        "O5 hybrid r_hat vs Combine",
+    );
+    assert_close(
+        r_err,
+        0.4346545340,
+        2e-3,
+        5e-3,
+        "O5 hybrid r_err vs Combine",
+    );
+    assert_close(
+        lumi_hat,
+        0.2008584558,
+        2e-3,
+        5e-3,
+        "O5 hybrid lumi_hat vs Combine",
+    );
+    assert_close(
+        lumi_err,
+        0.9439482126,
+        3e-3,
+        5e-3,
+        "O5 hybrid lumi_err vs Combine",
+    );
+    assert_close(
+        bnorm_hat,
+        0.3936215327,
+        2e-3,
+        5e-3,
+        "O5 hybrid bnorm_hat vs Combine",
+    );
+    assert_close(
+        bnorm_err,
+        0.7848558811,
+        3e-3,
+        5e-3,
+        "O5 hybrid bnorm_err vs Combine",
+    );
+    assert_close(
+        jes_hat,
+        -0.3819333217,
+        2e-3,
+        5e-3,
+        "O5 hybrid jes_hat vs Combine",
+    );
+    assert_close(
+        jes_err,
+        0.7341330088,
+        3e-3,
+        5e-3,
+        "O5 hybrid jes_err vs Combine",
+    );
+    assert_close(
+        bscale_hat,
+        0.6808973136,
+        1e-3,
+        2e-3,
+        "O5 hybrid bkg_scale_hat vs Combine",
+    );
+    assert_close(
+        bscale_err,
+        0.2740851371,
+        2e-3,
+        5e-3,
+        "O5 hybrid bkg_scale_err vs Combine",
+    );
+    assert_close(
+        lam_hat,
+        -0.0053685927,
+        5e-4,
+        5e-3,
+        "O5 hybrid bkg_exp_lam_hat vs Combine",
+    );
+    assert_close(
+        lam_err,
+        0.0162314946,
+        8.5e-4,
+        3e-2,
+        "O5 hybrid bkg_exp_lam_err vs Combine",
+    );
 
     // 4. Channel masking (`set_channel_masked`) verification:
     //    Masking A isolates ch_hgg; masking ch_hgg isolates A; combined sigma_r is strictly tighter!
@@ -2327,10 +2727,7 @@ A autoMCStats 10
     // Freeze unreferenced unconstrained parameters private to the masked ch_hgg channel.
     let fit_a = fit_parametric(
         &only_a,
-        &[
-            ("bkg_scale".into(), 1.0),
-            ("bkg_exp_lam".into(), -0.02),
-        ],
+        &[("bkg_scale".into(), 1.0), ("bkg_exp_lam".into(), -0.02)],
         None,
         &quiet,
     )
@@ -2351,7 +2748,13 @@ A autoMCStats 10
     );
     // Combined MLE must lie strictly between the two single-channel MLEs (ch_hgg ~ 0.615 < 0.739 < A ~ 2.0)
     // and match standalone ch_hgg MLE (r = 3.07515 / 5.0 = 0.61503)!
-    assert_close(r_hgg, 0.61503, 5e-4, 5e-4, "O5 masked only_hgg r_hat vs standalone");
+    assert_close(
+        r_hgg,
+        0.61503,
+        5e-4,
+        5e-4,
+        "O5 masked only_hgg r_hat vs standalone",
+    );
     assert!(
         r_hgg < r_hat && r_hat < r_a,
         "combined r_hat ({r_hat}) must lie strictly between ch_hgg ({r_hgg}) and A ({r_a})"
@@ -2364,12 +2767,23 @@ A autoMCStats 10
     // 5. Combined Significance & AsymptoticLimits vs live Combine!
     let sig_comb =
         significance_parametric(&model, &SignificanceOptions::default(), &quiet).unwrap();
-    assert_close(sig_comb.significance, 2.82794, 2e-3, 2e-3, "O5 hybrid Significance vs Combine");
+    assert_close(
+        sig_comb.significance,
+        2.82794,
+        2e-3,
+        2e-3,
+        "O5 hybrid Significance vs Combine",
+    );
 
-    let lim_comb =
-        asymptotic_limits_parametric(&model, &LimitsOptions::default(), &quiet).unwrap();
+    let lim_comb = asymptotic_limits_parametric(&model, &LimitsOptions::default(), &quiet).unwrap();
     // Live Combine with CMS_hgg_mass.setBins(1000) continuous Asimov:
-    assert_close(lim_comb.observed.unwrap(), 1.6412, 3e-3, 3e-3, "O5 hybrid CLs obs vs Combine");
+    assert_close(
+        lim_comb.observed.unwrap(),
+        1.6412,
+        3e-3,
+        3e-3,
+        "O5 hybrid CLs obs vs Combine",
+    );
     let exp_o5_ref = [0.2811, 0.4123, 0.6543, 1.0664, 1.6506];
     for (q, &er) in exp_o5_ref.iter().enumerate() {
         assert_close(
@@ -2383,4 +2797,3 @@ A autoMCStats 10
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-

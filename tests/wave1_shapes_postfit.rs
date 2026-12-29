@@ -32,10 +32,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch_dir(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "hep_combine_w1_{tag}_{}_{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("hep_combine_w1_{tag}_{}_{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -136,8 +133,20 @@ fn th2_shapes_expand_preserves_fast2d_order_edges_systematics_and_mcstats() {
             make_th2d("bkg", &x_edges, &y_edges, &bkg_nom, Some(&bkg_err)),
             make_th2d("bkg_morphUp", &x_edges, &y_edges, &bkg_up, Some(&bkg_err)),
             make_th2d("bkg_morphDown", &x_edges, &y_edges, &bkg_dn, Some(&bkg_err)),
-            make_th2d("sig_flat2dUp", &x_edges, &y_edges, &sig_u_up, Some(&sig_err)),
-            make_th2d("sig_flat2dDown", &x_edges, &y_edges, &sig_u_dn, Some(&sig_err)),
+            make_th2d(
+                "sig_flat2dUp",
+                &x_edges,
+                &y_edges,
+                &sig_u_up,
+                Some(&sig_err),
+            ),
+            make_th2d(
+                "sig_flat2dDown",
+                &x_edges,
+                &y_edges,
+                &sig_u_dn,
+                Some(&sig_err),
+            ),
             make_th2d("bkg_autoqUp", &x_edges, &y_edges, &bkg_up, Some(&bkg_err)),
             make_th2d("bkg_autoqDown", &x_edges, &y_edges, &bkg_dn, Some(&bkg_err)),
             make_th2d("data_obs", &x_edges, &y_edges, &data, None),
@@ -197,7 +206,10 @@ ch2d autoMCStats 0 0 1
     // Build model and verify pre-fit yields + autoMCStats + flat shapeU
     let model = Model::build(&expanded, Some(&mc), Some(extra)).unwrap();
     assert_eq!(model.bins.len(), 6);
-    assert!(model.bb.iter().all(|&b| b), "all 6 bins should have BB-lite active");
+    assert!(
+        model.bb.iter().all(|&b| b),
+        "all 6 bins should have BB-lite active"
+    );
     let flat_idx = model.index("flat2d").unwrap();
     assert!(model.is_flat(flat_idx));
 
@@ -210,7 +222,10 @@ ch2d autoMCStats 0 0 1
         .collect();
     let expected_sig = vec![1.0, 3.0, 5.0, 12.0, 2.0, 9.0];
     for (got, want) in prefit_sig.iter().zip(&expected_sig) {
-        assert!(close(*got, *want, 1e-10), "sig bin mismatch: {got} vs {want}");
+        assert!(
+            close(*got, *want, 1e-10),
+            "sig bin mismatch: {got} vs {want}"
+        );
     }
 
     // Fit converges cleanly on the 2D card
@@ -220,10 +235,7 @@ ch2d autoMCStats 0 0 1
     assert!(r_hat > 0.8 && r_hat < 2.2, "unexpected 2D r_hat = {r_hat}");
 
     // ValidateDatacards reads TH2 histograms cleanly with zero hard errors
-    let report = validate::validate(
-        card_path.to_str().unwrap(),
-        &ValidateOptions::default(),
-    );
+    let report = validate::validate(card_path.to_str().unwrap(), &ValidateOptions::default());
     assert!(
         report
             .findings
@@ -304,9 +316,18 @@ ch2d autoMCStats 0 0 1
     //   r     = 1.525381 (--minos poi 68% CL: -0.353174 / +0.391537; --robustFit --do95 95% CL: -0.6597 / +0.8072)
     //   lumi  = 0.081051 +/- 0.950369
     //   morph = 0.182742 +/- 0.681906
-    assert!(close(r_hat, 1.525381, 2e-4), "r_hat = {r_hat} vs Combine 1.525381");
-    assert!(close(lumi, 0.081051, 5e-4), "lumi = {lumi} vs Combine 0.081051");
-    assert!(close(morph, 0.182742, 5e-4), "morph = {morph} vs Combine 0.182742");
+    assert!(
+        close(r_hat, 1.525381, 2e-4),
+        "r_hat = {r_hat} vs Combine 1.525381"
+    );
+    assert!(
+        close(lumi, 0.081051, 5e-4),
+        "lumi = {lumi} vs Combine 0.081051"
+    );
+    assert!(
+        close(morph, 0.182742, 5e-4),
+        "morph = {morph} vs Combine 0.182742"
+    );
     assert!(
         close(diag.r_err_68_lo.unwrap(), 0.353174, 5e-4),
         "r_err_68_lo = {} vs Combine --minos poi 0.353174",
@@ -328,8 +349,20 @@ ch2d autoMCStats 0 0 1
         diag.r_err_95_hi.unwrap()
     );
     // Also verify exact DeltaNLL = delta_nll_95() at our 95% profile endpoints to < 1e-5!
-    let at_lo95 = fit(&model, &[("r".into(), r_hat - diag.r_err_95_lo.unwrap())], Some(&fs.result.point), &quiet).unwrap();
-    let at_hi95 = fit(&model, &[("r".into(), r_hat + diag.r_err_95_hi.unwrap())], Some(&fs.result.point), &quiet).unwrap();
+    let at_lo95 = fit(
+        &model,
+        &[("r".into(), r_hat - diag.r_err_95_lo.unwrap())],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
+    let at_hi95 = fit(
+        &model,
+        &[("r".into(), r_hat + diag.r_err_95_hi.unwrap())],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
     assert!((at_lo95.nll - fs.result.nll - delta_nll_95()).abs() < 1e-5);
     assert!((at_hi95.nll - fs.result.nll - delta_nll_95()).abs() < 1e-5);
 
@@ -337,15 +370,51 @@ ch2d autoMCStats 0 0 1
     //   norm_prefit: sig 32.0, bkg 118.0
     //   norm_fit_b:  sig 0.0,  bkg 129.962596
     //   norm_fit_s:  sig 49.002033, bkg 119.338201
-    let pre_bkg = diag.norm_prefit.as_ref().unwrap().iter().find(|n| n.process == "bkg").unwrap();
-    let fb_bkg = diag.norm_fit_b.as_ref().unwrap().iter().find(|n| n.process == "bkg").unwrap();
-    let fs_sig = diag.norm_fit_s.as_ref().unwrap().iter().find(|n| n.process == "sig").unwrap();
-    let fs_bkg = diag.norm_fit_s.as_ref().unwrap().iter().find(|n| n.process == "bkg").unwrap();
+    let pre_bkg = diag
+        .norm_prefit
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.process == "bkg")
+        .unwrap();
+    let fb_bkg = diag
+        .norm_fit_b
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.process == "bkg")
+        .unwrap();
+    let fs_sig = diag
+        .norm_fit_s
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.process == "sig")
+        .unwrap();
+    let fs_bkg = diag
+        .norm_fit_s
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|n| n.process == "bkg")
+        .unwrap();
 
     assert!(close(pre_bkg.value, 118.0, 1e-6));
-    assert!(close(fb_bkg.value, 129.962596, 1e-3), "fb_bkg = {} vs 129.962596", fb_bkg.value);
-    assert!(close(fs_sig.value, 49.002033, 1e-3), "fs_sig = {} vs 49.002033", fs_sig.value);
-    assert!(close(fs_bkg.value, 119.338201, 1e-3), "fs_bkg = {} vs 119.338201", fs_bkg.value);
+    assert!(
+        close(fb_bkg.value, 129.962596, 1e-3),
+        "fb_bkg = {} vs 129.962596",
+        fb_bkg.value
+    );
+    assert!(
+        close(fs_sig.value, 49.002033, 1e-3),
+        "fs_sig = {} vs 49.002033",
+        fs_sig.value
+    );
+    assert!(
+        close(fs_bkg.value, 119.338201, 1e-3),
+        "fs_bkg = {} vs 119.338201",
+        fs_bkg.value
+    );
 }
 
 #[test]
@@ -393,7 +462,10 @@ logm shapeN - 1.0
 
     let card = datacard::read(card_path.to_str().unwrap()).unwrap();
     let (expanded, mc, extra) = shapes::expand(&card, "120", &quiet).unwrap().unwrap();
-    assert!(extra.templates.iter().any(|t| t.log), "shapeN should set Template::log = true");
+    assert!(
+        extra.templates.iter().any(|t| t.log),
+        "shapeN should set Template::log = true"
+    );
     let model = Model::build(&expanded, Some(&mc), Some(extra)).unwrap();
     let res = fit(&model, &[], None, &quiet).unwrap();
     assert!(res.converged);
@@ -472,7 +544,10 @@ rate     10      40      5       20
 
     let (_, _, edges) = load_with_bin_edges(card_path.to_str().unwrap(), "120", &quiet).unwrap();
     assert_eq!(edges.len(), 2);
-    assert_eq!(edges[0], ("ch_hist".into(), BinEdges::OneD(vec![50.0, 150.0])));
+    assert_eq!(
+        edges[0],
+        ("ch_hist".into(), BinEdges::OneD(vec![50.0, 150.0]))
+    );
     assert_eq!(edges[1], ("ch_fake".into(), BinEdges::OneD(vec![0.0, 1.0])));
 }
 
@@ -584,13 +659,8 @@ beta  lnN - -    1.30
     );
 
     // Verify exact conditional mean shift when freezing `alpha=0.5`
-    let (pt_cond, cov_cond) = condition_covariance_and_point(
-        &model,
-        &fb.point,
-        &cov_b,
-        &["alpha=0.5".into()],
-    )
-    .unwrap();
+    let (pt_cond, cov_cond) =
+        condition_covariance_and_point(&model, &fb.point, &cov_b, &["alpha=0.5".into()]).unwrap();
     let expected_beta = fb.point[ib] + (cov_b[(ib, ia)] / cov_b[(ia, ia)]) * (0.5 - fb.point[ia]);
     let expected_var_beta = cov_b[(ib, ib)] - cov_b[(ib, ia)].powi(2) / cov_b[(ia, ia)];
     assert!(close(pt_cond[ia], 0.5, 1e-12));
@@ -645,13 +715,36 @@ beta  lnN - -    1.30
     )
     .unwrap();
 
-    let err_bkg2_unfrozen = unfrozen.channel("postfit", "sr").unwrap().process("bkg2").unwrap().errors[0];
-    let err_bkg2_frozen = frozen_lin.channel("postfit", "sr").unwrap().process("bkg2").unwrap().errors[0];
-    let err_bkg2_toys = frozen_toys.channel("postfit", "sr").unwrap().process("bkg2").unwrap().errors[0];
-    let err_bkg1_frozen = frozen_lin.channel("postfit", "sr").unwrap().process("bkg1").unwrap().errors[0];
+    let err_bkg2_unfrozen = unfrozen
+        .channel("postfit", "sr")
+        .unwrap()
+        .process("bkg2")
+        .unwrap()
+        .errors[0];
+    let err_bkg2_frozen = frozen_lin
+        .channel("postfit", "sr")
+        .unwrap()
+        .process("bkg2")
+        .unwrap()
+        .errors[0];
+    let err_bkg2_toys = frozen_toys
+        .channel("postfit", "sr")
+        .unwrap()
+        .process("bkg2")
+        .unwrap()
+        .errors[0];
+    let err_bkg1_frozen = frozen_lin
+        .channel("postfit", "sr")
+        .unwrap()
+        .process("bkg1")
+        .unwrap()
+        .errors[0];
 
     // Freezing `alpha` fixes `bkg1` completely (error = 0) and shrinks `bkg2`'s error by sqrt(1 - rho^2)!
-    assert!(err_bkg1_frozen < 1e-12, "bkg1 error should be 0 when alpha is frozen");
+    assert!(
+        err_bkg1_frozen < 1e-12,
+        "bkg1 error should be 0 when alpha is frozen"
+    );
     let expected_ratio = (1.0 - rho * rho).sqrt();
     let actual_ratio = err_bkg2_frozen / err_bkg2_unfrozen;
     assert!(
@@ -808,7 +901,10 @@ sr autoMCStats 0 0 1
     // JSON summary contains full metadata, edges, and matrices
     let j = summary.to_json();
     assert_eq!(j["postfit_source"], "fit_s");
-    assert_eq!(j["stages"]["postfit"]["sr"]["bin_edges"]["x"], serde_json::json!(x_edges));
+    assert_eq!(
+        j["stages"]["postfit"]["sr"]["bin_edges"]["x"],
+        serde_json::json!(x_edges)
+    );
     assert!(j["stages"]["postfit"]["sr"]["total_covar"].is_array());
     assert!(j["stages"]["postfit"]["sr"]["process_covariance"]["correlation"].is_array());
 }
@@ -898,7 +994,11 @@ ch2d autoMCStats 0 0 1
                 let flat = ix * 2 + iy;
                 let cell = h_data.cell(ix + 1, iy + 1).unwrap();
                 assert!(close(h_data.contents[cell], want_data, 1e-12));
-                assert!(close(h_tot.contents[cell], ch_sum.total_procs.values[flat], 1e-12));
+                assert!(close(
+                    h_tot.contents[cell],
+                    ch_sum.total_procs.values[flat],
+                    1e-12
+                ));
                 assert!(close(
                     h_tot.variance(cell).sqrt(),
                     ch_sum.total_procs.errors[flat],
@@ -925,7 +1025,11 @@ ch2d autoMCStats 0 0 1
         &quiet,
     )
     .unwrap();
-    let tot_errs = &all_frozen.channel("postfit", "ch2d").unwrap().total_procs.errors;
+    let tot_errs = &all_frozen
+        .channel("postfit", "ch2d")
+        .unwrap()
+        .total_procs
+        .errors;
     assert!(tot_errs.iter().all(|&e| e.is_finite() && e > 0.0));
 }
 
@@ -1028,8 +1132,20 @@ lumi lnN 1.02 1.02
 
     // Directly verify profile NLL rises by delta_nll_95() at r_hat - lo95 and r_hat + hi95
     let rise_95 = delta_nll_95();
-    let at_lo = fit(&model, &[("r".into(), r_hat - lo95)], Some(&fs.result.point), &quiet).unwrap();
-    let at_hi = fit(&model, &[("r".into(), r_hat + hi95)], Some(&fs.result.point), &quiet).unwrap();
+    let at_lo = fit(
+        &model,
+        &[("r".into(), r_hat - lo95)],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
+    let at_hi = fit(
+        &model,
+        &[("r".into(), r_hat + hi95)],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
     assert!(
         (at_lo.nll - fs.result.nll - rise_95).abs() < 1e-4,
         "NLL rise at lower 95% bound: {} vs {rise_95}",
@@ -1186,7 +1302,10 @@ sr autoMCStats 0 0 1
     let fs_preds = preds.fit_s.as_ref().unwrap();
     assert_eq!(fs_preds.len(), n_toys);
     for (idx, p) in fs_preds.iter().enumerate() {
-        assert_eq!(p.toy, idx, "toy traces must be in deterministic 0..toys order");
+        assert_eq!(
+            p.toy, idx,
+            "toy traces must be in deterministic 0..toys order"
+        );
         assert_eq!(p.bin_totals.len(), 3);
         assert_eq!(p.process_norms.len(), 2);
     }
@@ -1228,7 +1347,10 @@ sr autoMCStats 0 0 1
     let j = diag_toys.to_json();
     assert!(j["norm_prefit"]["sr/bkg"]["value"].is_f64());
     assert!(j["norm_fit_s"]["sr/sig"]["error"].is_f64());
-    assert_eq!(j["predictions_per_toy"]["fit_s"].as_array().unwrap().len(), n_toys);
+    assert_eq!(
+        j["predictions_per_toy"]["fit_s"].as_array().unwrap().len(),
+        n_toys
+    );
 }
 
 #[test]
@@ -1323,7 +1445,11 @@ sr autoMCStats 0 0 1
     assert_eq!(prefit_res.covariance.len(), m);
     for i in 0..m {
         for j in 0..m {
-            let want = if i == j { prefit_res.params[i].error.powi(2) } else { 0.0 };
+            let want = if i == j {
+                prefit_res.params[i].error.powi(2)
+            } else {
+                0.0
+            };
             assert!(close(prefit_res.covariance[i][j], want, 1e-12));
         }
     }

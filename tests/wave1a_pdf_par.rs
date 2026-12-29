@@ -74,8 +74,20 @@ fn pdf02_fft_buffer_fraction_half_per_side_matches_roofit() {
     let p101_01 = fft_01.eval_norm(&[101.0], &dom, &[]).unwrap();
     // RooFit with _bufFrac = 0.1 (5% per side): p(149) = 0.013952, p(101) = 0.074497
     // (Old buggy 10%-per-side code gave p(149) = 0.003999 and p(101) = 0.087236!)
-    assert_rel_close("FFT bufFrac=0.1 p(149)", p149_01, 0.013_952_141_63, 2e-3, 1e-5);
-    assert_rel_close("FFT bufFrac=0.1 p(101)", p101_01, 0.074_496_957_5, 2e-3, 1e-5);
+    assert_rel_close(
+        "FFT bufFrac=0.1 p(149)",
+        p149_01,
+        0.013_952_141_63,
+        2e-3,
+        1e-5,
+    );
+    assert_rel_close(
+        "FFT bufFrac=0.1 p(101)",
+        p101_01,
+        0.074_496_957_5,
+        2e-3,
+        1e-5,
+    );
 
     let fft_02 = Pdf::FftConv(Box::new(
         FftConvPdf::new(0, phys, res)
@@ -85,8 +97,20 @@ fn pdf02_fft_buffer_fraction_half_per_side_matches_roofit() {
     let p149_02 = fft_02.eval_norm(&[149.0], &dom, &[]).unwrap();
     let p101_02 = fft_02.eval_norm(&[101.0], &dom, &[]).unwrap();
     // RooFit with _bufFrac = 0.2 (10% per side): p(149) = 0.004001, p(101) = 0.087237
-    assert_rel_close("FFT bufFrac=0.2 p(149)", p149_02, 0.004_000_687_608, 2e-3, 1e-5);
-    assert_rel_close("FFT bufFrac=0.2 p(101)", p101_02, 0.087_236_691_02, 2e-3, 1e-5);
+    assert_rel_close(
+        "FFT bufFrac=0.2 p(149)",
+        p149_02,
+        0.004_000_687_608,
+        2e-3,
+        1e-5,
+    );
+    assert_rel_close(
+        "FFT bufFrac=0.2 p(101)",
+        p101_02,
+        0.087_236_691_02,
+        2e-3,
+        1e-5,
+    );
 }
 
 #[test]
@@ -116,18 +140,26 @@ fn pdf05_add_pdf_plain_fractions_sum_gt_1_returns_err() {
     // Sum = 1.3 > 1.0 + 1e-5 must fail cleanly (no negative implicit weight!).
     let bad_params = [0.7, 0.6];
     assert!(add.component_weights(&[], &bad_params).is_err());
-    assert!(add.eval_norm_and_grad(&[125.0], &dom, &bad_params, &mut []).is_err());
-    assert!(add.integral_and_grad_at(&[], &dom, &bad_params, &mut []).is_err());
+    assert!(add
+        .eval_norm_and_grad(&[125.0], &dom, &bad_params, &mut [])
+        .is_err());
+    assert!(add
+        .integral_and_grad_at(&[], &dom, &bad_params, &mut [])
+        .is_err());
     assert!(add
         .eval_log_norm_batch(&[&[120.0, 125.0]], &dom, &bad_params, None, &mut [])
         .is_err());
     assert!(add
         .bin_integrals_and_grad(&[100.0, 125.0, 150.0], &bad_params)
         .is_err());
-    assert!(add.eval_unnorm_and_grad(&[125.0], &bad_params, &mut []).is_nan());
+    assert!(add
+        .eval_unnorm_and_grad(&[125.0], &bad_params, &mut [])
+        .is_nan());
 
     // Valid sum <= 1.0 and tiny floating-point overshoot <= 1e-5 still succeed.
-    assert!(add.eval_norm_and_grad(&[125.0], &dom, &[0.4, 0.3], &mut []).is_ok());
+    assert!(add
+        .eval_norm_and_grad(&[125.0], &dom, &[0.4, 0.3], &mut [])
+        .is_ok());
     assert!(add
         .eval_norm_and_grad(&[125.0], &dom, &[0.5, 0.5 + 1e-9], &mut [])
         .is_ok());
@@ -140,10 +172,22 @@ fn pdf06_spline1d_polynomial_out_of_range_and_periodic() {
 
     let poly = Spline1DCurve::new(&xs, &ys, "POLYNOMIAL").expect("POLYNOMIAL spline");
     for (&xk, &yk) in xs.iter().zip(&ys) {
-        assert_rel_close(&format!("POLYNOMIAL knot {xk}"), poly.eval(xk), yk, 1e-11, 1e-11);
+        assert_rel_close(
+            &format!("POLYNOMIAL knot {xk}"),
+            poly.eval(xk),
+            yk,
+            1e-11,
+            1e-11,
+        );
     }
     // Exact RooFit 6.34 / GSL POLYNOMIAL oracle at MH = 111.0 from 08_findings_pdf.md:
-    assert_rel_close("POLYNOMIAL(111.0)", poly.eval(111.0), 82.209_897_395_7, 1e-9, 1e-9);
+    assert_rel_close(
+        "POLYNOMIAL(111.0)",
+        poly.eval(111.0),
+        82.209_897_395_7,
+        1e-9,
+        1e-9,
+    );
 
     // Analytic derivative matches central finite differences across interior points.
     for x in [111.0, 115.5, 123.4, 128.2, 136.7] {
@@ -154,7 +198,14 @@ fn pdf06_spline1d_polynomial_out_of_range_and_periodic() {
     }
 
     // Out-of-range arguments must return NaN (and Err from try_eval_and_deriv), never extrapolate!
-    for algo in ["CSPLINE", "LINEAR", "AKIMA", "PCHIP", "NOTAKNOT", "POLYNOMIAL"] {
+    for algo in [
+        "CSPLINE",
+        "LINEAR",
+        "AKIMA",
+        "PCHIP",
+        "NOTAKNOT",
+        "POLYNOMIAL",
+    ] {
         let curve = Spline1DCurve::new(&xs, &ys, algo).unwrap();
         assert!(curve.eval(143.0).is_nan(), "{algo}: x=143 should be NaN");
         assert!(curve.eval(105.0).is_nan(), "{algo}: x=105 should be NaN");
@@ -186,7 +237,13 @@ fn pdf08_landau_deep_left_tail_matches_roofit_and_asymptotic() {
         .eval_norm_and_grad(&[125.0], &dom, &params, &mut grad)
         .unwrap();
     // RooFit 6.34: 2.777746548e-24 (with Z ~ 2.0628 on [100, 150])
-    assert_rel_close("Landau(140,3) norm at lam=-5", p_m5, 2.777_746_548e-24, 1e-6, 0.0);
+    assert_rel_close(
+        "Landau(140,3) norm at lam=-5",
+        p_m5,
+        2.777_746_548e-24,
+        1e-6,
+        0.0,
+    );
 
     // Analytic gradient at lam = -5 matches central FD (use small h because d^3/dlam^3 scales as u0^2).
     for k in 0..2 {
@@ -198,15 +255,42 @@ fn pdf08_landau_deep_left_tail_matches_roofit_and_asymptotic() {
         let vp = landau.eval_norm(&[125.0], &dom, &pp).unwrap();
         let vm = landau.eval_norm(&[125.0], &dom, &pm).unwrap();
         let fd = (vp - vm) / (2.0 * h);
-        assert_rel_close(&format!("Landau grad[{k}] at lam=-5"), grad[k], fd, 1e-6, 0.0);
+        assert_rel_close(
+            &format!("Landau grad[{k}] at lam=-5"),
+            grad[k],
+            fd,
+            1e-6,
+            0.0,
+        );
     }
 
     // Deep left-tail values match exact contour integral down to f64 underflow (~lam = -7.5).
-    assert_rel_close("landau_pdf(-5.0)", landau_pdf(-5.0), 5.729_968_270_573e-24, 1e-9, 0.0);
-    assert_rel_close("landau_pdf(-6.0)", landau_pdf(-6.0), 1.705_107_444_785e-64, 1e-9, 0.0);
-    assert_rel_close("landau_pdf(-7.0)", landau_pdf(-7.0), 4.976_677_012_644e-175, 1e-9, 0.0);
+    assert_rel_close(
+        "landau_pdf(-5.0)",
+        landau_pdf(-5.0),
+        5.729_968_270_573e-24,
+        1e-9,
+        0.0,
+    );
+    assert_rel_close(
+        "landau_pdf(-6.0)",
+        landau_pdf(-6.0),
+        1.705_107_444_785e-64,
+        1e-9,
+        0.0,
+    );
+    assert_rel_close(
+        "landau_pdf(-7.0)",
+        landau_pdf(-7.0),
+        4.976_677_012_644e-175,
+        1e-9,
+        0.0,
+    );
     let (p_m75, dp_m75, cdf_m75) = landau_pdf_deriv_cdf(-7.5);
-    assert!(p_m75 > 0.0 && p_m75.is_finite(), "lam=-7.5 must be > 0, got {p_m75}");
+    assert!(
+        p_m75 > 0.0 && p_m75.is_finite(),
+        "lam=-7.5 must be > 0, got {p_m75}"
+    );
     assert!(dp_m75 > 0.0 && cdf_m75 > 0.0);
 
     // Log-density continuity and derivative accuracy across the -7.0 contour/asymptotic seam.
@@ -214,13 +298,19 @@ fn pdf08_landau_deep_left_tail_matches_roofit_and_asymptotic() {
     let (lp_below, dlp_below) = landau_log_pdf_and_deriv(-7.001);
     assert!(lp_above.is_finite() && lp_below.is_finite());
     let fd_seam = (lp_above - lp_below) / 0.002;
-    assert_rel_close("landau log_pdf seam deriv", 0.5 * (dlp_above + dlp_below), fd_seam, 1e-3, 1e-3);
+    assert_rel_close(
+        "landau log_pdf seam deriv",
+        0.5 * (dlp_above + dlp_below),
+        fd_seam,
+        1e-3,
+        1e-3,
+    );
 
     let (lp_deep, dlp_deep) = landau_log_pdf_and_deriv(-10.0);
     assert!(lp_deep.is_finite() && lp_deep < -8000.0);
     let h = 1e-6;
-    let fd_deep = (landau_log_pdf_and_deriv(-10.0 + h).0 - landau_log_pdf_and_deriv(-10.0 - h).0)
-        / (2.0 * h);
+    let fd_deep =
+        (landau_log_pdf_and_deriv(-10.0 + h).0 - landau_log_pdf_and_deriv(-10.0 - h).0) / (2.0 * h);
     assert_rel_close("landau log_pdf deriv at -10", dlp_deep, fd_deep, 1e-6, 1e-6);
 }
 
@@ -245,7 +335,13 @@ fn pdf12_poisson_upper_endpoint_and_protect_negative() {
     let h = 1e-6;
     let zp = pois.integral_and_grad(&dom, &[4.5 + h], &mut []).unwrap();
     let zm = pois.integral_and_grad(&dom, &[4.5 - h], &mut []).unwrap();
-    assert_rel_close("RooPoisson dZ/dmu", dz[0], (zp - zm) / (2.0 * h), 1e-7, 1e-10);
+    assert_rel_close(
+        "RooPoisson dZ/dmu",
+        dz[0],
+        (zp - zm) / (2.0 * h),
+        1e-7,
+        1e-10,
+    );
 
     // Normalized density at k = 4 and NLL across the 6 oracle events.
     let p4 = pois.eval_norm(&[4.0], &dom, &params).unwrap();
@@ -278,7 +374,13 @@ fn pdf12_poisson_upper_endpoint_and_protect_negative() {
         1e-15,
     );
     let p_prot = pois_prot.eval_norm(&[3.0], &dom, &[-1.0]).unwrap();
-    assert_rel_close("RooPoisson protect_negative norm", p_prot, 1.0 / 11.0, 1e-12, 1e-15);
+    assert_rel_close(
+        "RooPoisson protect_negative norm",
+        p_prot,
+        1.0 / 11.0,
+        1e-12,
+        1e-15,
+    );
     assert!(pois.integral_and_grad(&dom, &[-1.0], &mut []).is_err());
 }
 
@@ -298,9 +400,17 @@ fn pdf13_cbshape_and_voigtian_negative_sigma_parity() {
     let p_neg_alp = [125.0, 2.0, -1.5, 3.0];
     for xv in [115.0, 124.0, 126.5, 132.0, 140.0] {
         let mut g = vec![0.0; 4];
-        let v1 = cb.eval_norm_and_grad(&[xv], &dom, &p_neg_sig, &mut g).unwrap();
+        let v1 = cb
+            .eval_norm_and_grad(&[xv], &dom, &p_neg_sig, &mut g)
+            .unwrap();
         let v2 = cb.eval_norm(&[xv], &dom, &p_neg_alp).unwrap();
-        assert_rel_close(&format!("CB(-sigma) vs CB(-alpha) x={xv}"), v1, v2, 1e-12, 1e-14);
+        assert_rel_close(
+            &format!("CB(-sigma) vs CB(-alpha) x={xv}"),
+            v1,
+            v2,
+            1e-12,
+            1e-14,
+        );
         for k in 0..4 {
             let h = 1e-6 * p_neg_sig[k].abs().max(1.0);
             let mut pp = p_neg_sig;
@@ -310,7 +420,13 @@ fn pdf13_cbshape_and_voigtian_negative_sigma_parity() {
             let fd = (cb.eval_norm(&[xv], &dom, &pp).unwrap()
                 - cb.eval_norm(&[xv], &dom, &pm).unwrap())
                 / (2.0 * h);
-            assert_rel_close(&format!("CB(-sigma) grad[{k}] x={xv}"), g[k], fd, 1e-5, 1e-8);
+            assert_rel_close(
+                &format!("CB(-sigma) grad[{k}] x={xv}"),
+                g[k],
+                fd,
+                1e-5,
+                1e-8,
+            );
         }
     }
 
@@ -325,9 +441,17 @@ fn pdf13_cbshape_and_voigtian_negative_sigma_parity() {
     let vp_pos = [125.0, 2.5, 1.5];
     for xv in [118.0, 125.0, 131.0] {
         let mut g = vec![0.0; 3];
-        let v1 = voigt.eval_norm_and_grad(&[xv], &dom, &vp_neg, &mut g).unwrap();
+        let v1 = voigt
+            .eval_norm_and_grad(&[xv], &dom, &vp_neg, &mut g)
+            .unwrap();
         let v2 = voigt.eval_norm(&[xv], &dom, &vp_pos).unwrap();
-        assert_rel_close(&format!("Voigt(-sigma) vs Voigt(+sigma) x={xv}"), v1, v2, 1e-12, 1e-14);
+        assert_rel_close(
+            &format!("Voigt(-sigma) vs Voigt(+sigma) x={xv}"),
+            v1,
+            v2,
+            1e-12,
+            1e-14,
+        );
         for k in 0..3 {
             let h = 1e-6 * vp_neg[k].abs().max(1.0);
             let mut pp = vp_neg;
@@ -337,7 +461,13 @@ fn pdf13_cbshape_and_voigtian_negative_sigma_parity() {
             let fd = (voigt.eval_norm(&[xv], &dom, &pp).unwrap()
                 - voigt.eval_norm(&[xv], &dom, &pm).unwrap())
                 / (2.0 * h);
-            assert_rel_close(&format!("Voigt(-sigma) grad[{k}] x={xv}"), g[k], fd, 1e-5, 1e-8);
+            assert_rel_close(
+                &format!("Voigt(-sigma) grad[{k}] x={xv}"),
+                g[k],
+                fd,
+                1e-5,
+                1e-8,
+            );
         }
     }
 }
@@ -354,8 +484,12 @@ fn pdf15_parametric_shape_bin_propagates_inner_integral_err() {
         bin_edges: vec![100.0, 120.0, 140.0, 160.0],
     };
     let bad_params = [0.0]; // sigma = 0 -> Gaussian integral returns Err
-    assert!(psb.try_eval_unnorm_and_grad(&[125.0], &bad_params, &mut []).is_err());
-    assert!(psb.eval_unnorm_and_grad(&[125.0], &bad_params, &mut []).is_nan());
+    assert!(psb
+        .try_eval_unnorm_and_grad(&[125.0], &bad_params, &mut [])
+        .is_err());
+    assert!(psb
+        .eval_unnorm_and_grad(&[125.0], &bad_params, &mut [])
+        .is_nan());
     // Both full-range and sub-range normalized evaluation propagate Err cleanly.
     assert!(psb
         .eval_norm_and_grad(&[125.0], &[(100.0, 160.0)], &bad_params, &mut [])
@@ -387,8 +521,8 @@ fn pdf16_generic_pdf_typed_quad_error_no_loose_relaxation() {
     );
 
     // GenericPdf must fail cleanly rather than silently accepting rtol = 1e-4.
-    let gen = GenericPdf::from_str("1.0 + 0.9 * sin(200000.0 * @0)", vec![GenericArg::Obs(0)])
-        .unwrap();
+    let gen =
+        GenericPdf::from_str("1.0 + 0.9 * sin(200000.0 * @0)", vec![GenericArg::Obs(0)]).unwrap();
     let res = gen.integral_and_grad_at(&[], &[(0.0, 1.0)], &[], &mut []);
     let msg = res.expect_err("GenericPdf must refuse loose rtol > 1e-8");
     assert!(
@@ -437,15 +571,11 @@ fn pdf20_overlapping_prod_pdf_sampling_matches_normalized_likelihood() {
     let dom = [(100.0, 150.0)];
 
     // Compute exact probability mass inside [123.5, 126.5] under the normalized likelihood on [100, 150].
-    let (expected_frac, _) = adaptive_integrate_vec(
-        123.5,
-        126.5,
-        0,
-        QuadConfig::default(),
-        &[125.0],
-        |xv, _| prod.eval_norm(&[xv], &dom, &[]).unwrap(),
-    )
-    .unwrap();
+    let (expected_frac, _) =
+        adaptive_integrate_vec(123.5, 126.5, 0, QuadConfig::default(), &[125.0], |xv, _| {
+            prod.eval_norm(&[xv], &dom, &[]).unwrap()
+        })
+        .unwrap();
     assert!(
         expected_frac > 0.45 && expected_frac < 0.95,
         "expected normalized peak mass in (0.45, 0.95) (got {expected_frac:.4})"
@@ -473,7 +603,10 @@ fn par01_unbinned_out_of_range_events_filtered_with_warning() {
         obs_idx: 0,
         lambda: ParamRef::Const(-0.025),
     });
-    let in_range = exp_pdf.sample(&[(100.0, 180.0)], &[], 400, &mut rng).unwrap()[0].clone();
+    let in_range = exp_pdf
+        .sample(&[(100.0, 180.0)], &[], 400, &mut rng)
+        .unwrap()[0]
+        .clone();
 
     let build_model = |events: Vec<f64>| -> ParametricModel {
         let mut m = ParametricModel::new();
@@ -523,7 +656,13 @@ fn par01_unbinned_out_of_range_events_filtered_with_warning() {
     let fit_filtered = fit_parametric(&m_filtered, &[], None, &quiet).unwrap();
     assert!(fit_filtered.converged);
     assert!(!fit_filtered.warnings.is_empty());
-    assert_rel_close("PAR-01 add_channel nll", fit_filtered.nll, fit_clean.nll, 1e-12, 1e-12);
+    assert_rel_close(
+        "PAR-01 add_channel nll",
+        fit_filtered.nll,
+        fit_clean.nll,
+        1e-12,
+        1e-12,
+    );
     assert_rel_close(
         "PAR-01 add_channel nbkg",
         fit_filtered.values[0],
@@ -551,7 +690,13 @@ fn par01_unbinned_out_of_range_events_filtered_with_warning() {
         "expected out-of-range warning on direct channel mutation, got: {:?}",
         fit_direct.warnings
     );
-    assert_rel_close("PAR-01 direct nll", fit_direct.nll, fit_clean.nll, 1e-12, 1e-12);
+    assert_rel_close(
+        "PAR-01 direct nll",
+        fit_direct.nll,
+        fit_clean.nll,
+        1e-12,
+        1e-12,
+    );
     assert_rel_close(
         "PAR-01 direct lam",
         fit_direct.values[1],
@@ -570,8 +715,13 @@ fn par11_par12_bound_sliced_covariance_neg_var_and_asymptotic_error() {
         obs_idx: 0,
         lambda: ParamRef::Const(0.01), // rising spectrum -> pulls lam up to bound -0.0001!
     });
-    let xs = flat_pdf.sample(&[(100.0, 180.0)], &[], 400, &mut rng).unwrap()[0].clone();
-    let weights: Vec<f64> = (0..400).map(|i| if i % 2 == 0 { 0.5 } else { 2.5 }).collect();
+    let xs = flat_pdf
+        .sample(&[(100.0, 180.0)], &[], 400, &mut rng)
+        .unwrap()[0]
+        .clone();
+    let weights: Vec<f64> = (0..400)
+        .map(|i| if i % 2 == 0 { 0.5 } else { 2.5 })
+        .collect();
 
     let build = |weighted: bool| -> ParametricModel {
         let mut m = ParametricModel::new();
@@ -784,7 +934,13 @@ fn par15_weighted_toys_and_formula_constraint_gobs() {
     // Asimov sets formula_constraint_gobs[0] = a + b = 0.3 so gradient at truth is 0.
     let truth = [200.0, 0.5, -0.2];
     let asimov = generate_asimov_parametric_at(&m, &truth).unwrap();
-    assert_rel_close("PAR-15 Asimov fc gobs", asimov.formula_constraint_gobs[0], 0.3, 1e-12, 1e-12);
+    assert_rel_close(
+        "PAR-15 Asimov fc gobs",
+        asimov.formula_constraint_gobs[0],
+        0.3,
+        1e-12,
+        1e-12,
+    );
     let (_, gr_a) = asimov.nll_and_grad(&truth);
     assert!(gr_a[i_a].abs() < 1e-10 && gr_a[i_b].abs() < 1e-10);
 
@@ -805,14 +961,16 @@ fn par15_weighted_toys_and_formula_constraint_gobs() {
         }
     }
     let g_mean = gobs_draws.iter().sum::<f64>() / n_toys as f64;
-    let g_sd = (gobs_draws.iter().map(|v| (v - g_mean).powi(2)).sum::<f64>()
-        / (n_toys - 1) as f64)
-        .sqrt();
+    let g_sd =
+        (gobs_draws.iter().map(|v| (v - g_mean).powi(2)).sum::<f64>() / (n_toys - 1) as f64).sqrt();
     assert!((g_mean - 0.3).abs() < 0.12, "fc gobs mean {g_mean} vs 0.3");
     assert!((g_sd - 0.4).abs() < 0.10, "fc gobs sd {g_sd} vs 0.4");
 
     let w_mean = sumw_draws.iter().sum::<f64>() / n_toys as f64;
-    assert!((w_mean - 200.0).abs() < 15.0, "weighted toy mean sum_w {w_mean} vs 200.0");
+    assert!(
+        (w_mean - 200.0).abs() < 15.0,
+        "weighted toy mean sum_w {w_mean} vs 200.0"
+    );
 
     // Non-positive weights must return an explicit Err rather than silently dropping weights.
     let mut m_neg = m.clone();
@@ -851,10 +1009,19 @@ fn par15_weighted_toys_and_formula_constraint_gobs() {
     .unwrap();
     let btoy = generate_toy_parametric(&mb, &[100.0], &mut rng).unwrap();
     if let ParametricChannel::BinnedParametric { data, .. } = &btoy.channels[0] {
-        let s2 = data.sumw2.as_ref().expect("weighted binned toy must carry sumw2");
+        let s2 = data
+            .sumw2
+            .as_ref()
+            .expect("weighted binned toy must carry sumw2");
         for (c, s) in data.counts.iter().zip(s2) {
             if *c > 0.0 {
-                assert_rel_close("binned toy sumw2 / count == alpha (2.0)", s / c, 2.0, 1e-12, 1e-12);
+                assert_rel_close(
+                    "binned toy sumw2 / count == alpha (2.0)",
+                    s / c,
+                    2.0,
+                    1e-12,
+                    1e-12,
+                );
             }
         }
     }
@@ -895,7 +1062,11 @@ fn build_two_cand_discrete_model() -> DiscreteModel {
         obs_idx: 0,
         x_min: 100.0,
         x_max: 160.0,
-        coeffs: vec![ParamRef::Const(1.0), ParamRef::Param(i_b1), ParamRef::Param(i_b2)],
+        coeffs: vec![
+            ParamRef::Const(1.0),
+            ParamRef::Param(i_b1),
+            ParamRef::Param(i_b2),
+        ],
         squared_coeffs: false,
     });
 
@@ -942,7 +1113,13 @@ fn par05_par06_par07_par10_par17_discrete_correctness() {
 
     // PAR-17: Construction-time n_params freeze across later constant-mask mutations.
     let pen_bern_before = dm.penalty(&[2]).unwrap();
-    assert_rel_close("PAR-17 bern2 initial penalty", pen_bern_before, 1.0, 1e-12, 1e-12);
+    assert_rel_close(
+        "PAR-17 bern2 initial penalty",
+        pen_bern_before,
+        1.0,
+        1e-12,
+        1e-12,
+    );
     let mut dm_const = dm.clone();
     let i_b1 = dm_const.base.index("b1").unwrap();
     dm_const.base.constant.push(i_b1);
@@ -982,16 +1159,33 @@ fn par05_par06_par07_par10_par17_discrete_correctness() {
     );
 
     // PAR-05 & PAR-06: True envelope interval pull/coverage, median_pull_se, 3-state verdict & warnings.
-    let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(true).with_injected_signals(vec![1.0]).with_n_toys(16).with_seed(20261209).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
+    let cfg = BiasStudyConfig::default()
+        .with_truth_combos(vec![vec![0]])
+        .with_fit_fixed_combos(true)
+        .with_injected_signals(vec![1.0])
+        .with_n_toys(16)
+        .with_seed(20261209)
+        .with_strategy(EnvelopeStrategy::Exhaustive)
+        .with_pull_threshold(0.14);
     let study = run_bias_study(&dm, &cfg, &quiet).unwrap();
     let env = study
         .cells
         .iter()
         .find(|c| c.fit_label == "envelope")
         .expect("envelope cell");
-    assert!(env.n_converged >= 14, "low convergence: {}/16", env.n_converged);
+    assert!(
+        env.n_converged >= 14,
+        "low convergence: {}/16",
+        env.n_converged
+    );
     let expected_se = 1.253_314_137_315_500_1 * env.pull_width / (env.n_converged as f64).sqrt();
-    assert_rel_close("PAR-06 median_pull_se", env.median_pull_se, expected_se, 1e-12, 1e-12);
+    assert_rel_close(
+        "PAR-06 median_pull_se",
+        env.median_pull_se,
+        expected_se,
+        1e-12,
+        1e-12,
+    );
     // True envelope coverage should be well-behaved around 68% (not under-covering from a 0.5 bug)
     // and distinct from the naive symmetric winner-Hesse coverage / median pull.
     assert!(

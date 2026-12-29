@@ -169,7 +169,10 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
         }
     }
     if !observables_arr.is_empty() {
-        root.insert("observable".to_string(), toml::Value::Array(observables_arr));
+        root.insert(
+            "observable".to_string(),
+            toml::Value::Array(observables_arr),
+        );
     }
     if !parameters_arr.is_empty() {
         root.insert("parameter".to_string(), toml::Value::Array(parameters_arr));
@@ -246,7 +249,9 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
                     cmap.insert(
                         cname.clone(),
                         toml::Value::Array(
-                            vals.iter().map(|&i| toml::Value::Integer(i as i64)).collect(),
+                            vals.iter()
+                                .map(|&i| toml::Value::Integer(i as i64))
+                                .collect(),
                         ),
                     );
                 }
@@ -360,10 +365,7 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
             );
             if mc_idx == 0 {
                 if !fit_range_names.is_empty() {
-                    tbl.insert(
-                        "fit_ranges".to_string(),
-                        toml_string_vec(&fit_range_names),
-                    );
+                    tbl.insert("fit_ranges".to_string(), toml_string_vec(&fit_range_names));
                 } else if !fit_ranges.is_empty() {
                     let mut arr = Vec::with_capacity(fit_ranges.len());
                     for &(lo, hi) in &fit_ranges {
@@ -432,7 +434,9 @@ fn format_toml_inline_value(v: &toml::Value) -> String {
         toml::Value::Table(tbl) => {
             let parts: Vec<String> = tbl
                 .iter()
-                .map(|(k, val)| format!("{} = {}", format_toml_key(k), format_toml_inline_value(val)))
+                .map(|(k, val)| {
+                    format!("{} = {}", format_toml_key(k), format_toml_inline_value(val))
+                })
                 .collect();
             format!("{{ {} }}", parts.join(", "))
         }
@@ -452,7 +456,12 @@ fn format_toml_document(root: &toml::map::Map<String, toml::Value>) -> String {
             _ => false,
         };
         if !is_section {
-            let _ = writeln!(out, "{} = {}", format_toml_key(k), format_toml_inline_value(v));
+            let _ = writeln!(
+                out,
+                "{} = {}",
+                format_toml_key(k),
+                format_toml_inline_value(v)
+            );
         }
     }
     // 2. Top-level tables (`[workspace]`, `[named_sets]`, ...).
@@ -580,7 +589,9 @@ pub(super) fn parse_declarative_value(
     ];
     for key in obj.keys() {
         if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
-            return Err(format!("unknown top-level declarative workspace key '{key}'"));
+            return Err(format!(
+                "unknown top-level declarative workspace key '{key}'"
+            ));
         }
     }
 
@@ -990,13 +1001,12 @@ fn parse_decl_constraint(
     val: &JsonValue,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(String, String), String> {
-    let obj = val.as_object().ok_or_else(|| {
-        format!("parameter '{param_name}': constraint must be a table / object")
-    })?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| format!("parameter '{param_name}': constraint must be a table / object"))?;
     let kind = req_nonempty_string(obj, "kind", &format!("parameter '{param_name}'.constraint"))?
         .to_ascii_lowercase();
-    let gobs_name =
-        opt_string(obj, "global_obs")?.unwrap_or_else(|| format!("{param_name}_In"));
+    let gobs_name = opt_string(obj, "global_obs")?.unwrap_or_else(|| format!("{param_name}_In"));
     let pdf_name = opt_string(obj, "pdf_name")?.unwrap_or_else(|| format!("{param_name}_Pdf"));
 
     if graph.pdfs.contains_key(&pdf_name) {
@@ -1227,8 +1237,9 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
                 })?;
             let idx = match st_obj.get("index") {
                 Some(v) => parse_i32(v, &format!("category '{name}'.states[{i}].index"))?,
-                None => i32::try_from(i)
-                    .map_err(|_| format!("category '{name}': too many states"))?,
+                None => {
+                    i32::try_from(i).map_err(|_| format!("category '{name}': too many states"))?
+                }
             };
             states.push((label, idx));
         } else if let Some(pair) = item.as_array() {
@@ -1275,7 +1286,14 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
         None => false,
     };
 
-    Ok((RooCatDef { name, states, index }, is_discrete))
+    Ok((
+        RooCatDef {
+            name,
+            states,
+            index,
+        },
+        is_discrete,
+    ))
 }
 
 // =============================================================================
@@ -1371,7 +1389,9 @@ fn parse_decl_function_by_kind(
                 .ok_or_else(|| format!("product function '{name}' missing 'args' / 'factors'"))?;
             let factors = resolve_real_ref_list(v, &format!("{name}_factor"), graph)?;
             if factors.is_empty() {
-                return Err(format!("product function '{name}' cannot have empty factors"));
+                return Err(format!(
+                    "product function '{name}' cannot have empty factors"
+                ));
             }
             Ok(RooFuncDef::Product(factors))
         }
@@ -1383,7 +1403,9 @@ fn parse_decl_function_by_kind(
                 .ok_or_else(|| format!("addition function '{name}' missing 'args' / 'terms'"))?;
             let terms = resolve_real_ref_list(v, &format!("{name}_term"), graph)?;
             if terms.is_empty() {
-                return Err(format!("addition function '{name}' cannot have empty terms"));
+                return Err(format!(
+                    "addition function '{name}' cannot have empty terms"
+                ));
             }
             Ok(RooFuncDef::Addition(terms))
         }
@@ -1427,11 +1449,13 @@ fn parse_decl_function_by_kind(
                 Some(v) => parse_sym_log_kappas(v, name)?,
                 None => Vec::new(),
             };
-            let asym_log_kappas =
-                match obj.get("asym_log_kappas").or_else(|| obj.get("asym_kappas")) {
-                    Some(v) => parse_asym_log_kappas(v, name)?,
-                    None => Vec::new(),
-                };
+            let asym_log_kappas = match obj
+                .get("asym_log_kappas")
+                .or_else(|| obj.get("asym_kappas"))
+            {
+                Some(v) => parse_asym_log_kappas(v, name)?,
+                None => Vec::new(),
+            };
             let other_factors = match obj.get("other_factors").or_else(|| obj.get("factors")) {
                 Some(v) => resolve_real_ref_list(v, &format!("{name}_other"), graph)?,
                 None => Vec::new(),
@@ -1482,8 +1506,8 @@ fn parse_decl_function_by_kind(
         FuncKind::HistFunc => {
             let observables = if let Some(ov) = obj.get("observables") {
                 parse_string_list(ov, &format!("hist_func '{name}'.observables"))?
-            } else if let Some(x) = opt_string(obj, "observable")?
-                .or_else(|| opt_string(obj, "x").ok().flatten())
+            } else if let Some(x) =
+                opt_string(obj, "observable")?.or_else(|| opt_string(obj, "x").ok().flatten())
             {
                 vec![x]
             } else {
@@ -1559,7 +1583,8 @@ fn parse_decl_function_by_kind(
         }
         FuncKind::CmsHistFuncWrapper => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
-            let func = req_nonempty_string(obj, "func", &format!("cms_hist_func_wrapper '{name}'"))?;
+            let func =
+                req_nonempty_string(obj, "func", &format!("cms_hist_func_wrapper '{name}'"))?;
             let err = req_nonempty_string(obj, "err", &format!("cms_hist_func_wrapper '{name}'"))?;
             let idx = parse_usize(
                 obj.get("idx")
@@ -1576,8 +1601,9 @@ fn parse_decl_function_by_kind(
                 &format!("cms_hist_error_propagator '{name}'.funcs"),
             )?;
             let coeffs = parse_string_list(
-                obj.get("coeffs")
-                    .ok_or_else(|| format!("cms_hist_error_propagator '{name}' missing 'coeffs'"))?,
+                obj.get("coeffs").ok_or_else(|| {
+                    format!("cms_hist_error_propagator '{name}' missing 'coeffs'")
+                })?,
                 &format!("cms_hist_error_propagator '{name}'.coeffs"),
             )?;
             let binpars = match obj.get("binpars") {
@@ -1755,13 +1781,11 @@ pub(super) fn parse_vmorph_templates(
         Some(JsonValue::Array(pairs)) => {
             let mut out = Vec::with_capacity(pairs.len());
             for (i, item) in pairs.iter().enumerate() {
-                let pair = item.as_array().ok_or_else(|| {
-                    format!("{ctx}.vmorph_templates[{i}] must be [down, up]")
-                })?;
+                let pair = item
+                    .as_array()
+                    .ok_or_else(|| format!("{ctx}.vmorph_templates[{i}] must be [down, up]"))?;
                 if pair.len() != 2 {
-                    return Err(format!(
-                        "{ctx}.vmorph_templates[{i}] must have length 2"
-                    ));
+                    return Err(format!("{ctx}.vmorph_templates[{i}] must have length 2"));
                 }
                 let down = parse_f64_list(&pair[0], &format!("{ctx}.vmorph_templates[{i}][0]"))?;
                 let up = parse_f64_list(&pair[1], &format!("{ctx}.vmorph_templates[{i}][1]"))?;
@@ -1788,9 +1812,8 @@ pub(super) fn parse_bintypes_matrix(
                 let mut row = Vec::with_capacity(arr.len());
                 for (ci, item) in arr.iter().enumerate() {
                     let u = parse_usize(item, &format!("{ctx}.bintypes[{ri}][{ci}]"))?;
-                    let b = u32::try_from(u).map_err(|_| {
-                        format!("{ctx}.bintypes[{ri}][{ci}]={u} out of u32 range")
-                    })?;
+                    let b = u32::try_from(u)
+                        .map_err(|_| format!("{ctx}.bintypes[{ri}][{ci}]={u} out of u32 range"))?;
                     row.push(b);
                 }
                 out.push(row);
@@ -1853,10 +1876,14 @@ pub(super) fn parse_hmorph_vmorph_templates(
                             "{ctx}.vmorph_templates[{hp}][{vm}] must have length 2"
                         ));
                     }
-                    let dn =
-                        parse_f64_list(&pair[0], &format!("{ctx}.vmorph_templates[{hp}][{vm}][0]"))?;
-                    let up =
-                        parse_f64_list(&pair[1], &format!("{ctx}.vmorph_templates[{hp}][{vm}][1]"))?;
+                    let dn = parse_f64_list(
+                        &pair[0],
+                        &format!("{ctx}.vmorph_templates[{hp}][{vm}][0]"),
+                    )?;
+                    let up = parse_f64_list(
+                        &pair[1],
+                        &format!("{ctx}.vmorph_templates[{hp}][{vm}][1]"),
+                    )?;
                     hp_out.push((dn, up));
                 }
                 out.push(hp_out);
@@ -2183,7 +2210,9 @@ fn parse_decl_pdf_by_kind(
             } else if let Some(s) = opt_string(obj, "observable")? {
                 vec![s]
             } else {
-                return Err(format!("uniform pdf '{name}' missing 'observables' (or 'x')"));
+                return Err(format!(
+                    "uniform pdf '{name}' missing 'observables' (or 'x')"
+                ));
             };
             Ok(RooPdfDef::Uniform { observables })
         }
@@ -2324,11 +2353,15 @@ fn parse_decl_pdf_by_kind(
                 return Err(format!("bernstein pdf '{name}': 'coeffs' cannot be empty"));
             }
             let xmin = match obj.get("xmin") {
-                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("pdf '{name}'.xmin"))?),
+                Some(v) if !v.is_null() => {
+                    Some(parse_finite_f64(v, &format!("pdf '{name}'.xmin"))?)
+                }
                 _ => None,
             };
             let xmax = match obj.get("xmax") {
-                Some(v) if !v.is_null() => Some(parse_finite_f64(v, &format!("pdf '{name}'.xmax"))?),
+                Some(v) if !v.is_null() => {
+                    Some(parse_finite_f64(v, &format!("pdf '{name}'.xmax"))?)
+                }
                 _ => None,
             };
             let squared = match obj.get("squared") {
@@ -2406,8 +2439,8 @@ fn parse_decl_pdf_by_kind(
         PdfKind::HistPdf => {
             let observables = if let Some(v) = obj.get("observables") {
                 parse_string_list(v, &format!("hist pdf '{name}'.observables"))?
-            } else if let Some(s) = opt_string(obj, "observable")?
-                .or_else(|| opt_string(obj, "x").ok().flatten())
+            } else if let Some(s) =
+                opt_string(obj, "observable")?.or_else(|| opt_string(obj, "x").ok().flatten())
             {
                 vec![s]
             } else {
@@ -2610,9 +2643,7 @@ fn parse_decl_pdf_by_kind(
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
-                Some(v) => {
-                    parse_finite_f64(v, &format!("parametric_hist '{name}'.smooth_region"))?
-                }
+                Some(v) => parse_finite_f64(v, &format!("parametric_hist '{name}'.smooth_region"))?,
                 None => 1.0,
             };
             let ctx = format!("parametric_hist '{name}'");
@@ -2660,19 +2691,12 @@ fn parse_decl_pdf_by_kind(
                 .ok_or_else(|| format!("fft_conv pdf '{name}' missing 'pdf1' (or 'physics')"))?;
             let pdf2 = opt_string(obj, "pdf2")?
                 .or_else(|| opt_string(obj, "resolution").ok().flatten())
-                .ok_or_else(|| {
-                    format!("fft_conv pdf '{name}' missing 'pdf2' (or 'resolution')")
-                })?;
-            let buffer_fraction = match obj
-                .get("buffer_fraction")
-                .or_else(|| obj.get("buf_frac"))
-            {
+                .ok_or_else(|| format!("fft_conv pdf '{name}' missing 'pdf2' (or 'resolution')"))?;
+            let buffer_fraction = match obj.get("buffer_fraction").or_else(|| obj.get("buf_frac")) {
                 Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.buffer_fraction"))?,
                 None => crate::pdfs::DEFAULT_BUFFER_FRACTION,
             };
-            let buffer_strategy = match obj
-                .get("buffer_strategy")
-                .or_else(|| obj.get("buf_strat"))
+            let buffer_strategy = match obj.get("buffer_strategy").or_else(|| obj.get("buf_strat"))
             {
                 Some(v) => parse_i32(v, &format!("fft_conv '{name}'.buffer_strategy"))?,
                 None => 0,
@@ -2796,10 +2820,7 @@ fn parse_decl_pdf_by_kind(
             let c = opt_arg("c", graph)?;
             let m = opt_arg("m", graph)?;
             let w = opt_arg("w", graph)?;
-            let bern_coeffs = match obj
-                .get("bern_coeffs")
-                .or_else(|| obj.get("coefficients"))
-            {
+            let bern_coeffs = match obj.get("bern_coeffs").or_else(|| obj.get("coefficients")) {
                 Some(v) => resolve_real_ref_list(v, &format!("{name}_bc"), graph)?,
                 None => Vec::new(),
             };
@@ -2833,9 +2854,7 @@ fn parse_decl_pdf_by_kind(
             let a2 = req_arg_field(obj, &["a2"], name, "a2", graph)?;
             let f = req_arg_field(obj, &["f", "frac", "fraction"], name, "f", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => {
-                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
-                }
+                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
                 _ => None,
             };
             let offset = match obj.get("offset") {
@@ -2899,9 +2918,7 @@ fn parse_decl_pdf_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let a1 = req_arg_field(obj, &["a1", "lambda", "c"], name, "a1", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => {
-                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
-                }
+                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
                 _ => None,
             };
             let offset = match obj.get("offset") {
@@ -2912,11 +2929,15 @@ fn parse_decl_pdf_by_kind(
         }
         PdfKind::PowerLawPdf => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
-            let exponent = req_arg_field(obj, &["exponent", "a1", "c", "alpha"], name, "exponent", graph)?;
+            let exponent = req_arg_field(
+                obj,
+                &["exponent", "a1", "c", "alpha"],
+                name,
+                "exponent",
+                graph,
+            )?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => {
-                    Some(resolve_real_ref(v, &format!("{name}_m"), graph)?)
-                }
+                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
                 _ => None,
             };
             let offset = match obj.get("offset") {
@@ -2989,9 +3010,7 @@ fn parse_decl_pdf_by_kind(
                 Some(v) => parse_finite_f64(v, &format!("{ctx}.quadratic_region"))?,
                 None => 1.0,
             };
-            let quadratic_algo = match obj
-                .get("quadratic_algo")
-                .or_else(|| obj.get("smooth_algo"))
+            let quadratic_algo = match obj.get("quadratic_algo").or_else(|| obj.get("smooth_algo"))
             {
                 Some(v) => parse_i32(v, &format!("{ctx}.quadratic_algo"))?,
                 None => 0,
@@ -3237,7 +3256,11 @@ fn export_decl_func(
             let bt = bintypes
                 .iter()
                 .map(|row| {
-                    toml::Value::Array(row.iter().map(|&u| toml::Value::Integer(u as i64)).collect())
+                    toml::Value::Array(
+                        row.iter()
+                            .map(|&u| toml::Value::Integer(u as i64))
+                            .collect(),
+                    )
                 })
                 .collect();
             o.insert("bintypes".to_string(), toml::Value::Array(bt));
@@ -3302,7 +3325,12 @@ fn export_decl_func(
             }
             o.insert(
                 "vtype".to_string(),
-                toml::Value::Array(vtype.iter().map(|&v| toml::Value::Integer(v as i64)).collect()),
+                toml::Value::Array(
+                    vtype
+                        .iter()
+                        .map(|&v| toml::Value::Integer(v as i64))
+                        .collect(),
+                ),
             );
             o.insert("vsmooth_par".to_string(), toml_f64_vec(vsmooth_par)?);
             if !bintypes.is_empty() {
@@ -3310,7 +3338,9 @@ fn export_decl_func(
                     .iter()
                     .map(|row| {
                         toml::Value::Array(
-                            row.iter().map(|&u| toml::Value::Integer(u as i64)).collect(),
+                            row.iter()
+                                .map(|&u| toml::Value::Integer(u as i64))
+                                .collect(),
                         )
                     })
                     .collect();
@@ -3352,7 +3382,10 @@ fn export_decl_func(
                 for hp in vmorph_templates {
                     let mut pairs = Vec::with_capacity(hp.len());
                     for (dn, up) in hp {
-                        pairs.push(toml::Value::Array(vec![toml_f64_vec(dn)?, toml_f64_vec(up)?]));
+                        pairs.push(toml::Value::Array(vec![
+                            toml_f64_vec(dn)?,
+                            toml_f64_vec(up)?,
+                        ]));
                     }
                     hps.push(toml::Value::Array(pairs));
                 }
@@ -3782,7 +3815,10 @@ fn export_decl_pdf(
                 "smooth_algo".to_string(),
                 toml::Value::Integer(*smooth_algo as i64),
             );
-            o.insert("conditional".to_string(), toml::Value::Boolean(*conditional));
+            o.insert(
+                "conditional".to_string(),
+                toml::Value::Boolean(*conditional),
+            );
             if !inline_nominal.is_empty() {
                 o.insert("x_edges".to_string(), toml_f64_vec(inline_x_edges)?);
                 o.insert("y_edges".to_string(), toml_f64_vec(inline_y_edges)?);
@@ -4010,7 +4046,9 @@ fn toml_f64(v: f64) -> Result<toml::Value, String> {
     if v.is_finite() {
         Ok(toml::Value::Float(v))
     } else {
-        Err(format!("cannot encode non-finite float {v} in declarative TOML"))
+        Err(format!(
+            "cannot encode non-finite float {v} in declarative TOML"
+        ))
     }
 }
 
@@ -4070,9 +4108,10 @@ pub(super) fn parse_sum_exp_terms(
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("sum_exp pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
             })?;
-            let l_val = o.get("lambda").or_else(|| o.get("slope")).ok_or_else(|| {
-                format!("sum_exp pdf '{owner}': terms[{i}] missing 'lambda'")
-            })?;
+            let l_val = o
+                .get("lambda")
+                .or_else(|| o.get("slope"))
+                .ok_or_else(|| format!("sum_exp pdf '{owner}': terms[{i}] missing 'lambda'"))?;
             let c = resolve_real_ref(c_val, &format!("{owner}_c{i}"), graph)?;
             let l = resolve_real_ref(l_val, &format!("{owner}_l{i}"), graph)?;
             out.push((c, l));
@@ -4111,9 +4150,10 @@ pub(super) fn parse_laurent_terms(
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("laurent pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
             })?;
-            let p_val = o.get("power").or_else(|| o.get("p")).ok_or_else(|| {
-                format!("laurent pdf '{owner}': terms[{i}] missing 'power'")
-            })?;
+            let p_val = o
+                .get("power")
+                .or_else(|| o.get("p"))
+                .ok_or_else(|| format!("laurent pdf '{owner}': terms[{i}] missing 'power'"))?;
             let c = resolve_real_ref(c_val, &format!("{owner}_c{i}"), graph)?;
             let p = parse_finite_f64(p_val, &format!("laurent '{owner}'.terms[{i}].power"))?;
             out.push((c, p));
@@ -4153,9 +4193,12 @@ pub(super) fn parse_conditional_obs(
                     "pdf",
                     &format!("prod pdf '{owner}'.conditional_obs[{i}]"),
                 )?;
-                let obs_v = o.get("observables").or_else(|| o.get("obs")).ok_or_else(|| {
-                    format!("prod pdf '{owner}'.conditional_obs[{i}] missing 'observables'")
-                })?;
+                let obs_v = o
+                    .get("observables")
+                    .or_else(|| o.get("obs"))
+                    .ok_or_else(|| {
+                        format!("prod pdf '{owner}'.conditional_obs[{i}] missing 'observables'")
+                    })?;
                 let obs = parse_string_list(
                     obs_v,
                     &format!("prod pdf '{owner}'.conditional_obs[{i}].observables"),
@@ -4355,9 +4398,7 @@ fn parse_decl_dataset(
         let obs_val = obj
             .get("observables")
             .or_else(|| obj.get("columns"))
-            .ok_or_else(|| {
-                format!("dataset '{name}' with 'rows' requires 'observables' list")
-            })?;
+            .ok_or_else(|| format!("dataset '{name}' with 'rows' requires 'observables' list"))?;
         let obs = parse_string_list(obs_val, &format!("dataset '{name}'.observables"))?;
         let cols = parse_row_matrix(rows_val, obs.len(), &format!("dataset '{name}'.rows"))?;
         (obs, cols)
@@ -4374,7 +4415,10 @@ fn parse_decl_dataset(
             let cv = col_map.get(o).ok_or_else(|| {
                 format!("dataset '{name}': observable '{o}' missing from inline 'columns'")
             })?;
-            cols.push(parse_f64_list(cv, &format!("dataset '{name}'.columns.{o}"))?);
+            cols.push(parse_f64_list(
+                cv,
+                &format!("dataset '{name}'.columns.{o}"),
+            )?);
         }
         (obs, cols)
     } else {
@@ -4561,12 +4605,9 @@ pub(super) fn load_csv_dataset(
         !t.is_empty() && !t.starts_with('#')
     });
 
-    let (_, header_line) = lines.next().ok_or_else(|| {
-        format!(
-            "dataset '{ds_name}': CSV file {} is empty",
-            path.display()
-        )
-    })?;
+    let (_, header_line) = lines
+        .next()
+        .ok_or_else(|| format!("dataset '{ds_name}': CSV file {} is empty", path.display()))?;
     let headers: Vec<String> = split_delimited_line(header_line, delim)
         .into_iter()
         .map(|s| s.trim().to_string())
@@ -4857,16 +4898,14 @@ pub(super) fn load_root_tree_dataset(
     let mut columns = Vec::with_capacity(branch_specs.len());
     for (ws_obs, br_name) in branch_specs {
         let branch = tree.branch(&br_name).ok_or_else(|| {
-            format!(
-                "dataset '{ds_name}': missing branch '{br_name}' in TTree '{tree_path}'"
-            )
+            format!("dataset '{ds_name}': missing branch '{br_name}' in TTree '{tree_path}'")
         })?;
         let col = if n_entries == 0 {
             Vec::new()
         } else {
-            let vals = root_file.read_range(branch, 0, tree.entries).map_err(|e| {
-                format!("dataset '{ds_name}': reading branch '{br_name}': {e}")
-            })?;
+            let vals = root_file
+                .read_range(branch, 0, tree.entries)
+                .map_err(|e| format!("dataset '{ds_name}': reading branch '{br_name}': {e}"))?;
             values_to_f64(&vals)?
         };
         observables.push(ws_obs);
@@ -4894,9 +4933,7 @@ pub(super) fn load_root_tree_dataset(
     let weights = match weight_branch {
         Some(wb) => {
             let branch = tree.branch(&wb).ok_or_else(|| {
-                format!(
-                    "dataset '{ds_name}': missing weight branch '{wb}' in TTree '{tree_path}'"
-                )
+                format!("dataset '{ds_name}': missing weight branch '{wb}' in TTree '{tree_path}'")
             })?;
             let w = if n_entries == 0 {
                 Vec::new()
@@ -5243,7 +5280,9 @@ fn parse_decl_snapshot(
             vars.push(vdef);
         }
     } else {
-        return Err(format!("snapshot '{name}': 'values' must be a table or array"));
+        return Err(format!(
+            "snapshot '{name}': 'values' must be a table or array"
+        ));
     }
     Ok((name, vars, cats))
 }
@@ -5357,7 +5396,10 @@ fn parse_decl_model(
             obs
         }
     };
-    let mut pois = match obj.get("pois").or_else(|| obj.get("parameters_of_interest")) {
+    let mut pois = match obj
+        .get("pois")
+        .or_else(|| obj.get("parameters_of_interest"))
+    {
         Some(v) => parse_string_list(v, &format!("model '{name}'.pois"))?,
         None => declared_pois.to_vec(),
     };

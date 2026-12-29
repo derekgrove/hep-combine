@@ -21,9 +21,7 @@ use hep_combine::diagnostics::{
     fit_diagnostics, fit_diagnostics_options, fit_diagnostics_profiled, FitDiagnosticsOptions,
     ProfileDiagnosticsOptions, DELTA_NLL_68,
 };
-use hep_combine::exotic_pdfs::{
-    attach_linear_yield_scaling, fit_with_exotics, ExoticConstraint,
-};
+use hep_combine::exotic_pdfs::{attach_linear_yield_scaling, fit_with_exotics, ExoticConstraint};
 use hep_combine::fit::fit;
 use hep_combine::impacts::{impacts, impacts_for_poi, impacts_multi_poi, ImpactApprox};
 use hep_combine::likelihood::{
@@ -78,8 +76,12 @@ jes          lnN       1.012     0.992     1.004     0.995     1.014     1.004  
 ";
     let mut model = parse_model("two_poi.txt", card_txt);
     // Replace single POI `r` with explicit two-POI (`r1` scaling `sig1`, `r2` scaling `sig2`).
-    let r1 = model.add_parameter("r1", 1.0, (-5.0, 10.0)).expect("add r1");
-    let r2 = model.add_parameter("r2", 1.0, (-5.0, 10.0)).expect("add r2");
+    let r1 = model
+        .add_parameter("r1", 1.0, (-5.0, 10.0))
+        .expect("add r1");
+    let r2 = model
+        .add_parameter("r2", 1.0, (-5.0, 10.0))
+        .expect("add r2");
     let r_old = model.index("r").unwrap();
     model.constant.push(r_old);
     let scales: Vec<YieldScale> = model
@@ -194,7 +196,11 @@ fn inf17_multi_poi_impacts_hesse_robust_and_profile_parity() {
         &model,
         "r2",
         None,
-        &["lumi".to_string(), "bkg_norm".to_string(), "jes".to_string()],
+        &[
+            "lumi".to_string(),
+            "bkg_norm".to_string(),
+            "jes".to_string(),
+        ],
         None,
         ImpactApprox::Hesse,
         &quiet,
@@ -216,8 +222,14 @@ fn inf17_multi_poi_impacts_hesse_robust_and_profile_parity() {
     assert!(first_param.get("r2").is_some() && first_param.get("impact_r2").is_some());
 
     // Verify ImpactApprox::parse round-trip
-    assert_eq!(ImpactApprox::parse("profile").unwrap(), ImpactApprox::Profile);
-    assert_eq!(ImpactApprox::parse("default").unwrap(), ImpactApprox::Profile);
+    assert_eq!(
+        ImpactApprox::parse("profile").unwrap(),
+        ImpactApprox::Profile
+    );
+    assert_eq!(
+        ImpactApprox::parse("default").unwrap(),
+        ImpactApprox::Profile
+    );
     assert_eq!(ImpactApprox::parse("hesse").unwrap(), ImpactApprox::Hesse);
     assert_eq!(ImpactApprox::parse("robust").unwrap(), ImpactApprox::Robust);
     assert!(ImpactApprox::parse("bogus").is_err());
@@ -310,7 +322,9 @@ fn inf17_robust_hesse_json_save_load_roundtrip_and_apply() {
         assert!((reordered.errors[i] - fit_res.errors[orig_i]).abs() < 1e-14);
         for (j, name_j) in reordered.names.iter().enumerate() {
             let orig_j = fit_res.names.iter().position(|s| s == name_j).unwrap();
-            assert!((reordered.covariance[(i, j)] - fit_res.covariance[(orig_i, orig_j)]).abs() < 1e-14);
+            assert!(
+                (reordered.covariance[(i, j)] - fit_res.covariance[(orig_i, orig_j)]).abs() < 1e-14
+            );
         }
     }
 
@@ -545,8 +559,14 @@ ap          param 1.0 -0.15/+0.35 [0.2,3.0]
 
     // JSON export includes nuisance_profiles_b and nuisance_profiles_s
     let diag_json = diag_prof.to_json();
-    assert_eq!(diag_json["nuisance_profiles_b"].as_array().unwrap().len(), 4);
-    assert_eq!(diag_json["nuisance_profiles_s"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        diag_json["nuisance_profiles_b"].as_array().unwrap().len(),
+        4
+    );
+    assert_eq!(
+        diag_json["nuisance_profiles_s"].as_array().unwrap().len(),
+        4
+    );
 }
 
 // ============================================================================
@@ -576,7 +596,12 @@ lumi         lnN   1.05  1.05  -     1.05
     let model = parse_model("postfit_sig.txt", card_txt);
 
     // 4A. Conditional S+B (`PostfitAsimovFit::ExpectSignal`, exact Combine `-t -1 --toysFrequentist`)
-    let opts = SignificanceOptions::default().with_expected(true).with_expect_signal(1.5).with_uncapped(false).with_signal_for_significance(0.0).with_use_minos(false);
+    let opts = SignificanceOptions::default()
+        .with_expected(true)
+        .with_expect_signal(1.5)
+        .with_uncapped(false)
+        .with_signal_for_significance(0.0)
+        .with_use_minos(false);
     let sig_api = expected_significance_postfit_asimov(&model, &opts, &quiet)
         .expect("expected_significance_postfit_asimov");
     let sig_mode = expected_significance_postfit_asimov_with_mode(
@@ -595,12 +620,8 @@ lumi         lnN   1.05  1.05  -     1.05
         gobs[c.index] = cond.point[c.index];
     }
     let manual_asimov = model.with_data(Some(counts), Some(gobs), Some(x_bb));
-    let sig_manual = significance_generic(
-        &manual_asimov,
-        &opts.with_expected(false),
-        &quiet,
-    )
-    .expect("manual observed significance on postfit Asimov");
+    let sig_manual = significance_generic(&manual_asimov, &opts.with_expected(false), &quiet)
+        .expect("manual observed significance on postfit Asimov");
 
     assert!(
         (sig_api.significance - sig_manual.significance).abs() < 1e-10,
@@ -641,12 +662,9 @@ lumi         lnN   1.05  1.05  -     1.05
     gen_pt[model.primary_poi()] = 1.5;
     let counts_b = model.bin_yields(&gen_pt, true);
     let manual_bonly_asimov = model.with_data(Some(counts_b), Some(gobs_b), Some(x_b));
-    let sig_bonly_manual = significance_generic(
-        &manual_bonly_asimov,
-        &opts.with_expected(false),
-        &quiet,
-    )
-    .expect("manual B-only post-fit significance");
+    let sig_bonly_manual =
+        significance_generic(&manual_bonly_asimov, &opts.with_expected(false), &quiet)
+            .expect("manual B-only post-fit significance");
 
     assert!(
         (sig_bonly_api.significance - sig_bonly_manual.significance).abs() < 1e-10,
@@ -689,11 +707,21 @@ s_dfd2  dFD2 5.0       -    -     -    0.12  -     0.10
     let card = datacard::parse("exotics_all.txt", card_txt).expect("parse exotic datacard");
     let ex_systs = card.exotic_systematics();
     assert_eq!(ex_systs.len(), 5);
-    assert!(matches!(ex_systs[0].kind, ExoticSystKind::GammaMult { delta } if (delta - 0.20).abs() < 1e-12));
-    assert!(matches!(ex_systs[1].kind, ExoticSystKind::TruncatedGauss { lo, hi } if (lo - (-1.0 / 0.15)).abs() < 1e-12 && (hi - 7.0).abs() < 1e-12));
-    assert!(matches!(ex_systs[2].kind, ExoticSystKind::Uniform { lo, hi } if (lo + 0.5).abs() < 1e-12 && (hi - 0.5).abs() < 1e-12));
-    assert!(matches!(ex_systs[3].kind, ExoticSystKind::FermiDirac { steepness_k } if (steepness_k - 4.0).abs() < 1e-12));
-    assert!(matches!(ex_systs[4].kind, ExoticSystKind::DoubleFermiDirac { steepness_k } if (steepness_k - 5.0).abs() < 1e-12));
+    assert!(
+        matches!(ex_systs[0].kind, ExoticSystKind::GammaMult { delta } if (delta - 0.20).abs() < 1e-12)
+    );
+    assert!(
+        matches!(ex_systs[1].kind, ExoticSystKind::TruncatedGauss { lo, hi } if (lo - (-1.0 / 0.15)).abs() < 1e-12 && (hi - 7.0).abs() < 1e-12)
+    );
+    assert!(
+        matches!(ex_systs[2].kind, ExoticSystKind::Uniform { lo, hi } if (lo + 0.5).abs() < 1e-12 && (hi - 0.5).abs() < 1e-12)
+    );
+    assert!(
+        matches!(ex_systs[3].kind, ExoticSystKind::FermiDirac { steepness_k } if (steepness_k - 4.0).abs() < 1e-12)
+    );
+    assert!(
+        matches!(ex_systs[4].kind, ExoticSystKind::DoubleFermiDirac { steepness_k } if (steepness_k - 5.0).abs() < 1e-12)
+    );
 
     // CARD-09: wrong kmax must still fail cleanly on exotic datacards!
     let bad_kmax = card_txt.replace("kmax 5", "kmax 4");
@@ -874,7 +902,8 @@ s_gmm rateParam c0 bkg 1.0 [1e-12,inf]
     }
 
     // 5. Verify FitDiagnostics & Hesse Impacts also run smoothly on the exotic datacard model!
-    let diag = fit_diagnostics(&model, 0, 1, false, &quiet).expect("fit_diagnostics on exotic card");
+    let diag =
+        fit_diagnostics(&model, 0, 1, false, &quiet).expect("fit_diagnostics on exotic card");
     assert!(diag.fit_s.as_ref().unwrap().result.converged);
     let imp = impacts_for_poi(&model, "r", None, &[], None, ImpactApprox::Hesse, &quiet)
         .expect("Hesse impacts on exotic card");

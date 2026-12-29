@@ -77,14 +77,29 @@ fn linear_errors_of_an_anticorrelated_scale_factor_are_flagged() {
     // the fit itself is the pattern described above
     let res = &diag.fit_b.result;
     let (i_id, i_sf) = (
-        res.names.iter().position(|n| n == "id_eff").expect("id_eff"),
-        res.names.iter().position(|n| n == "sf_fake").expect("sf_fake"),
+        res.names
+            .iter()
+            .position(|n| n == "id_eff")
+            .expect("id_eff"),
+        res.names
+            .iter()
+            .position(|n| n == "sf_fake")
+            .expect("sf_fake"),
     );
     let corr = res.covariance[(i_id, i_sf)] / (res.errors[i_id] * res.errors[i_sf]);
-    assert!(corr < -0.95, "id_eff and sf_fake must be almost fully anti-correlated: {corr}");
-    assert!(res.errors[i_sf] / res.values[i_sf] > 0.2, "sf_fake is known to tens of percent only");
+    assert!(
+        corr < -0.95,
+        "id_eff and sf_fake must be almost fully anti-correlated: {corr}"
+    );
+    assert!(
+        res.errors[i_sf] / res.values[i_sf] > 0.2,
+        "sf_fake is known to tens of percent only"
+    );
 
-    let check = diag.linearity_b.as_ref().expect("linear mode runs the check");
+    let check = diag
+        .linearity_b
+        .as_ref()
+        .expect("linear mode runs the check");
     assert!(!check.adequate, "{}", check.summary());
     assert_eq!(check.draws, LINEARITY_CHECK_DRAWS);
     assert_eq!(check.n_bins, 4);
@@ -97,35 +112,63 @@ fn linear_errors_of_an_anticorrelated_scale_factor_are_flagged() {
         .iter()
         .find(|w| w.contains("yield uncertainties are linear"))
         .expect("the fit carries the warning");
-    assert!(warning.contains("--toys 2000") && warning.contains("--saveWithUncertainties"), "{warning}");
+    assert!(
+        warning.contains("--toys 2000") && warning.contains("--saveWithUncertainties"),
+        "{warning}"
+    );
     assert!(diag.linearity_s.is_none(), "no S+B fit was made");
 
     // diagnostics.json says how the numbers were made, and carries the warning with the fit
     let json = diag.to_json();
     assert_eq!(json["yield_uncertainty"]["method"], "linear");
     assert_eq!(json["yield_uncertainty"]["toys"], 0);
-    assert_eq!(json["yield_uncertainty"]["linearity_check"]["fit_b"]["adequate"], false);
-    assert_eq!(json["yield_uncertainty"]["linearity_check"]["fit_b"]["n_bins_over"], 4);
+    assert_eq!(
+        json["yield_uncertainty"]["linearity_check"]["fit_b"]["adequate"],
+        false
+    );
+    assert_eq!(
+        json["yield_uncertainty"]["linearity_check"]["fit_b"]["n_bins_over"],
+        4
+    );
     assert!(json["fit_b"]["warnings"]
         .as_array()
         .expect("warnings")
         .iter()
-        .any(|w| w.as_str().is_some_and(|s| s.contains("yield uncertainties are linear"))));
+        .any(|w| w
+            .as_str()
+            .is_some_and(|s| s.contains("yield uncertainties are linear"))));
 
     // --toys: the errors are the draws', nothing to check, nothing to warn about; and with the check's own
     // number of draws and seed they are exactly the errors the check compared the linear ones with
-    let toys = fit_diagnostics_options(&model, &b_only(LINEARITY_CHECK_DRAWS), &quiet).expect("toy diagnostics");
+    let toys = fit_diagnostics_options(&model, &b_only(LINEARITY_CHECK_DRAWS), &quiet)
+        .expect("toy diagnostics");
     assert!(toys.linearity_b.is_none());
-    assert!(!toys.fit_b.result.warnings.iter().any(|w| w.contains("yield uncertainties are linear")));
+    assert!(!toys
+        .fit_b
+        .result
+        .warnings
+        .iter()
+        .any(|w| w.contains("yield uncertainties are linear")));
     let toys_json = toys.to_json();
     assert_eq!(toys_json["yield_uncertainty"]["method"], "toys");
-    assert_eq!(toys_json["yield_uncertainty"]["toys"], LINEARITY_CHECK_DRAWS);
+    assert_eq!(
+        toys_json["yield_uncertainty"]["toys"],
+        LINEARITY_CHECK_DRAWS
+    );
     assert_eq!(toys_json["yield_uncertainty"]["seed"], 1);
-    let recomputed = LinearityCheck::compare(&diag.bins, &diag.fit_b.yields, &toys.fit_b.yields, LINEARITY_CHECK_DRAWS)
-        .expect("comparable bins");
+    let recomputed = LinearityCheck::compare(
+        &diag.bins,
+        &diag.fit_b.yields,
+        &toys.fit_b.yields,
+        LINEARITY_CHECK_DRAWS,
+    )
+    .expect("comparable bins");
     assert_eq!(&recomputed, check);
     for (lin, toy) in diag.fit_b.yields.bins.iter().zip(&toys.fit_b.yields.bins) {
-        assert_eq!(lin.total[0], toy.total[0], "the central yields do not depend on the mode");
+        assert_eq!(
+            lin.total[0], toy.total[0],
+            "the central yields do not depend on the mode"
+        );
         assert!(toy.total[1] > (1.0 + LINEARITY_BIN_TOLERANCE) * lin.total[1]);
     }
 
@@ -144,7 +187,10 @@ fn linear_errors_of_an_anticorrelated_scale_factor_are_flagged() {
     let y0 = s0 * (a * t0).exp();
     let about_central = 100.0 * (m2 - 2.0 * y0 * m1 + y0 * y0).sqrt();
     let about_mean = 100.0 * (m2 - m1 * m1).sqrt();
-    assert!(about_central > 1.1 * about_mean && about_central > 2.0 * diag.fit_b.yields.bins[0].total[1]);
+    assert!(
+        about_central > 1.1 * about_mean
+            && about_central > 2.0 * diag.fit_b.yields.bins[0].total[1]
+    );
     let got = many.fit_b.yields.bins[0].total[1];
     assert!(
         (got / about_central - 1.0).abs() < 0.04,
@@ -163,8 +209,16 @@ fn linear_errors_of_an_anticorrelated_scale_factor_are_flagged() {
     )
     .expect("unchecked diagnostics");
     assert!(unchecked.linearity_b.is_none());
-    assert!(!unchecked.fit_b.result.warnings.iter().any(|w| w.contains("yield uncertainties are linear")));
-    assert_eq!(unchecked.fit_b.yields, diag.fit_b.yields, "the check does not change the yields");
+    assert!(!unchecked
+        .fit_b
+        .result
+        .warnings
+        .iter()
+        .any(|w| w.contains("yield uncertainties are linear")));
+    assert_eq!(
+        unchecked.fit_b.yields, diag.fit_b.yields,
+        "the check does not change the yields"
+    );
 }
 
 #[test]
@@ -177,29 +231,42 @@ fn linear_errors_of_a_linear_model_pass_with_and_without_mc_statistics() {
     .expect("valid bb card");
     let mc: Vec<(f64, f64)> = bb_card.rates.iter().map(|&r| (r, r * 0.10)).collect();
     let linear_with_bb = Model::new(&bb_card, Some(&mc)).expect("valid bb model");
-    assert!(linear_with_bb.bb.iter().all(|&b| b), "expected active BB-lite bins");
-    for (name, model) in [("linear.txt", linear_no_bb), ("linear_bb.txt", linear_with_bb)] {
-        let diag = fit_diagnostics_options(
-            &model,
-            &FitDiagnosticsOptions::default(),
-            &quiet,
-        )
-        .expect("diagnostics");
+    assert!(
+        linear_with_bb.bb.iter().all(|&b| b),
+        "expected active BB-lite bins"
+    );
+    for (name, model) in [
+        ("linear.txt", linear_no_bb),
+        ("linear_bb.txt", linear_with_bb),
+    ] {
+        let diag = fit_diagnostics_options(&model, &FitDiagnosticsOptions::default(), &quiet)
+            .expect("diagnostics");
         for (which, check) in [("fit_b", &diag.linearity_b), ("fit_s", &diag.linearity_s)] {
-            let check = check.as_ref().unwrap_or_else(|| panic!("{name}: {which} is checked"));
+            let check = check
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}: {which} is checked"));
             assert!(check.adequate, "{name} {which}: {}", check.summary());
             assert_eq!(check.n_bins_over, 0);
-            assert!(check.median_abs_rel_diff < 0.04, "{name} {which}: {}", check.summary());
+            assert!(
+                check.median_abs_rel_diff < 0.04,
+                "{name} {which}: {}",
+                check.summary()
+            );
         }
         let fit_s = diag.fit_s.as_ref().expect("S+B fit");
         for res in [&diag.fit_b.result, &fit_s.result] {
             assert!(
-                !res.warnings.iter().any(|w| w.contains("yield uncertainties are linear")),
+                !res.warnings
+                    .iter()
+                    .any(|w| w.contains("yield uncertainties are linear")),
                 "{name}: {:?}",
                 res.warnings
             );
         }
-        assert_eq!(diag.to_json()["yield_uncertainty"]["linearity_check"]["fit_s"]["adequate"], true);
+        assert_eq!(
+            diag.to_json()["yield_uncertainty"]["linearity_check"]["fit_s"]["adequate"],
+            true
+        );
     }
 }
 
@@ -223,8 +290,15 @@ fn cli_records_the_mode_and_warns() {
             "--no-plots".to_string(),
         ];
         args.extend(extra.iter().map(|s| s.to_string()));
-        let st = Command::new(bin).args(&args).output().expect("run hep-combine");
-        assert!(st.status.success(), "{tag}: {}", String::from_utf8_lossy(&st.stderr));
+        let st = Command::new(bin)
+            .args(&args)
+            .output()
+            .expect("run hep-combine");
+        assert!(
+            st.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
         let text = std::fs::read_to_string(out.join("diagnostics.json")).expect("diagnostics.json");
         (
             serde_json::from_str(&text).expect("valid JSON"),
@@ -237,29 +311,56 @@ fn cli_records_the_mode_and_warns() {
             .as_array()
             .expect("warnings")
             .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("yield uncertainties are linear")))
+            .any(|w| {
+                w.as_str()
+                    .is_some_and(|s| s.contains("yield uncertainties are linear"))
+            })
     };
 
     let (linear, stdout, stderr) = run("linear", &[]);
     assert_eq!(linear["yield_uncertainty"]["method"], "linear");
     assert!(has_warning(&linear));
-    assert!(stdout.contains("yield uncertainties: linear propagation"), "{stdout}");
-    assert!(stderr.contains("warning: fit_b: yield uncertainties are linear"), "{stderr}");
+    assert!(
+        stdout.contains("yield uncertainties: linear propagation"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("warning: fit_b: yield uncertainties are linear"),
+        "{stderr}"
+    );
 
     let (toys, stdout, stderr) = run("toys", &["--toys", "500", "--seed", "7"]);
     assert_eq!(toys["yield_uncertainty"]["method"], "toys");
     assert_eq!(toys["yield_uncertainty"]["toys"], 500);
     assert_eq!(toys["yield_uncertainty"]["seed"], 7);
     assert!(!has_warning(&toys));
-    assert!(stdout.contains("yield uncertainties: 500 parameter draws (seed 7)"), "{stdout}");
-    assert!(!stderr.contains("yield uncertainties are linear"), "{stderr}");
-    let err = |json: &serde_json::Value| json["fit_b"]["bins"]["a"]["total_background"][1].as_f64().unwrap();
-    assert!(err(&toys) > 1.2 * err(&linear), "toys {} vs linear {}", err(&toys), err(&linear));
+    assert!(
+        stdout.contains("yield uncertainties: 500 parameter draws (seed 7)"),
+        "{stdout}"
+    );
+    assert!(
+        !stderr.contains("yield uncertainties are linear"),
+        "{stderr}"
+    );
+    let err = |json: &serde_json::Value| {
+        json["fit_b"]["bins"]["a"]["total_background"][1]
+            .as_f64()
+            .unwrap()
+    };
+    assert!(
+        err(&toys) > 1.2 * err(&linear),
+        "toys {} vs linear {}",
+        err(&toys),
+        err(&linear)
+    );
 
     let (unchecked, _, stderr) = run("unchecked", &["--no-linearity-check"]);
     assert_eq!(unchecked["yield_uncertainty"]["method"], "linear");
     assert!(!has_warning(&unchecked));
-    assert!(!stderr.contains("yield uncertainties are linear"), "{stderr}");
+    assert!(
+        !stderr.contains("yield uncertainties are linear"),
+        "{stderr}"
+    );
     assert_eq!(err(&unchecked), err(&linear));
 
     // Exact ku_susy.diagnostics.parse schema check across all modes (no null/NaN numbers)
@@ -309,7 +410,10 @@ fn cli_records_the_mode_and_warns() {
         .output()
         .expect("run combine -M FitDiagnostics");
     let c_stderr = String::from_utf8_lossy(&st.stderr);
-    assert!(st.status.success(), "combine FitDiagnostics failed: {c_stderr}");
+    assert!(
+        st.status.success(),
+        "combine FitDiagnostics failed: {c_stderr}"
+    );
     assert!(
         !c_stderr.contains("yield uncertainties are linear"),
         "combine CLI without --saveWithUncertainties must not emit native linear warning: {c_stderr}"
@@ -327,13 +431,15 @@ fn automcstats_active_bb_lite_and_robust_hesse_match_full_toys_bit_for_bit() {
         ("linear_real_bb_rh.txt", LINEAR_CARD, true, true),
         ("nonlinear_real_bb_rh.txt", NONLINEAR_CARD, false, true),
     ] {
-        let card_with_shapes = format!(
-            "shapes * * hists.root $CHANNEL/$PROCESS\n{card_src}* autoMCStats 0 1 1\n"
-        );
+        let card_with_shapes =
+            format!("shapes * * hists.root $CHANNEL/$PROCESS\n{card_src}* autoMCStats 0 1 1\n");
         let card = parse(name, &card_with_shapes).expect("valid card");
         let mc: Vec<(f64, f64)> = card.rates.iter().map(|&r| (r, r * 0.15)).collect();
         let model = Model::new(&card, Some(&mc)).expect("valid model");
-        assert!(model.bb.iter().all(|&b| b), "{name}: expected active BB-lite bins");
+        assert!(
+            model.bb.iter().all(|&b| b),
+            "{name}: expected active BB-lite bins"
+        );
         let lin_opts = FitDiagnosticsOptions {
             toys: 0,
             skip_sb: true,
@@ -352,7 +458,12 @@ fn automcstats_active_bb_lite_and_robust_hesse_match_full_toys_bit_for_bit() {
             .linearity_b
             .as_ref()
             .unwrap_or_else(|| panic!("{name}: expected linearity check"));
-        assert_eq!(check.adequate, expect_adequate, "{name}: {}", check.summary());
+        assert_eq!(
+            check.adequate,
+            expect_adequate,
+            "{name}: {}",
+            check.summary()
+        );
         assert_eq!(check.n_bins, 4);
         // The internal `bin_totals_only` fast path must match full `yields_detailed` toys bit-for-bit.
         let recomputed = LinearityCheck::compare(
@@ -362,7 +473,10 @@ fn automcstats_active_bb_lite_and_robust_hesse_match_full_toys_bit_for_bit() {
             LINEARITY_CHECK_DRAWS,
         )
         .expect("recomputed check");
-        assert_eq!(&recomputed, check, "{name}: fast path must match full toys bit-for-bit");
+        assert_eq!(
+            &recomputed, check,
+            "{name}: fast path must match full toys bit-for-bit"
+        );
     }
 }
 
@@ -397,14 +511,26 @@ norm  lnN   -     1.04  -     1.04  -     1.04  -     1.04
         .map(|(i, &r)| (r, r * if i >= 6 { 0.83 } else { 0.10 }))
         .collect();
     let model = Model::new(&card, Some(&mc)).expect("valid model");
-    assert!(model.bb.iter().all(|&b| b), "all 4 bins must have active BB-lite");
+    assert!(
+        model.bb.iter().all(|&b| b),
+        "all 4 bins must have active BB-lite"
+    );
     let diag = fit_diagnostics_options(&model, &b_only(0), &quiet).expect("diagnostics");
     let check = diag
         .linearity_b
         .as_ref()
         .expect("non-zero bins still checked");
-    assert_eq!(check.n_bins, 3, "pinned-zero bin z must be excluded: {}", check.summary());
-    assert!(check.adequate, "pinned-zero bin must not cause false failure: {}", check.summary());
+    assert_eq!(
+        check.n_bins,
+        3,
+        "pinned-zero bin z must be excluded: {}",
+        check.summary()
+    );
+    assert!(
+        check.adequate,
+        "pinned-zero bin must not cause false failure: {}",
+        check.summary()
+    );
     assert_ne!(check.worst_bin, "z");
 }
 
@@ -503,7 +629,13 @@ rate        10    100   10    150
     assert!(empty_diag.linearity_b.is_none());
     let ej = empty_diag.to_json();
     assert_eq!(ej["yield_uncertainty"]["method"], "linear");
-    assert_eq!(ej["yield_uncertainty"]["linearity_check"].as_object().unwrap().len(), 0);
+    assert_eq!(
+        ej["yield_uncertainty"]["linearity_check"]
+            .as_object()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[test]

@@ -27,8 +27,8 @@ use hep_combine::workspace::graph::{
     extract_workspace_objects, RooBinning, RooDataSetDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
     MAX_BINNING_BINS,
 };
-use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_combine::workspace::parse_rooworkspace_bytes_from_file_infos;
+use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_root::source::LocalFile;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as WriteOptions};
 
@@ -47,13 +47,8 @@ fn scratch_dir(tag: &str) -> PathBuf {
 
 fn make_th1d(name: &str, vals: &[f64], errs: Option<&[f64]>) -> Histogram {
     let edges: Vec<f64> = (0..=vals.len()).map(|i| i as f64).collect();
-    let h = Histogram::new(
-        HistogramClass::TH1D,
-        name,
-        name,
-        Axis::Variable(edges),
-    )
-    .with_values(vals);
+    let h =
+        Histogram::new(HistogramClass::TH1D, name, name, Axis::Variable(edges)).with_values(vals);
     if let Some(e) = errs {
         let vars: Vec<f64> = e.iter().map(|v| v * v).collect();
         h.with_variances(&vars)
@@ -103,7 +98,8 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
         .with("_binning", Value::Pointer(0));
     reader.objects = vec![Some(bad_binning), Some(bad_var)];
 
-    let all_nodes = Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(1)]));
+    let all_nodes =
+        Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(1)]));
     let ws_obj = Object::new("RooWorkspace", 8)
         .with("fName", Value::Str("w_oom_bin".into()))
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)));
@@ -149,7 +145,10 @@ fn ext06_huge_binning_counts_return_clean_err_without_oom() {
         needle.extend_from_slice(&0.0f64.to_be_bytes());
         needle.extend_from_slice(&4.0f64.to_be_bytes());
         needle.extend_from_slice(&4i32.to_be_bytes());
-        if let Some(pos) = orig_bytes.windows(needle.len()).position(|w| w == needle.as_slice()) {
+        if let Some(pos) = orig_bytes
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        {
             let mut mutated = orig_bytes.clone();
             mutated[pos + 16..pos + 20].copy_from_slice(&0x7FFF_FFFFi32.to_be_bytes());
             let err_bin =
@@ -167,80 +166,81 @@ fn ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err() {
     let infos = Infos::empty();
 
     // Helper to build a synthetic RooWorkspace containing a RooDataSet with inline TTree.
-    let build_inline_ws = |f_entries: i64, nev_buf: i64, buf_doubles: &[f64]| -> Result<RooWorkspaceGraph, String> {
-        let mut raw_buf = Vec::with_capacity(buf_doubles.len() * 8);
-        for &v in buf_doubles {
-            raw_buf.extend_from_slice(&v.to_be_bytes());
-        }
-        let leaf = Object::new("TLeafD", 1).with("fName", Value::Str("x".into()));
-        let basket = Object::new("TBasket", 1)
-            .with("fNevBuf", Value::Int(nev_buf))
-            .with("fBuffer", Value::Bytes(raw_buf));
-        let branch = Object::new("TBranch", 1)
-            .with("fName", Value::Str("x".into()))
-            .with(
-                "fLeaves",
-                Value::Object(Box::new(
-                    Object::new("TObjArray", 1)
-                        .with("objects", Value::Array(vec![Value::Pointer(0)])),
-                )),
-            )
-            .with(
-                "fBaskets",
-                Value::Object(Box::new(
-                    Object::new("TObjArray", 1)
-                        .with("objects", Value::Array(vec![Value::Pointer(1)])),
-                )),
-            );
-        let tree = Object::new("TTree", 1)
-            .with("fName", Value::Str("t".into()))
-            .with("fEntries", Value::Int(f_entries))
-            .with(
-                "fBranches",
-                Value::Object(Box::new(
-                    Object::new("TObjArray", 1)
-                        .with("objects", Value::Array(vec![Value::Pointer(2)])),
-                )),
-            );
-        let store = Object::new("RooTreeDataStore", 1)
-            .with("fName", Value::Str("ds".into()))
-            .with("_tree", Value::Pointer(3));
-        let x_var = Object::new("RooRealVar", 1)
-            .with("fName", Value::Str("x".into()))
-            .with("_value", Value::Float(1.0));
-        let ds = Object::new("RooDataSet", 1)
-            .with("fName", Value::Str("data_obs".into()))
-            .with("_dstore", Value::Pointer(4))
-            .with(
-                "_vars",
-                Value::Object(Box::new(
-                    Object::new("RooArgSet", 1)
-                        .with("_list", Value::Array(vec![Value::Pointer(5)])),
-                )),
-            );
+    let build_inline_ws =
+        |f_entries: i64, nev_buf: i64, buf_doubles: &[f64]| -> Result<RooWorkspaceGraph, String> {
+            let mut raw_buf = Vec::with_capacity(buf_doubles.len() * 8);
+            for &v in buf_doubles {
+                raw_buf.extend_from_slice(&v.to_be_bytes());
+            }
+            let leaf = Object::new("TLeafD", 1).with("fName", Value::Str("x".into()));
+            let basket = Object::new("TBasket", 1)
+                .with("fNevBuf", Value::Int(nev_buf))
+                .with("fBuffer", Value::Bytes(raw_buf));
+            let branch = Object::new("TBranch", 1)
+                .with("fName", Value::Str("x".into()))
+                .with(
+                    "fLeaves",
+                    Value::Object(Box::new(
+                        Object::new("TObjArray", 1)
+                            .with("objects", Value::Array(vec![Value::Pointer(0)])),
+                    )),
+                )
+                .with(
+                    "fBaskets",
+                    Value::Object(Box::new(
+                        Object::new("TObjArray", 1)
+                            .with("objects", Value::Array(vec![Value::Pointer(1)])),
+                    )),
+                );
+            let tree = Object::new("TTree", 1)
+                .with("fName", Value::Str("t".into()))
+                .with("fEntries", Value::Int(f_entries))
+                .with(
+                    "fBranches",
+                    Value::Object(Box::new(
+                        Object::new("TObjArray", 1)
+                            .with("objects", Value::Array(vec![Value::Pointer(2)])),
+                    )),
+                );
+            let store = Object::new("RooTreeDataStore", 1)
+                .with("fName", Value::Str("ds".into()))
+                .with("_tree", Value::Pointer(3));
+            let x_var = Object::new("RooRealVar", 1)
+                .with("fName", Value::Str("x".into()))
+                .with("_value", Value::Float(1.0));
+            let ds = Object::new("RooDataSet", 1)
+                .with("fName", Value::Str("data_obs".into()))
+                .with("_dstore", Value::Pointer(4))
+                .with(
+                    "_vars",
+                    Value::Object(Box::new(
+                        Object::new("RooArgSet", 1)
+                            .with("_list", Value::Array(vec![Value::Pointer(5)])),
+                    )),
+                );
 
-        let mut reader = Reader::new(&infos, 0);
-        reader.objects = vec![
-            Some(leaf),   // 0
-            Some(basket), // 1
-            Some(branch), // 2
-            Some(tree),   // 3
-            Some(store),  // 4
-            Some(x_var),  // 5
-            Some(ds),     // 6
-        ];
+            let mut reader = Reader::new(&infos, 0);
+            reader.objects = vec![
+                Some(leaf),   // 0
+                Some(basket), // 1
+                Some(branch), // 2
+                Some(tree),   // 3
+                Some(store),  // 4
+                Some(x_var),  // 5
+                Some(ds),     // 6
+            ];
 
-        let all_nodes =
-            Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(5)]));
-        let data_list = Object::new("RooLinkedList", 1)
-            .with("objects", Value::Array(vec![Value::Pointer(6)]));
-        let ws_obj = Object::new("RooWorkspace", 8)
-            .with("fName", Value::Str("w_inline".into()))
-            .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)))
-            .with("_dataList", Value::Object(Box::new(data_list)));
+            let all_nodes =
+                Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(5)]));
+            let data_list = Object::new("RooLinkedList", 1)
+                .with("objects", Value::Array(vec![Value::Pointer(6)]));
+            let ws_obj = Object::new("RooWorkspace", 8)
+                .with("fName", Value::Str("w_inline".into()))
+                .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)))
+                .with("_dataList", Value::Object(Box::new(data_list)));
 
-        extract_workspace_objects(&reader, &ws_obj, "")
-    };
+            extract_workspace_objects(&reader, &ws_obj, "")
+        };
 
     // 1. Valid inline tree decodes cleanly
     let ok = build_inline_ws(3, 3, &[1.0, 2.0, 3.0]).unwrap();
@@ -258,8 +258,7 @@ fn ext06_inline_tree_huge_fentries_and_truncated_columns_return_clean_err() {
     // 3. Truncated inline columns (fEntries = 10, basket only has 3 doubles) -> clean Err!
     let err_trunc = build_inline_ws(10, 3, &[1.0, 2.0, 3.0]).unwrap_err();
     assert!(
-        err_trunc.contains("exceeds decoded payload capacity")
-            || err_trunc.contains("decoded"),
+        err_trunc.contains("exceeds decoded payload capacity") || err_trunc.contains("decoded"),
         "expected truncated column error, got: {err_trunc}"
     );
 }
@@ -278,15 +277,17 @@ fn ext06_composite_store_huge_entries_returns_clean_err() {
         .with("second", Value::Pointer(1));
     let comp = Object::new("RooCompositeDataStore", 1)
         .with("fName", Value::Str("comp".into()))
-        .with("_dataMap", Value::Array(vec![Value::Object(Box::new(pair))]));
+        .with(
+            "_dataMap",
+            Value::Array(vec![Value::Object(Box::new(pair))]),
+        );
     let ds = Object::new("RooDataSet", 1)
         .with("fName", Value::Str("data_obs".into()))
         .with("_dstore", Value::Pointer(2))
         .with(
             "_vars",
             Value::Object(Box::new(
-                Object::new("RooArgSet", 1)
-                    .with("_list", Value::Array(vec![Value::Pointer(0)])),
+                Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(0)])),
             )),
         );
 
@@ -295,8 +296,8 @@ fn ext06_composite_store_huge_entries_returns_clean_err() {
 
     let all_nodes =
         Object::new("RooArgSet", 1).with("_list", Value::Array(vec![Value::Pointer(0)]));
-    let data_list = Object::new("RooLinkedList", 1)
-        .with("objects", Value::Array(vec![Value::Pointer(3)]));
+    let data_list =
+        Object::new("RooLinkedList", 1).with("objects", Value::Array(vec![Value::Pointer(3)]));
     let ws_obj = Object::new("RooWorkspace", 8)
         .with("fName", Value::Str("w_comp".into()))
         .with("_allOwnedNodes", Value::Object(Box::new(all_nodes)))
@@ -422,7 +423,10 @@ fn ext19_missing_model_config_warns_strict_rejects_and_nonfinite_nll_warns() {
     };
     let cw_strict = compile_workspace_strict(&graph, &explicit_opts).unwrap();
     assert!(
-        !cw_strict.warnings.iter().any(|w| w.contains("heuristically selected")),
+        !cw_strict
+            .warnings
+            .iter()
+            .any(|w| w.contains("heuristically selected")),
         "explicit strict compile should not emit heuristic warning: {:?}",
         cw_strict.warnings
     );
@@ -440,7 +444,10 @@ fn ext19_missing_model_config_warns_strict_rejects_and_nonfinite_nll_warns() {
         "setup should yield non-finite initial NLL"
     );
     assert!(
-        cw_inf.warnings.iter().any(|w| w.contains("non-finite initial NLL")),
+        cw_inf
+            .warnings
+            .iter()
+            .any(|w| w.contains("non-finite initial NLL")),
         "expected non-finite initial NLL warning, got: {:?}",
         cw_inf.warnings
     );
@@ -449,8 +456,8 @@ fn ext19_missing_model_config_warns_strict_rejects_and_nonfinite_nll_warns() {
 #[test]
 fn rev_phys_04_parametric_datacard_does_not_freeze_nofloat() {
     let dir = scratch_dir("nofloat_param");
-    let ws_abs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/vectors/wave3/hgg_multipdf_ws.root");
+    let ws_abs =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/wave3/hgg_multipdf_ws.root");
     let ws_str = ws_abs.to_str().unwrap();
     let card_path = dir.join("card.txt");
     std::fs::write(
@@ -509,15 +516,21 @@ fn rev_arch_05_formula_depth_limit_and_linear_glob() {
 
     // 4,000 unary minuses -> clean Err
     let deep_neg = format!("{}1", "-".repeat(4000));
-    assert!(formula::parse(&deep_neg).unwrap_err().contains("nesting depth"));
+    assert!(formula::parse(&deep_neg)
+        .unwrap_err()
+        .contains("nesting depth"));
 
     // 4,000 right-associative `^` chain -> clean Err
     let deep_pow = format!("{}1", "2^".repeat(4000));
-    assert!(formula::parse(&deep_pow).unwrap_err().contains("nesting depth"));
+    assert!(formula::parse(&deep_pow)
+        .unwrap_err()
+        .contains("nesting depth"));
 
     // 4,000 nested exp(...) -> clean Err
     let deep_call = format!("{}0{}", "exp(".repeat(4000), ")".repeat(4000));
-    assert!(formula::parse(&deep_call).unwrap_err().contains("nesting depth"));
+    assert!(formula::parse(&deep_call)
+        .unwrap_err()
+        .contains("nesting depth"));
 
     // Reasonable nesting depth still parses cleanly
     let ok_nested = format!("{}1{}", "(".repeat(50), ")".repeat(50));
@@ -565,7 +578,11 @@ fn rev_num_05_sqrt_zero_and_negative_base_integer_pow() {
     let e_sqrt = formula::parse("sqrt(@0)").unwrap();
     let (v, g) = e_sqrt.eval_grad(&[0.0]);
     assert_eq!(v, 0.0);
-    assert!(g[0].is_finite(), "sqrt(0) grad must be finite, got {}", g[0]);
+    assert!(
+        g[0].is_finite(),
+        "sqrt(0) grad must be finite, got {}",
+        g[0]
+    );
     let (v_ev, d_ev) = e_sqrt.eval(&[0.0], Some(0));
     assert_eq!(v_ev, 0.0);
     assert!(d_ev.is_finite());
@@ -624,7 +641,10 @@ pscale rateParam ch sig (@0^@1) base_x,exp_n
     let card2 = datacard::parse("pow_card.txt", pow_card).unwrap();
     let model2 = Model::new(&card2, None).unwrap();
     let (nll_p, grad_p) = model2.nll_and_grad(&model2.initial);
-    assert!(nll_p.is_finite(), "pow(-2, 2) NLL must be finite, got {nll_p}");
+    assert!(
+        nll_p.is_finite(),
+        "pow(-2, 2) NLL must be finite, got {nll_p}"
+    );
     assert!(
         grad_p.iter().all(|g| g.is_finite()),
         "pow(-2, 2) grad must be finite, got {grad_p:?}"
@@ -667,7 +687,8 @@ rate -1 -1
 ",
     )
     .unwrap();
-    let err = hep_combine::load(card_neg.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
+    let err =
+        hep_combine::load(card_neg.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
         err.to_string().contains("non-positive integral"),
         "expected hard error on negative-integral template, got: {err}"
@@ -691,7 +712,8 @@ rate 0 -1
 ",
     )
     .unwrap();
-    let (_, m_ok) = hep_combine::load(card_zero.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let (_, m_ok) =
+        hep_combine::load(card_zero.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
     assert_eq!(m_ok.bins.len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -763,7 +785,8 @@ cr gmN 0 - 0.5
 ",
     )
     .unwrap();
-    let err0 = hep_combine::load(card_gmn0.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
+    let err0 =
+        hep_combine::load(card_gmn0.to_str().unwrap(), "125", &hep_combine::quiet).unwrap_err();
     assert!(
         err0.to_string().contains("Mismatch in normalizations"),
         "expected normalization mismatch error for gmN 0 + non-empty template, got: {err0}"
@@ -811,7 +834,11 @@ lumi lnN 1.02 1.02
     assert!(
         combined.lognormals.iter().any(|l| l.name == "tf"),
         "combine-cards must retain lnN 'tf' on zero-rate gmN 0 process, got: {:?}",
-        combined.lognormals.iter().map(|l| &l.name).collect::<Vec<_>>()
+        combined
+            .lognormals
+            .iter()
+            .map(|l| &l.name)
+            .collect::<Vec<_>>()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -854,7 +881,8 @@ lumi lnN 1.02 1.02 1.02 1.02
 ",
     )
     .unwrap();
-    let (_, m) = hep_combine::load(card_path.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+    let (_, m) =
+        hep_combine::load(card_path.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
     assert_eq!(m.bins.len(), 4);
     let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
@@ -936,7 +964,11 @@ nuisance edit rename old_s new_s
     .unwrap();
     assert_eq!(constr_card.constrs[0].args, vec!["new_s".to_string()]);
     let m_constr = Model::new(&constr_card, None).unwrap();
-    assert!(fit(&m_constr, &[], None, &hep_combine::quiet).unwrap().converged);
+    assert!(
+        fit(&m_constr, &[], None, &hep_combine::quiet)
+            .unwrap()
+            .converged
+    );
 
     // 3. `r param` with negative lower bound accepted!
     let r_neg = datacard::parse(
@@ -984,7 +1016,13 @@ rate 10 15 20
     .unwrap();
     let y_to = m_to.cell_yields(&m_to.initial);
     assert_close(y_to[0], 0.0, 1e-12, 0.0, "ggH turned off");
-    assert_close(y_to[1], 15.0, 1e-12, 0.0, "ggH_hgg MUST NOT be zeroed by turnoff=ggH");
+    assert_close(
+        y_to[1],
+        15.0,
+        1e-12,
+        0.0,
+        "ggH_hgg MUST NOT be zeroed by turnoff=ggH",
+    );
     assert_close(y_to[2], 20.0, 1e-12, 0.0, "bkg untouched");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -1013,10 +1051,7 @@ rate 10 10 20
     let mut m = Model::new(&card, None).unwrap();
     apply_physics_model(
         &mut m,
-        &PhysicsModelSpec::new(
-            "STXStoSMEFTModel",
-            vec!["preset=stage1_2_smeft".into()],
-        ),
+        &PhysicsModelSpec::new("STXStoSMEFTModel", vec!["preset=stage1_2_smeft".into()]),
     )
     .unwrap();
 
@@ -1024,18 +1059,36 @@ rate 10 10 20
     p_hw[m.index("cHW").unwrap()] = 1.0;
     let y_hw = m.cell_yields(&p_hw);
     assert_close(y_hw[0], 8.1288032454, 1e-3, 0.0, "ggH_0J_hgg at cHW=1");
-    assert_close(y_hw[0], y_hw[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHW=1");
+    assert_close(
+        y_hw[0],
+        y_hw[1],
+        1e-10,
+        0.0,
+        "ggH_0J_hgg matches factorized at cHW=1",
+    );
 
     let mut p_hb = m.initial.clone();
     p_hb[m.index("cHB").unwrap()] = 1.0;
     let y_hb = m.cell_yields(&p_hb);
     assert_close(y_hb[0], 4.2084168337, 1e-3, 0.0, "ggH_0J_hgg at cHB=1");
-    assert_close(y_hb[0], y_hb[1], 1e-10, 0.0, "ggH_0J_hgg matches factorized at cHB=1");
+    assert_close(
+        y_hb[0],
+        y_hb[1],
+        1e-10,
+        0.0,
+        "ggH_0J_hgg matches factorized at cHB=1",
+    );
 
     let mut p_hg = m.initial.clone();
     p_hg[m.index("cHG").unwrap()] = 1.0;
     let y_hg = m.cell_yields(&p_hg);
-    assert_close(y_hg[0], 11.855802912, 1e-3, 0.0, "ggH_0J_hgg at cHG=1 (with total width)");
+    assert_close(
+        y_hg[0],
+        11.855802912,
+        1e-3,
+        0.0,
+        "ggH_0J_hgg at cHG=1 (with total width)",
+    );
 
     // Also verify `expand_equations=1` applies decay/width scaling to bin-matched `ggH_0J_hgg`
     let mut m_exp = Model::new(&card, None).unwrap();
@@ -1059,8 +1112,8 @@ rate 10 10 20
     // 2. STXStoEFTModel (HEL basis) without paramFile MUST error instead of silent Warsaw alias!
     for hel_name in ["STXStoEFTModel", "Stage0ToEFT", "AllStagesToEFT"] {
         let mut m_hel = Model::new(&card, None).unwrap();
-        let err = apply_physics_model(&mut m_hel, &PhysicsModelSpec::new(hel_name, vec![]))
-            .unwrap_err();
+        let err =
+            apply_physics_model(&mut m_hel, &PhysicsModelSpec::new(hel_name, vec![])).unwrap_err();
         assert!(
             err.contains("HEL") && err.contains("paramFile="),
             "{hel_name} must reject silent Warsaw alias: {err}"
@@ -1092,10 +1145,7 @@ rate 10 10 10 10 20
     // Wave 4 (PHYS-08): MH now genuinely drives smooth YR4 BR splines inside kappa_H2,
     // so dNLL/dMH is non-zero (no longer dead!) when kappa_W != kappa_Z.
     assert!(
-        !summary
-            .notes
-            .iter()
-            .any(|n| n.contains("dNLL/dMH == 0")),
+        !summary.notes.iter().any(|n| n.contains("dNLL/dMH == 0")),
         "MH is now active via YR4 BR splines, unexpected dead-MH note: {:?}",
         summary.notes
     );
@@ -1114,14 +1164,29 @@ rate 10 10 10 10 20
     let y_kz = m.cell_yields(&p_kz);
     // VH_hbb = (WH_hbb + 0.642 * ZH_hbb) / 1.642
     let exp_vh_kz = (y_kz[0] + 0.642 * y_kz[1]) / 1.642;
-    assert_close(y_kz[2], exp_vh_kz, 1e-10, 0.0, "VH_hbb at kappa_Z=2 uses 0.642");
-    assert!((y_kz[2] - y_kz[3]).abs() > 3.0, "VH must differ from qqH (VBF 0.364)");
+    assert_close(
+        y_kz[2],
+        exp_vh_kz,
+        1e-10,
+        0.0,
+        "VH_hbb at kappa_Z=2 uses 0.642",
+    );
+    assert!(
+        (y_kz[2] - y_kz[3]).abs() > 3.0,
+        "VH must differ from qqH (VBF 0.364)"
+    );
 
     let mut p_kw = m.initial.clone();
     p_kw[m.index("kappa_W").unwrap()] = 2.0;
     let y_kw = m.cell_yields(&p_kw);
     let exp_vh_kw = (y_kw[0] + 0.642 * y_kw[1]) / 1.642;
-    assert_close(y_kw[2], exp_vh_kw, 1e-10, 0.0, "VH_hbb at kappa_W=2 uses 0.642");
+    assert_close(
+        y_kw[2],
+        exp_vh_kw,
+        1e-10,
+        0.0,
+        "VH_hbb at kappa_W=2 uses 0.642",
+    );
 }
 
 // ============================================================================
@@ -1193,8 +1258,20 @@ rate 0 1 0 1 10 1 5 1
     p[m.index("qcd_bin_0").unwrap()] = 50.0;
     p[m.index("qcd_bin_1").unwrap()] = 30.0;
     let y = m.cell_yields(&p);
-    assert_close(y[1], 50.0, 1e-12, 0.0, "CR__b1 bkg zero normalization drift");
-    assert_close(y[3], 30.0, 1e-12, 0.0, "CR__b2 bkg zero normalization drift");
+    assert_close(
+        y[1],
+        50.0,
+        1e-12,
+        0.0,
+        "CR__b1 bkg zero normalization drift",
+    );
+    assert_close(
+        y[3],
+        30.0,
+        1e-12,
+        0.0,
+        "CR__b2 bkg zero normalization drift",
+    );
     assert_close(y[5], 25.0, 1e-12, 0.0, "SR__b1 bkg = 0.5 * 50");
     assert_close(y[7], 15.0, 1e-12, 0.0, "SR__b2 bkg = 0.5 * 30");
 
@@ -1203,10 +1280,22 @@ rate 0 1 0 1 10 1 5 1
         !m.cell_stats.iter().any(|s| s.cell == 1),
         "stale cell_stat on converted cell 1 must be removed"
     );
-    assert!(m.constant.contains(&stat_p), "dropped cell_stat param must be frozen");
-    assert!(!m.poisson.contains(&stat_p), "dropped cell_stat poisson term must be removed");
-    assert!(!m.bb[0], "CR__b1 bb flag must be cleared when no MC error remains");
-    assert!(m.bb[2], "SR__b1 bb flag must be preserved because signal still has rel_err");
+    assert!(
+        m.constant.contains(&stat_p),
+        "dropped cell_stat param must be frozen"
+    );
+    assert!(
+        !m.poisson.contains(&stat_p),
+        "dropped cell_stat poisson term must be removed"
+    );
+    assert!(
+        !m.bb[0],
+        "CR__b1 bb flag must be cleared when no MC error remains"
+    );
+    assert!(
+        m.bb[2],
+        "SR__b1 bb flag must be preserved because signal still has rel_err"
+    );
 }
 
 // ============================================================================
@@ -1233,8 +1322,20 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
     // 1. Default RegOrder::Zeroth targets 1.0 -> SM truth [1, 1, 1] has ZERO bias & ZERO penalty!
     let cfg_z = UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.2));
     let bt_sm = bias_test(&base, &cfg_z, &[1.0, 1.0, 1.0], &hep_combine::quiet).unwrap();
-    assert_close(bt_sm.max_abs_bias, 0.0, 1e-6, 0.0, "zeroth-order ridge zero bias at SM=1");
-    assert_close(bt_sm.result.reg_norm_sq, 0.0, 1e-10, 0.0, "zeroth-order ridge zero norm at SM=1");
+    assert_close(
+        bt_sm.max_abs_bias,
+        0.0,
+        1e-6,
+        0.0,
+        "zeroth-order ridge zero bias at SM=1",
+    );
+    assert_close(
+        bt_sm.result.reg_norm_sq,
+        0.0,
+        1e-10,
+        0.0,
+        "zeroth-order ridge zero norm at SM=1",
+    );
 
     // Configurable custom reference (e.g. 0.0) works via unfold_with_reference
     let r_ref1 = unfold(&base, &cfg_z, &hep_combine::quiet).unwrap();
@@ -1261,8 +1362,20 @@ rate 70 20 5 40 20 70 20 40 5 20 70 40
 
     let bt_a = bias_test(&m_obs_a, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
     let bt_b = bias_test(&m_obs_b, &cfg_unreg, &truth, &hep_combine::quiet).unwrap();
-    assert_close(bt_a.max_abs_bias, 0.0, 1e-5, 0.0, "BB-lite bias_test closure (obs A)");
-    assert_close(bt_b.max_abs_bias, 0.0, 1e-5, 0.0, "BB-lite bias_test closure (obs B)");
+    assert_close(
+        bt_a.max_abs_bias,
+        0.0,
+        1e-5,
+        0.0,
+        "BB-lite bias_test closure (obs A)",
+    );
+    assert_close(
+        bt_b.max_abs_bias,
+        0.0,
+        1e-5,
+        0.0,
+        "BB-lite bias_test closure (obs B)",
+    );
     for i in 0..3 {
         assert_close(
             bt_a.fitted[i],

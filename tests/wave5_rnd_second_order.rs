@@ -216,7 +216,11 @@ fn exact_hessian_matches_fd_lnn_shape_rateparam_bblite() {
             "{mc_mode:?}: exact_hessian_full differs from exact_hessian by {diff_full:.3e}"
         );
 
-        let fixed_subset = vec![model.index("pdf").unwrap(), model.index("trig").unwrap(), model.index("lumi").unwrap()];
+        let fixed_subset = vec![
+            model.index("pdf").unwrap(),
+            model.index("trig").unwrap(),
+            model.index("lumi").unwrap(),
+        ];
         let eh_seq = exact_hessian(&model, &p, &fixed_subset);
         assert_eq!(eh_seq.dim(), 5);
         for (ri, &ki) in eh_seq.free_indices.iter().enumerate() {
@@ -291,7 +295,10 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
         ref_schur
     );
     let tan_err = (&schur.tangent + &ref_h_inv_hr).abs().max();
-    assert!(tan_err < 1e-11, "Schur tangent error too large: {tan_err:.3e}");
+    assert!(
+        tan_err < 1e-11,
+        "Schur tangent error too large: {tan_err:.3e}"
+    );
 
     // Proper subset partition (drop first nuisance to simulate an active bound!)
     let nuis_sub = &nuis_pos[1..];
@@ -308,11 +315,7 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
     );
 
     // Part B: Indefinite Hessian fallback (eigenvalues -3.0, 0.5, 4.0)
-    let indef = DMatrix::from_row_slice(3, 3, &[
-        -3.0, 0.0, 0.0,
-         0.0, 0.5, 0.0,
-         0.0, 0.0, 4.0,
-    ]);
+    let indef = DMatrix::from_row_slice(3, 3, &[-3.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 4.0]);
     let f_indef = FactoredHessian::new(&indef).expect("indefinite factor succeeds via fallback");
     assert!(!f_indef.is_positive_definite);
     assert!((f_indef.min_eigenvalue - (-3.0)).abs() < 1e-12);
@@ -321,7 +324,9 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
     assert!(f_indef.inverse_if_spd().is_none());
 
     let rhs_i = vec![1.0, -2.0, 3.0];
-    let sol_i = f_indef.solve(&rhs_i).expect("indefinite modified solve succeeds");
+    let sol_i = f_indef
+        .solve(&rhs_i)
+        .expect("indefinite modified solve succeeds");
     assert!(sol_i.iter().all(|v| v.is_finite()));
     let b_dot_x: f64 = rhs_i.iter().zip(&sol_i).map(|(a, b)| a * b).sum();
     assert!(
@@ -329,7 +334,10 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
         "modified-Cholesky solve must define a positive-definite descent metric, got b^T x = {b_dot_x}"
     );
     let cov_i = f_indef.covariance();
-    assert!(cov_i.cholesky().is_some(), "regularized covariance must be SPD");
+    assert!(
+        cov_i.cholesky().is_some(),
+        "regularized covariance must be SPD"
+    );
 
     // Part C: Singular matrix (eigenvalue 0.0)
     let sing = DMatrix::from_row_slice(2, 2, &[2.0, 2.0, 2.0, 2.0]);
@@ -337,7 +345,11 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
     assert!(!f_sing.is_positive_definite);
     assert!(f_sing.min_eigenvalue.abs() < 1e-12);
     assert!(f_sing.condition_estimate.is_infinite());
-    assert!(f_sing.solve(&[1.0, -1.0]).expect("singular solve finite").iter().all(|v| v.is_finite()));
+    assert!(f_sing
+        .solve(&[1.0, -1.0])
+        .expect("singular solve finite")
+        .iter()
+        .all(|v| v.is_finite()));
 }
 
 // ============================================================================
@@ -347,18 +359,46 @@ fn factored_hessian_spd_schur_and_indefinite_fallback() {
 #[test]
 fn impacts_linear_exact_and_linear_newton_vs_profile() {
     // Round-trip ImpactApprox::parse / as_str
-    assert_eq!(ImpactApprox::parse("linear_exact").unwrap(), ImpactApprox::LinearExact);
-    assert_eq!(ImpactApprox::parse("linear").unwrap(), ImpactApprox::LinearExact);
-    assert_eq!(ImpactApprox::parse("linear_newton").unwrap(), ImpactApprox::LinearNewton);
-    assert_eq!(ImpactApprox::parse("newton").unwrap(), ImpactApprox::LinearNewton);
+    assert_eq!(
+        ImpactApprox::parse("linear_exact").unwrap(),
+        ImpactApprox::LinearExact
+    );
+    assert_eq!(
+        ImpactApprox::parse("linear").unwrap(),
+        ImpactApprox::LinearExact
+    );
+    assert_eq!(
+        ImpactApprox::parse("linear_newton").unwrap(),
+        ImpactApprox::LinearNewton
+    );
+    assert_eq!(
+        ImpactApprox::parse("newton").unwrap(),
+        ImpactApprox::LinearNewton
+    );
     assert_eq!(ImpactApprox::LinearExact.as_str(), "linear_exact");
     assert_eq!(ImpactApprox::LinearNewton.as_str(), "linear_newton");
 
     let model = rich_physics_model();
-    let prof = impacts_for_poi(&model, "r", None, &[], None, ImpactApprox::Profile, &hep_combine::quiet)
-        .expect("profile impacts");
-    let hesse = impacts_for_poi(&model, "r", None, &[], None, ImpactApprox::Hesse, &hep_combine::quiet)
-        .expect("hesse impacts");
+    let prof = impacts_for_poi(
+        &model,
+        "r",
+        None,
+        &[],
+        None,
+        ImpactApprox::Profile,
+        &hep_combine::quiet,
+    )
+    .expect("profile impacts");
+    let hesse = impacts_for_poi(
+        &model,
+        "r",
+        None,
+        &[],
+        None,
+        ImpactApprox::Hesse,
+        &hep_combine::quiet,
+    )
+    .expect("hesse impacts");
     let lin_exact = impacts_linear_exact(&model, "r", None, &[], None, &hep_combine::quiet)
         .expect("linear_exact impacts");
     let lin_newton = impacts_linear_newton(&model, "r", None, &[], None, &hep_combine::quiet)
@@ -384,7 +424,8 @@ fn impacts_linear_exact_and_linear_newton_vs_profile() {
     // 2. LinearNewton closes to < 1e-5 of exact Profile on POI interval AND every nuisance!
     let mut max_poi_fit_diff = 0.0_f64;
     for k in 0..3 {
-        max_poi_fit_diff = max_poi_fit_diff.max((lin_newton.impacts.poi_fit[k] - prof.poi_fit[k]).abs());
+        max_poi_fit_diff =
+            max_poi_fit_diff.max((lin_newton.impacts.poi_fit[k] - prof.poi_fit[k]).abs());
     }
     assert!(
         max_poi_fit_diff < 1e-5,
@@ -423,7 +464,8 @@ fn impacts_linear_exact_and_linear_newton_vs_profile() {
         "LinearNewton vs Profile exceeded 1e-5: fit={max_fit_diff:.3e}, r={max_r_diff:.3e}, impact={max_imp_diff:.3e}"
     );
     // Dramatically fewer evaluations than full Brent+L-BFGS-B profile refits (~150+ evals per nuisance!)
-    let evals_per_nuis = lin_newton.stats.total_evals as f64 / (lin_newton.impacts.params.len() + 1) as f64;
+    let evals_per_nuis =
+        lin_newton.stats.total_evals as f64 / (lin_newton.impacts.params.len() + 1) as f64;
     assert!(
         evals_per_nuis < 40.0,
         "expected LinearNewton to average well under 40 evals/param, got {evals_per_nuis:.1}"
@@ -445,8 +487,12 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
 bkg_s  lnN   -        -        1.10     -        -        1.12
 ";
     let mut m2 = parse_model(two_poi_card);
-    let r_ggh = m2.add_parameter("r_ggH", 1.0, (0.0, 5.0)).expect("add r_ggH");
-    let r_vbf = m2.add_parameter("r_VBF", 1.0, (0.0, 5.0)).expect("add r_VBF");
+    let r_ggh = m2
+        .add_parameter("r_ggH", 1.0, (0.0, 5.0))
+        .expect("add r_ggH");
+    let r_vbf = m2
+        .add_parameter("r_VBF", 1.0, (0.0, 5.0))
+        .expect("add r_VBF");
     let r_old = m2.index("r").unwrap();
     m2.constant.push(r_old);
     let scales: Vec<YieldScale> = m2
@@ -459,18 +505,37 @@ bkg_s  lnN   -        -        1.10     -        -        1.12
         })
         .collect();
     m2.structure_mut().cell_yield_scale = scales;
-    m2.redefine_pois(vec![r_ggh, r_vbf]).expect("redefine 2-POI");
+    m2.redefine_pois(vec![r_ggh, r_vbf])
+        .expect("redefine 2-POI");
     let pois = vec!["r_ggH".to_string(), "r_VBF".to_string()];
-    let mp_prof = impacts_multi_poi(&m2, &pois, &[], None, ImpactApprox::Profile, &hep_combine::quiet)
-        .expect("multi-POI profile");
-    let mp_newt = impacts_multi_poi(&m2, &pois, &[], None, ImpactApprox::LinearNewton, &hep_combine::quiet)
-        .expect("multi-POI linear_newton");
+    let mp_prof = impacts_multi_poi(
+        &m2,
+        &pois,
+        &[],
+        None,
+        ImpactApprox::Profile,
+        &hep_combine::quiet,
+    )
+    .expect("multi-POI profile");
+    let mp_newt = impacts_multi_poi(
+        &m2,
+        &pois,
+        &[],
+        None,
+        ImpactApprox::LinearNewton,
+        &hep_combine::quiet,
+    )
+    .expect("multi-POI linear_newton");
     assert_eq!(mp_newt.approx, ImpactApprox::LinearNewton);
     for poi in &pois {
         let p_tab = mp_prof.get(poi).expect("prof poi");
         let n_tab = mp_newt.get(poi).expect("newt poi");
         for np in &n_tab.params {
-            let pp = p_tab.params.iter().find(|x| x.name == np.name).expect("param");
+            let pp = p_tab
+                .params
+                .iter()
+                .find(|x| x.name == np.name)
+                .expect("param");
             assert!(
                 (np.impact - pp.impact).abs() < 1e-5,
                 "multi-POI LinearNewton mismatch on ({poi}, {}): {} vs {}",
@@ -492,7 +557,12 @@ fn tangent_continuation_1d_smooth_eval_budget_and_accuracy() {
     let poi_idx = model.primary_poi();
     model.bounds[poi_idx] = (0.2, 2.2);
 
-    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(31).with_align_edges(true).with_tangent_continuation(false);
+    let std_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_parameters(vec!["r".into()])
+        .with_points(31)
+        .with_align_edges(true)
+        .with_tangent_continuation(false);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std grid");
     let tan_res = scan_1d_predictor_corrector(&model, "r", 0.2, 2.2, 31, true, &hep_combine::quiet)
         .expect("tangent grid");
@@ -580,10 +650,17 @@ bkg_scale rateParam * bkg 1.0 [0.85,1.15]
     let poi_idx = model.primary_poi();
     model.bounds[poi_idx] = (0.0, 4.5);
 
-    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(31).with_align_edges(true).with_tangent_continuation(false).with_track_parameters(vec!["morph_s".into(), "bkg_scale".into()]);
+    let std_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_parameters(vec!["r".into()])
+        .with_points(31)
+        .with_align_edges(true)
+        .with_tangent_continuation(false)
+        .with_track_parameters(vec!["morph_s".into(), "bkg_scale".into()]);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std kink grid");
     let tan_opts = std_opts.with_tangent_continuation(true);
-    let tan_res = multi_dim_fit_tangent(&model, &tan_opts, &hep_combine::quiet).expect("tangent kink grid");
+    let tan_res =
+        multi_dim_fit_tangent(&model, &tan_opts, &hep_combine::quiet).expect("tangent kink grid");
 
     // Confirm the scan genuinely crosses |morph_s| = 1 and hits the bkg_scale bound!
     let mut min_morph = f64::INFINITY;
@@ -594,7 +671,9 @@ bkg_scale rateParam * bkg 1.0 [0.85,1.15]
             if name == "morph_s" {
                 min_morph = min_morph.min(*val);
                 max_morph = max_morph.max(*val);
-            } else if name == "bkg_scale" && ((*val - 0.85).abs() < 1e-6 || (*val - 1.15).abs() < 1e-6) {
+            } else if name == "bkg_scale"
+                && ((*val - 0.85).abs() < 1e-6 || (*val - 1.15).abs() < 1e-6)
+            {
                 hit_bkg_bound = true;
             }
         }
@@ -603,11 +682,24 @@ bkg_scale rateParam * bkg 1.0 [0.85,1.15]
         min_morph < -1.0 || max_morph > 1.0,
         "test setup must cross |morph_s| = 1 kink, got range [{min_morph:.3}, {max_morph:.3}]"
     );
-    assert!(hit_bkg_bound, "test setup must hit bkg_scale box bound [0.85, 1.15]");
+    assert!(
+        hit_bkg_bound,
+        "test setup must hit bkg_scale box bound [0.85, 1.15]"
+    );
 
     let mut max_dnll_diff = 0.0_f64;
-    for (idx, (tp, sp)) in tan_res.result.points.iter().zip(&std_res.points).enumerate() {
-        assert!(tp.converged, "point {idx} ({:?}) did not converge", tp.poi_values);
+    for (idx, (tp, sp)) in tan_res
+        .result
+        .points
+        .iter()
+        .zip(&std_res.points)
+        .enumerate()
+    {
+        assert!(
+            tp.converged,
+            "point {idx} ({:?}) did not converge",
+            tp.poi_values
+        );
         let d = (tp.delta_nll - sp.delta_nll).abs();
         if d > max_dnll_diff {
             max_dnll_diff = d;
@@ -646,8 +738,12 @@ lumi   lnN   1.04     1.04     1.04     1.04     1.04     1.04
 jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
 ";
     let mut model = parse_model(card_txt);
-    let r_ggh = model.add_parameter("r_ggH", 1.0, (0.2, 2.0)).expect("add r_ggH");
-    let r_vbf = model.add_parameter("r_VBF", 1.0, (0.2, 2.0)).expect("add r_VBF");
+    let r_ggh = model
+        .add_parameter("r_ggH", 1.0, (0.2, 2.0))
+        .expect("add r_ggH");
+    let r_vbf = model
+        .add_parameter("r_VBF", 1.0, (0.2, 2.0))
+        .expect("add r_VBF");
     let r_old = model.index("r").unwrap();
     model.constant.push(r_old);
     let scales: Vec<YieldScale> = model
@@ -660,11 +756,18 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
         })
         .collect();
     model.structure_mut().cell_yield_scale = scales;
-    model.redefine_pois(vec![r_ggh, r_vbf]).expect("redefine 2-POI");
+    model
+        .redefine_pois(vec![r_ggh, r_vbf])
+        .expect("redefine 2-POI");
 
-    let std_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![7, 7]).with_align_edges(true).with_tangent_continuation(false);
+    let std_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_grid_points(vec![7, 7])
+        .with_align_edges(true)
+        .with_tangent_continuation(false);
     let std_res = multi_dim_fit(&model, &std_opts, &hep_combine::quiet).expect("std 2D grid");
-    let tan_res = multi_dim_fit_tangent(&model, &std_opts, &hep_combine::quiet).expect("tan 2D grid");
+    let tan_res =
+        multi_dim_fit_tangent(&model, &std_opts, &hep_combine::quiet).expect("tan 2D grid");
 
     assert_eq!(tan_res.result.points.len(), std_res.points.len());
     let mut max_diff = 0.0_f64;
@@ -676,7 +779,10 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
         "[tangent 2D grid] pts={}, mean_evals/pt={:.2}, max_diff={max_diff:.3e}",
         tan_res.stats.points_evaluated, tan_res.stats.mean_evals_per_point
     );
-    assert!(max_diff < 1e-8, "2D tangent mismatch {max_diff:.3e} >= 1e-8");
+    assert!(
+        max_diff < 1e-8,
+        "2D tangent mismatch {max_diff:.3e} >= 1e-8"
+    );
     assert!(tan_res.stats.mean_evals_per_point <= 4.0);
 }
 
@@ -696,10 +802,18 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
             .expect("expected_significance_gradient succeeds");
 
         // Verify z0 and q0 match `stats::significance_with` directly
-        let sig_opts = SignificanceOptions::default().with_expected(true).with_expect_signal(expect_sig);
-        let sig_ref = significance_with(&model, &sig_opts, &hep_combine::quiet)
-            .expect("significance_with");
-        assert_rel_close(sens.z0, sig_ref.significance, 1e-9, 1e-10, "z0 vs significance_with");
+        let sig_opts = SignificanceOptions::default()
+            .with_expected(true)
+            .with_expect_signal(expect_sig);
+        let sig_ref =
+            significance_with(&model, &sig_opts, &hep_combine::quiet).expect("significance_with");
+        assert_rel_close(
+            sens.z0,
+            sig_ref.significance,
+            1e-9,
+            1e-10,
+            "z0 vs significance_with",
+        );
         assert_rel_close(sens.q0, sig_ref.q0, 1e-9, 1e-10, "q0 vs significance_with");
 
         let eval_z_q = |m: &Model| -> (f64, f64) {
@@ -726,14 +840,20 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
                 fd_z,
                 1e-6,
                 1e-9,
-                &format!("{mc_mode:?} r={expect_sig} d_z0_d_rate[{i}] ({:?})", model.cells[i]),
+                &format!(
+                    "{mc_mode:?} r={expect_sig} d_z0_d_rate[{i}] ({:?})",
+                    model.cells[i]
+                ),
             );
             assert_rel_close(
                 sens.d_q0_d_rate[i],
                 fd_q,
                 1e-6,
                 1e-9,
-                &format!("{mc_mode:?} r={expect_sig} d_q0_d_rate[{i}] ({:?})", model.cells[i]),
+                &format!(
+                    "{mc_mode:?} r={expect_sig} d_q0_d_rate[{i}] ({:?})",
+                    model.cells[i]
+                ),
             );
         }
 
@@ -755,13 +875,17 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
                 }
             }
             let fd_zs = (eval_z_q(&ms_up).0 - eval_z_q(&ms_dn).0) / (2.0 * eps_s);
-            max_rel_bin = max_rel_bin.max((sens.d_z0_d_signal_bin[j] - fd_zs).abs() / fd_zs.abs().max(1e-12));
+            max_rel_bin =
+                max_rel_bin.max((sens.d_z0_d_signal_bin[j] - fd_zs).abs() / fd_zs.abs().max(1e-12));
             assert_rel_close(
                 sens.d_z0_d_signal_bin[j],
                 fd_zs,
                 1e-6,
                 1e-9,
-                &format!("{mc_mode:?} r={expect_sig} d_z0_d_signal_bin[{j}] ({})", model.bins[j]),
+                &format!(
+                    "{mc_mode:?} r={expect_sig} d_z0_d_signal_bin[{j}] ({})",
+                    model.bins[j]
+                ),
             );
 
             // Background yield perturbation in bin j (proportional scaling of bkgA + bkgB!)
@@ -779,13 +903,17 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
                 }
             }
             let fd_zb = (eval_z_q(&mb_up).0 - eval_z_q(&mb_dn).0) / (2.0 * eps_b);
-            max_rel_bin = max_rel_bin.max((sens.d_z0_d_background_bin[j] - fd_zb).abs() / fd_zb.abs().max(1e-12));
+            max_rel_bin = max_rel_bin
+                .max((sens.d_z0_d_background_bin[j] - fd_zb).abs() / fd_zb.abs().max(1e-12));
             assert_rel_close(
                 sens.d_z0_d_background_bin[j],
                 fd_zb,
                 1e-6,
                 1e-9,
-                &format!("{mc_mode:?} r={expect_sig} d_z0_d_background_bin[{j}] ({})", model.bins[j]),
+                &format!(
+                    "{mc_mode:?} r={expect_sig} d_z0_d_background_bin[{j}] ({})",
+                    model.bins[j]
+                ),
             );
         }
 
@@ -796,7 +924,10 @@ fn expected_significance_gradient_vs_central_fd_correlated_lnn_rateparam_bblite(
 
         let js = sens.to_json();
         assert_eq!(js["bins"].as_array().unwrap().len(), model.bins.len());
-        assert_eq!(js["d_z0_d_rate"].as_array().unwrap().len(), model.cells.len());
+        assert_eq!(
+            js["d_z0_d_rate"].as_array().unwrap().len(),
+            model.cells.len()
+        );
     }
 }
 
@@ -876,8 +1007,14 @@ fn fit_poi_gradient_vs_central_fd_correlated_lnn_shape_rateparam_bblite() {
 
         let js = sens.to_json();
         assert_eq!(js["poi_name"], "r");
-        assert_eq!(js["d_poi_d_n_obs"].as_array().unwrap().len(), model.bins.len());
-        assert_eq!(js["d_poi_d_rate"].as_array().unwrap().len(), model.cells.len());
+        assert_eq!(
+            js["d_poi_d_n_obs"].as_array().unwrap().len(),
+            model.bins.len()
+        );
+        assert_eq!(
+            js["d_poi_d_rate"].as_array().unwrap().len(),
+            model.cells.len()
+        );
     }
 
     // Also test active-bound handling:
@@ -893,8 +1030,12 @@ fn fit_poi_gradient_vs_central_fd_correlated_lnn_shape_rateparam_bblite() {
         let mut m_dn = m_bound.clone();
         m_up.n_obs[j] += eps;
         m_dn.n_obs[j] -= eps;
-        let r_up = fit_with(&m_up, &[], None, 1e-14, 80, &hep_combine::quiet).unwrap().point[m_up.primary_poi()];
-        let r_dn = fit_with(&m_dn, &[], None, 1e-14, 80, &hep_combine::quiet).unwrap().point[m_dn.primary_poi()];
+        let r_up = fit_with(&m_up, &[], None, 1e-14, 80, &hep_combine::quiet)
+            .unwrap()
+            .point[m_up.primary_poi()];
+        let r_dn = fit_with(&m_dn, &[], None, 1e-14, 80, &hep_combine::quiet)
+            .unwrap()
+            .point[m_dn.primary_poi()];
         let fd = (r_up - r_dn) / (2.0 * eps);
         assert_rel_close(
             sens_b.d_poi_d_n_obs[j],
@@ -935,8 +1076,12 @@ lumi   lnN   1.04     1.04     1.04     1.04     1.04     1.04
 jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
 ";
     let mut m2 = parse_model(two_poi_card);
-    let r_ggh = m2.add_parameter("r_ggH", 1.0, (0.0, 5.0)).expect("add r_ggH");
-    let r_vbf = m2.add_parameter("r_VBF", 1.0, (0.0, 5.0)).expect("add r_VBF");
+    let r_ggh = m2
+        .add_parameter("r_ggH", 1.0, (0.0, 5.0))
+        .expect("add r_ggH");
+    let r_vbf = m2
+        .add_parameter("r_VBF", 1.0, (0.0, 5.0))
+        .expect("add r_VBF");
     let r_old = m2.index("r").unwrap();
     m2.constant.push(r_old);
     let scales: Vec<YieldScale> = m2
@@ -949,7 +1094,8 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
         })
         .collect();
     m2.structure_mut().cell_yield_scale = scales;
-    m2.redefine_pois(vec![r_ggh, r_vbf]).expect("redefine 2-POI");
+    m2.redefine_pois(vec![r_ggh, r_vbf])
+        .expect("redefine 2-POI");
     let sens_vbf = fit_poi_gradient(&m2, Some("r_VBF")).expect("2-POI fit_poi_gradient");
     assert_eq!(sens_vbf.poi_name, "r_VBF");
     for j in 0..m2.bins.len() {
@@ -958,8 +1104,12 @@ jes    lnN   0.95/1.06 0.93/1.08 1.03   0.96/1.05 0.94/1.07 1.04
         let mut m_dn = m2.clone();
         m_up.n_obs[j] += eps;
         m_dn.n_obs[j] -= eps;
-        let v_up = fit_with(&m_up, &[], None, 1e-14, 80, &hep_combine::quiet).unwrap().point[r_vbf];
-        let v_dn = fit_with(&m_dn, &[], None, 1e-14, 80, &hep_combine::quiet).unwrap().point[r_vbf];
+        let v_up = fit_with(&m_up, &[], None, 1e-14, 80, &hep_combine::quiet)
+            .unwrap()
+            .point[r_vbf];
+        let v_dn = fit_with(&m_dn, &[], None, 1e-14, 80, &hep_combine::quiet)
+            .unwrap()
+            .point[r_vbf];
         let fd = (v_up - v_dn) / (2.0 * eps);
         assert_rel_close(
             sens_vbf.d_poi_d_n_obs[j],

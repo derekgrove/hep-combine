@@ -913,11 +913,7 @@ impl ExoticConstraint {
     ///   $\frac{\mathrm{d}}{\mathrm{d}x}[-(g-1)\ln x + x/\theta] = 0 \iff g = x/\theta + 1$),
     /// - `trG` / `dFD`: `param_val` clamped to `gobs_bounds`,
     /// - `unif` / `dFD2`: `None` (no fluctuating global observable).
-    pub fn asimov_gobs_for_param(
-        &self,
-        param_val: f64,
-        gobs_bounds: (f64, f64),
-    ) -> Option<f64> {
+    pub fn asimov_gobs_for_param(&self, param_val: f64, gobs_bounds: (f64, f64)) -> Option<f64> {
         match *self {
             ExoticConstraint::GammaMult { scale_theta, .. } => {
                 if !(scale_theta > 0.0 && scale_theta.is_finite() && param_val.is_finite()) {
@@ -969,10 +965,7 @@ impl ExoticConstraint {
         }
         match *self {
             ExoticConstraint::GammaMult { scale_theta, .. } => {
-                if !(gobs > 0.0
-                    && gobs.is_finite()
-                    && scale_theta > 0.0
-                    && scale_theta.is_finite())
+                if !(gobs > 0.0 && gobs.is_finite() && scale_theta > 0.0 && scale_theta.is_finite())
                     || val <= 0.0
                 {
                     return (f64::INFINITY, 0.0, 0.0);
@@ -1166,7 +1159,11 @@ impl ExoticConstraint {
             ExoticConstraint::GammaMult { scale_theta, .. } => {
                 let lam0 = param_0 / scale_theta;
                 let lamq = param_q / scale_theta;
-                if !(lam0 > 0.0 && lamq > 0.0 && g_lo.is_finite() && g_hi.is_finite() && g_hi > g_lo)
+                if !(lam0 > 0.0
+                    && lamq > 0.0
+                    && g_lo.is_finite()
+                    && g_hi.is_finite()
+                    && g_hi > g_lo)
                 {
                     return 0.0;
                 }
@@ -1400,7 +1397,9 @@ pub fn fit_with_exotics(
     }
     for (name, _) in fixed {
         if !model.names.contains(name) {
-            return Err(format!("fit_with_exotics: cannot fix unknown parameter '{name}'"));
+            return Err(format!(
+                "fit_with_exotics: cannot fix unknown parameter '{name}'"
+            ));
         }
     }
 

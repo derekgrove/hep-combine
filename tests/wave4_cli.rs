@@ -148,10 +148,9 @@ fn column_f64(file: &RootFile<LocalFile>, tree: &str, branch: &str) -> Vec<f64> 
 }
 
 fn read_json(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
 }
 
 /// Simple 1-channel counting card with 2 Gaussian nuisances (suitable for exact `BayesianSimple`,
@@ -353,7 +352,11 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let f_flat = dir.open("hepCombine.flat.BayesianSimple.mH120.root");
     let lim_flat = column_f64(&f_flat, "limit", "limit");
     assert_eq!(lim_flat.len(), 1);
-    assert!(lim_flat[0] > 1.0 && lim_flat[0] < 6.0, "flat limit = {}", lim_flat[0]);
+    assert!(
+        lim_flat[0] > 1.0 && lim_flat[0] < 6.0,
+        "flat limit = {}",
+        lim_flat[0]
+    );
 
     let (out_jeff, _) = run_ok(
         &dir,
@@ -386,7 +389,11 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         "limit",
         "limit",
     )[0];
-    assert!(lim_jeff > 0.5 && lim_jeff < lim_flat[0], "jeffreys ({lim_jeff}) < flat ({})", lim_flat[0]);
+    assert!(
+        lim_jeff > 0.5 && lim_jeff < lim_flat[0],
+        "jeffreys ({lim_jeff}) < flat ({})",
+        lim_flat[0]
+    );
 
     run_ok(
         &dir,
@@ -413,7 +420,10 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
         "limit",
         "limit",
     )[0];
-    assert!(lim_logu > 0.05 && lim_logu < lim_flat[0], "log-uniform = {lim_logu}");
+    assert!(
+        lim_logu > 0.05 && lim_logu < lim_flat[0],
+        "log-uniform = {lim_logu}"
+    );
 
     // 1B. BayesianToyMC (agrees closely with BayesianSimple on flat prior; `-i` controls nuisance draws)
     let (out_mc, _) = run_ok(
@@ -449,7 +459,13 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let f_mc = dir.open("hepCombine.mc.BayesianToyMC.mH120.42.root");
     let lim_mc = column_f64(&f_mc, "limit", "limit")[0];
     let err_mc = column_f64(&f_mc, "limit", "limitErr")[0];
-    assert_close(lim_mc, lim_flat[0], 0.05, 0.06, "BayesianToyMC vs BayesianSimple");
+    assert_close(
+        lim_mc,
+        lim_flat[0],
+        0.05,
+        0.06,
+        "BayesianToyMC vs BayesianSimple",
+    );
     assert!(err_mc > 0.0 && err_mc.is_finite());
 
     // 1C. MarkovChainMC with HMC + --saveChain
@@ -491,15 +507,28 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let f_hmc = dir.open("hepCombine.hmc.MarkovChainMC.mH120.42.root");
     let lim_hmc = column_f64(&f_hmc, "limit", "limit")[0];
     let err_hmc = column_f64(&f_hmc, "limit", "limitErr")[0];
-    assert_close(lim_hmc, lim_flat[0], 0.15, 0.12, "MarkovChainMC HMC vs BayesianSimple");
-    assert!(err_hmc > 0.0 && err_hmc.is_finite(), "MCMC limitErr = {err_hmc}");
+    assert_close(
+        lim_hmc,
+        lim_flat[0],
+        0.15,
+        0.12,
+        "MarkovChainMC HMC vs BayesianSimple",
+    );
+    assert!(
+        err_hmc > 0.0 && err_hmc.is_finite(),
+        "MCMC limitErr = {err_hmc}"
+    );
 
-    let chains_json = read_json(&dir.path("hepCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
+    let chains_json =
+        read_json(&dir.path("hepCombine.hmc.MarkovChainMC.mH120.42.root.chains.json"));
     assert_eq!(chains_json["proposal"], "preconditioned_hmc");
     assert_eq!(chains_json["n_chains"], 2);
     assert_eq!(chains_json["chains"].as_array().unwrap().len(), 2);
     assert_eq!(
-        chains_json["chains"][0]["poi_trace"].as_array().unwrap().len(),
+        chains_json["chains"][0]["poi_trace"]
+            .as_array()
+            .unwrap()
+            .len(),
         1500
     );
 
@@ -543,7 +572,15 @@ fn combine_bayesian_simple_toymc_and_mcmc_hmc_end_to_end() {
     let bad_dir = Scratch::new("combine-bayesian-err");
     let err = run_err(
         &bad_dir,
-        &["combine", "-M", "BayesianSimple", "-d", card_s, "--prior", "bogus"],
+        &[
+            "combine",
+            "-M",
+            "BayesianSimple",
+            "-d",
+            card_s,
+            "--prior",
+            "bogus",
+        ],
     );
     assert!(err.contains("--prior bogus"), "{err}");
     assert!(bad_dir.files().is_empty());
@@ -577,14 +614,23 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
             "10",
         ],
     );
-    assert!(out_cons.contains("--- ChannelCompatibilityCheck ---"), "{out_cons}");
-    assert!(out_cons.contains("grpA") && out_cons.contains("grpB"), "{out_cons}");
+    assert!(
+        out_cons.contains("--- ChannelCompatibilityCheck ---"),
+        "{out_cons}"
+    );
+    assert!(
+        out_cons.contains("grpA") && out_cons.contains("grpB"),
+        "{out_cons}"
+    );
     let chi2_cons = column_f64(
         &dir.open("hepCombine.cons.ChannelCompatibilityCheck.mH120.root"),
         "limit",
         "limit",
     )[0];
-    assert!(chi2_cons < 0.05, "consistent chi2 should be ~0, got {chi2_cons}");
+    assert!(
+        chi2_cons < 0.05,
+        "consistent chi2 should be ~0, got {chi2_cons}"
+    );
 
     let (out_tens, _) = run_ok(
         &dir,
@@ -610,7 +656,10 @@ fn combine_channel_compatibility_check_and_gof_ks_ad() {
         "limit",
         "limit",
     )[0];
-    assert!(chi2_tens > 5.0, "tension card should give large chi2, got {chi2_tens}");
+    assert!(
+        chi2_tens > 5.0,
+        "tension card should give large chi2, got {chi2_tens}"
+    );
 
     // GoodnessOfFit --algo KS & --algo AD (observed + toys) on multi-bin shape_plain.txt
     let shape_card = input_card("shape_plain.txt");
@@ -699,14 +748,28 @@ bscale rateParam B bkg 1 [0,5]
 
     run_ok(
         &dir,
-        &["combine", "-M", "FitDiagnostics", "-d", pcard_s, "-n", ".clamped"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            "-d",
+            pcard_s,
+            "-n",
+            ".clamped",
+        ],
     );
     let bscale_clamped = column_f64(
         &dir.open("hepFitDiagnostics.clamped.root"),
         "tree_fit_b",
         "bscale",
     )[0];
-    assert_close(bscale_clamped, 1.08, 1e-5, 1e-5, "default bscale clamped at 1.08");
+    assert_close(
+        bscale_clamped,
+        1.08,
+        1e-5,
+        1e-5,
+        "default bscale clamped at 1.08",
+    );
 
     run_ok(
         &dir,
@@ -765,7 +828,11 @@ bnorm lnN - 1.20
             "bnorm=-0.5,0.5",
         ],
     );
-    let bnorm_stripped = column_f64(&dir.open("hepFitDiagnostics.opt1.root"), "tree_fit_b", "bnorm")[0];
+    let bnorm_stripped = column_f64(
+        &dir.open("hepFitDiagnostics.opt1.root"),
+        "tree_fit_b",
+        "bnorm",
+    )[0];
     assert!(
         bnorm_stripped > 1.0,
         "OPTIMIZE_BOUNDS=1 should strip bnorm bound, got {bnorm_stripped}"
@@ -787,8 +854,18 @@ bnorm lnN - 1.20
             "OPTIMIZE_BOUNDS=0",
         ],
     );
-    let bnorm_kept = column_f64(&dir.open("hepFitDiagnostics.opt0.root"), "tree_fit_b", "bnorm")[0];
-    assert_close(bnorm_kept, 0.5, 1e-4, 1e-4, "OPTIMIZE_BOUNDS=0 keeps bnorm <= 0.5");
+    let bnorm_kept = column_f64(
+        &dir.open("hepFitDiagnostics.opt0.root"),
+        "tree_fit_b",
+        "bnorm",
+    )[0];
+    assert_close(
+        bnorm_kept,
+        0.5,
+        1e-4,
+        1e-4,
+        "OPTIMIZE_BOUNDS=0 keeps bnorm <= 0.5",
+    );
 
     // 3. REMOVE_CONSTANT_ZERO_POINT=1 sets nll0 = 0.0 in MultiDimFit --saveNLL
     run_ok(
@@ -869,7 +946,8 @@ bnorm lnN - 1.20
         ],
     );
     assert!(
-        dir.path("hepCombine.fdln.FitDiagnostics.mH120.root").is_file(),
+        dir.path("hepCombine.fdln.FitDiagnostics.mH120.root")
+            .is_file(),
         "main FitDiagnostics output must keep standard name; got {:?}",
         dir.files()
     );
@@ -885,9 +963,20 @@ bnorm lnN - 1.20
 
     let (out_pyhf_lim, _) = run_ok(
         &dir,
-        &["combine", "-M", "AsymptoticLimits", "-d", pyhf_s, "-n", ".pyhf"],
+        &[
+            "combine",
+            "-M",
+            "AsymptoticLimits",
+            "-d",
+            pyhf_s,
+            "-n",
+            ".pyhf",
+        ],
     );
-    assert!(out_pyhf_lim.contains("Observed Limit: mu <"), "{out_pyhf_lim}");
+    assert!(
+        out_pyhf_lim.contains("Observed Limit: mu <"),
+        "{out_pyhf_lim}"
+    );
     let pyhf_limits = column_f64(
         &dir.open("hepCombine.pyhf.AsymptoticLimits.mH120.root"),
         "limit",
@@ -904,7 +993,15 @@ bnorm lnN - 1.20
 
     let (out_pyhf_fd, _) = run_ok(
         &dir,
-        &["combine", "-M", "FitDiagnostics", "-d", pyhf_s, "-n", ".pyhf"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            "-d",
+            pyhf_s,
+            "-n",
+            ".pyhf",
+        ],
     );
     assert!(out_pyhf_fd.contains("Best fit mu:"), "{out_pyhf_fd}");
 
@@ -917,7 +1014,15 @@ bnorm lnN - 1.20
     );
     run_ok(
         &dir,
-        &["combine", "-M", "AsymptoticLimits", "-d", &counting, "-n", ".card"],
+        &[
+            "combine",
+            "-M",
+            "AsymptoticLimits",
+            "-d",
+            &counting,
+            "-n",
+            ".card",
+        ],
     );
     run_ok(
         &dir,
@@ -991,7 +1096,10 @@ fn native_krylov_fit_and_global_impacts_match_dense() {
             krylov_json_p.to_str().unwrap(),
         ],
     );
-    assert!(k_stdout.contains("Krylov TRON Newton-CG fit: converged"), "{k_stdout}");
+    assert!(
+        k_stdout.contains("Krylov TRON Newton-CG fit: converged"),
+        "{k_stdout}"
+    );
 
     let dj = read_json(&dense_json_p);
     let kj = read_json(&krylov_json_p);
@@ -1067,7 +1175,10 @@ members = ["bnorm"]
             gi_dense_p.to_str().unwrap(),
         ],
     );
-    assert!(gi_stdout.contains("Global-Observable Impacts on r:"), "{gi_stdout}");
+    assert!(
+        gi_stdout.contains("Global-Observable Impacts on r:"),
+        "{gi_stdout}"
+    );
     assert!(gi_stdout.contains("exp_syst"), "{gi_stdout}");
 
     run_ok(
@@ -1248,7 +1359,10 @@ fn native_hs3_export_import_patchset_and_simplified_sl1_sl2() {
     let sl1_val = read_json(&sl1_out_json);
     assert_eq!(sl1_val["mode"], "SLv1");
     assert_eq!(sl1_val["fit"]["converged"], true);
-    assert!(sl1_val["significance"]["significance"].as_f64().unwrap().is_finite());
+    assert!(sl1_val["significance"]["significance"]
+        .as_f64()
+        .unwrap()
+        .is_finite());
 }
 
 // ============================================================================
@@ -1426,7 +1540,10 @@ fn native_bayesian_and_ccc_commands() {
             ccc_json.to_str().unwrap(),
         ],
     );
-    assert!(ccc_out.contains("--- ChannelCompatibilityCheck ---"), "{ccc_out}");
+    assert!(
+        ccc_out.contains("--- ChannelCompatibilityCheck ---"),
+        "{ccc_out}"
+    );
     let cj = read_json(&ccc_json);
     assert_eq!(cj["ndof"], 1);
     assert_eq!(cj["channels"].as_array().unwrap().len(), 2);
@@ -1579,6 +1696,8 @@ real lnN 1.05  1.10  1.05  1.05  1.10  1.05
         assert_eq!(summary.algo, canon);
         assert_eq!(summary.toys.len(), 15);
         #[cfg(feature = "plots")]
-        assert!(std::fs::read_to_string(&plot_path).unwrap().contains("<svg"));
+        assert!(std::fs::read_to_string(&plot_path)
+            .unwrap()
+            .contains("<svg"));
     }
 }

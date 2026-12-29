@@ -162,11 +162,11 @@ fn build_realistic_card_and_model(
         for b in 0..n_bins {
             for p in 0..n_procs {
                 let active = match s {
-                    0 => true,                                  // global luminosity
-                    1 => p == 0 || p == 1,                      // correlated sig + ttbar
-                    2 => p == 2 || p == 3,                      // correlated wjets + qcd
-                    3 => p == 0,                                // pure signal theory
-                    _ => (b + p + s) % 3 != 0,                  // structured detector/theory syst
+                    0 => true,                 // global luminosity
+                    1 => p == 0 || p == 1,     // correlated sig + ttbar
+                    2 => p == 2 || p == 3,     // correlated wjets + qcd
+                    3 => p == 0,               // pure signal theory
+                    _ => (b + p + s) % 3 != 0, // structured detector/theory syst
                 };
                 if !active {
                     entries.push("-".to_string());
@@ -217,7 +217,11 @@ fn build_realistic_card_and_model(
 
 /// Generate `n_points` diverse signal mass/shape points (varying overall scale, localized bin
 /// shapes, signal MC relative errors, and optional per-point `lnN` overrides).
-fn build_signal_points(base_model: &Model, n_points: usize, with_overrides: bool) -> Vec<SignalPointSpec> {
+fn build_signal_points(
+    base_model: &Model,
+    n_points: usize,
+    with_overrides: bool,
+) -> Vec<SignalPointSpec> {
     let sig_cells = signal_cell_indices(base_model);
     let n_sig = sig_cells.len();
     let mut points = Vec::with_capacity(n_points);
@@ -487,22 +491,36 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
     // 2a. Unbounded q_mu (qtilde=false), Pmu rule, uncapped signed significance
     let (_card, base_model) = build_realistic_card_and_model(2, 3, 5, 1);
     let points = build_signal_points(&base_model, 6, false);
-    let opts = SignalGridOptions::default().with_compute_limits(true).with_compute_significance(true).with_limits_options(LimitsOptions::default().with_cl(0.90).with_qtilde(false).with_rule(LimitRule::Pmu)).with_significance_options(SignificanceOptions::default().with_uncapped(true).with_expect_signal(1.5));
+    let opts = SignalGridOptions::default()
+        .with_compute_limits(true)
+        .with_compute_significance(true)
+        .with_limits_options(
+            LimitsOptions::default()
+                .with_cl(0.90)
+                .with_qtilde(false)
+                .with_rule(LimitRule::Pmu),
+        )
+        .with_significance_options(
+            SignificanceOptions::default()
+                .with_uncapped(true)
+                .with_expect_signal(1.5),
+        );
 
     let res = run_signal_grid(&base_model, &points, &opts).expect("run alt-mode grid");
     assert_eq!(res.shared_bg_fits, 1);
 
     for (spec, got) in points.iter().zip(&res.points) {
-        assert!(got.converged, "point {} failed: {:?}", got.label, got.diagnostic);
+        assert!(
+            got.converged,
+            "point {} failed: {:?}",
+            got.label, got.diagnostic
+        );
         let pt_model = apply_signal_point(&base_model, spec).expect("apply point");
         let lim_ref = stats::limits_with(&pt_model, &opts.limits_options, &hep_combine::quiet)
             .expect("ref limits");
-        let sig_obs_ref = stats::significance_with(
-            &pt_model,
-            &opts.significance_options,
-            &hep_combine::quiet,
-        )
-        .expect("ref obs sig");
+        let sig_obs_ref =
+            stats::significance_with(&pt_model, &opts.significance_options, &hep_combine::quiet)
+                .expect("ref obs sig");
         let sig_pre_ref = stats::significance_with(
             &pt_model,
             &opts.significance_options.with_expected(true),
@@ -552,9 +570,12 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
 
     // 2b. Real LHC shape-template + background morphs + rateParams + merged autoMCStats card (500 bins!)
     let scale_card = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/scale_500bin/card.txt");
-    let (_, raw_shape_model) =
-        hep_combine::load(scale_card.to_str().expect("utf8 path"), "125", &hep_combine::quiet)
-            .expect("load 500-bin shape card");
+    let (_, raw_shape_model) = hep_combine::load(
+        scale_card.to_str().expect("utf8 path"),
+        "125",
+        &hep_combine::quiet,
+    )
+    .expect("load 500-bin shape card");
     let sig_cells = signal_cell_indices(&raw_shape_model);
     assert_eq!(sig_cells.len(), 500, "scale_500bin has 500 signal cells");
 
@@ -605,7 +626,11 @@ fn exactness_oracle_qtilde0_pmu_uncapped_and_shape_templates() {
     assert_eq!(shape_res.shared_bg_fits, 1);
 
     for (spec, got) in shape_points.iter().zip(&shape_res.points) {
-        assert!(got.converged, "shape point {} failed: {:?}", got.label, got.diagnostic);
+        assert!(
+            got.converged,
+            "shape point {} failed: {:?}",
+            got.label, got.diagnostic
+        );
         let pt_model = apply_signal_point(&shape_model, spec).expect("apply shape point");
         let lim_ref = stats::limits_with(&pt_model, &LimitsOptions::default(), &hep_combine::quiet)
             .expect("ref shape limits");
@@ -789,15 +814,18 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
     // 4a. Blind mode: observed data is NEVER used and observed outputs are None
     let blind_opts = SignalGridOptions::default().with_blind(true);
     let blind_res = run_signal_grid(&base_model, &base_points, &blind_opts).expect("blind grid");
-    assert_eq!(blind_res.shared_bg_fits, 0, "blind mode must not fit observed data");
+    assert_eq!(
+        blind_res.shared_bg_fits, 0,
+        "blind mode must not fit observed data"
+    );
 
     // Perturb observed data wildly and verify blind output is BIT-FOR-BIT identical!
     let mut perturbed = base_model.clone();
     for x in &mut perturbed.n_obs {
         *x = *x * 5.0 + 777.0;
     }
-    let blind_perturbed =
-        run_signal_grid(&perturbed, &base_points, &blind_opts).expect("blind grid on perturbed data");
+    let blind_perturbed = run_signal_grid(&perturbed, &base_points, &blind_opts)
+        .expect("blind grid on perturbed data");
 
     for (spec, (p1, p2)) in base_points
         .iter()
@@ -810,7 +838,10 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
         assert_eq!(p1.observed_significance, None);
         assert_eq!(p1.expected_significance_postfit, None);
         assert_eq!(p1.expected_limits, p2.expected_limits);
-        assert_eq!(p1.expected_significance_prefit, p2.expected_significance_prefit);
+        assert_eq!(
+            p1.expected_significance_prefit,
+            p2.expected_significance_prefit
+        );
 
         let pt_model = apply_signal_point(&base_model, spec).expect("apply point");
         let lim_ref = stats::limits_with(
@@ -843,8 +874,8 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
     mixed_points.push(SignalPointSpec::from_rates("zero_sig", vec![0.0; n_sig]));
     mixed_points.push(base_points[1].clone());
 
-    let mixed_res =
-        run_signal_grid(&base_model, &mixed_points, &SignalGridOptions::default()).expect("mixed grid");
+    let mixed_res = run_signal_grid(&base_model, &mixed_points, &SignalGridOptions::default())
+        .expect("mixed grid");
     assert_eq!(mixed_res.n_points, 3);
     assert!(mixed_res.points[0].converged);
     assert!(mixed_res.points[2].converged);
@@ -870,7 +901,8 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
     assert_eq!(decoded.points[1].observed_limit, None);
 
     // 4c. Empty grid succeeds cleanly
-    let empty_res = run_signal_grid(&base_model, &[], &SignalGridOptions::default()).expect("empty grid");
+    let empty_res =
+        run_signal_grid(&base_model, &[], &SignalGridOptions::default()).expect("empty grid");
     assert_eq!(empty_res.n_points, 0);
     assert_eq!(empty_res.shared_bg_fits, 0);
     assert!(empty_res.points.is_empty());
@@ -887,7 +919,10 @@ fn edge_cases_blind_zero_signal_validation_and_json_loaders() {
         Err(EngineError::InvalidArgument { .. })
     ));
 
-    let bad_nan = vec![SignalPointSpec::from_rates("bad_nan", vec![f64::NAN; n_sig])];
+    let bad_nan = vec![SignalPointSpec::from_rates(
+        "bad_nan",
+        vec![f64::NAN; n_sig],
+    )];
     assert!(matches!(
         run_signal_grid_typed(&base_model, &bad_nan, &SignalGridOptions::default()),
         Err(EngineError::InvalidArgument { .. })

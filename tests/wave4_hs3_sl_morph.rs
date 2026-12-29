@@ -690,7 +690,10 @@ syst         lnN  -    1.45 -    1.35
     );
     let extracted_a = extract_simplified_likelihood_prefit(&ln_model, 4000, 42).unwrap();
     let extracted_b = extract_simplified_likelihood_prefit(&ln_model, 4000, 42).unwrap();
-    assert_eq!(extracted_a, extracted_b, "toy extraction must be deterministic");
+    assert_eq!(
+        extracted_a, extracted_b,
+        "toy extraction must be deterministic"
+    );
     let m3 = extracted_a.third_moments.as_ref().unwrap();
     assert!(
         m3[0] > 0.0 && m3[1] > 0.0,
@@ -708,7 +711,10 @@ syst         lnN  -    1.45 -    1.35
     // which strict to_slv2() reports and to_slv2_clamped() handles with an explicit warning: EXT-36).
     let toy_slv1 = extracted_a.to_slv1().unwrap();
     let (toy_slv2, slv2_warns) = extracted_a.to_slv2_clamped().unwrap();
-    assert!(!slv2_warns.is_empty(), "expected boundary warning on rank-1 asymmetric lnN");
+    assert!(
+        !slv2_warns.is_empty(),
+        "expected boundary warning on rank-1 asymmetric lnN"
+    );
     assert!(toy_slv1.fit(None).unwrap().converged);
     assert!(toy_slv2.fit(None).unwrap().converged);
 }
@@ -1051,8 +1057,12 @@ fn spline1d_exact_cubic_reproduction_akima_pchip_and_derivs() {
     let ys: Vec<f64> = xs.iter().map(|&x| poly(x)).collect();
 
     // CubicClamped with exact endpoint slopes & CubicNotAKnot must reproduce ANY cubic to < 1e-12!
-    let s_clamped =
-        Spline1D::new(&xs, &ys, Spline1DKind::CubicClamped(dpoly(-2.0), dpoly(3.0))).unwrap();
+    let s_clamped = Spline1D::new(
+        &xs,
+        &ys,
+        Spline1DKind::CubicClamped(dpoly(-2.0), dpoly(3.0)),
+    )
+    .unwrap();
     let s_nak = Spline1D::new(&xs, &ys, Spline1DKind::CubicNotAKnot).unwrap();
 
     for k in 0..=50 {

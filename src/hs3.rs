@@ -25,9 +25,8 @@ use crate::model::{
     TemplateMode, YieldExpr, YieldScale,
 };
 use crate::workspace::declarative::schema::{
-    scan_formula_ident, PdfKind, HS3_DIST_BIFURCATED_GAUSSIAN, HS3_DIST_GAUSSIAN,
-    HS3_DIST_GENERIC, HS3_DIST_HISTFACTORY, HS3_DIST_LOGNORMAL, HS3_DIST_POISSON,
-    HS3_VERSION as SHARED_HS3_VERSION,
+    scan_formula_ident, PdfKind, HS3_DIST_BIFURCATED_GAUSSIAN, HS3_DIST_GAUSSIAN, HS3_DIST_GENERIC,
+    HS3_DIST_HISTFACTORY, HS3_DIST_LOGNORMAL, HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
 };
 
 pub use crate::workspace::declarative::schema::{
@@ -432,10 +431,7 @@ fn rewrite_named_to_positional(expr_text: &str, param_names: &[String]) -> Strin
 fn infer_expression_params(expr_text: &str, known_params: &HashMap<String, usize>) -> Vec<String> {
     let mut out = Vec::new();
     let _ = visit_expr_idents(expr_text, |ident, is_call, _| {
-        if !is_call
-            && known_params.contains_key(ident)
-            && !out.iter().any(|p| p == ident)
-        {
+        if !is_call && known_params.contains_key(ident) && !out.iter().any(|p| p == ident) {
             out.push(ident.to_string());
         }
     });
@@ -839,7 +835,14 @@ fn export_sample_normfactor_modifiers(
                 }
             }
         }
-        push_normfactor_modifier(modifiers, rp_name, "rate_param", &hit_bins, present_bins, nb);
+        push_normfactor_modifier(
+            modifiers,
+            rp_name,
+            "rate_param",
+            &hit_bins,
+            present_bins,
+            nb,
+        );
     }
 
     // Formula rateParams
@@ -1110,7 +1113,13 @@ fn export_histfactory_channel(
         }
 
         let mut modifiers: Vec<Value> = Vec::new();
-        export_sample_normsys_modifiers(ctx, &slots, &present_bins, hf_gauss_params, &mut modifiers);
+        export_sample_normsys_modifiers(
+            ctx,
+            &slots,
+            &present_bins,
+            hf_gauss_params,
+            &mut modifiers,
+        );
         let template_meta =
             export_sample_histosys_modifiers(ctx, &slots, hf_gauss_params, &mut modifiers);
         export_sample_normfactor_modifiers(ctx, &slots, &present_bins, &mut modifiers);
@@ -1414,8 +1423,16 @@ fn hs3_normative_sha256(doc: &Value) -> Result<String, String> {
 }
 
 fn bound_pair_to_json(lo: f64, hi: f64) -> Value {
-    let lo_v = if lo.is_finite() { json!(lo) } else { Value::Null };
-    let hi_v = if hi.is_finite() { json!(hi) } else { Value::Null };
+    let lo_v = if lo.is_finite() {
+        json!(lo)
+    } else {
+        Value::Null
+    };
+    let hi_v = if hi.is_finite() {
+        json!(hi)
+    } else {
+        Value::Null
+    };
     json!([lo_v, hi_v])
 }
 
@@ -1684,10 +1701,7 @@ impl PortableFuncRegistry {
     fn ensure_smooth(&mut self, th: &str) {
         let c_name = format!("clamp2_{th}");
         let s_name = format!("smooth_{th}");
-        self.push_generic(
-            c_name.clone(),
-            format!("0.5*(abs(2*{th}+1)-abs(2*{th}-1))"),
-        );
+        self.push_generic(c_name.clone(), format!("0.5*(abs(2*{th}+1)-abs(2*{th}-1))"));
         self.push_generic(
             s_name,
             format!("0.125*{c_name}*({c_name}*{c_name}*(3*{c_name}*{c_name}-10)+15)"),
@@ -1862,7 +1876,8 @@ fn export_portable_channel(
             let Some(ref_sig) = first_sig else {
                 continue;
             };
-            let is_uniform = (0..nb).all(|loc| !present_bins[loc] || bin_sigs[loc] == Some(ref_sig));
+            let is_uniform =
+                (0..nb).all(|loc| !present_bins[loc] || bin_sigs[loc] == Some(ref_sig));
             if is_uniform {
                 uniform_sigs.push((k, ref_sig));
             } else {
@@ -1875,11 +1890,7 @@ fn export_portable_channel(
                         sf_params.push(PORTABLE_UNIT_CONST_NAME.to_string());
                     }
                 }
-                let lnn_name = model
-                    .lnn_names
-                    .get(k)
-                    .map(String::as_str)
-                    .unwrap_or("lnn");
+                let lnn_name = model.lnn_names.get(k).map(String::as_str).unwrap_or("lnn");
                 mult_modifiers.push(json!({
                     "name": format!("lnn_sf_{ch_name}_{proc_name}_{lnn_name}"),
                     "type": "shapefactor",
@@ -1902,8 +1913,7 @@ fn export_portable_channel(
         // or shapefactor (bin-specific, using __hc_one on inactive bins) — zero custom `bins` key!
         let mut push_portable_mult =
             |factor_name: &str, hit_bins: &[usize], need_unit: &mut bool| {
-                let all_present =
-                    (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
+                let all_present = (0..nb).all(|loc| !present_bins[loc] || hit_bins.contains(&loc));
                 if all_present {
                     mult_modifiers.push(json!({
                         "name": factor_name,
@@ -2115,8 +2125,16 @@ fn export_portable_channel(
                     let hs: f64 = hi_raw.iter().sum();
                     let ls: f64 = lo_raw.iter().sum();
                     (
-                        if hs > 0.0 { rate0 / hs } else { scale_to_events },
-                        if ls > 0.0 { rate0 / ls } else { scale_to_events },
+                        if hs > 0.0 {
+                            rate0 / hs
+                        } else {
+                            scale_to_events
+                        },
+                        if ls > 0.0 {
+                            rate0 / ls
+                        } else {
+                            scale_to_events
+                        },
                     )
                 } else {
                     (scale_to_events, scale_to_events)
@@ -2673,8 +2691,9 @@ fn export_model_to_hs3_portable(
     // representations are a strict fixed point of `to_string_pretty` -> `from_str`, guaranteeing
     // identical `normative_sha256` across export and self-import even when `serde_json` parses
     // 17-digit decimals to their 1-ULP 16-digit neighbor.
-    let mut prev_norm = serde_json::to_string(&doc)
-        .map_err(|e| format!("export_model_to_hs3_json: failed to serialize normative JSON: {e}"))?;
+    let mut prev_norm = serde_json::to_string(&doc).map_err(|e| {
+        format!("export_model_to_hs3_json: failed to serialize normative JSON: {e}")
+    })?;
     for _ in 0..4 {
         doc = serde_json::from_str(&prev_norm).map_err(|e| {
             format!("export_model_to_hs3_json: failed to normalize normative JSON: {e}")
@@ -3212,14 +3231,11 @@ fn parse_hs3_parameter_points(
                         aux_pp_values.insert(raw_name.to_string(), v);
                     }
                 }
-                let pname = p
-                    .get("parameter")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        p.get("name")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.strip_suffix("_obs"))
-                    });
+                let pname = p.get("parameter").and_then(Value::as_str).or_else(|| {
+                    p.get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.strip_suffix("_obs"))
+                });
                 if let Some(pname) = pname {
                     if let Some(v) = p.get("value").and_then(Value::as_f64) {
                         gobs_values.insert(pname.to_string(), v);
@@ -3395,7 +3411,10 @@ fn import_histfactory_channel_bins(
             let binit = bm
                 .and_then(|m| m.get("bb_initial").and_then(Value::as_f64))
                 .unwrap_or(0.0);
-            let bbounds = match bm.and_then(|m| m.get("bb_bounds")).and_then(Value::as_array) {
+            let bbounds = match bm
+                .and_then(|m| m.get("bb_bounds"))
+                .and_then(Value::as_array)
+            {
                 Some(arr) => {
                     let lo = parse_optional_bound(
                         arr.first(),
@@ -3577,7 +3596,8 @@ fn parse_histfactory_samples<'a>(
                                 {
                                     for (loc, item) in arr.iter_mut().enumerate() {
                                         if let Some(dv) = item.as_f64() {
-                                            let nom = base_contents.get(loc).copied().unwrap_or(0.0);
+                                            let nom =
+                                                base_contents.get(loc).copied().unwrap_or(0.0);
                                             *item = json!(nom + dv);
                                         }
                                     }
@@ -3622,7 +3642,12 @@ fn parse_bifur_generic_dist_expr(expr_raw: &str) -> Option<(String, String, f64,
     };
     let su = parse_f(su_str)?;
     let sd = parse_f(sd_str)?;
-    Some((p_name.trim().to_string(), gobs_name.trim().to_string(), sd, su))
+    Some((
+        p_name.trim().to_string(),
+        gobs_name.trim().to_string(),
+        sd,
+        su,
+    ))
 }
 
 /// Collect candidate variable identifiers referenced by a single HS3 `functions` entry (excluding
@@ -3684,13 +3709,24 @@ fn collect_function_referenced_names(
     for key in ["sym_log_kappas", "asym_log_kappas"] {
         if let Some(arr) = f.get(key).and_then(Value::as_array) {
             for item in arr {
-                if let Some(s) = item.as_array().and_then(|a| a.first()).and_then(Value::as_str) {
+                if let Some(s) = item
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(Value::as_str)
+                {
                     push_var(s);
                 }
             }
         }
     }
-    for key in ["nom", "kappaLow", "kappaHigh", "kappa_low", "kappa_high", "theta"] {
+    for key in [
+        "nom",
+        "kappaLow",
+        "kappaHigh",
+        "kappa_low",
+        "kappa_high",
+        "theta",
+    ] {
         if let Some(s) = f.get(key).and_then(Value::as_str) {
             push_var(s);
         }
@@ -3930,31 +3966,31 @@ fn discover_hs3_parameters(
                     if func_by_name.contains_key(xs) || func_by_name.contains_key(ms) {
                         continue;
                     }
-                    let aux_side =
-                        if active_model_names.contains(xs) && !active_model_names.contains(ms) {
-                            ms
-                        } else if (active_model_names.contains(ms)
-                            && !active_model_names.contains(xs))
-                            || (pp.const_names.contains(xs) && !pp.const_names.contains(ms))
-                        {
-                            xs
-                        } else if pp.const_names.contains(ms) && !pp.const_names.contains(xs) {
-                            ms
-                        } else if xs.ends_with("_obs")
-                            || xs.starts_with("nom_")
-                            || xs.starts_with("nominal")
-                            || pp.gobs_entry_names.contains(xs)
-                        {
-                            xs
-                        } else if ms.ends_with("_obs")
-                            || ms.starts_with("nom_")
-                            || ms.starts_with("nominal")
-                            || pp.gobs_entry_names.contains(ms)
-                        {
-                            ms
-                        } else {
-                            xs
-                        };
+                    let aux_side = if active_model_names.contains(xs)
+                        && !active_model_names.contains(ms)
+                    {
+                        ms
+                    } else if (active_model_names.contains(ms) && !active_model_names.contains(xs))
+                        || (pp.const_names.contains(xs) && !pp.const_names.contains(ms))
+                    {
+                        xs
+                    } else if pp.const_names.contains(ms) && !pp.const_names.contains(xs) {
+                        ms
+                    } else if xs.ends_with("_obs")
+                        || xs.starts_with("nom_")
+                        || xs.starts_with("nominal")
+                        || pp.gobs_entry_names.contains(xs)
+                    {
+                        xs
+                    } else if ms.ends_with("_obs")
+                        || ms.starts_with("nom_")
+                        || ms.starts_with("nominal")
+                        || pp.gobs_entry_names.contains(ms)
+                    {
+                        ms
+                    } else {
+                        xs
+                    };
                     if !active_model_names.contains(aux_side) {
                         aux_obs_names.insert(aux_side.to_string());
                     }
@@ -4503,10 +4539,7 @@ fn import_hs3_constraints(
 
 /// Substitute already-expanded helper function names inside an expression string with
 /// parenthesized definitions, skipping function calls (`ident(...)`) and non-function variables.
-fn inline_func_refs_in_expr(
-    expr_text: &str,
-    expanded_funcs: &HashMap<String, String>,
-) -> String {
+fn inline_func_refs_in_expr(expr_text: &str, expanded_funcs: &HashMap<String, String>) -> String {
     if expanded_funcs.is_empty() {
         return expr_text.to_string();
     }
@@ -4580,7 +4613,9 @@ fn value_to_hs3_expr_atom(v: &Value, ctx: &str) -> Result<String, String> {
             Ok(fmt_portable_f64(x))
         }
         Value::String(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
-        other => Err(format!("{ctx}: expected number or parameter/function name, got {other}")),
+        other => Err(format!(
+            "{ctx}: expected number or parameter/function name, got {other}"
+        )),
     }
 }
 
@@ -4606,7 +4641,9 @@ fn lower_hs3_function_to_expr(f: &Value) -> Result<(String, String), String> {
         .get("name")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "import_model_from_hs3_json: function entry missing non-empty 'name'".to_string())?
+        .ok_or_else(|| {
+            "import_model_from_hs3_json: function entry missing non-empty 'name'".to_string()
+        })?
         .to_string();
     let raw_type = f
         .get("type")
@@ -5053,10 +5090,8 @@ fn import_hs3_generic_functions(
     let mut expanded_exprs: HashMap<String, String> = HashMap::with_capacity(n_fns);
     for idx in topo {
         let (ref fn_name, ref raw_expr, f) = raw_entries[idx];
-        let explicit_params: Option<Vec<String>> = f
-            .get("parameters")
-            .and_then(Value::as_array)
-            .map(|arr| {
+        let explicit_params: Option<Vec<String>> =
+            f.get("parameters").and_then(Value::as_array).map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_str().map(ToString::to_string))
                     .collect()
@@ -5080,7 +5115,8 @@ fn import_hs3_generic_functions(
         if let Some(terms) = split_terms {
             let mut idxs = Vec::with_capacity(terms.len());
             for (ti, term) in terms.iter().enumerate() {
-                let single_expr_str = format!("exp({})", inline_func_refs_in_expr(term, &expanded_exprs));
+                let single_expr_str =
+                    format!("exp({})", inline_func_refs_in_expr(term, &expanded_exprs));
                 let (expr, args) = compile_hs3_expr_to_ast(
                     &format!("{fn_name}#{ti}"),
                     &single_expr_str,
@@ -5482,9 +5518,7 @@ fn import_histfactory_template(
     let t_cells: Vec<usize> = slots.iter().filter_map(|&c| c).collect();
     let t_len = t_cells.len();
     let (mode, log_morph, h0, integral, t_err) = if let Some(tm) = sp.template_meta {
-        let mode = parse_template_mode(
-            tm.get("mode").and_then(Value::as_str).unwrap_or("Events"),
-        );
+        let mode = parse_template_mode(tm.get("mode").and_then(Value::as_str).unwrap_or("Events"));
         let log_m = tm.get("log").and_then(Value::as_bool).unwrap_or(false);
         let h0 = match tm.get("h0") {
             Some(v) => parse_f64_vec(v, "template.h0")?,
@@ -5687,10 +5721,12 @@ fn import_model_from_combine_snapshot(
 
     let n_lnn = req("n_lnn")?
         .as_u64()
-        .ok_or_else(|| "misc.hep_combine.n_lnn must be integer".to_string())? as usize;
+        .ok_or_else(|| "misc.hep_combine.n_lnn must be integer".to_string())?
+        as usize;
     let n_rp = req("n_rp")?
         .as_u64()
-        .ok_or_else(|| "misc.hep_combine.n_rp must be integer".to_string())? as usize;
+        .ok_or_else(|| "misc.hep_combine.n_rp must be integer".to_string())?
+        as usize;
     let lnn_names = parse_string_vec_req(req("lnn_names")?, "misc.hep_combine.lnn_names")?;
     let rp_names = parse_string_vec_req(req("rp_names")?, "misc.hep_combine.rp_names")?;
     let names = parse_string_vec_req(req("param_names")?, "misc.hep_combine.param_names")?;
@@ -5990,9 +6026,8 @@ fn import_model_from_combine_snapshot(
                 .ok_or_else(|| format!("misc.hep_combine.templates[{ti}].err missing"))?,
             &format!("misc.hep_combine.templates[{ti}].err"),
         )?;
-        let mode = parse_template_mode(
-            tobj.get("mode").and_then(Value::as_str).unwrap_or("Events"),
-        );
+        let mode =
+            parse_template_mode(tobj.get("mode").and_then(Value::as_str).unwrap_or("Events"));
         let log = tobj.get("log").and_then(Value::as_bool).unwrap_or(false);
         let integral = tobj
             .get("integral")
@@ -6014,12 +6049,9 @@ fn import_model_from_combine_snapshot(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string(),
-                param: mobj
-                    .get("param")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| {
-                        format!("misc.hep_combine.templates[{ti}].morphs[{mi}].param missing")
-                    })? as usize,
+                param: mobj.get("param").and_then(Value::as_u64).ok_or_else(|| {
+                    format!("misc.hep_combine.templates[{ti}].morphs[{mi}].param missing")
+                })? as usize,
                 scale: mobj.get("scale").and_then(Value::as_f64).unwrap_or(1.0),
                 region: mobj.get("region").and_then(Value::as_f64).unwrap_or(1.0),
                 diff: parse_f64_vec(
@@ -6085,10 +6117,7 @@ fn import_model_from_combine_snapshot(
                 .ok_or_else(|| format!("misc.hep_combine.constraints[{i}].index missing"))?
                 as usize,
             mean: obj.get("mean").and_then(Value::as_f64).unwrap_or(0.0),
-            sigma_down: obj
-                .get("sigma_down")
-                .and_then(Value::as_f64)
-                .unwrap_or(1.0),
+            sigma_down: obj.get("sigma_down").and_then(Value::as_f64).unwrap_or(1.0),
             sigma_up: obj.get("sigma_up").and_then(Value::as_f64).unwrap_or(1.0),
         });
     }
@@ -6247,9 +6276,9 @@ pub fn import_model_from_hs3_json_with_poi(
 ) -> Result<Model, String> {
     let root: Value = serde_json::from_str(json_str)
         .map_err(|e| format!("import_model_from_hs3_json: invalid JSON: {e}"))?;
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "import_model_from_hs3_json: top-level JSON must be an object".to_string())?;
+    let obj = root.as_object().ok_or_else(|| {
+        "import_model_from_hs3_json: top-level JSON must be an object".to_string()
+    })?;
 
     if let Some(meta) = obj.get("metadata").and_then(Value::as_object) {
         if let Some(ver) = meta.get("hs3_version").and_then(Value::as_str) {
@@ -6322,15 +6351,27 @@ pub fn import_model_from_hs3_json_with_poi(
 
     let func_by_name: HashMap<String, &Value> = functions_arr
         .iter()
-        .filter_map(|f| f.get("name").and_then(Value::as_str).map(|n| (n.to_string(), f)))
+        .filter_map(|f| {
+            f.get("name")
+                .and_then(Value::as_str)
+                .map(|n| (n.to_string(), f))
+        })
         .collect();
     let data_by_name: HashMap<String, &Value> = data_arr
         .iter()
-        .filter_map(|d| d.get("name").and_then(Value::as_str).map(|n| (n.to_string(), d)))
+        .filter_map(|d| {
+            d.get("name")
+                .and_then(Value::as_str)
+                .map(|n| (n.to_string(), d))
+        })
         .collect();
     let dist_by_name: HashMap<String, &Value> = distributions
         .iter()
-        .filter_map(|d| d.get("name").and_then(Value::as_str).map(|n| (n.to_string(), d)))
+        .filter_map(|d| {
+            d.get("name")
+                .and_then(Value::as_str)
+                .map(|n| (n.to_string(), d))
+        })
         .collect();
 
     let channel_dists = select_hs3_channel_distributions(
@@ -6394,7 +6435,8 @@ pub fn import_model_from_hs3_json_with_poi(
     // Build cell list (preserving exact hep_combine cell_order when present)
     let mut cells: Vec<(String, String)> = Vec::new();
     let mut cell_lookup: HashMap<(usize, String), usize> = HashMap::new();
-    if let Some(order_arr) = combine_meta.and_then(|m| m.get("cell_order").and_then(Value::as_array))
+    if let Some(order_arr) =
+        combine_meta.and_then(|m| m.get("cell_order").and_then(Value::as_array))
     {
         for item in order_arr {
             if let Some(pair) = item.as_array() {
@@ -6733,9 +6775,8 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
             .and_then(Value::as_str)
             .ok_or_else(|| "import_pyhf_json: observation missing 'name'".to_string())?;
         let data = parse_f64_vec(
-            obs.get("data").ok_or_else(|| {
-                format!("import_pyhf_json: observation '{cname}' missing 'data'")
-            })?,
+            obs.get("data")
+                .ok_or_else(|| format!("import_pyhf_json: observation '{cname}' missing 'data'"))?,
             &format!("observations[{cname}].data"),
         )?;
         obs_by_ch.insert(cname.to_string(), data);
@@ -6783,7 +6824,9 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
         })?;
         for (pi, p) in plist.iter().enumerate() {
             let pobj = p.as_object().ok_or_else(|| {
-                format!("import_pyhf_json: measurements[0].config.parameters[{pi}] must be an object")
+                format!(
+                    "import_pyhf_json: measurements[0].config.parameters[{pi}] must be an object"
+                )
             })?;
             let pname = pobj
                 .get("name")
@@ -6851,10 +6894,8 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
                 )?);
             }
             if let Some(v) = pobj.get("sigmas") {
-                let sigs = parse_f64_vec(
-                    v,
-                    &format!("import_pyhf_json: parameter '{pname}'.sigmas"),
-                )?;
+                let sigs =
+                    parse_f64_vec(v, &format!("import_pyhf_json: parameter '{pname}'.sigmas"))?;
                 for (si, &sv) in sigs.iter().enumerate() {
                     if !(sv.is_finite() && sv > 0.0) {
                         return Err(format!(
@@ -6933,9 +6974,7 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
             let sname = s
                 .get("name")
                 .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    format!("import_pyhf_json: sample in '{ch_name}' missing 'name'")
-                })?
+                .ok_or_else(|| format!("import_pyhf_json: sample in '{ch_name}' missing 'name'"))?
                 .to_string();
             let sdata = parse_f64_vec(
                 s.get("data").ok_or_else(|| {
@@ -7288,14 +7327,12 @@ pub fn import_pyhf_json_with_warnings(json_str: &str) -> Result<(Model, Vec<Stri
                     let d = m.get("data").and_then(Value::as_object).ok_or_else(|| {
                         format!("import_pyhf_json: normsys '{mname}' missing 'data'")
                     })?;
-                    let hi = d
-                        .get("hi")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| format!("import_pyhf_json: normsys '{mname}' missing 'hi'"))?;
-                    let lo = d
-                        .get("lo")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| format!("import_pyhf_json: normsys '{mname}' missing 'lo'"))?;
+                    let hi = d.get("hi").and_then(Value::as_f64).ok_or_else(|| {
+                        format!("import_pyhf_json: normsys '{mname}' missing 'hi'")
+                    })?;
+                    let lo = d.get("lo").and_then(Value::as_f64).ok_or_else(|| {
+                        format!("import_pyhf_json: normsys '{mname}' missing 'lo'")
+                    })?;
                     if !(hi > 0.0 && lo > 0.0) {
                         return Err(format!(
                             "import_pyhf_json: normsys '{mname}' requires hi > 0 and lo > 0"
@@ -7630,7 +7667,10 @@ pub struct PyhfExport {
 ///
 /// Returns `None` for ANY general, non-linear, or multi-parameter formula (such as `(@0*@0)`,
 /// `(@0*@1)`, or `0.8 + 0.2*@0`) that `pyhf` `v1.0.0` cannot represent faithfully (`EXT-21`).
-fn extract_linear_single_param_formula(expr: &Expr, args: &[usize]) -> Option<(f64, Option<usize>)> {
+fn extract_linear_single_param_formula(
+    expr: &Expr,
+    args: &[usize],
+) -> Option<(f64, Option<usize>)> {
     match expr {
         Expr::Number(v) if v.is_finite() => Some((*v, None)),
         Expr::Arg(i) => args.get(*i).copied().map(|p| (1.0, Some(p))),
@@ -7658,10 +7698,7 @@ fn extract_linear_single_param_formula(expr: &Expr, args: &[usize]) -> Option<(f
 /// Extract a `pyhf` `shapesys` base name from an imported `pyhf` `shapesys` `CellStat` parameter name.
 fn pyhf_shapesys_base_name(full: &str, ch_name: &str, proc_name: &str) -> String {
     if let Some((prefix, suffix)) = full.rsplit_once("_bin") {
-        if !prefix.is_empty()
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
-        {
+        if !prefix.is_empty() && !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
             return prefix.to_string();
         }
     }
@@ -8036,7 +8073,10 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
                 let Some((cscale, param_opt)) = formula_linear[fi] else {
                     continue;
                 };
-                let touched = present_cells.iter().filter(|c| fm.cells.contains(c)).count();
+                let touched = present_cells
+                    .iter()
+                    .filter(|c| fm.cells.contains(c))
+                    .count();
                 if touched == 0 {
                     continue;
                 }
@@ -8270,10 +8310,8 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
                             }));
                         }
                         if !template_morph_param_set.contains(&k) {
-                            let hi_shape: Vec<f64> =
-                                hi_b.iter().map(|&v| v / hi_norm).collect();
-                            let lo_shape: Vec<f64> =
-                                lo_b.iter().map(|&v| v / lo_norm).collect();
+                            let hi_shape: Vec<f64> = hi_b.iter().map(|&v| v / hi_norm).collect();
+                            let lo_shape: Vec<f64> = lo_b.iter().map(|&v| v / lo_norm).collect();
                             let has_shape = (0..nb).any(|loc| {
                                 (hi_shape[loc] - data[loc]).abs() > 1e-12
                                     || (lo_shape[loc] - data[loc]).abs() > 1e-12
@@ -8306,17 +8344,17 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
             let mut histosys_entries: Vec<(usize, String, Vec<f64>, Vec<f64>)> = Vec::new();
             if let Some(ti) = sample_ti {
                 let t = &model.templates[ti];
-                let cell_to_tb: HashMap<usize, usize> = t
-                    .cells
-                    .iter()
-                    .enumerate()
-                    .map(|(tb, &c)| (c, tb))
-                    .collect();
+                let cell_to_tb: HashMap<usize, usize> =
+                    t.cells.iter().enumerate().map(|(tb, &c)| (c, tb)).collect();
                 let renormalise = t.mode == TemplateMode::Density
                     || (t.log && t.mode != TemplateMode::Unnormalized);
                 let h0_denom = if renormalise {
                     let s: f64 = t.h0.iter().sum();
-                    if s > 0.0 { s } else { 1.0 }
+                    if s > 0.0 {
+                        s
+                    } else {
+                        1.0
+                    }
                 } else if t.integral > 0.0 {
                     t.integral
                 } else {
@@ -8348,13 +8386,21 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
                     }
                     let hi_denom = if renormalise {
                         let s: f64 = hi_raw.iter().sum();
-                        if s > 0.0 { s } else { h0_denom }
+                        if s > 0.0 {
+                            s
+                        } else {
+                            h0_denom
+                        }
                     } else {
                         h0_denom
                     };
                     let lo_denom = if renormalise {
                         let s: f64 = lo_raw.iter().sum();
-                        if s > 0.0 { s } else { h0_denom }
+                        if s > 0.0 {
+                            s
+                        } else {
+                            h0_denom
+                        }
                     } else {
                         h0_denom
                     };
@@ -8403,9 +8449,7 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
                         if n_eff > 0.0 && data[loc] > 0.0 {
                             let full = model.names.get(cs.param).map(String::as_str).unwrap_or("");
                             let base_name = pyhf_shapesys_base_name(full, ch_name, proc_name);
-                            let entry = cs_groups
-                                .entry(base_name)
-                                .or_insert_with(|| vec![0.0; nb]);
+                            let entry = cs_groups.entry(base_name).or_insert_with(|| vec![0.0; nb]);
                             entry[loc] = data[loc] / n_eff.sqrt();
                         }
                     }
@@ -8576,8 +8620,9 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
         "version": PYHF_VERSION,
     });
 
-    let json_str = serde_json::to_string_pretty(&doc)
-        .map_err(|e| EngineError::internal(format!("export_pyhf_json: failed to serialize JSON: {e}")))?;
+    let json_str = serde_json::to_string_pretty(&doc).map_err(|e| {
+        EngineError::internal(format!("export_pyhf_json: failed to serialize JSON: {e}"))
+    })?;
     Ok(PyhfExport {
         json: json_str,
         warnings,
@@ -9025,9 +9070,9 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
         Value::Array(arr) => {
             let idx = parse_rfc6901_array_index(key, "patch replace")?;
             let len = arr.len();
-            let slot = arr.get_mut(idx).ok_or_else(|| {
-                format!("patch replace: index {idx} out of bounds for len {len}")
-            })?;
+            let slot = arr
+                .get_mut(idx)
+                .ok_or_else(|| format!("patch replace: index {idx} out of bounds for len {len}"))?;
             *slot = val;
             Ok(())
         }
@@ -9092,9 +9137,7 @@ fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
                 let tokens = decode_json_pointer(path)?;
                 let actual = pointer_get(doc, &tokens)?;
                 if actual != expected {
-                    return Err(format!(
-                        "apply_pyhf_patch: op[{i}] test failed at '{path}'"
-                    ));
+                    return Err(format!("apply_pyhf_patch: op[{i}] test failed at '{path}'"));
                 }
             }
             other => {

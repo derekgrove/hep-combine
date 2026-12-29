@@ -70,27 +70,43 @@ fn assert_grad_matches_fd(model: &Model, params: &[f64], tol: f64) {
 fn formula_all_math_functions_and_reverse_mode_grad() {
     let cases = [
         ("sin(@0) + cos(@1) + tan(@0 * 0.4)", [0.6, 1.1]),
-        ("TMath::ASin(@0) + tmath::ACos(@1) + TMATH::ATan(@0 - @1)", [0.3, -0.4]),
+        (
+            "TMath::ASin(@0) + tmath::ACos(@1) + TMATH::ATan(@0 - @1)",
+            [0.3, -0.4],
+        ),
         ("TMath::ATan2(@0, @1)", [0.7, -1.2]),
         ("sinh(@0) + cosh(@1) + tanh(@0 * @1)", [0.5, -0.8]),
         ("TMath::Erf(@0) + TMath::Erfc(@1)", [0.45, -0.35]),
-        ("exp(@0) + log(@1) + ln(@1 + 1.0) + log10(@1 + 2.0)", [0.2, 1.7]),
+        (
+            "exp(@0) + log(@1) + ln(@1 + 1.0) + log10(@1 + 2.0)",
+            [0.2, 1.7],
+        ),
         ("sqrt(@0 + 2.0) + abs(@1 - 0.5)", [0.5, -0.9]),
-        ("pow(@0 + 2.0, @1) + TMath::Power(@0 + 1.5, 2.5)", [0.4, 1.3]),
+        (
+            "pow(@0 + 2.0, @1) + TMath::Power(@0 + 1.5, 2.5)",
+            [0.4, 1.3],
+        ),
         ("(@0 + 1.5)^2 + (@1 + 2.0)**(@0 + 0.5)", [0.3, 0.8]),
-        ("min(@0 * 2.0, @1 + 0.3) + max(@0 - 0.5, @1 * 0.2)", [0.65, 1.1]),
+        (
+            "min(@0 * 2.0, @1 + 0.3) + max(@0 - 0.5, @1 * 0.2)",
+            [0.65, 1.1],
+        ),
         ("TMath::Pi() * @0 + pi() * @1", [0.5, 0.25]),
     ];
     let h = 1e-6;
     for (src, args) in cases {
         let expr = formula::parse(src).unwrap_or_else(|e| panic!("parse '{src}': {e}"));
-        expr.check().unwrap_or_else(|e| panic!("check '{src}': {e}"));
+        expr.check()
+            .unwrap_or_else(|e| panic!("check '{src}': {e}"));
         let (val, grad) = expr.eval_grad(&args);
         assert!(val.is_finite(), "{src}: non-finite value {val}");
         for k in 0..args.len() {
             let (ev, ed) = expr.eval(&args, Some(k));
             assert!((ev - val).abs() < 1e-13, "{src}: eval vs eval_grad value");
-            assert!((ed - grad[k]).abs() < 1e-12, "{src}: eval vs eval_grad deriv[{k}]");
+            assert!(
+                (ed - grad[k]).abs() < 1e-12,
+                "{src}: eval vs eval_grad deriv[{k}]"
+            );
             let mut up = args;
             let mut dn = args;
             up[k] += h;
@@ -121,9 +137,10 @@ fn formula_comparisons_ternary_lazy_and_power_edges() {
     assert!((g_pos[1] - 1.0).abs() < 1e-12);
 
     // Chained right-associative ternary + comparisons + logical ops
-    let piecewise =
-        formula::parse("@0 < 0 ? -@0 : @0 <= 1 && !(@1 == 0) ? @0 * @1 : @0 >= 2 || @1 != 1 ? @0 + @1 : 0")
-            .unwrap();
+    let piecewise = formula::parse(
+        "@0 < 0 ? -@0 : @0 <= 1 && !(@1 == 0) ? @0 * @1 : @0 >= 2 || @1 != 1 ? @0 + @1 : 0",
+    )
+    .unwrap();
     piecewise.check().unwrap();
     assert_eq!(piecewise.eval_grad(&[-3.0, 2.0]), (3.0, vec![-1.0, 0.0]));
     assert_eq!(piecewise.eval_grad(&[0.5, 4.0]), (2.0, vec![4.0, 0.5]));
@@ -270,7 +287,13 @@ bkg_norm lnN - 1.15
     assert_grad_matches_fd(&masked_model, &pt, 1e-7);
 
     // Fit masked model with r fixed (CR-only fit) and check SR post-fit yield propagates bkg_norm pull!
-    let res_m = fit(&masked_model, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
+    let res_m = fit(
+        &masked_model,
+        &[("r".into(), 1.0)],
+        None,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     let res_c = fit(&cr_model, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
     assert!((res_m.point[0] - res_c.point[0]).abs() < 1e-10);
     assert!(res_m.point[0] > 0.5); // CR observed 120 vs 100 pulls bkg_norm positive
@@ -514,7 +537,10 @@ rate 10 10 10
     // Second difference |mu1 - 2*mu2 + mu3| must shrink substantially under regularization!
     let curv_unreg = (unreg.point[p1] - 2.0 * unreg.point[p2] + unreg.point[p3]).abs();
     let curv_reg = (reg.point[p1] - 2.0 * reg.point[p2] + reg.point[p3]).abs();
-    assert!(curv_reg < 0.5 * curv_unreg, "curv_reg={curv_reg} vs curv_unreg={curv_unreg}");
+    assert!(
+        curv_reg < 0.5 * curv_unreg,
+        "curv_reg={curv_reg} vs curv_unreg={curv_unreg}"
+    );
 }
 
 #[test]
@@ -601,7 +627,10 @@ fn asymmetric_param_bifur_gauss_and_flat_param_prior() {
     let frac_p = param_left as f64 / n as f64;
     let mean_p = param_sum / n as f64;
     let expected_mean_p = 1.0 + (2.0 / std::f64::consts::PI).sqrt() * (0.8 - 0.2);
-    assert!((frac_p - 0.2).abs() < 0.01, "param left fraction {frac_p} != 0.2");
+    assert!(
+        (frac_p - 0.2).abs() < 0.01,
+        "param left fraction {frac_p} != 0.2"
+    );
     assert!(
         (mean_p - expected_mean_p).abs() < 0.02,
         "param mean {mean_p} != {expected_mean_p}"
@@ -611,7 +640,10 @@ fn asymmetric_param_bifur_gauss_and_flat_param_prior() {
     let frac_g = gobs_left as f64 / n as f64;
     let mean_g = gobs_sum / n as f64;
     let expected_mean_g = 1.0 + (2.0 / std::f64::consts::PI).sqrt() * (0.2 - 0.8);
-    assert!((frac_g - 0.8).abs() < 0.01, "gobs left fraction {frac_g} != 0.8");
+    assert!(
+        (frac_g - 0.8).abs() < 0.01,
+        "gobs left fraction {frac_g} != 0.8"
+    );
     assert!(
         (mean_g - expected_mean_g).abs() < 0.02,
         "gobs mean {mean_g} != {expected_mean_g}"
@@ -635,7 +667,10 @@ fn asymmetric_param_bifur_gauss_and_flat_param_prior() {
         let mean = s1 / m as f64;
         let var = s2 / m as f64 - mean * mean;
         assert!((mean - lam).abs() < 0.25, "poisson({lam}) mean {mean}");
-        assert!((var - lam).abs() < 0.08 * lam + 0.5, "poisson({lam}) var {var}");
+        assert!(
+            (var - lam).abs() < 0.08 * lam + 0.5,
+            "poisson({lam}) var {var}"
+        );
     }
 
     // `--X-assign-flatParam-prior` on bounded vs unbounded rateParam
@@ -716,14 +751,17 @@ exp group = jes_1 jes_2 jes_12
     // Full-string anchoring: `rgx{jes}` does NOT match `jes_1`
     let none = resolve_selector(&model, "rgx{jes}", SelectorScope::Nuisances).unwrap();
     assert!(none.is_empty());
-    let jes_all = resolve_selector(&model, "rgx{jes_[0-9]{1,2}}", SelectorScope::Nuisances).unwrap();
+    let jes_all =
+        resolve_selector(&model, "rgx{jes_[0-9]{1,2}}", SelectorScope::Nuisances).unwrap();
     assert_eq!(jes_all.len(), 3);
 
     // `rgx{norm_bkg}` in Nuisances scope does NOT match unconstrained rateParam,
     // whereas `var{norm_bkg}` DOES match it!
-    assert!(resolve_selector(&model, "rgx{norm_bkg}", SelectorScope::Nuisances)
-        .unwrap()
-        .is_empty());
+    assert!(
+        resolve_selector(&model, "rgx{norm_bkg}", SelectorScope::Nuisances)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         resolve_selector(&model, "var{norm_bkg}", SelectorScope::Nuisances).unwrap(),
         vec![ParamRef::Param(model.index("norm_bkg").unwrap())]
@@ -812,13 +850,19 @@ g1 group = a
         set_parameters: vec!["rgx{a|b}=0.25".into()],
         freeze_parameters: vec!["b".into()],
         freeze_nuisance_groups: vec!["g1".into()], // freezes `a`
-        float_all_nuisances: true,                 // MUST unfreeze `c`, MUST NOT unfreeze `a` or `b`!
+        float_all_nuisances: true, // MUST unfreeze `c`, MUST NOT unfreeze `a` or `b`!
         ..Default::default()
     };
     let applied = apply_combine_v11_config(&mut m, &cfg).unwrap();
     assert_eq!(applied.mass, Some(125.0)); // snapshot mass preserved
-    assert_eq!(m.bounds[m.index("a").unwrap()], (f64::NEG_INFINITY, f64::INFINITY));
-    assert_eq!(m.bounds[m.index("b").unwrap()], (f64::NEG_INFINITY, f64::INFINITY));
+    assert_eq!(
+        m.bounds[m.index("a").unwrap()],
+        (f64::NEG_INFINITY, f64::INFINITY)
+    );
+    assert_eq!(
+        m.bounds[m.index("b").unwrap()],
+        (f64::NEG_INFINITY, f64::INFINITY)
+    );
     assert_eq!(m.bounds[m.index("r").unwrap()], (0.0, 8.0));
     assert_eq!(m.initial[m.index("a").unwrap()], 0.25);
     assert_eq!(m.initial[m.index("b").unwrap()], 0.25);
@@ -1010,7 +1054,13 @@ exp group = jes lumi
         let comp_sq_sum: f64 = bd
             .components
             .iter()
-            .map(|c| if side == 0 { c.down.powi(2) } else { c.up.powi(2) })
+            .map(|c| {
+                if side == 0 {
+                    c.down.powi(2)
+                } else {
+                    c.up.powi(2)
+                }
+            })
             .sum();
         let quad_all = (bd.stat_err[side].powi(2) + comp_sq_sum).sqrt();
         assert!(

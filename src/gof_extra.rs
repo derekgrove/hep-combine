@@ -198,7 +198,10 @@ impl GofExtraResult {
         root.insert("algo".into(), json!(self.algorithm.as_str()));
         root.insert("mass".into(), json_num(self.mass));
         root.insert("obs".into(), json!([json_num(self.observed.combined)]));
-        root.insert("obs_max_channel".into(), json_num(self.observed.max_channel));
+        root.insert(
+            "obs_max_channel".into(),
+            json_num(self.observed.max_channel),
+        );
         root.insert(
             "toy".into(),
             Value::Array(self.toy_values.iter().copied().map(json_num).collect()),
@@ -470,7 +473,10 @@ pub fn run_gof_extra_at_gen_pois(
     log: &dyn Fn(&str),
 ) -> Result<GofExtraResult, String> {
     if !opts.mass.is_finite() {
-        return Err(format!("run_gof_extra: mass must be finite, got {}", opts.mass));
+        return Err(format!(
+            "run_gof_extra: mass must be finite, got {}",
+            opts.mass
+        ));
     }
     if let Some(r0) = opts.fixed_r {
         if !r0.is_finite() {
@@ -504,7 +510,12 @@ pub fn run_gof_extra_at_gen_pois(
     // - `opts.fixed_r`: prepare at `[(poi, fixed_r)]` with FixAllPois
     // - otherwise: generate from `obs_fit.point` fixing all model POIs
     let toy_state = if let Some(pois) = gen_pois {
-        ToyGeneratorState::prepare_with_policy(model, pois, opts.toy_mode, OtherPoisPolicy::FixAllPois)?
+        ToyGeneratorState::prepare_with_policy(
+            model,
+            pois,
+            opts.toy_mode,
+            OtherPoisPolicy::FixAllPois,
+        )?
     } else if let Some(r0) = opts.fixed_r {
         ToyGeneratorState::prepare_with_policy(
             model,
@@ -587,7 +598,11 @@ pub fn run_gof_extra_at_gen_pois(
         (Some(p), Some(err))
     };
 
-    let finite_toys: Vec<f64> = toy_values.iter().copied().filter(|v| v.is_finite()).collect();
+    let finite_toys: Vec<f64> = toy_values
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
     let quantiles = GofQuantiles::from_samples(&finite_toys);
 
     let channel_p_values: Vec<(String, Option<f64>)> = observed

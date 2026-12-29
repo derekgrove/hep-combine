@@ -72,8 +72,8 @@ fn run_cli(cwd: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 fn read_json(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("parse json {}: {e}\n{text}", path.display()))
 }
@@ -438,7 +438,9 @@ fn cli03_workspace_limits_and_significance_reject_unsupported_options_and_apply_
 
     let u_obs = read_json(&unmasked_json)["two_ch"]["obs"].as_f64().unwrap();
     let m_obs = read_json(&masked_json)["two_ch"]["obs"].as_f64().unwrap();
-    let mp_obs = read_json(&masked_pref_json)["two_ch"]["obs"].as_f64().unwrap();
+    let mp_obs = read_json(&masked_pref_json)["two_ch"]["obs"]
+        .as_f64()
+        .unwrap();
     assert!(
         m_obs > u_obs + 0.1,
         "masking SR must materially weaken the limit (unmasked={u_obs}, masked={m_obs})"
@@ -481,10 +483,8 @@ lumi lnN 1.05 1.05
     assert_eq!(code_io, 1, "runtime I/O error must exit 1");
 
     // Exit 3: fit non-convergence (distinct from usage error 2!)
-    let (code_fit, _, stderr_fit) = run_cli(
-        &dir.0,
-        &["fit", card_s, "--r-min", "-10", "--r-max", "-5"],
-    );
+    let (code_fit, _, stderr_fit) =
+        run_cli(&dir.0, &["fit", card_s, "--r-min", "-10", "--r-max", "-5"]);
     assert_eq!(
         code_fit, 3,
         "non-converged/infeasible fit must exit 3 (distinct from exit 2 usage): {stderr_fit}"
@@ -536,7 +536,10 @@ lumi lnN 1.05 1.05
         .as_f64()
         .unwrap();
     assert_eq!(b1, b2, "identical --seed must be bit-reproducible");
-    assert_ne!(b1, b3, "different --seed must vary toy uncertainty estimate");
+    assert_ne!(
+        b1, b3,
+        "different --seed must vary toy uncertainty estimate"
+    );
 }
 
 #[test]
@@ -594,12 +597,26 @@ fn val05_abcd_spec_and_unfold_pois_work_across_commands_and_dual_parse_error() {
     let j_fit = dir.path("fit_abcd.json");
     let (c1, _, e1) = run_cli(
         &dir.0,
-        &["abcd", acard_s, "--spec", aspec_s, "--json", j_abcd.to_str().unwrap()],
+        &[
+            "abcd",
+            acard_s,
+            "--spec",
+            aspec_s,
+            "--json",
+            j_abcd.to_str().unwrap(),
+        ],
     );
     assert_eq!(c1, 0, "abcd failed: {e1}");
     let (c2, _, e2) = run_cli(
         &dir.0,
-        &["fit", acard_s, "--abcd-spec", aspec_s, "--json", j_fit.to_str().unwrap()],
+        &[
+            "fit",
+            acard_s,
+            "--abcd-spec",
+            aspec_s,
+            "--json",
+            j_fit.to_str().unwrap(),
+        ],
     );
     assert_eq!(c2, 0, "fit --abcd-spec failed: {e2}");
     let v_abcd = read_json(&j_abcd);
@@ -613,10 +630,20 @@ fn val05_abcd_spec_and_unfold_pois_work_across_commands_and_dual_parse_error() {
     let j_lim = dir.path("lim_abcd.json");
     let (cl, _, el) = run_cli(
         &dir.0,
-        &["limits", acard_s, "--abcd-spec", aspec_s, "--json", j_lim.to_str().unwrap()],
+        &[
+            "limits",
+            acard_s,
+            "--abcd-spec",
+            aspec_s,
+            "--json",
+            j_lim.to_str().unwrap(),
+        ],
     );
     assert_eq!(cl, 0, "limits --abcd-spec failed: {el}");
-    assert!(read_json(&j_lim)["abcd"]["obs"].as_f64().unwrap().is_finite());
+    assert!(read_json(&j_lim)["abcd"]["obs"]
+        .as_f64()
+        .unwrap()
+        .is_finite());
 
     let j_sig = dir.path("sig_abcd.json");
     let (cs, _, es) = run_cli(
@@ -700,7 +727,10 @@ fn val05_abcd_spec_and_unfold_pois_work_across_commands_and_dual_parse_error() {
     assert!(v_ufit["parameters"].get("s1").is_some());
 
     // 4. Malformed transfer/ABCD spec surfaces BOTH AbcdSpec and TransferRegionSpec parse errors
-    let bad_spec = dir.write("bad_spec.toml", "process = \"qcd\"\nnot_a_valid_field = 123\n");
+    let bad_spec = dir.write(
+        "bad_spec.toml",
+        "process = \"qcd\"\nnot_a_valid_field = 123\n",
+    );
     let (cb, _, stderr_bad) = run_cli(
         &dir.0,
         &["abcd", acard_s, "--spec", bad_spec.to_str().unwrap()],
@@ -1097,7 +1127,14 @@ fn phys08_native_cli_propagates_explicit_mass_to_physics_model() {
     let j_def = dir.path("def.json");
     let (c0, _, e0) = run_cli(
         &dir.0,
-        &["fit", card_s, "--model", "cVcF", "--json", j_def.to_str().unwrap()],
+        &[
+            "fit",
+            card_s,
+            "--model",
+            "cVcF",
+            "--json",
+            j_def.to_str().unwrap(),
+        ],
     );
     assert_eq!(c0, 0, "default cVcF without --mass must succeed: {e0}");
 
@@ -1237,10 +1274,18 @@ fn cli15_provenance_hashes_shape_files_in_fit_limits_and_significance() {
         ],
     );
     assert_eq!(cf, 0, "fit --provenance failed: {ef}");
-    assert!(out_f.contains(&expected_shape_sha), "stdout missing shape sha: {out_f}");
+    assert!(
+        out_f.contains(&expected_shape_sha),
+        "stdout missing shape sha: {out_f}"
+    );
     let vf = read_json(&fjson);
-    assert_eq!(vf["provenance"]["input_sha256"].as_str(), Some(expected_card_sha.as_str()));
-    let sf_fit = vf["provenance"]["extra"]["shape_files"].as_str().unwrap_or("");
+    assert_eq!(
+        vf["provenance"]["input_sha256"].as_str(),
+        Some(expected_card_sha.as_str())
+    );
+    let sf_fit = vf["provenance"]["extra"]["shape_files"]
+        .as_str()
+        .unwrap_or("");
     assert!(
         sf_fit.contains("shapes.root") && sf_fit.contains(&expected_shape_sha),
         "fit provenance missing shape_files hash: {vf}"
@@ -1406,7 +1451,10 @@ rate 1 3
             "1",
         ],
     );
-    assert_eq!(c_mlz, 0, "hybrid-limits --test-stat MLZ --pvalue failed: {err_mlz}");
+    assert_eq!(
+        c_mlz, 0,
+        "hybrid-limits --test-stat MLZ --pvalue failed: {err_mlz}"
+    );
     assert!(
         out_mlz.contains("p-value of background < ") && !out_mlz.contains("+/-"),
         "zero-tail --pvalue must print upper bound without bogus `+/-`:\n{out_mlz}"

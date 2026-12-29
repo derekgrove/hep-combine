@@ -59,10 +59,8 @@ fn assert_analytic_grad_matches_fd(model: &Model, params: &[f64], eps: f64, rel_
 }
 
 fn temp_file(tag: &str, ext: &str, contents: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "hep_combine_w2_{tag}_{}.{ext}",
-        std::process::id()
-    ));
+    let path =
+        std::env::temp_dir().join(format!("hep_combine_w2_{tag}_{}.{ext}", std::process::id()));
     std::fs::write(&path, contents).expect("write temp file");
     path
 }
@@ -147,7 +145,7 @@ fn multi_signal_model_zero_one_expr_turnoff_and_options() {
         "multiSignalModel",
         vec![
             "map=.*/ggH:r_ggH[1,-5,10]".into(),
-            "map=.*/qqH:0".into(), // disable qqH
+            "map=.*/qqH:0".into(),  // disable qqH
             "map=ch2/qqH:1".into(), // last-match-wins: re-enable qqH in ch2 fixed to 1
             "map=ch1/bkg:bkg_s=1.0 + 0.1 * r_ggH".into(),
             "noDefault".into(),
@@ -158,9 +156,9 @@ fn multi_signal_model_zero_one_expr_turnoff_and_options() {
     let summary = apply_physics_model(&mut m, &spec).unwrap();
     assert_eq!(summary.pois, vec!["r_ggH"]);
     assert_eq!(summary.zero_cells, 1); // ch1/qqH
-    // Check cell yields at r_ggH = 2.0, lumi = 0.0:
-    // ch1: ggH = 30*2 = 60, qqH = 0, bkg = 100*(1 + 0.2) = 120
-    // ch2: ggH = 10*2 = 20, qqH = 25*1 = 25, bkg = 80*1 = 80
+                                       // Check cell yields at r_ggH = 2.0, lumi = 0.0:
+                                       // ch1: ggH = 30*2 = 60, qqH = 0, bkg = 100*(1 + 0.2) = 120
+                                       // ch2: ggH = 10*2 = 20, qqH = 25*1 = 25, bkg = 80*1 = 80
     let mut p = m.initial.clone();
     p[m.index("r_ggH").unwrap()] = 2.0;
     let y = m.cell_yields(&p);
@@ -224,7 +222,10 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     let mut m = model_from_card(CARD_HH_DIAGRAMS);
     let summary = apply_physics_model(
         &mut m,
-        &PhysicsModelSpec::new("interferenceModel", vec!["mode=hh".into(), "verbose".into()]),
+        &PhysicsModelSpec::new(
+            "interferenceModel",
+            vec!["mode=hh".into(), "verbose".into()],
+        ),
     )
     .unwrap();
     assert_eq!(summary.pois, vec!["kl", "kt"]);
@@ -235,11 +236,25 @@ fn interference_hh_diagrams_negative_weights_exact_gradients() {
     let (kl, kt) = (2.5_f64, 1.2_f64);
     p[m.index("kl").unwrap()] = kl;
     p[m.index("kt").unwrap()] = kt;
-    let expected_cat1_sig = 70.0 * kt.powi(4) + 12.0 * kt.powi(2) * kl.powi(2) - 50.0 * kt.powi(3) * kl;
-    let expected_cat2_sig = 40.0 * kt.powi(4) + 30.0 * kt.powi(2) * kl.powi(2) - 35.0 * kt.powi(3) * kl;
+    let expected_cat1_sig =
+        70.0 * kt.powi(4) + 12.0 * kt.powi(2) * kl.powi(2) - 50.0 * kt.powi(3) * kl;
+    let expected_cat2_sig =
+        40.0 * kt.powi(4) + 30.0 * kt.powi(2) * kl.powi(2) - 35.0 * kt.powi(3) * kl;
     let bin_y = m.bin_yields(&p, true);
-    assert_close(bin_y[0], expected_cat1_sig + 100.0, 1e-10, 0.0, "cat1 HH yield");
-    assert_close(bin_y[1], expected_cat2_sig + 120.0, 1e-10, 0.0, "cat2 HH yield");
+    assert_close(
+        bin_y[0],
+        expected_cat1_sig + 100.0,
+        1e-10,
+        0.0,
+        "cat1 HH yield",
+    );
+    assert_close(
+        bin_y[1],
+        expected_cat2_sig + 120.0,
+        1e-10,
+        0.0,
+        "cat2 HH yield",
+    );
 
     // Exact analytic gradients even with negative intermediate template!
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
@@ -292,8 +307,15 @@ rate         70         32         3870        100
     let (kl, kt) = (3.5_f64, 1.3_f64);
     p[m.index("kl").unwrap()] = kl;
     p[m.index("kt").unwrap()] = kt;
-    let expected = 70.0 * kt.powi(4) - 50.0 * kt.powi(3) * kl + 12.0 * kt.powi(2) * kl.powi(2) + 100.0;
-    assert_close(m.bin_yields(&p, true)[0], expected, 1e-9, 0.0, "Lagrange HH identity");
+    let expected =
+        70.0 * kt.powi(4) - 50.0 * kt.powi(3) * kl + 12.0 * kt.powi(2) * kl.powi(2) + 100.0;
+    assert_close(
+        m.bin_yields(&p, true)[0],
+        expected,
+        1e-9,
+        0.0,
+        "Lagrange HH identity",
+    );
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
     // 2. 3-template positive S/B/SBI interference (HiggsWidth)
@@ -331,7 +353,13 @@ rate         20      80      85
         let mut ps = m_sbi.initial.clone();
         ps[m_sbi.index("r").unwrap()] = mu;
         let expected_sbi = mu * 20.0 + mu.sqrt() * (-15.0) + 80.0;
-        assert_close(m_sbi.bin_yields(&ps, true)[0], expected_sbi, 1e-10, 0.0, "SBI identity");
+        assert_close(
+            m_sbi.bin_yields(&ps, true)[0],
+            expected_sbi,
+            1e-10,
+            0.0,
+            "SBI identity",
+        );
         assert_analytic_grad_matches_fd(&m_sbi, &ps, 1e-6, 1e-6);
     }
 
@@ -367,7 +395,10 @@ rate         50    100   40    80
         &mut m_j,
         &PhysicsModelSpec::new(
             "HiggsAnalysis.CombinedLimit.InterferenceModels:interferenceModel",
-            vec![format!("scalingData={}", json_path.display()), "verbose".into()],
+            vec![
+                format!("scalingData={}", json_path.display()),
+                "verbose".into(),
+            ],
         ),
     )
     .unwrap();
@@ -381,8 +412,20 @@ rate         50    100   40    80
     let s_ch1 = 1.4 * a0 * a0 + 2.0 * (-0.5) * a0 * a1 + 0.6 * a1 * a1;
     let s_ch2 = 0.8 * a0 * a0 + 2.0 * 0.25 * a0 * a1 + 0.7 * a1 * a1;
     let yj = m_j.bin_yields(&pj, true);
-    assert_close(yj[0], 50.0 * s_ch1 + 100.0, 1e-10, 0.0, "JSON CMSInterferenceFunc ch1");
-    assert_close(yj[1], 40.0 * s_ch2 + 80.0, 1e-10, 0.0, "JSON CMSInterferenceFunc ch2");
+    assert_close(
+        yj[0],
+        50.0 * s_ch1 + 100.0,
+        1e-10,
+        0.0,
+        "JSON CMSInterferenceFunc ch1",
+    );
+    assert_close(
+        yj[1],
+        40.0 * s_ch2 + 80.0,
+        1e-10,
+        0.0,
+        "JSON CMSInterferenceFunc ch2",
+    );
     assert_analytic_grad_matches_fd(&m_j, &pj, 1e-6, 1e-6);
 }
 
@@ -422,7 +465,10 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     let mut m = model_from_card(CARD_HIGGS_COUPLINGS);
     let sum = apply_physics_model(
         &mut m,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.HiggsCouplings:cVcF", vec!["BRU=0".into()]),
+        &PhysicsModelSpec::new(
+            "HiggsAnalysis.CombinedLimit.HiggsCouplings:cVcF",
+            vec!["BRU=0".into()],
+        ),
     )
     .unwrap();
     assert_eq!(sum.pois, vec!["kappa_V", "kappa_F"]);
@@ -447,7 +493,8 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     let hgg_ff = hgg_c[0] + hgg_c[1] + hgg_c[3] + hgg_c[6] + hgg_c[7] + hgg_c[8];
     let hgg_vv = hgg_c[2];
     let hgg_fv = hgg_c[4] + hgg_c[5] + hgg_c[9];
-    let pw_hgg = (hgg_ff * kf * kf + hgg_vv * kv * kv + hgg_fv * kf * kv) / hgg_c.iter().sum::<f64>();
+    let pw_hgg =
+        (hgg_ff * kf * kf + hgg_vv * kv * kv + hgg_fv * kf * kv) / hgg_c.iter().sum::<f64>();
     let hzg_c = [
         3.4687e-3, 3.0408e-6, 1.1180, -1.7675e-4, -0.12455, 3.1761e-3, 2.3809e-9, -5.2753e-6,
         1.6882e-7, 9.4771e-5,
@@ -455,15 +502,40 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
     let hzg_ff = hzg_c[0] + hzg_c[1] + hzg_c[3] + hzg_c[6] + hzg_c[7] + hzg_c[8];
     let hzg_vv = hzg_c[2];
     let hzg_fv = hzg_c[4] + hzg_c[5] + hzg_c[9];
-    let pw_hzg = (hzg_ff * kf * kf + hzg_vv * kv * kv + hzg_fv * kf * kv) / hzg_c.iter().sum::<f64>();
+    let pw_hzg =
+        (hzg_ff * kf * kf + hzg_vv * kv * kv + hzg_fv * kf * kv) / hzg_c.iter().sum::<f64>();
     let br_f = 5.824e-1 + 6.272e-2 + 2.176e-4 + 2.891e-2 + 2.48e-4 + 8.19e-2;
     let br_v = 2.137e-1 + 2.619e-2;
     let br_sum = br_f + br_v + 2.270e-3 + 1.533e-3;
     let kh2 = (br_f * kf * kf + br_v * kv * kv + 2.270e-3 * pw_hgg + 1.533e-3 * pw_hzg) / br_sum;
-    assert_close(y[0] / 40.0, kf * kf * pw_hgg / kh2, 1e-9, 0.0, "cVcF ggH_hgg");
-    assert_close(y[1] / 12.0, kv * kv * pw_hgg / kh2, 1e-9, 0.0, "cVcF qqH_hgg");
-    assert_close(y[3] / 25.0, kf * kf * kv * kv / kh2, 1e-9, 0.0, "cVcF ggH_hzz");
-    assert_close(y[6] / 20.0, kv * kv * kf * kf / kh2, 1e-9, 0.0, "cVcF WH_hbb");
+    assert_close(
+        y[0] / 40.0,
+        kf * kf * pw_hgg / kh2,
+        1e-9,
+        0.0,
+        "cVcF ggH_hgg",
+    );
+    assert_close(
+        y[1] / 12.0,
+        kv * kv * pw_hgg / kh2,
+        1e-9,
+        0.0,
+        "cVcF qqH_hgg",
+    );
+    assert_close(
+        y[3] / 25.0,
+        kf * kf * kv * kv / kh2,
+        1e-9,
+        0.0,
+        "cVcF ggH_hzz",
+    );
+    assert_close(
+        y[6] / 20.0,
+        kv * kv * kf * kf / kh2,
+        1e-9,
+        0.0,
+        "cVcF WH_hbb",
+    );
     assert_close(y[10] / 15.0, kv.powi(4) / kh2, 1e-9, 0.0, "cVcF qqH_hww");
     assert_analytic_grad_matches_fd(&m, &p, 1e-6, 1e-6);
 
@@ -473,8 +545,12 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
 
     // --- c5 (K1: resolved loops) ---
     let mut m5 = model_from_card(CARD_HIGGS_COUPLINGS);
-    let s5 = apply_physics_model(&mut m5, &PhysicsModelSpec::new("c5", vec!["BRU=0".into()])).unwrap();
-    assert_eq!(s5.pois, vec!["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b"]);
+    let s5 =
+        apply_physics_model(&mut m5, &PhysicsModelSpec::new("c5", vec!["BRU=0".into()])).unwrap();
+    assert_eq!(
+        s5.pois,
+        vec!["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b"]
+    );
     let y5_sm = m5.cell_yields(&m5.initial);
     for (i, &yi) in y5_sm.iter().enumerate() {
         assert_close(yi, m5.rate[i], 1e-8, 0.0, &format!("c5 SM unity cell {i}"));
@@ -498,10 +574,19 @@ fn sm_higgs_cvcf_c5_c7_exact_yr_scaling_and_gradients() {
 
     // --- c7 (K2: effective loops kappa_g, kappa_gam) ---
     let mut m7 = model_from_card(CARD_HIGGS_COUPLINGS);
-    let s7 = apply_physics_model(&mut m7, &PhysicsModelSpec::new("c7", vec!["BRU=0".into()])).unwrap();
+    let s7 =
+        apply_physics_model(&mut m7, &PhysicsModelSpec::new("c7", vec!["BRU=0".into()])).unwrap();
     assert_eq!(
         s7.pois,
-        vec!["kappa_W", "kappa_Z", "kappa_tau", "kappa_t", "kappa_b", "kappa_g", "kappa_gam"]
+        vec![
+            "kappa_W",
+            "kappa_Z",
+            "kappa_tau",
+            "kappa_t",
+            "kappa_b",
+            "kappa_g",
+            "kappa_gam"
+        ]
     );
     let mut p7 = m7.initial.clone();
     p7[m7.index("kappa_g").unwrap()] = 1.15;
@@ -544,11 +629,41 @@ fn sm_higgs_floating_xs_rvrf_rwzrz_match_live_combine_oracle() {
     let (r_ggh, e_ggh) = val_of(&res_fxs, "r_ggH");
     let (r_qqh, e_qqh) = val_of(&res_fxs, "r_qqH");
     assert_close(r_vh, 1.142752, 1e-3, 0.0, "floatingXSHiggs r_VH vs Combine");
-    assert_close(e_vh, 0.319182, 5e-3, 0.0, "floatingXSHiggs r_VH err vs Combine");
-    assert_close(r_ggh, 1.361657, 1e-3, 0.0, "floatingXSHiggs r_ggH vs Combine");
-    assert_close(e_ggh, 0.304399, 5e-3, 0.0, "floatingXSHiggs r_ggH err vs Combine");
-    assert_close(r_qqh, 1.107168, 1e-3, 0.0, "floatingXSHiggs r_qqH vs Combine");
-    assert_close(e_qqh, 0.326111, 5e-3, 0.0, "floatingXSHiggs r_qqH err vs Combine");
+    assert_close(
+        e_vh,
+        0.319182,
+        5e-3,
+        0.0,
+        "floatingXSHiggs r_VH err vs Combine",
+    );
+    assert_close(
+        r_ggh,
+        1.361657,
+        1e-3,
+        0.0,
+        "floatingXSHiggs r_ggH vs Combine",
+    );
+    assert_close(
+        e_ggh,
+        0.304399,
+        5e-3,
+        0.0,
+        "floatingXSHiggs r_ggH err vs Combine",
+    );
+    assert_close(
+        r_qqh,
+        1.107168,
+        1e-3,
+        0.0,
+        "floatingXSHiggs r_qqH vs Combine",
+    );
+    assert_close(
+        e_qqh,
+        0.326111,
+        5e-3,
+        0.0,
+        "floatingXSHiggs r_qqH err vs Combine",
+    );
 
     // Verify our bug fix for Combine's dead r_WH / r_ZH in floatingXSHiggs!
     let mut m_whzh = model_from_card(CARD_HIGGS_XS);
@@ -644,9 +759,27 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
 
     // At SM point (cHG=0, cHW=0), ALL three equal nominal rates identically
     for (i, &rate) in m_lq.rate.iter().enumerate() {
-        assert_close(m_lin.cell_yields(&m_lin.initial)[i], rate, 1e-12, 0.0, "SMEFT lin SM=1");
-        assert_close(m_lq.cell_yields(&m_lq.initial)[i], rate, 1e-12, 0.0, "SMEFT lq SM=1");
-        assert_close(m_taylor.cell_yields(&m_taylor.initial)[i], rate, 1e-12, 0.0, "SMEFT taylor SM=1");
+        assert_close(
+            m_lin.cell_yields(&m_lin.initial)[i],
+            rate,
+            1e-12,
+            0.0,
+            "SMEFT lin SM=1",
+        );
+        assert_close(
+            m_lq.cell_yields(&m_lq.initial)[i],
+            rate,
+            1e-12,
+            0.0,
+            "SMEFT lq SM=1",
+        );
+        assert_close(
+            m_taylor.cell_yields(&m_taylor.initial)[i],
+            rate,
+            1e-12,
+            0.0,
+            "SMEFT taylor SM=1",
+        );
     }
 
     // Small perturbation: rational and Taylor-expanded agree to O(c^3)
@@ -656,7 +789,13 @@ fn stxs_eft_presets_linear_vs_linquad_and_custom_matrix() {
     let y_rat = m_lq.cell_yields(&p_small);
     let y_tay = m_taylor.cell_yields(&p_small);
     for i in 0..y_rat.len() {
-        assert_close(y_rat[i], y_tay[i], 1e-3 * y_rat[i].max(1.0), 0.0, "SMEFT rational vs Taylor small c");
+        assert_close(
+            y_rat[i],
+            y_tay[i],
+            1e-3 * y_rat[i].max(1.0),
+            0.0,
+            "SMEFT rational vs Taylor small c",
+        );
     }
 
     // Larger perturbation: linquad strictly differs from linear_only due to +96 * (0.01*cHG)^2 > 0
@@ -697,7 +836,10 @@ quadratic = { "c2*c2" = 0.8 }
         &mut m_custom,
         &PhysicsModelSpec::new(
             "stxs_eft",
-            vec![format!("paramFile={}", eft_path.display()), "linquad_only=1".into()],
+            vec![
+                format!("paramFile={}", eft_path.display()),
+                "linquad_only=1".into(),
+            ],
         ),
     )
     .unwrap();
@@ -711,8 +853,20 @@ quadratic = { "c2*c2" = 0.8 }
     let expected_ggh = 1.0 + 2.0 * 0.2 - 0.5 * 0.4 + 10.0 * 0.04 + 4.0 * 0.08 + 0.25 * 0.16;
     let expected_qqh = 1.0 + 1.5 * 0.4 + 0.8 * 0.16;
     let yc = m_custom.cell_yields(&pc);
-    assert_close(yc[0] / 30.0, expected_ggh, 1e-12, 0.0, "custom STXS EFT ggH");
-    assert_close(yc[1] / 10.0, expected_qqh, 1e-12, 0.0, "custom STXS EFT qqH");
+    assert_close(
+        yc[0] / 30.0,
+        expected_ggh,
+        1e-12,
+        0.0,
+        "custom STXS EFT ggH",
+    );
+    assert_close(
+        yc[1] / 10.0,
+        expected_qqh,
+        1e-12,
+        0.0,
+        "custom STXS EFT qqH",
+    );
     assert_analytic_grad_matches_fd(&m_custom, &pc, 1e-6, 1e-6);
 }
 
@@ -811,7 +965,13 @@ rate         40      5       100     5       25      100
     p[m_sing.index("BR_BSM").unwrap()] = 0.2;
     let y = m_sing.cell_yields(&p);
     assert_close(y[0], 40.0 * 0.7, 1e-12, 0.0, "singlet SM = 1 - r");
-    assert_close(y[1], 5.0 * 0.3 * 0.8, 1e-12, 0.0, "singlet BSM = r*(1 - BR_BSM)");
+    assert_close(
+        y[1],
+        5.0 * 0.3 * 0.8,
+        1e-12,
+        0.0,
+        "singlet BSM = r*(1 - BR_BSM)",
+    );
     assert_analytic_grad_matches_fd(&m_sing, &p, 1e-6, 1e-6);
 }
 
@@ -979,11 +1139,35 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     let exp_unreg_e = [0.213678, 0.271404, 0.258429, 0.198875];
     let exp_unreg_gcc = [0.650431, 0.795597, 0.795908, 0.651134];
     for i in 0..4 {
-        assert_close(res_unreg.values[i], exp_unreg_v[i], 1e-3, 0.0, &format!("unreg r_{i}"));
-        assert_close(res_unreg.errors[i], exp_unreg_e[i], 2e-3, 0.0, &format!("unreg err_{i}"));
-        assert_close(res_unreg.global_correlations[i], exp_unreg_gcc[i], 2e-3, 0.0, &format!("unreg gcc_{i}"));
+        assert_close(
+            res_unreg.values[i],
+            exp_unreg_v[i],
+            1e-3,
+            0.0,
+            &format!("unreg r_{i}"),
+        );
+        assert_close(
+            res_unreg.errors[i],
+            exp_unreg_e[i],
+            2e-3,
+            0.0,
+            &format!("unreg err_{i}"),
+        );
+        assert_close(
+            res_unreg.global_correlations[i],
+            exp_unreg_gcc[i],
+            2e-3,
+            0.0,
+            &format!("unreg gcc_{i}"),
+        );
     }
-    assert_close(res_unreg.mean_global_corr, 0.723267, 2e-3, 0.0, "unreg mean GCC");
+    assert_close(
+        res_unreg.mean_global_corr,
+        0.723267,
+        2e-3,
+        0.0,
+        "unreg mean GCC",
+    );
     assert_close(res_unreg.reg_penalty, 0.0, 1e-12, 0.0, "unreg penalty == 0");
 
     let cfg_reg = UnfoldConfig::new(pois, RegOrder::Second, Some(0.25));
@@ -993,13 +1177,43 @@ fn unfolding_matches_live_combine_oracle_unreg_and_tikhonov() {
     let exp_reg_e = [0.145506, 0.101479, 0.100836, 0.136117];
     let exp_reg_gcc = [0.314442, 0.435675, 0.434189, 0.304587];
     for i in 0..4 {
-        assert_close(res_reg.values[i], exp_reg_v[i], 1e-3, 0.0, &format!("reg r_{i}"));
-        assert_close(res_reg.errors[i], exp_reg_e[i], 2e-3, 0.0, &format!("reg err_{i}"));
-        assert_close(res_reg.global_correlations[i], exp_reg_gcc[i], 2e-3, 0.0, &format!("reg gcc_{i}"));
+        assert_close(
+            res_reg.values[i],
+            exp_reg_v[i],
+            1e-3,
+            0.0,
+            &format!("reg r_{i}"),
+        );
+        assert_close(
+            res_reg.errors[i],
+            exp_reg_e[i],
+            2e-3,
+            0.0,
+            &format!("reg err_{i}"),
+        );
+        assert_close(
+            res_reg.global_correlations[i],
+            exp_reg_gcc[i],
+            2e-3,
+            0.0,
+            &format!("reg gcc_{i}"),
+        );
     }
-    assert_close(res_reg.mean_global_corr, 0.372223, 2e-3, 0.0, "reg mean GCC");
+    assert_close(
+        res_reg.mean_global_corr,
+        0.372223,
+        2e-3,
+        0.0,
+        "reg mean GCC",
+    );
     assert!(res_reg.reg_penalty > 0.0);
-    assert_close(res_reg.total_nll, res_reg.data_nll + res_reg.reg_nll, 1e-12, 0.0, "NLL split");
+    assert_close(
+        res_reg.total_nll,
+        res_reg.data_nll + res_reg.reg_nll,
+        1e-12,
+        0.0,
+        "NLL split",
+    );
 }
 
 #[test]
@@ -1050,17 +1264,41 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     // (a) Unregularized: zero bias for arbitrary bumpy truth spectrum
     let bumpy = [0.8, 1.8, 0.6, 1.3];
     let b_unreg = bias_test(&base, &cfg, &bumpy, &hep_combine::quiet).unwrap();
-    assert_close(b_unreg.max_abs_bias, 0.0, 1e-5, 0.0, "unregularized Asimov bias == 0");
+    assert_close(
+        b_unreg.max_abs_bias,
+        0.0,
+        1e-5,
+        0.0,
+        "unregularized Asimov bias == 0",
+    );
 
     // (b) 2nd-order regularized on LINEAR truth spectrum: zero curvature => zero bias!
     let linear_truth = [0.7, 0.9, 1.1, 1.3];
     let cfg_reg = UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.2));
     let b_lin = bias_test(&base, &cfg_reg, &linear_truth, &hep_combine::quiet).unwrap();
-    assert_close(b_lin.max_abs_bias, 0.0, 1e-5, 0.0, "2nd-order kernel linear truth bias == 0");
+    assert_close(
+        b_lin.max_abs_bias,
+        0.0,
+        1e-5,
+        0.0,
+        "2nd-order kernel linear truth bias == 0",
+    );
 
     // (c) 2nd-order regularized on bumpy truth: nonzero bias that shrinks as delta grows
-    let b_strong = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.1)), &bumpy, &hep_combine::quiet).unwrap();
-    let b_weak = bias_test(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.5)), &bumpy, &hep_combine::quiet).unwrap();
+    let b_strong = bias_test(
+        &base,
+        &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.1)),
+        &bumpy,
+        &hep_combine::quiet,
+    )
+    .unwrap();
+    let b_weak = bias_test(
+        &base,
+        &UnfoldConfig::new(pois.clone(), RegOrder::Second, Some(0.5)),
+        &bumpy,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     assert!(b_strong.rms_bias > b_weak.rms_bias && b_weak.rms_bias > 1e-4);
 
     // 3. Non-uniform bin widths: linear ramp in physical x-centers has ZERO 2nd-order penalty!
@@ -1076,15 +1314,42 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
         bin_widths: Some(widths),
     };
     let b_nu = bias_test(&base, &cfg_nu, &linear_in_x, &hep_combine::quiet).unwrap();
-    assert_close(b_nu.max_abs_bias, 0.0, 1e-5, 0.0, "non-uniform 2nd-order linear ramp zero bias");
-    assert_close(b_nu.result.reg_norm_sq, 0.0, 1e-10, 0.0, "non-uniform 2nd-order linear ramp zero norm");
+    assert_close(
+        b_nu.max_abs_bias,
+        0.0,
+        1e-5,
+        0.0,
+        "non-uniform 2nd-order linear ramp zero bias",
+    );
+    assert_close(
+        b_nu.result.reg_norm_sq,
+        0.0,
+        1e-10,
+        0.0,
+        "non-uniform 2nd-order linear ramp zero norm",
+    );
 
     // 4. Zeroth and First order regularization
-    let r0 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)), &hep_combine::quiet).unwrap();
-    let r1 = unfold(&base, &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)), &hep_combine::quiet).unwrap();
+    let r0 = unfold(
+        &base,
+        &UnfoldConfig::new(pois.clone(), RegOrder::Zeroth, Some(0.5)),
+        &hep_combine::quiet,
+    )
+    .unwrap();
+    let r1 = unfold(
+        &base,
+        &UnfoldConfig::new(pois.clone(), RegOrder::First, Some(0.3)),
+        &hep_combine::quiet,
+    )
+    .unwrap();
     assert!(r0.fit.converged && r1.fit.converged);
     // `REV-PHYS-09.1`: Zeroth-order ridge pulls SM-normalized POIs toward 1.0 (not 0.0).
-    let dist_unreg: f64 = scan.unregularized.values.iter().map(|v| (v - 1.0).powi(2)).sum();
+    let dist_unreg: f64 = scan
+        .unregularized
+        .values
+        .iter()
+        .map(|v| (v - 1.0).powi(2))
+        .sum();
     let dist_r0: f64 = r0.values.iter().map(|v| (v - 1.0).powi(2)).sum();
     assert!(
         dist_r0 < dist_unreg,
@@ -1098,7 +1363,10 @@ fn unfolding_scan_lcurve_gcc_nonuniform_widths_and_bias_closure() {
     // 5. Idempotency of build_unfolding_model
     let m_once = build_unfolding_model(&base, &cfg_reg).unwrap();
     let m_twice = build_unfolding_model(&m_once, &cfg_reg).unwrap();
-    assert_eq!(m_once.formula_constraints.len(), m_twice.formula_constraints.len());
+    assert_eq!(
+        m_once.formula_constraints.len(),
+        m_twice.formula_constraints.len()
+    );
 
     // 6. Migration matrix (column-normalized response vs row-normalized purity)
     let mm = migration_matrix(&base, &pois, None).unwrap();
@@ -1142,8 +1410,20 @@ norm_bkg lnN -    1.20 -    1.20
 
     let res = fit(&m, &[("r".into(), 1.0)], None, &hep_combine::quiet).unwrap();
     assert!(res.converged);
-    assert_close(res.values[0], 0.409584, 1e-3, 0.0, "masked norm_bkg val vs Combine");
-    assert_close(res.errors[0], 0.467115, 2e-3, 0.0, "masked norm_bkg err vs Combine");
+    assert_close(
+        res.values[0],
+        0.409584,
+        1e-3,
+        0.0,
+        "masked norm_bkg val vs Combine",
+    );
+    assert_close(
+        res.errors[0],
+        0.467115,
+        2e-3,
+        0.0,
+        "masked norm_bkg err vs Combine",
+    );
 
     // Unmask using plain channel name and confirm unknown channel errors
     apply_channel_masks(&mut m, &[("SR".into(), false)]).unwrap();
@@ -1255,7 +1535,10 @@ sigma = 1.0
     p_edge[m.index("qcd_crd_bin_1").unwrap()] = 1.0e-4;
     let (nll_edge, grad_edge) = m.nll_and_grad(&p_edge);
     assert!(nll_edge.is_finite(), "edge NLL must not be NaN/Inf");
-    assert!(grad_edge.iter().all(|g| g.is_finite()), "edge grad must not be NaN/Inf");
+    assert!(
+        grad_edge.iter().all(|g| g.is_finite()),
+        "edge grad must not be NaN/Inf"
+    );
 
     // Verify interior analytic gradients and fit convergence
     let mut p_mid = m.initial.clone();
@@ -1264,7 +1547,11 @@ sigma = 1.0
     assert_analytic_grad_matches_fd(&m, &p_mid, 1e-6, 1e-6);
 
     let res = fit(&m, &[], Some(&p_mid), &hep_combine::quiet).unwrap();
-    assert!(res.converged, "2-bin ABCD with 0-obs CR bin failed: {}", res.message);
+    assert!(
+        res.converged,
+        "2-bin ABCD with 0-obs CR bin failed: {}",
+        res.message
+    );
 }
 
 #[test]
@@ -1318,7 +1605,10 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
     let summary = apply_transfer_factors(&mut m, &spec).unwrap();
     assert_eq!(summary.n_bins, 3);
     assert_eq!(summary.linked_cells, 3);
-    assert_eq!(summary.bin_params, vec!["zjets_bin_0", "zjets_bin_1", "zjets_bin_2"]);
+    assert_eq!(
+        summary.bin_params,
+        vec!["zjets_bin_0", "zjets_bin_1", "zjets_bin_2"]
+    );
     assert_eq!(summary.extra_params, vec!["tf_eff", "tf_acc"]);
 
     // Verify data-driven bkg rel_err cleared while signal autoMCStats rel_err preserved!
@@ -1342,7 +1632,11 @@ rate         0   100 0   200 0   150 20  50  35  100 10  75
 
     // Fit recovers exact truth (r = 1.0, zjets_bin = [100, 200, 150], tf_eff = 0, tf_acc = 0)
     let res = fit(&m, &[], None, &hep_combine::quiet).unwrap();
-    assert!(res.converged, "CR->SR transfer + autoMCStats fit failed: {}", res.message);
+    assert!(
+        res.converged,
+        "CR->SR transfer + autoMCStats fit failed: {}",
+        res.message
+    );
     let r_hat = res.values[res.names.iter().position(|n| n == "r").unwrap()];
     let b0 = res.values[res.names.iter().position(|n| n == "zjets_bin_0").unwrap()];
     let b1 = res.values[res.names.iter().position(|n| n == "zjets_bin_1").unwrap()];

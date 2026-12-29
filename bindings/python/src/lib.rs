@@ -32,23 +32,22 @@ use ::hep_combine::api::{
     FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
     SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
-use ::hep_combine::fit::HessianMethod;
-use ::hep_combine::hs3::{export_workspace_to_hs3_json_with_profile, Hs3ExportProfile};
-use ::hep_combine::likelihood::AsymptoticValidityOptions;
-use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
-use ::hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 use ::hep_combine::cards::tools::{
-    apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin,
-    card_to_csv, card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions,
-    RebinnedHistogram,
+    apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin, card_to_csv,
+    card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions, RebinnedHistogram,
 };
 use ::hep_combine::discrete::{
     run_bias_study_typed, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
 };
 use ::hep_combine::error::CombineError;
+use ::hep_combine::fit::HessianMethod;
+use ::hep_combine::hs3::{export_workspace_to_hs3_json_with_profile, Hs3ExportProfile};
 use ::hep_combine::html_viewer::render_datacard_viewer_html;
+use ::hep_combine::likelihood::AsymptoticValidityOptions;
 use ::hep_combine::multidim::{multi_dim_fit_typed, MultiDimAlgo, MultiDimOptions};
 use ::hep_combine::provenance::sha256_file;
+use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
+use ::hep_combine::stats::{LimitRule, LimitsOptions, SignificanceOptions};
 use ::hep_combine::workspace::export_hs3_json_typed;
 
 /// Map structured [`CombineError`] kinds to idiomatic Python exception classes.
@@ -228,7 +227,10 @@ fn build_signal_grid_options(
         ))
 }
 
-fn rebinned_to_dict<'py>(py: Python<'py>, hist: &RebinnedHistogram) -> PyResult<Bound<'py, PyDict>> {
+fn rebinned_to_dict<'py>(
+    py: Python<'py>,
+    hist: &RebinnedHistogram,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("edges", hist.edges.clone())?;
     d.set_item("counts", hist.counts.clone())?;
@@ -912,8 +914,12 @@ impl PyModel {
 
         let d = PyDict::new(py);
         d.set_item("poi_names", res.poi_names.clone())?;
-        let best_vals: Vec<Option<f64>> =
-            res.best_poi_values.iter().copied().map(finite_opt).collect();
+        let best_vals: Vec<Option<f64>> = res
+            .best_poi_values
+            .iter()
+            .copied()
+            .map(finite_opt)
+            .collect();
         d.set_item("best_poi_values", best_vals)?;
         d.set_item("best_nll", finite_opt(res.best_nll))?;
         d.set_item("converged", res.best_fit.converged)?;
@@ -937,8 +943,8 @@ impl PyModel {
             ivs.append(entry)?;
         }
         d.set_item("intervals", ivs)?;
-        let prov_json =
-            to_json_pretty(&self.inner.provenance_for("multidim_singles")).map_err(combine_err_to_py)?;
+        let prov_json = to_json_pretty(&self.inner.provenance_for("multidim_singles"))
+            .map_err(combine_err_to_py)?;
         d.set_item("provenance", json_str_to_py(py, &prov_json)?)?;
         Ok(d)
     }
@@ -1034,7 +1040,12 @@ impl PyModel {
                 Ok((pruned, report.summary()))
             })
             .map_err(combine_err_to_py)?;
-        Ok((Self { inner: pruned_binned }, summary))
+        Ok((
+            Self {
+                inner: pruned_binned,
+            },
+            summary,
+        ))
     }
 
     /// Compute exact implicit-differentiation gradients `d(expected significance)/d(yield)` on
@@ -1137,8 +1148,15 @@ impl PyWorkspace {
         if !has_override {
             return Ok(self.inner.clone());
         }
-        let opts =
-            build_workspace_load_options(None, pdf_name, data_name, pois, mass, apply_snapshot, false);
+        let opts = build_workspace_load_options(
+            None,
+            pdf_name,
+            data_name,
+            pois,
+            mass,
+            apply_snapshot,
+            false,
+        );
         self.inner.recompile(&opts)
     }
 }

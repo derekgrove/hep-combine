@@ -50,9 +50,7 @@ impl LeeInput {
         let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(masses.len());
         for (&m, &q) in masses.iter().zip(&q0_values) {
             if !m.is_finite() || !q.is_finite() {
-                return Err(format!(
-                    "LeeInput: non-finite entry (mass={m}, q0={q})"
-                ));
+                return Err(format!("LeeInput: non-finite entry (mass={m}, q0={q})"));
             }
             pairs.push((m, q));
         }
@@ -140,9 +138,7 @@ pub fn count_upcrossings_in_range(
         .iter()
         .zip(q0.iter())
         .filter(|&(m, q)| {
-            m.is_finite()
-                && q.is_finite()
-                && mass_range.is_none_or(|(lo, hi)| *m >= lo && *m <= hi)
+            m.is_finite() && q.is_finite() && mass_range.is_none_or(|(lo, hi)| *m >= lo && *m <= hi)
         })
         .map(|(&m, &q)| (m, q))
         .collect();
@@ -246,10 +242,14 @@ pub fn lee_from_toy_scans(
         return Err("lee_from_toy_scans: toy_scans must not be empty".into());
     }
     if !z_max.is_finite() {
-        return Err(format!("lee_from_toy_scans: z_max must be finite, got {z_max}"));
+        return Err(format!(
+            "lee_from_toy_scans: z_max must be finite, got {z_max}"
+        ));
     }
     if !c0.is_finite() || c0 < 0.0 {
-        return Err(format!("lee_from_toy_scans: c0 must be finite and >= 0, got {c0}"));
+        return Err(format!(
+            "lee_from_toy_scans: c0 must be finite and >= 0, got {c0}"
+        ));
     }
 
     let counts: Vec<f64> = toy_scans

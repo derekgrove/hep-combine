@@ -92,7 +92,10 @@ lumi lnN     1.05   1.05
 
 fn temp_path(name: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
-    p.push(format!("hep_combine_wave2_toys_{}_{name}", std::process::id()));
+    p.push(format!(
+        "hep_combine_wave2_toys_{}_{name}",
+        std::process::id()
+    ));
     p
 }
 
@@ -119,7 +122,10 @@ fn toy_generation_is_bit_reproducible_across_thread_counts() {
     ] {
         let t1 = pool1.install(|| generate_toys(&model, 128, 1.2, mode, 424242).unwrap());
         let t4 = pool4.install(|| generate_toys(&model, 128, 1.2, mode, 424242).unwrap());
-        assert_eq!(t1, t4, "toy ensemble diverged across thread counts for {mode:?}");
+        assert_eq!(
+            t1, t4,
+            "toy ensemble diverged across thread counts for {mode:?}"
+        );
         assert_eq!(t1.len(), 128);
         for (idx, toy) in t1.iter().enumerate() {
             assert_eq!(toy.index, idx);
@@ -151,8 +157,11 @@ lumi lnN     1.30  1.30
 
     // Frequentist fluctuates gobs around conditional MLE (~0 here) with unit variance (~1.0).
     let freq_gobs_mean: f64 = freq.iter().map(|t| t.gobs[0]).sum::<f64>() / n as f64;
-    let freq_gobs_var: f64 =
-        freq.iter().map(|t| (t.gobs[0] - freq_gobs_mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    let freq_gobs_var: f64 = freq
+        .iter()
+        .map(|t| (t.gobs[0] - freq_gobs_mean).powi(2))
+        .sum::<f64>()
+        / (n - 1) as f64;
     assert!(
         freq_gobs_mean.abs() < 0.08,
         "frequentist gobs mean should be near 0, got {freq_gobs_mean}"
@@ -168,7 +177,10 @@ lumi lnN     1.30  1.30
 
     let var_of = |toys: &[hep_combine::toys::ToyDataset]| -> f64 {
         let mean = toys.iter().map(|t| t.n_obs[0]).sum::<f64>() / toys.len() as f64;
-        toys.iter().map(|t| (t.n_obs[0] - mean).powi(2)).sum::<f64>() / (toys.len() - 1) as f64
+        toys.iter()
+            .map(|t| (t.n_obs[0] - mean).powi(2))
+            .sum::<f64>()
+            / (toys.len() - 1) as f64
     };
     let var_prior = var_of(&prior);
     let var_stat = var_of(&stat);
@@ -249,11 +261,21 @@ fn all_six_test_stats_match_live_combine_oracle() {
     let q_mlz_1 = evaluate_test_stat(&model, TestStatKind::Mlz, 1.0).unwrap();
 
     assert!((q_lhc_1 - 3.467638).abs() < 1e-4, "LHC(1.0) = {q_lhc_1}");
-    assert!((q_lhcfc_1 - 3.467638).abs() < 1e-4, "LHCFC(1.0) = {q_lhcfc_1}");
-    assert!((q_prof_1 - 3.467638).abs() < 1e-4, "Profile(1.0) = {q_prof_1}");
+    assert!(
+        (q_lhcfc_1 - 3.467638).abs() < 1e-4,
+        "LHCFC(1.0) = {q_lhcfc_1}"
+    );
+    assert!(
+        (q_prof_1 - 3.467638).abs() < 1e-4,
+        "Profile(1.0) = {q_prof_1}"
+    );
     assert!((q_lep_1 - (-2.832962)).abs() < 1e-4, "LEP(1.0) = {q_lep_1}");
     assert!((q_tev_1 - (-2.704051)).abs() < 1e-4, "TEV(1.0) = {q_tev_1}");
-    assert!((q_mlz_1.sqrt() - 0.873834).abs() < 1e-4, "MLZ Z0 = {}", q_mlz_1.sqrt());
+    assert!(
+        (q_mlz_1.sqrt() - 0.873834).abs() < 1e-4,
+        "MLZ Z0 = {}",
+        q_mlz_1.sqrt()
+    );
     assert!((combine_half_scale(q_lhc_1) - 1.733819).abs() < 1e-4);
 
     // At r = 0.05 (hat_r = 0.2 > r = 0.05):
@@ -269,8 +291,14 @@ fn all_six_test_stats_match_live_combine_oracle() {
     let q_tev_lo = evaluate_test_stat(&model, TestStatKind::Tev, 0.05).unwrap();
 
     assert_eq!(q_lhc_lo, 0.0, "LHC must zero when hat_r > mu");
-    assert!((q_lhcfc_lo - (-0.374962)).abs() < 1e-4, "LHCFC(0.05) = {q_lhcfc_lo}");
-    assert!((q_prof_lo - 0.374962).abs() < 1e-4, "Profile(0.05) = {q_prof_lo}");
+    assert!(
+        (q_lhcfc_lo - (-0.374962)).abs() < 1e-4,
+        "LHCFC(0.05) = {q_lhcfc_lo}"
+    );
+    assert!(
+        (q_prof_lo - 0.374962).abs() < 1e-4,
+        "Profile(0.05) = {q_prof_lo}"
+    );
     assert!((q_lep_lo - 0.392574).abs() < 1e-4, "LEP(0.05) = {q_lep_lo}");
     assert!((q_tev_lo - 0.388624).abs() < 1e-4, "TEV(0.05) = {q_tev_lo}");
 
@@ -316,7 +344,10 @@ rate         5.0   10.0
     model.bounds[poi] = (-1.5, 20.0);
 
     let q_mlz = evaluate_test_stat(&model, TestStatKind::Mlz, 0.0).unwrap();
-    assert_eq!(q_mlz, 0.0, "discovery q0 must be 0 on a deficit (hat_r < 0)");
+    assert_eq!(
+        q_mlz, 0.0,
+        "discovery q0 must be 0 on a deficit (hat_r < 0)"
+    );
 
     // REV-STAT-07.1a: when model.bounds[poi].0 < 0 (e.g. kappa_lambda / Wilson coefficients),
     // LhcFc respects the model's negative physical domain instead of hard-coding hat_r >= 0.
@@ -341,7 +372,17 @@ fn hybrid_new_zero_count_stat_only_recovers_exact_rule_of_three() {
         (TestStatKind::Lep, ToyMode::NoSystematics),
         (TestStatKind::Tev, ToyMode::NoSystematics),
     ] {
-        let opts = HybridNewOptions::default().with_test_stat(ts).with_toy_mode(mode).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(3000).with_seed(202601).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.0).with_full_b_toys(true);
+        let opts = HybridNewOptions::default()
+            .with_test_stat(ts)
+            .with_toy_mode(mode)
+            .with_rule(HybridRule::Cls)
+            .with_cl(0.95)
+            .with_toys_per_point(3000)
+            .with_seed(202601)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.02)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true);
         let res = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
         assert!(res.converged, "HybridNew({ts:?}) should converge");
         assert!(
@@ -364,7 +405,16 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
 
     let lhc_cls = hybrid_new_limit(
         &m0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(2500).with_seed(12345).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.0).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(2500)
+            .with_seed(12345)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.02)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -376,7 +426,15 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
 
     let lhc_pmu = hybrid_new_limit(
         &m0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Pmu).with_toys_per_point(2500).with_seed(12345).with_r_abs_acc(0.0).with_r_rel_acc(0.025).with_cls_acc(0.0),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Pmu)
+            .with_toys_per_point(2500)
+            .with_seed(12345)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.025)
+            .with_cls_acc(0.0),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -389,7 +447,16 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
 
     let lep_cls = hybrid_new_limit(
         &m0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lep).with_toy_mode(ToyMode::PriorPredictive).with_rule(HybridRule::Cls).with_toys_per_point(3000).with_seed(12345).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.0).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lep)
+            .with_toy_mode(ToyMode::PriorPredictive)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(3000)
+            .with_seed(12345)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.02)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -401,7 +468,16 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
 
     let tev_cls = hybrid_new_limit(
         &m0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Tev).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(2500).with_seed(12345).with_r_abs_acc(0.0).with_r_rel_acc(0.02).with_cls_acc(0.0).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Tev)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(2500)
+            .with_seed(12345)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.02)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -416,7 +492,16 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
     let m2 = model_from_card(CARD_N2_LUMI);
     let n2_cls = hybrid_new_limit(
         &m2,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1500).with_seed(12345).with_r_abs_acc(0.0).with_r_rel_acc(0.03).with_cls_acc(0.0).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(1500)
+            .with_seed(12345)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.03)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -429,12 +514,24 @@ fn hybrid_new_matches_live_combine_oracle_for_lhc_pmu_lep_tev_and_n2() {
     // 3) HybridNew discovery significance on card_n2 (Combine asymptotic Z = 0.8738).
     let sig = hybrid_new_significance(
         &m2,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Mlz).with_toy_mode(ToyMode::Frequentist).with_toys_per_point(1500).with_seed(54321),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Mlz)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_toys_per_point(1500)
+            .with_seed(54321),
     )
     .unwrap();
     assert!((sig.q0_obs.sqrt() - 0.873834).abs() < 1e-4);
-    assert!(sig.p_value > 0.05 && sig.p_value < 0.45, "p0 = {}", sig.p_value);
-    assert!(sig.significance > 0.2 && sig.significance < 1.6, "Z0 = {}", sig.significance);
+    assert!(
+        sig.p_value > 0.05 && sig.p_value < 0.45,
+        "p0 = {}",
+        sig.p_value
+    );
+    assert!(
+        sig.significance > 0.2 && sig.significance < 1.6,
+        "Z0 = {}",
+        sig.significance
+    );
 
     // 4) IR-06: HybridRule rejects Combine's broken doc flag "CLsplusb".
     assert_eq!(HybridRule::parse("CLs").unwrap(), HybridRule::Cls);
@@ -454,7 +551,10 @@ fn hybrid_new_and_convergence_handles_tiny_r_without_premature_stop() {
     assert!(limit_accuracy(1.0, 0.0, 0.0).is_err());
     assert!(limit_accuracy(1.0, -0.01, 0.05).is_err());
 
-    let opts = HybridNewOptions::default().with_r_abs_acc(0.1).with_r_rel_acc(0.05).with_cls_acc(0.005);
+    let opts = HybridNewOptions::default()
+        .with_r_abs_acc(0.1)
+        .with_r_rel_acc(0.05)
+        .with_cls_acc(0.005);
     // dr = 0.004 is < r_abs_acc=0.1, yet > 0.05 * 0.01 = 0.0005 -> MUST NOT converge!
     assert!(!is_converged(0.01, 0.004, 0.002, &opts).unwrap());
     // dr = 0.0004 satisfies r_abs & r_rel, but cls_err = 0.01 > 0.005 -> MUST NOT converge!
@@ -467,7 +567,19 @@ fn hybrid_new_and_convergence_handles_tiny_r_without_premature_stop() {
     let tiny = model_from_card(CARD_TINY_R);
     let res = hybrid_new_limit(
         &tiny,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1500).with_seed(7777).with_r_abs_acc(0.1).with_r_rel_acc(0.05).with_cls_acc(0.0).with_full_b_toys(true).with_r_min(0.0).with_r_max(1.0).with_max_iters(25),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(1500)
+            .with_seed(7777)
+            .with_r_abs_acc(0.1)
+            .with_r_rel_acc(0.05)
+            .with_cls_acc(0.0)
+            .with_full_b_toys(true)
+            .with_r_min(0.0)
+            .with_r_max(1.0)
+            .with_max_iters(25),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -493,7 +605,12 @@ fn hybrid_new_grid_persistence_merging_and_expected_quantiles() {
 
     let build_grid = |seed: u64| -> HybridNewGrid {
         let mut grid = HybridNewGrid::new(TestStatKind::Lhc, ToyMode::Frequentist);
-        let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_toys_per_point(500).with_seed(seed).with_full_b_toys(true);
+        let opts = HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_toys_per_point(500)
+            .with_seed(seed)
+            .with_full_b_toys(true);
         for &r in &r_points {
             grid.insert(eval_hypo_test(&model, r, &opts).unwrap());
         }
@@ -559,8 +676,12 @@ fn hybrid_new_grid_persistence_merging_and_expected_quantiles() {
         );
     }
     // Extreme quantiles 0.0 and 1.0 must never OOB panic (fixes Combine HybridNew.cc:1235).
-    let _ = merged.points[2].expected_metric(0.0, HybridRule::Cls, TailDirection::Right).unwrap();
-    let _ = merged.points[2].expected_metric(1.0, HybridRule::Cls, TailDirection::Right).unwrap();
+    let _ = merged.points[2]
+        .expected_metric(0.0, HybridRule::Cls, TailDirection::Right)
+        .unwrap();
+    let _ = merged.points[2]
+        .expected_metric(1.0, HybridRule::Cls, TailDirection::Right)
+        .unwrap();
 }
 
 #[test]
@@ -588,7 +709,9 @@ fn cluster_batch_script_generator_produces_valid_condor_and_slurm_bundles() {
     assert_eq!(condor.total_jobs, 12);
     assert!(condor.submit_filename.ends_with(".sub"));
     assert!(condor.submit_script.contains("request_cpus            = 8"));
-    assert!(condor.submit_script.contains("queue R_VAL,SEED,GRID_OUT from"));
+    assert!(condor
+        .submit_script
+        .contains("queue R_VAL,SEED,GRID_OUT from"));
     assert!(condor.worker_script.contains("RAYON_NUM_THREADS=8"));
     assert!(condor.worker_script.contains("--testStat LHC"));
     assert!(condor.worker_script.contains("--toysFrequentist"));
@@ -636,7 +759,10 @@ fn feldman_cousins_1d_boundary_n0_matches_prd57_table_iv() {
     )
     .unwrap();
 
-    assert!(res.at_lower_boundary, "n=0 must include physical boundary r=0");
+    assert!(
+        res.at_lower_boundary,
+        "n=0 must include physical boundary r=0"
+    );
     assert_eq!(res.lower, 0.0);
     assert!(
         (res.upper - 0.322).abs() < 0.045,
@@ -675,7 +801,10 @@ lumi lnN     1.05  1.05
     )
     .unwrap();
 
-    assert!(!res.at_lower_boundary, "interior observation must produce two-sided interval");
+    assert!(
+        !res.at_lower_boundary,
+        "interior observation must produce two-sided interval"
+    );
     assert!(!res.at_upper_boundary);
     assert!(res.lower > 0.8 && res.lower < 2.2, "lower = {}", res.lower);
     assert!(res.upper > 2.6 && res.upper < 4.5, "upper = {}", res.upper);
@@ -698,7 +827,9 @@ rate         10.0  2.0   10.0  4.0
     let mut model = model_from_card(card);
     // True MLE is r1 = (12 - 2)/10 = 1.0, r2 = (14 - 4)/10 = 1.0.
     let r1_idx = model.primary_poi();
-    let r2_idx = model.add_parameter("r2", 1.0, (0.0, f64::INFINITY)).unwrap();
+    let r2_idx = model
+        .add_parameter("r2", 1.0, (0.0, f64::INFINITY))
+        .unwrap();
     // Cell 2 is (ch2, sig): rebind its yield scale to r2.
     assert_eq!(model.cells[2], ("ch2".into(), "sig".into()));
     model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2_idx);
@@ -713,23 +844,19 @@ rate         10.0  2.0   10.0  4.0
     };
 
     // Point at exact MLE (1.0, 1.0) must be solidly inside the 95% belt (q_obs == 0 -> p == 1).
-    let at_mle = feldman_cousins_point(
-        &model,
-        &[("r".into(), 1.0), ("r2".into(), 1.0)],
-        &opts,
-    )
-    .unwrap();
+    let at_mle =
+        feldman_cousins_point(&model, &[("r".into(), 1.0), ("r2".into(), 1.0)], &opts).unwrap();
     assert!(at_mle.q_obs < 1e-8);
     assert!(at_mle.in_belt && at_mle.p_value > 0.95);
 
     // Far-away point (3.5, 3.5) must be cleanly excluded (p < 0.05).
-    let far = feldman_cousins_point(
-        &model,
-        &[("r".into(), 3.5), ("r2".into(), 3.5)],
-        &opts,
-    )
-    .unwrap();
-    assert!(!far.in_belt && far.p_value < 0.05, "far p = {}", far.p_value);
+    let far =
+        feldman_cousins_point(&model, &[("r".into(), 3.5), ("r2".into(), 3.5)], &opts).unwrap();
+    assert!(
+        !far.in_belt && far.p_value < 0.05,
+        "far p = {}",
+        far.p_value
+    );
 
     // 2x2 grid helper evaluates all 4 points cleanly.
     let grid = feldman_cousins_2d(&model, ("r", &[1.0, 3.5]), ("r2", &[1.0, 3.5]), &opts).unwrap();
@@ -793,9 +920,15 @@ fn gross_vitells_lee_exact_formula_unsorted_and_above_1tev() {
     assert_eq!(obs_lee.n_upcrossings, 2.0);
 
     // Multi-toy-scan aggregation: 4 toy scans with upcrossing counts [2, 4, 3, 3] -> mean = 3.0, sem = sqrt(2/3)/2.
-    let s1 = LeeInput::new(vec![100.0, 200.0, 300.0, 400.0, 500.0], vec![0.0, 1.0, 0.0, 1.5, 0.0]).unwrap(); // 2
+    let s1 = LeeInput::new(
+        vec![100.0, 200.0, 300.0, 400.0, 500.0],
+        vec![0.0, 1.0, 0.0, 1.5, 0.0],
+    )
+    .unwrap(); // 2
     let s2 = LeeInput::new(
-        vec![100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0],
+        vec![
+            100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0,
+        ],
         vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
     )
     .unwrap(); // 4
@@ -826,7 +959,12 @@ fn plot_hypo_test_renders_png_svg_and_pdf_for_lhc_and_lep() {
     let lhc_pt = eval_hypo_test(
         &model,
         1.0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_toys_per_point(300).with_seed(111).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_toys_per_point(300)
+            .with_seed(111)
+            .with_full_b_toys(true),
     )
     .unwrap();
 
@@ -834,7 +972,12 @@ fn plot_hypo_test_renders_png_svg_and_pdf_for_lhc_and_lep() {
     let lep_pt = eval_hypo_test(
         &model,
         1.0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lep).with_toy_mode(ToyMode::PriorPredictive).with_toys_per_point(300).with_seed(222).with_full_b_toys(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lep)
+            .with_toy_mode(ToyMode::PriorPredictive)
+            .with_toys_per_point(300)
+            .with_seed(222)
+            .with_full_b_toys(true),
     )
     .unwrap();
 
@@ -871,13 +1014,23 @@ fn plot_hypo_test_renders_png_svg_and_pdf_for_lhc_and_lep() {
     .unwrap();
 
     let png_bytes = std::fs::read(&png_path).unwrap();
-    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G']), "invalid PNG header");
+    assert!(
+        png_bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+        "invalid PNG header"
+    );
     assert!(png_bytes.len() > 2000);
 
     let svg_text = std::fs::read_to_string(&svg_path).unwrap();
     assert!(svg_text.contains("<svg"), "invalid SVG output");
-    assert!(svg_text.contains("<path"), "SVG missing rendered vector paths");
-    assert!(svg_text.len() > 10_000, "SVG output unexpectedly small ({} bytes)", svg_text.len());
+    assert!(
+        svg_text.contains("<path"),
+        "SVG missing rendered vector paths"
+    );
+    assert!(
+        svg_text.len() > 10_000,
+        "SVG output unexpectedly small ({} bytes)",
+        svg_text.len()
+    );
 
     let pdf_bytes = std::fs::read(&pdf_path).unwrap();
     assert!(pdf_bytes.starts_with(b"%PDF-"), "invalid PDF header");

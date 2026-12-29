@@ -138,10 +138,7 @@ impl DeclarativeModel {
             .as_object()
             .ok_or_else(|| "declarative model must be a TOML table / JSON object".to_string())?;
 
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
         let description = obj
             .get("description")
             .and_then(Value::as_str)
@@ -287,7 +284,10 @@ impl DeclarativeModel {
         for c in &self.constraints {
             let (expr, args) = compile_named_expr(&c.formula, &helpers, model)?;
             model.add_formula_constraint(&c.name, expr, args, c.sigma)?;
-            notes.push(format!("constraint {}: ({}) / {}", c.name, c.formula, c.sigma));
+            notes.push(format!(
+                "constraint {}: ({}) / {}",
+                c.name, c.formula, c.sigma
+            ));
         }
 
         // 7. Apply optional channel masks
@@ -320,11 +320,7 @@ impl DeclarativeModel {
         freeze_unused_params(model, &old_pois);
 
         let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-        let pois = model
-            .pois
-            .iter()
-            .map(|&k| model.names[k].clone())
-            .collect();
+        let pois = model.pois.iter().map(|&k| model.names[k].clone()).collect();
         Ok(PhysicsModelSummary {
             model_name: self
                 .name
@@ -436,7 +432,13 @@ fn parse_param_list(
             .to_string();
         let initial = match item.get("initial").or_else(|| item.get("value")) {
             Some(iv) => value_to_f64(iv, &ctx)?,
-            None => if is_poi { 1.0 } else { 0.0 },
+            None => {
+                if is_poi {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         };
         let bounds = parse_bounds(item, default_bounds, &ctx)?;
         let constant = item

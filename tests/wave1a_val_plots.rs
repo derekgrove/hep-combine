@@ -41,10 +41,7 @@ use hep_combine::validate::{self, hists::Class, Options as ValidateOptions, Seve
 use nalgebra::DMatrix;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hep_combine_wave1a_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("hep_combine_wave1a_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp test dir");
     dir
@@ -217,7 +214,9 @@ fn val01_unfolding_freezes_old_poi_with_ooa_signal() {
         res.global_correlations
     );
     assert!(
-        res.sandwich_errors.iter().all(|e| e.is_finite() && *e > 0.0),
+        res.sandwich_errors
+            .iter()
+            .all(|e| e.is_finite() && *e > 0.0),
         "sandwich errors must be finite and positive: {:?}",
         res.sandwich_errors
     );
@@ -328,7 +327,10 @@ fn val04_val06_val19_sandwich_covariance_bias_pulls_and_toys() {
         scan_regularization(&model, &cfg_o0, &[10.0, 50.0, 100.0], &quiet).expect("boundary scan");
     if !boundary_scan.optimal_is_interior {
         assert!(
-            boundary_scan.warnings.iter().any(|w| w.contains("boundary")),
+            boundary_scan
+                .warnings
+                .iter()
+                .any(|w| w.contains("boundary")),
             "expected boundary warning when optimum is on scan edge: {:?}",
             boundary_scan.warnings
         );
@@ -377,11 +379,18 @@ fn val04_val06_val19_sandwich_covariance_bias_pulls_and_toys() {
     // VAL-19: Frequentist toy bias test runs in parallel and returns finite summary statistics.
     let toys = toy_bias_test(&model, &cfg_bias, &injected, 12, 42, &quiet).expect("toy bias test");
     assert_eq!(toys.n_toys, 12);
-    assert!(toys.n_converged >= 10, "most toys should converge: {}", toys.n_converged);
+    assert!(
+        toys.n_converged >= 10,
+        "most toys should converge: {}",
+        toys.n_converged
+    );
     assert!(toys.mean_fitted.iter().all(|v| v.is_finite()));
     assert!(toys.std_fitted.iter().all(|v| v.is_finite() && *v > 0.0));
     assert!(toys.pull_mean_sandwich.iter().all(|v| v.is_finite()));
-    assert!(toys.coverage_68_sandwich.iter().all(|v| (0.0..=1.0).contains(v)));
+    assert!(toys
+        .coverage_68_sandwich
+        .iter()
+        .all(|v| (0.0..=1.0).contains(v)));
     let tj = toys.to_json();
     assert_eq!(tj["n_toys"].as_u64(), Some(12));
 }
@@ -393,9 +402,11 @@ fn val04_val06_val19_sandwich_covariance_bias_pulls_and_toys() {
 #[test]
 fn val02_validate_short_observation_no_panic() {
     let dir = temp_dir("val02_shortobs");
-    let shapes_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/quick_demo/shapes.root");
-    assert!(shapes_path.exists(), "expected examples/quick_demo/shapes.root");
+    let shapes_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/quick_demo/shapes.root");
+    assert!(
+        shapes_path.exists(),
+        "expected examples/quick_demo/shapes.root"
+    );
 
     // Repro fixture `card_shortobs.txt` with shapes pointing to repo's quick_demo/shapes.root.
     let card_text = format!(
@@ -697,11 +708,42 @@ fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
     // Repro fixture `double.json`: primary minimum at x=0.5 (2dNLL=0), secondary at x=2.0 (2dNLL=0.6).
     let xs: Vec<f64> = (0..=35).map(|i| i as f64 * 0.1).collect();
     let ys: Vec<f64> = vec![
-        6.25, 4.0, 2.25, 1.0, 0.25, 0.0, 0.25, 1.0, 2.25, 4.0, 6.25, 9.0, 7.711111111111108,
-        6.044444444444445, 4.6, 3.377777777777778, 2.377777777777777, 1.6, 1.0444444444444443,
-        0.7111111111111108, 0.6, 0.7111111111111112, 1.0444444444444452, 1.6,
-        2.3777777777777813, 3.377777777777778, 4.6, 6.044444444444447, 7.7111111111111175, 9.6,
-        11.711111111111112, 14.044444444444446, 16.6, 19.37777777777779, 22.37777777777779, 25.6,
+        6.25,
+        4.0,
+        2.25,
+        1.0,
+        0.25,
+        0.0,
+        0.25,
+        1.0,
+        2.25,
+        4.0,
+        6.25,
+        9.0,
+        7.711111111111108,
+        6.044444444444445,
+        4.6,
+        3.377777777777778,
+        2.377777777777777,
+        1.6,
+        1.0444444444444443,
+        0.7111111111111108,
+        0.6,
+        0.7111111111111112,
+        1.0444444444444452,
+        1.6,
+        2.3777777777777813,
+        3.377777777777778,
+        4.6,
+        6.044444444444447,
+        7.7111111111111175,
+        9.6,
+        11.711111111111112,
+        14.044444444444446,
+        16.6,
+        19.37777777777779,
+        22.37777777777779,
+        25.6,
     ];
     let pts: Vec<(f64, f64)> = xs.into_iter().zip(ys).collect();
     let curve = ScanCurve::from_points("Double well", &pts);
@@ -716,8 +758,14 @@ fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
     );
     let sec1 = &summary.secondary_1sigma[0];
     let (s_lo, s_hi) = (sec1.lo.crossed().unwrap(), sec1.hi.crossed().unwrap());
-    assert!(s_lo > 1.7 && s_lo < 1.9, "unexpected secondary 1sigma lo: {s_lo}");
-    assert!(s_hi > 2.1 && s_hi < 2.3, "unexpected secondary 1sigma hi: {s_hi}");
+    assert!(
+        s_lo > 1.7 && s_lo < 1.9,
+        "unexpected secondary 1sigma lo: {s_lo}"
+    );
+    assert!(
+        s_hi > 2.1 && s_hi < 2.3,
+        "unexpected secondary 1sigma hi: {s_hi}"
+    );
     assert_eq!(summary.all_1sigma_intervals().len(), 2);
 
     assert_eq!(
@@ -739,12 +787,18 @@ fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
     let svg_path = dir.join("double_scan.svg");
     let plotted = plot_scan(&[curve], &svg_path, &ScanPlotOptions::default()).expect("plot scan");
     assert!(
-        plotted.annotations.iter().any(|a| a.contains("68% CL (other)")),
+        plotted
+            .annotations
+            .iter()
+            .any(|a| a.contains("68% CL (other)")),
         "annotations should report secondary 68% CL interval: {:?}",
         plotted.annotations
     );
     assert!(
-        plotted.annotations.iter().any(|a| a.contains("95% CL (other)")),
+        plotted
+            .annotations
+            .iter()
+            .any(|a| a.contains("95% CL (other)")),
         "annotations should report secondary 95% CL interval: {:?}",
         plotted.annotations
     );
@@ -755,7 +809,10 @@ fn val11_val20_double_well_scan_secondary_intervals_and_95cl_label() {
     );
     // Reference lines at 1.0 (68% CL) and 3.8415 (95% CL) are drawn as dashed gray horizontal strokes;
     // secondary crossings add extra vertical dropline strokes compared to a single-minimum curve.
-    assert!(svg.contains("#666666"), "reference threshold lines should be rendered");
+    assert!(
+        svg.contains("#666666"),
+        "reference threshold lines should be rendered"
+    );
 }
 
 // ============================================================================
@@ -1144,10 +1201,9 @@ fn val22_html_viewer_neutralizes_svg_event_handler_xss() {
 
     let html = render_analysis_report_html(&report);
     let prefix = "data:image/svg+xml;base64,";
-    let b64_start = html
-        .find(prefix)
-        .expect("SVGs must be embedded via non-scripting <img src=\"data:image/svg+xml;base64,...\">")
-        + prefix.len();
+    let b64_start = html.find(prefix).expect(
+        "SVGs must be embedded via non-scripting <img src=\"data:image/svg+xml;base64,...\">",
+    ) + prefix.len();
     let b64_end = html[b64_start..]
         .find('"')
         .expect("closing quote on data URI")
@@ -1175,16 +1231,31 @@ fn val22_html_viewer_neutralizes_svg_event_handler_xss() {
         }
     }
     let decoded = String::from_utf8(decoded_bytes).expect("decoded SVG is valid UTF-8");
-    assert!(decoded.contains("Safe Plot"), "safe SVG content must survive: {decoded}");
+    assert!(
+        decoded.contains("Safe Plot"),
+        "safe SVG content must survive: {decoded}"
+    );
     assert!(
         decoded.contains(r#"xmlns="http://www.w3.org/2000/svg""#),
         "embedded SVG must carry xmlns for <img> rendering"
     );
     for haystack in [&html, &decoded] {
-        assert!(!haystack.contains("evil_payload"), "script must be stripped");
-        assert!(!haystack.contains("onload="), "onload event handler must be stripped");
-        assert!(!haystack.contains("onclick="), "onclick event handler must be stripped");
-        assert!(!haystack.contains("onerror="), "onerror event handler must be stripped");
+        assert!(
+            !haystack.contains("evil_payload"),
+            "script must be stripped"
+        );
+        assert!(
+            !haystack.contains("onload="),
+            "onload event handler must be stripped"
+        );
+        assert!(
+            !haystack.contains("onclick="),
+            "onclick event handler must be stripped"
+        );
+        assert!(
+            !haystack.contains("onerror="),
+            "onerror event handler must be stripped"
+        );
         assert!(
             !haystack.to_ascii_lowercase().contains("<foreignobject"),
             "foreignObject must be stripped"

@@ -355,11 +355,15 @@ pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, P
                     .effects
                     .iter()
                     .filter_map(|e| {
-                        old_to_new.get(e.cell).copied().flatten().map(|new_cell| Effect {
-                            cell: new_cell,
-                            kappa_down: e.kappa_down,
-                            kappa_up: e.kappa_up,
-                        })
+                        old_to_new
+                            .get(e.cell)
+                            .copied()
+                            .flatten()
+                            .map(|new_cell| Effect {
+                                cell: new_cell,
+                                kappa_down: e.kappa_down,
+                                kappa_up: e.kappa_up,
+                            })
                     })
                     .collect();
             }
@@ -464,13 +468,12 @@ pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, P
     // Step 3: Remove completely empty systematic rows and sync card metadata
     // -------------------------------------------------------------------------
     let mut removed_names: HashSet<String> = HashSet::new();
-    let record_removed = |name: &str,
-                          removed_names: &mut HashSet<String>,
-                          dropped_systematics: &mut Vec<String>| {
-        if removed_names.insert(name.to_string()) {
-            dropped_systematics.push(name.to_string());
-        }
-    };
+    let record_removed =
+        |name: &str, removed_names: &mut HashSet<String>, dropped_systematics: &mut Vec<String>| {
+            if removed_names.insert(name.to_string()) {
+                dropped_systematics.push(name.to_string());
+            }
+        };
 
     if opts.drop_empty_systematics || !force_drop_set.is_empty() {
         let mut kept_lnn: Vec<LogNormal> = Vec::with_capacity(out.lognormals.len());
@@ -554,7 +557,8 @@ pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, P
             out.nofloat.retain(|n| !gone.contains(n));
             out.frozen_nuisances.retain(|n| !gone.contains(n));
             out.shape_opt_asym.retain(|(s, _), _| !gone.contains(s));
-            out.shape_rename_map.retain(|(s, _, _), _| !gone.contains(s));
+            out.shape_rename_map
+                .retain(|(s, _, _), _| !gone.contains(s));
             out.flipped_shapes.retain(|(s, _, _)| !gone.contains(s));
 
             let still_param: HashSet<String> = out
@@ -767,7 +771,9 @@ fn validate_hist_inputs(edges: &[f64], counts: &[f64], sumw2: &[f64]) -> Result<
             return Err(format!("non-finite bin content at index {i}: {c}"));
         }
         if !s2.is_finite() || s2 < 0.0 {
-            return Err(format!("sumw2 at index {i} must be finite and >= 0, got {s2}"));
+            return Err(format!(
+                "sumw2 at index {i} must be finite and >= 0, got {s2}"
+            ));
         }
     }
     Ok(())
@@ -902,7 +908,11 @@ fn pick_merge_left_index(bins: &[WorkingBin], opts: &AutoRebinOptions) -> Option
                                 err_i > err_p || (err_i == err_p && i > prev)
                             }
                         };
-                        if better { Some(i) } else { Some(prev) }
+                        if better {
+                            Some(i)
+                        } else {
+                            Some(prev)
+                        }
                     }
                 };
             }

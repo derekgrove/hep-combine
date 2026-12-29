@@ -70,10 +70,7 @@ pub fn load_declarative_file(path: &Path) -> Result<RooWorkspaceGraph, String> {
 /// - `.toml` → [`parse_declarative_toml`]
 /// - `.json` / `.hs3` → sniffs HS3 `v0.2` (`metadata.hs3_version` / `distributions` / `domains` /
 ///   `likelihoods` / `analyses`) → [`parse_hs3_json`], otherwise [`parse_declarative_json`].
-pub fn load_workspace_any(
-    path: &Path,
-    ws_name: Option<&str>,
-) -> Result<RooWorkspaceGraph, String> {
+pub fn load_workspace_any(path: &Path, ws_name: Option<&str>) -> Result<RooWorkspaceGraph, String> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -94,8 +91,7 @@ pub fn load_workspace_any(
     }
 
     // Fallback: inspect leading magic bytes for binary ROOT files before reading as UTF-8 text.
-    let raw =
-        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let raw = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     if raw.starts_with(b"root") {
         return read_rooworkspace(path, ws_name);
     }
@@ -243,16 +239,13 @@ pub(super) fn rewrite_named_formula(
         }
 
         // 2. Numeric literal (including decimals & scientific notation like `1.5e-3`).
-        if b.is_ascii_digit()
-            || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
-        {
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
             let start = i;
             i += 1;
             while i < len {
                 let c = bytes[i];
-                let exp_sign = (c == b'+' || c == b'-')
-                    && i > start
-                    && matches!(bytes[i - 1], b'e' | b'E');
+                let exp_sign =
+                    (c == b'+' || c == b'-') && i > start && matches!(bytes[i - 1], b'e' | b'E');
                 if c.is_ascii_digit() || c == b'.' || c == b'e' || c == b'E' || exp_sign {
                     i += 1;
                 } else {
@@ -423,7 +416,11 @@ pub(super) fn resolve_real_ref_list(
         .ok_or_else(|| format!("'{hint_prefix}' must be an array"))?;
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        out.push(resolve_real_ref(item, &format!("{hint_prefix}_{i}"), graph)?);
+        out.push(resolve_real_ref(
+            item,
+            &format!("{hint_prefix}_{i}"),
+            graph,
+        )?);
     }
     Ok(out)
 }
@@ -544,7 +541,10 @@ pub(super) fn parse_bounds_pair(val: &JsonValue, ctx: &str) -> Result<(f64, f64)
     ))
 }
 
-pub(super) fn parse_bounds_pair_unbounded(val: &JsonValue, ctx: &str) -> Result<(f64, f64), String> {
+pub(super) fn parse_bounds_pair_unbounded(
+    val: &JsonValue,
+    ctx: &str,
+) -> Result<(f64, f64), String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;

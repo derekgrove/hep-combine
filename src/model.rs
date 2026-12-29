@@ -126,7 +126,10 @@ impl Dual {
     #[inline]
     pub fn exp(self) -> Self {
         let e = self.v.exp();
-        Self { v: e, d: e * self.d }
+        Self {
+            v: e,
+            d: e * self.d,
+        }
     }
 
     #[inline]
@@ -268,7 +271,11 @@ fn eval_cmp_primal(op: CmpOp, x: f64, y: f64) -> f64 {
         CmpOp::Eq => x == y,
         CmpOp::Ne => x != y,
     };
-    if b { 1.0 } else { 0.0 }
+    if b {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 fn unary_math_012(name: &str, x: f64) -> Option<(f64, f64, f64)> {
@@ -389,8 +396,8 @@ fn pow_partials_dual(x: Dual, y: Dual, y_is_const: bool) -> (Dual, Dual, Dual) {
     } else {
         val_v * x.v.ln()
     };
-    let val_d = (if x.d == 0.0 { 0.0 } else { dx_v * x.d })
-        + (if y.d == 0.0 { 0.0 } else { dy_v * y.d });
+    let val_d =
+        (if x.d == 0.0 { 0.0 } else { dx_v * x.d }) + (if y.d == 0.0 { 0.0 } else { dy_v * y.d });
     let val = Dual::new(val_v, val_d);
 
     let d2x = if x.d == 0.0 || y.v == 0.0 || y.v == 1.0 {
@@ -401,7 +408,11 @@ fn pow_partials_dual(x: Dual, y: Dual, y_is_const: bool) -> (Dual, Dual, Dual) {
     let dxy = if y.d == 0.0 {
         0.0
     } else if y.v == 0.0 {
-        if x.v == 0.0 { 0.0 } else { y.d / x.v }
+        if x.v == 0.0 {
+            0.0
+        } else {
+            y.d / x.v
+        }
     } else {
         x.v.powf(y.v - 1.0) * (1.0 + y.v * x.v.ln()) * y.d
     };
@@ -540,12 +551,20 @@ fn expr_forward_dual(
             ("min", 2) => {
                 let (ia, x) = expr_forward_dual(&list[0], args, primal_args, tape);
                 let (ib, y) = expr_forward_dual(&list[1], args, primal_args, tape);
-                if x.v < y.v { (ia, x) } else { (ib, y) }
+                if x.v < y.v {
+                    (ia, x)
+                } else {
+                    (ib, y)
+                }
             }
             ("max", 2) => {
                 let (ia, x) = expr_forward_dual(&list[0], args, primal_args, tape);
                 let (ib, y) = expr_forward_dual(&list[1], args, primal_args, tape);
-                if x.v > y.v { (ia, x) } else { (ib, y) }
+                if x.v > y.v {
+                    (ia, x)
+                } else {
+                    (ib, y)
+                }
             }
             _ => {
                 let idx = tape.len();
@@ -982,7 +1001,11 @@ pub struct LnNColumn {
 /// zeros never split identical `lnN` signatures (`PROP-02`).
 #[inline]
 fn canonical_f64(x: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x }
+    if x == 0.0 {
+        0.0
+    } else {
+        x
+    }
 }
 
 /// Compressed signature-group cache for `ModelStructure::lnn` (`PROP-02`).
@@ -1224,13 +1247,18 @@ pub struct Constraint {
 impl Constraint {
     /// Whether this constraint has unequal downward and upward widths (asymmetric `param` / `RooBifurGauss`).
     pub fn is_asymmetric(&self) -> bool {
-        (self.sigma_down - self.sigma_up).abs() > 1e-12 * self.sigma_down.max(self.sigma_up).max(1.0)
+        (self.sigma_down - self.sigma_up).abs()
+            > 1e-12 * self.sigma_down.max(self.sigma_up).max(1.0)
     }
 
     /// Constraint NLL contribution `0.5 * ((value - gobs) / sigma)^2` and derivative wrt `value`.
     pub fn nll_and_grad(&self, value: f64, gobs: f64) -> (f64, f64) {
         let d = value - gobs;
-        let s = if d >= 0.0 { self.sigma_up } else { self.sigma_down };
+        let s = if d >= 0.0 {
+            self.sigma_up
+        } else {
+            self.sigma_down
+        };
         (0.5 * (d / s).powi(2), d / (s * s))
     }
 
@@ -1625,7 +1653,11 @@ impl Template {
         }
         for b in 0..n {
             if self.log {
-                let v = if self.h0[b] > 0.0 { self.h0[b] * h[b].exp() } else { 0.0 };
+                let v = if self.h0[b] > 0.0 {
+                    self.h0[b] * h[b].exp()
+                } else {
+                    0.0
+                };
                 dh[b] *= v;
                 h[b] = v;
             } else {
@@ -1645,7 +1677,10 @@ impl Template {
             (f, df)
         } else {
             let i = self.integral;
-            (h.iter().map(|v| v / i).collect(), dh.iter().map(|v| v / i).collect())
+            (
+                h.iter().map(|v| v / i).collect(),
+                dh.iter().map(|v| v / i).collect(),
+            )
         }
     }
 
@@ -1798,7 +1833,11 @@ impl Model {
     /// in the fits of FitDiagnostics and MultiDimFit: an lnN or shape line, or a process's Gaussian MC-statistics
     /// parameter. (A `param` line's parameter keeps its range everywhere.)
     pub fn is_gaussian_nuisance(&self, k: usize) -> bool {
-        (k < self.n_lnn && !self.is_flat(k)) || self.cell_stats.iter().any(|s| s.param == k && s.poisson.is_none())
+        (k < self.n_lnn && !self.is_flat(k))
+            || self
+                .cell_stats
+                .iter()
+                .any(|s| s.param == k && s.poisson.is_none())
     }
 
     /// The model with the ranges Combine makes the Gaussian nuisances in: -4 to 4 for a `shape` line, -7 to 7 for an
@@ -1816,7 +1855,11 @@ impl Model {
             if m.is_gaussian_nuisance(k) {
                 // the first line of a name makes the variable: `shape` there is -4 to 4, anything else -7 to 7,
                 // whatever a later line of the name is
-                let first = card.systematics.iter().position(|s| *s == m.names[k]).map(|i| card.first_kinds[i].as_str());
+                let first = card
+                    .systematics
+                    .iter()
+                    .position(|s| *s == m.names[k])
+                    .map(|i| card.first_kinds[i].as_str());
                 let top = if first == Some("shape") { 4.0 } else { 7.0 };
                 m.bounds[k] = (-top, top);
                 m.gobs_bounds[k] = (-top, top);
@@ -1826,12 +1869,14 @@ impl Model {
         }
         for g in &card.gammas {
             if let Some(k) = m.names.iter().position(|n| *n == g.name) {
-                m.gobs_bounds[k] = crate::root_math::poisson_observable_range(g.n, crate::root_math::GMN_TAIL);
+                m.gobs_bounds[k] =
+                    crate::root_math::poisson_observable_range(g.n, crate::root_math::GMN_TAIL);
             }
         }
         for s in &m.structure.cell_stats {
             if let Some(n) = s.poisson {
-                m.gobs_bounds[s.param] = crate::root_math::poisson_observable_range(n, crate::root_math::MC_STAT_TAIL);
+                m.gobs_bounds[s.param] =
+                    crate::root_math::poisson_observable_range(n, crate::root_math::MC_STAT_TAIL);
             }
         }
         m.bb_range = Some(7.0);
@@ -1958,11 +2003,21 @@ impl Model {
         // then the formulas (ModelTools.py), each leaving alone what is made already. What that gives for a
         // systematic of the rate table that is also a parameter depends on the order of the two lines, and is not
         // what either says: refused.
-        let systematic = |name: &String| lnn_names.contains(name) || card.gammas.iter().any(|g| g.name == *name);
-        let scaling = card.rate_params.iter().map(|r| &r.name).chain(card.ext_args.iter().map(|(n, ..)| n)).chain(card.formulas.iter().map(|f| &f.name));
+        let systematic =
+            |name: &String| lnn_names.contains(name) || card.gammas.iter().any(|g| g.name == *name);
+        let scaling = card
+            .rate_params
+            .iter()
+            .map(|r| &r.name)
+            .chain(card.ext_args.iter().map(|(n, ..)| n))
+            .chain(card.formulas.iter().map(|f| &f.name));
         for name in scaling {
             if systematic(name) || name == "r" {
-                let what = if name == "r" { "the signal strength" } else { "a systematic of the rate table" };
+                let what = if name == "r" {
+                    "the signal strength"
+                } else {
+                    "a systematic of the rate table"
+                };
                 return Err(EngineError::invalid_argument(
                     "",
                     format!("{name} is {what} and a rateParam or an extArg: one name is one variable in Combine"),
@@ -1997,7 +2052,12 @@ impl Model {
             let value = range.map_or(*value, |(lo, hi)| value.clamp(lo, hi));
             match rate_params.iter_mut().find(|r| r.name == *name) {
                 Some(r) => (r.initial, r.bounds) = (value, *range),
-                None => rate_params.push(crate::datacard::RateParam { name: name.clone(), targets: Vec::new(), initial: value, bounds: *range }),
+                None => rate_params.push(crate::datacard::RateParam {
+                    name: name.clone(),
+                    targets: Vec::new(),
+                    initial: value,
+                    bounds: *range,
+                }),
             }
         }
         // A param line makes its parameter before either: it starts at the mean, in the line's own range or 4 sigma
@@ -2007,7 +2067,12 @@ impl Model {
         for p in card.params.iter().filter(|p| p.name != "r") {
             match rate_params.iter_mut().find(|r| r.name == p.name) {
                 Some(r) => (r.initial, r.bounds) = (p.mean, Some(p.bounds())),
-                None => rate_params.push(crate::datacard::RateParam { name: p.name.clone(), targets: Vec::new(), initial: p.mean, bounds: Some(p.bounds()) }),
+                None => rate_params.push(crate::datacard::RateParam {
+                    name: p.name.clone(),
+                    targets: Vec::new(),
+                    initial: p.mean,
+                    bounds: Some(p.bounds()),
+                }),
             }
         }
         // A formula of the name of a parameter is not made: the parameter scales the cells the formula's lines name.
@@ -2019,21 +2084,32 @@ impl Model {
         let rp_names: Vec<String> = rate_params.iter().map(|rp| rp.name.clone()).collect();
         let mut cell_rate_params = vec![Vec::new(); cells.len()];
         let mut rate_param_cells = vec![Vec::new(); rp_names.len()];
-        let channel_of: Vec<String> = expanded.as_ref().map(|e| e.channel_of.clone()).unwrap_or_else(|| bins.clone());
-        let bin_index: std::collections::HashMap<&str, usize> = bins.iter().enumerate().map(|(j, b)| (b.as_str(), j)).collect();
-        let channel = |b: &String| -> String { bin_index.get(b.as_str()).map_or(b.clone(), |&j| channel_of[j].clone()) };
+        let channel_of: Vec<String> = expanded
+            .as_ref()
+            .map(|e| e.channel_of.clone())
+            .unwrap_or_else(|| bins.clone());
+        let bin_index: std::collections::HashMap<&str, usize> = bins
+            .iter()
+            .enumerate()
+            .map(|(j, b)| (b.as_str(), j))
+            .collect();
+        let channel = |b: &String| -> String {
+            bin_index
+                .get(b.as_str())
+                .map_or(b.clone(), |&j| channel_of[j].clone())
+        };
         for g in &card.gammas {
-            let j = rp_names
-                .iter()
-                .position(|n| *n == g.name)
-                .ok_or_else(|| EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name)))?;
+            let j = rp_names.iter().position(|n| *n == g.name).ok_or_else(|| {
+                EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name))
+            })?;
             for &(c, _) in &g.alphas {
                 cell_rate_params[c].push(j);
                 rate_param_cells[j].push(c);
             }
         }
         // exact (channel, process) targets through a table: large cards have thousands of them
-        let mut by_cell: std::collections::HashMap<(String, &str), Vec<usize>> = std::collections::HashMap::new();
+        let mut by_cell: std::collections::HashMap<(String, &str), Vec<usize>> =
+            std::collections::HashMap::new();
         for (i, (b, p)) in cells.iter().enumerate() {
             by_cell.entry((channel(b), p.as_str())).or_default().push(i);
         }
@@ -2076,7 +2152,11 @@ impl Model {
         let mut names = lnn_names.clone();
         names.extend(rp_names.iter().cloned());
         names.push(poi.clone());
-        if let Some((_, name)) = names.iter().enumerate().find(|(k, name)| names[..*k].contains(name)) {
+        if let Some((_, name)) = names
+            .iter()
+            .enumerate()
+            .find(|(k, name)| names[..*k].contains(name))
+        {
             return Err(EngineError::invalid_argument(
                 "",
                 format!("{name}: two parameters of the model have this name"),
@@ -2085,18 +2165,22 @@ impl Model {
         // an extArg with [const] is constant, unless a param line made the parameter: Combine does not look at the
         // extArg line then
         let made_by_param = |name: &String| card.params.iter().any(|p| p.name == *name);
-        let mut constant: Vec<usize> =
-            card.constants.iter().filter(|name| !made_by_param(name)).filter_map(|name| names.iter().position(|n| n == name)).collect();
+        let mut constant: Vec<usize> = card
+            .constants
+            .iter()
+            .filter(|name| !made_by_param(name))
+            .filter_map(|name| names.iter().position(|n| n == name))
+            .collect();
         let mut initial = vec![0.0; n_lnn];
         initial.extend(rate_params.iter().map(|rp| rp.initial));
         initial.push(1.0);
         let unbounded = (f64::NEG_INFINITY, f64::INFINITY);
-        let mut bounds: Vec<(f64, f64)> = card.lognormals.iter().map(|l| if l.flat { (-1.0, 1.0) } else { unbounded }).collect();
-        bounds.extend(
-            rate_params
-                .iter()
-                .map(|rp| rp.bounds.unwrap_or(unbounded)),
-        );
+        let mut bounds: Vec<(f64, f64)> = card
+            .lognormals
+            .iter()
+            .map(|l| if l.flat { (-1.0, 1.0) } else { unbounded })
+            .collect();
+        bounds.extend(rate_params.iter().map(|rp| rp.bounds.unwrap_or(unbounded)));
         bounds.push((0.0, f64::INFINITY)); // r >= 0, as in Combine (its default range is [0, 20], widened as needed)
 
         // Gaussian constraints: every lnN nuisance (0, 1), plus param lines (on any parameter)
@@ -2136,10 +2220,9 @@ impl Model {
 
         let mut poisson = Vec::new();
         for g in &card.gammas {
-            let j = names
-                .iter()
-                .position(|n| *n == g.name)
-                .ok_or_else(|| EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name)))?;
+            let j = names.iter().position(|n| *n == g.name).ok_or_else(|| {
+                EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name))
+            })?;
             gobs[j] = g.n;
             poisson.push(j);
         }
@@ -2158,13 +2241,23 @@ impl Model {
             let mut cells_of = Vec::new();
             for (i, (b, p)) in cells.iter().enumerate() {
                 let b = channel(b);
-                match f.targets.iter().filter(|(bp, pp)| matches(bp, &b) && matches(pp, p)).count() {
+                match f
+                    .targets
+                    .iter()
+                    .filter(|(bp, pp)| matches(bp, &b) && matches(pp, p))
+                    .count()
+                {
                     0 => {}
                     1 => cells_of.push(i),
                     _ => return Err(EngineError::invalid_argument("", twice(&f.name, i))),
                 }
             }
-            formulas.push(Formula { name: f.name.clone(), expr: f.expr.clone(), args, cells: cells_of });
+            formulas.push(Formula {
+                name: f.name.clone(),
+                expr: f.expr.clone(),
+                args,
+                cells: cells_of,
+            });
         }
         let exotic_systs = card.exotic_systematics();
         // A parameter nothing depends on (an extArg no formula uses, a rateParam none of whose bins has its process)
@@ -2173,7 +2266,9 @@ impl Model {
         for (j, cells) in rate_param_cells.iter().enumerate().take(n_rp) {
             let k = n_lnn + j;
             let used = !cells.is_empty()
-                || formulas.iter().any(|f: &Formula| !f.cells.is_empty() && f.args.contains(&k))
+                || formulas
+                    .iter()
+                    .any(|f: &Formula| !f.cells.is_empty() && f.args.contains(&k))
                 || constraints.iter().any(|c| c.index == k)
                 || poisson.contains(&k)
                 || exotic_systs.iter().any(|e| e.name == names[k]);
@@ -2182,7 +2277,11 @@ impl Model {
             }
         }
         // the top of the range a param line gives r (the reader lets none through that does not start at 0)
-        let r_max = card.params.iter().find(|p| p.name == "r").map(|p| p.bounds().1);
+        let r_max = card
+            .params
+            .iter()
+            .find(|p| p.name == "r")
+            .map(|p| p.bounds().1);
         let mut templates = expanded.map(|e| e.templates).unwrap_or_default();
         for t in &mut templates {
             for m in &mut t.morphs {
@@ -2199,7 +2298,13 @@ impl Model {
         let pois = vec![r_idx];
         let cell_yield_scale: Vec<YieldScale> = is_signal
             .iter()
-            .map(|&sig| if sig { YieldScale::Param(r_idx) } else { YieldScale::One })
+            .map(|&sig| {
+                if sig {
+                    YieldScale::Param(r_idx)
+                } else {
+                    YieldScale::One
+                }
+            })
             .collect();
         let bb_names: Vec<String> = bins
             .iter()
@@ -2293,16 +2398,12 @@ impl Model {
             })?;
             let mut arg_indices = Vec::with_capacity(c.args.len());
             for a in &c.args {
-                let idx = model
-                    .names
-                    .iter()
-                    .position(|n| n == a)
-                    .ok_or_else(|| {
-                        EngineError::invalid_argument(
-                            "",
-                            format!("constr {}: unknown parameter {a}", c.name),
-                        )
-                    })?;
+                let idx = model.names.iter().position(|n| n == a).ok_or_else(|| {
+                    EngineError::invalid_argument(
+                        "",
+                        format!("constr {}: unknown parameter {a}", c.name),
+                    )
+                })?;
                 arg_indices.push(idx);
             }
             model
@@ -2323,9 +2424,7 @@ impl Model {
             let constraint = match ex_s.kind {
                 crate::datacard::ExoticSystKind::GammaMult { delta } => {
                     crate::exotic_pdfs::ExoticConstraint::from_gmm_delta(
-                        &ex_s.name,
-                        param_idx,
-                        delta,
+                        &ex_s.name, param_idx, delta,
                     )
                     .map_err(|e| EngineError::invalid_argument("", e))?
                 }
@@ -2419,15 +2518,20 @@ impl Model {
         {
             let st = Arc::make_mut(&mut self.structure);
             for t in &mut st.templates {
-                let Some(&first_cell) = t.cells.first() else { continue };
+                let Some(&first_cell) = t.cells.first() else {
+                    continue;
+                };
                 let bin_j = st.cell_bin[first_cell];
-                if flags[bin_j].is_some_and(|a| a.hist_mode == 2) && t.mode == TemplateMode::Events {
+                if flags[bin_j].is_some_and(|a| a.hist_mode == 2) && t.mode == TemplateMode::Events
+                {
                     for m in &mut t.morphs {
                         if m.param < st.lnn.len() {
                             let col = &mut st.lnn[m.param];
                             let mut ku = 1.0_f64;
                             let mut kd = 1.0_f64;
-                            if let Some(pos) = col.cells.iter().position(|&c| c as usize == first_cell) {
+                            if let Some(pos) =
+                                col.cells.iter().position(|&c| c as usize == first_cell)
+                            {
                                 lnn_mutated = true;
                                 if m.scale != 0.0 {
                                     ku = (col.log_hi[pos] / m.scale).exp();
@@ -2477,7 +2581,9 @@ impl Model {
             for t in &st.templates {
                 for (b, &c) in t.cells.iter().enumerate() {
                     st.rel_err[c] = t.err[b];
-                    if matches!(t.mode, TemplateMode::Events | TemplateMode::Unnormalized) && t.integral > 0.0 {
+                    if matches!(t.mode, TemplateMode::Events | TemplateMode::Unnormalized)
+                        && t.integral > 0.0
+                    {
                         st.rel_err[c] = mc_errors[c].1 / t.integral;
                     }
                 }
@@ -2541,11 +2647,19 @@ impl Model {
                     .unwrap_or(1)
                     .saturating_sub(1)
             };
-            self.names.insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
+            self.names
+                .insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
             self.initial.insert(param, kind.unwrap_or(0.0));
-            self.bounds.insert(param, kind.map_or((f64::NEG_INFINITY, f64::INFINITY), crate::root_math::poisson_parameter_range));
+            self.bounds.insert(
+                param,
+                kind.map_or(
+                    (f64::NEG_INFINITY, f64::INFINITY),
+                    crate::root_math::poisson_parameter_range,
+                ),
+            );
             self.gobs.insert(param, kind.unwrap_or(0.0));
-            self.gobs_bounds.insert(param, (f64::NEG_INFINITY, f64::INFINITY));
+            self.gobs_bounds
+                .insert(param, (f64::NEG_INFINITY, f64::INFINITY));
             st.param_attributes.insert(param, Vec::new());
             // Shift all existing parameter indices >= param (specifically the POI and any refs to it)
             for p_idx in &mut self.pois {
@@ -2616,9 +2730,18 @@ impl Model {
             }
             match kind {
                 Some(_) => self.poisson.push(param),
-                None => self.constraints.push(Constraint { index: param, mean: 0.0, sigma_down: 1.0, sigma_up: 1.0 }),
+                None => self.constraints.push(Constraint {
+                    index: param,
+                    mean: 0.0,
+                    sigma_down: 1.0,
+                    sigma_up: 1.0,
+                }),
             }
-            st.cell_stats.push(CellStat { param, cell: i, poisson: kind });
+            st.cell_stats.push(CellStat {
+                param,
+                cell: i,
+                poisson: kind,
+            });
         }
         Ok(())
     }
@@ -2901,7 +3024,9 @@ impl Model {
         sigma: f64,
     ) -> Result<usize, String> {
         if !(sigma > 0.0 && sigma.is_finite()) {
-            return Err(format!("formula constraint sigma must be finite and > 0, got {sigma}"));
+            return Err(format!(
+                "formula constraint sigma must be finite and > 0, got {sigma}"
+            ));
         }
         expr.check()?;
         if let Some(max_arg) = expr.max_arg() {
@@ -3072,7 +3197,11 @@ impl Model {
             if self.poisson.contains(&k) {
                 return Some(sample_within(lo, hi, || rng.gamma(self.gobs[k] + 1.0)));
             }
-            if let Some(ex) = self.exotic_constraints.iter().find(|ex| ex.param_idx() == k) {
+            if let Some(ex) = self
+                .exotic_constraints
+                .iter()
+                .find(|ex| ex.param_idx() == k)
+            {
                 return Some(sample_within(lo, hi, || {
                     ex.sample_with_gobs(self.gobs[k], rng)
                 }));
@@ -3335,7 +3464,11 @@ impl Model {
     /// Apply template shape morphing and per-process MC-stat factors (`cell_shapes`) to already
     /// computed `coeffs` (`cell_coeffs(params)`). Returns `None` when the model has neither shape
     /// templates nor per-process `cell_stats`, meaning `coeffs` are already the exact cell yields.
-    pub(crate) fn cell_yields_from_coeffs(&self, params: &[f64], coeffs: &[f64]) -> Option<Vec<f64>> {
+    pub(crate) fn cell_yields_from_coeffs(
+        &self,
+        params: &[f64],
+        coeffs: &[f64],
+    ) -> Option<Vec<f64>> {
         if self.templates.is_empty() && self.cell_stats.is_empty() {
             return None;
         }
@@ -3346,7 +3479,8 @@ impl Model {
     /// The expected yield of every cell at `params`.
     pub fn cell_yields(&self, params: &[f64]) -> Vec<f64> {
         let coeffs = self.cell_coeffs(params);
-        self.cell_yields_from_coeffs(params, &coeffs).unwrap_or(coeffs)
+        self.cell_yields_from_coeffs(params, &coeffs)
+            .unwrap_or(coeffs)
     }
 
     /// The expected yield of every bin at `params` (without signal if `signal` is false).
@@ -3394,8 +3528,15 @@ impl Model {
         let t = self.mc_error(nu_c);
         let x: Vec<f64> = (0..self.bins.len())
             .map(|j| {
-                self.bb_bin_sensitivity_with_data(j, nu_b[j], t[j], self.n_obs[j], self.bb_gobs[j], false)
-                    .x
+                self.bb_bin_sensitivity_with_data(
+                    j,
+                    nu_b[j],
+                    t[j],
+                    self.n_obs[j],
+                    self.bb_gobs[j],
+                    false,
+                )
+                .x
             })
             .collect();
         (x, t)
@@ -3433,7 +3574,11 @@ impl Model {
                 McStatModel::GammaBbLite => {
                     if v > 0.0 && tj > 0.0 {
                         let beta_g = 1.0 + g / (v / tj);
-                        if beta_g > 0.0 { beta_g } else { 0.0 }
+                        if beta_g > 0.0 {
+                            beta_g
+                        } else {
+                            0.0
+                        }
                     } else {
                         0.0
                     }
@@ -3454,7 +3599,11 @@ impl Model {
             let x = g.clamp(lo, hi);
             let cond_var = match self.mc_stat_model {
                 McStatModel::GaussianBbLite => {
-                    if (hi - lo) <= 0.0 { 0.0 } else { 1.0 }
+                    if (hi - lo) <= 0.0 {
+                        0.0
+                    } else {
+                        1.0
+                    }
                 }
                 McStatModel::GammaBbLite => {
                     if v <= 0.0 || tj <= 0.0 {
@@ -3592,7 +3741,11 @@ impl Model {
                     } else {
                         x_free
                     };
-                    let beta = if clamped { 1.0 + xv / s } else { beta_g + delta_free };
+                    let beta = if clamped {
+                        1.0 + xv / s
+                    } else {
+                        beta_g + delta_free
+                    };
                     if clamped || !beta.is_finite() || beta <= 0.0 {
                         BbBinSens {
                             x: xv,
@@ -3646,11 +3799,7 @@ impl Model {
                         let a_coeff = (beta - 1.0) - (2.0 * m * beta) / (v + m);
                         let dx_dv = a_coeff / tj - (s * beta) / (v + m);
                         let dx_dt = -(s * a_coeff) / tj;
-                        let cond_var = if n > 0.0 {
-                            m * beta * beta / n
-                        } else {
-                            0.0
-                        };
+                        let cond_var = if n > 0.0 { m * beta * beta / n } else { 0.0 };
                         BbBinSens {
                             x: xv,
                             dx_dv,
@@ -3807,21 +3956,24 @@ impl Model {
                     .cloned()
                     .unwrap_or_else(|| st.bins[j].clone());
 
-                let push_bb_clamp =
-                    |sites: &mut Vec<KinkSite>, x_free: f64, lo: f64, hi: f64| -> bool {
-                        let lo_d = if lo.is_finite() && x_free <= lo + tol {
-                            Some((x_free - lo).max(0.0))
-                        } else {
-                            None
-                        };
-                        let hi_d = if hi.is_finite() && x_free >= hi - tol {
-                            Some((hi - x_free).max(0.0))
-                        } else {
-                            None
-                        };
-                        match (lo_d, hi_d) {
-                            (Some(dl), Some(dh)) if dl <= dh => {
-                                sites.push(KinkSite {
+                let push_bb_clamp = |sites: &mut Vec<KinkSite>,
+                                     x_free: f64,
+                                     lo: f64,
+                                     hi: f64|
+                 -> bool {
+                    let lo_d = if lo.is_finite() && x_free <= lo + tol {
+                        Some((x_free - lo).max(0.0))
+                    } else {
+                        None
+                    };
+                    let hi_d = if hi.is_finite() && x_free >= hi - tol {
+                        Some((hi - x_free).max(0.0))
+                    } else {
+                        None
+                    };
+                    match (lo_d, hi_d) {
+                        (Some(dl), Some(dh)) if dl <= dh => {
+                            sites.push(KinkSite {
                                     kind: KinkKind::BbClamp,
                                     name: bb_name.clone(),
                                     param_index: None,
@@ -3832,10 +3984,10 @@ impl Model {
                                         st.bins[j], bb_name
                                     ),
                                 });
-                                true
-                            }
-                            (Some(_), Some(dh)) | (None, Some(dh)) => {
-                                sites.push(KinkSite {
+                            true
+                        }
+                        (Some(_), Some(dh)) | (None, Some(dh)) => {
+                            sites.push(KinkSite {
                                     kind: KinkKind::BbClamp,
                                     name: bb_name.clone(),
                                     param_index: None,
@@ -3846,10 +3998,10 @@ impl Model {
                                         st.bins[j], bb_name
                                     ),
                                 });
-                                true
-                            }
-                            (Some(dl), None) => {
-                                sites.push(KinkSite {
+                            true
+                        }
+                        (Some(dl), None) => {
+                            sites.push(KinkSite {
                                     kind: KinkKind::BbClamp,
                                     name: bb_name.clone(),
                                     param_index: None,
@@ -3860,11 +4012,11 @@ impl Model {
                                         st.bins[j], bb_name
                                     ),
                                 });
-                                true
-                            }
-                            (None, None) => false,
+                            true
                         }
-                    };
+                        (None, None) => false,
+                    }
+                };
 
                 match self.mc_stat_model {
                     McStatModel::GaussianBbLite => {
@@ -4302,7 +4454,8 @@ impl Model {
             }
         }
         let saved = self.with_mc_stats_off();
-        let (with_constraints, no_constraints) = (saved.nll(params), saved.nll_without_constraints(params));
+        let (with_constraints, no_constraints) =
+            (saved.nll(params), saved.nll_without_constraints(params));
         mu_nll + with_constraints - no_constraints
     }
 
@@ -4366,18 +4519,39 @@ impl Model {
     /// deviance $n_b\,\phi((\mu_b - n_b)/n_b)$ so high-count bins ($n_b \sim 10^8$) retain full precision.
     pub fn nll_saturated(&self, params: &[f64]) -> f64 {
         let mut scratch = NllScratch::for_model(self);
-        self.eval_nll_only_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, true, &mut scratch)
+        self.eval_nll_only_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            true,
+            &mut scratch,
+        )
     }
 
     /// Saturated Poisson NLL at `params` reusing `scratch` (`ARCH-01`, `REV-NUM-01`).
     pub fn nll_saturated_with_scratch(&self, params: &[f64], scratch: &mut NllScratch) -> f64 {
-        self.eval_nll_only_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, true, scratch)
+        self.eval_nll_only_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            true,
+            scratch,
+        )
     }
 
     /// Saturated Poisson NLL and exact analytic gradient at `params` (`REV-NUM-01`).
     pub fn nll_and_grad_saturated(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let mut scratch = NllScratch::for_model(self);
-        self.eval_nll_and_grad_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, true, &mut scratch)
+        self.eval_nll_and_grad_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            true,
+            &mut scratch,
+        )
     }
 
     /// Saturated Poisson NLL and exact analytic gradient at `params` reusing `scratch` (`ARCH-01`, `REV-NUM-01`).
@@ -4386,18 +4560,39 @@ impl Model {
         params: &[f64],
         scratch: &mut NllScratch,
     ) -> (f64, Vec<f64>) {
-        self.eval_nll_and_grad_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, true, scratch)
+        self.eval_nll_and_grad_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            true,
+            scratch,
+        )
     }
 
     /// The negative log-likelihood at `params`.
     pub fn nll(&self, params: &[f64]) -> f64 {
         let mut scratch = NllScratch::for_model(self);
-        self.eval_nll_only_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, false, &mut scratch)
+        self.eval_nll_only_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            false,
+            &mut scratch,
+        )
     }
 
     /// The negative log-likelihood at `params` reusing `scratch` (`ARCH-01`).
     pub fn nll_with_scratch(&self, params: &[f64], scratch: &mut NllScratch) -> f64 {
-        self.eval_nll_only_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, false, scratch)
+        self.eval_nll_only_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            false,
+            scratch,
+        )
     }
 
     /// Evaluate the negative log-likelihood at `params` against an external [`DataOverlay`]
@@ -4421,14 +4616,28 @@ impl Model {
         {
             return f64::NAN;
         }
-        self.eval_nll_only_with_data(params, &data.n_obs, &data.gobs, &data.bb_gobs, false, scratch)
+        self.eval_nll_only_with_data(
+            params,
+            &data.n_obs,
+            &data.gobs,
+            &data.bb_gobs,
+            false,
+            scratch,
+        )
     }
 
     /// The negative log-likelihood at `params` and its gradient. A point where an unmasked bin that observes events
     /// expects none (or fewer) gives an infinite NLL and a zero gradient.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let mut scratch = NllScratch::for_model(self);
-        self.eval_nll_and_grad_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, false, &mut scratch)
+        self.eval_nll_and_grad_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            false,
+            &mut scratch,
+        )
     }
 
     /// The negative log-likelihood and exact analytic gradient at `params` reusing `scratch` (`ARCH-01`).
@@ -4437,7 +4646,14 @@ impl Model {
         params: &[f64],
         scratch: &mut NllScratch,
     ) -> (f64, Vec<f64>) {
-        self.eval_nll_and_grad_with_data(params, &self.n_obs, &self.gobs, &self.bb_gobs, false, scratch)
+        self.eval_nll_and_grad_with_data(
+            params,
+            &self.n_obs,
+            &self.gobs,
+            &self.bb_gobs,
+            false,
+            scratch,
+        )
     }
 
     /// Evaluate the negative log-likelihood and exact analytic gradient at `params` against an external
@@ -4461,7 +4677,14 @@ impl Model {
         {
             return (f64::NAN, vec![0.0; params.len()]);
         }
-        self.eval_nll_and_grad_with_data(params, &data.n_obs, &data.gobs, &data.bb_gobs, false, scratch)
+        self.eval_nll_and_grad_with_data(
+            params,
+            &data.n_obs,
+            &data.gobs,
+            &data.bb_gobs,
+            false,
+            scratch,
+        )
     }
 
     // ---- Shared Generic-Scalar Yield & BB-Lite Kernel (ARCH-02) ----
@@ -4613,7 +4836,8 @@ impl Model {
         for fm in &st.formulas {
             fwd.arg_buf.clear();
             fwd.arg_buf.extend(fm.args.iter().map(|&k| params[k]));
-            fwd.formula_evals.push(S::eval_expr_grad(&fm.expr, &fwd.arg_buf));
+            fwd.formula_evals
+                .push(S::eval_expr_grad(&fm.expr, &fwd.arg_buf));
         }
 
         if st.formulas.is_empty() {
@@ -4668,7 +4892,8 @@ impl Model {
         fwd.nu_c.clear();
         fwd.nu_c.reserve(n_cells);
         for i in 0..n_cells {
-            fwd.nu_c.push(fwd.base[i] * fwd.rp_factor[i] * fwd.scale_vec[i]);
+            fwd.nu_c
+                .push(fwd.base[i] * fwd.rp_factor[i] * fwd.scale_vec[i]);
         }
 
         // 4. Templates (vertical / shapeN morphing) & per-process cell_stats
@@ -4909,8 +5134,8 @@ impl Model {
                         (S::ONE + xf / s, S::from_f64(x_f - g_val) / s, Some(x_f))
                     } else if masked {
                         let (lo, hi) = self.bb_effective_bounds(j);
-                        let clamped = (lo.is_finite() && g_val < lo)
-                            || (hi.is_finite() && g_val > hi);
+                        let clamped =
+                            (lo.is_finite() && g_val < lo) || (hi.is_finite() && g_val > hi);
                         if clamped {
                             let x_c = g_val.clamp(lo, hi);
                             let xc = S::from_f64(x_c);
@@ -5255,8 +5480,7 @@ impl Model {
             match s.poisson {
                 Some(n) => {
                     if n > 0.0 && params[s.param].primal() > 0.0 {
-                        grad_out[s.param] +=
-                            pb * nc * fwd.shape_tmpl[s.cell].scale_f64(1.0 / n);
+                        grad_out[s.param] += pb * nc * fwd.shape_tmpl[s.cell].scale_f64(1.0 / n);
                     }
                 }
                 None => {
@@ -5526,7 +5750,10 @@ impl Model {
             }
             for fm in &st.formulas {
                 scratch.fwd.arg_buf.clear();
-                scratch.fwd.arg_buf.extend(fm.args.iter().map(|&k| params[k]));
+                scratch
+                    .fwd
+                    .arg_buf
+                    .extend(fm.args.iter().map(|&k| params[k]));
                 let fv = fm.expr.eval_value(&scratch.fwd.arg_buf);
                 for &i in &fm.cells {
                     scratch.fwd.rp_factor[i] *= fv;
@@ -5539,7 +5766,10 @@ impl Model {
             scratch.ye_vals.reserve(st.yield_exprs.len());
             for ye in &st.yield_exprs {
                 scratch.fwd.arg_buf.clear();
-                scratch.fwd.arg_buf.extend(ye.args.iter().map(|&k| params[k]));
+                scratch
+                    .fwd
+                    .arg_buf
+                    .extend(ye.args.iter().map(|&k| params[k]));
                 scratch
                     .ye_vals
                     .push(ye.expr.eval_value(&scratch.fwd.arg_buf));
@@ -5561,7 +5791,11 @@ impl Model {
                         r * scratch.fwd.group_buf[g as usize]
                     }
                 };
-                let rp_i = if has_rp { scratch.fwd.rp_factor[i] } else { 1.0 };
+                let rp_i = if has_rp {
+                    scratch.fwd.rp_factor[i]
+                } else {
+                    1.0
+                };
                 let scale_i = match st.cell_yield_scale[i] {
                     YieldScale::One => 1.0,
                     YieldScale::Param(k) => params[k],
@@ -5576,7 +5810,11 @@ impl Model {
                 } else {
                     st.rate[i] * scratch.fwd.nu_c[i].exp()
                 };
-                let rp_i = if has_rp { scratch.fwd.rp_factor[i] } else { 1.0 };
+                let rp_i = if has_rp {
+                    scratch.fwd.rp_factor[i]
+                } else {
+                    1.0
+                };
                 let scale_i = match st.cell_yield_scale[i] {
                     YieldScale::One => 1.0,
                     YieldScale::Param(k) => params[k],
@@ -5676,7 +5914,10 @@ impl Model {
         }
         for fc in &st.formula_constraints {
             scratch.fwd.arg_buf.clear();
-            scratch.fwd.arg_buf.extend(fc.args.iter().map(|&k| params[k]));
+            scratch
+                .fwd
+                .arg_buf
+                .extend(fc.args.iter().map(|&k| params[k]));
             let val = fc.expr.eval_value(&scratch.fwd.arg_buf);
             nll += 0.5 * (val / fc.sigma).powi(2);
         }
@@ -5759,7 +6000,10 @@ impl Model {
         }
         for fc in &st.formula_constraints {
             scratch.fwd.arg_buf.clear();
-            scratch.fwd.arg_buf.extend(fc.args.iter().map(|&k| params[k]));
+            scratch
+                .fwd
+                .arg_buf
+                .extend(fc.args.iter().map(|&k| params[k]));
             let (val, df) = fc.expr.eval_grad(&scratch.fwd.arg_buf);
             nll += 0.5 * (val / fc.sigma).powi(2);
             let scale = val / (fc.sigma * fc.sigma);
@@ -5914,7 +6158,11 @@ impl Model {
             }
             let g_obs = gobs[c.index];
             let diff = scratch.p_dual[c.index] - Dual::constant(g_obs);
-            let sigma = if diff.v >= 0.0 { c.sigma_up } else { c.sigma_down };
+            let sigma = if diff.v >= 0.0 {
+                c.sigma_up
+            } else {
+                c.sigma_down
+            };
             let inv_s2 = 1.0 / (sigma * sigma);
             nll += 0.5 * (diff.v / sigma).powi(2);
             scratch.grad_dual[c.index] += Dual::new(diff.v * inv_s2, diff.d * inv_s2);
@@ -6495,9 +6743,7 @@ fn collect_expr_kinks(
                             param_index: None,
                             bin_index: None,
                             distance: dist,
-                            detail: format!(
-                                "expression '{source_name}' abs({va:.3e}) at 0.0 kink"
-                            ),
+                            detail: format!("expression '{source_name}' abs({va:.3e}) at 0.0 kink"),
                         });
                     }
                 }

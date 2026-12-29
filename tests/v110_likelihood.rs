@@ -89,8 +89,11 @@ fn build_parametric_model(signal_injected: f64) -> ParametricModel {
             ParamComponent {
                 name: "sig".into(),
                 pdf: sig_pdf,
-                yield_ref: ParamRef::from_expr_str("40.0 * @0 * exp(0.05 * @1)", vec![r_idx, syst_idx])
-                    .unwrap(),
+                yield_ref: ParamRef::from_expr_str(
+                    "40.0 * @0 * exp(0.05 * @1)",
+                    vec![r_idx, syst_idx],
+                )
+                .unwrap(),
                 is_signal: true,
             },
             ParamComponent {
@@ -299,7 +302,12 @@ fn assert_exact(label: &str, a: f64, b: f64, tol: f64) {
 
 fn assert_limits_match(label: &str, a: &Limits, b: &Limits, tol: f64) {
     for i in 0..5 {
-        assert_exact(&format!("{label} expected[{i}]"), a.expected[i], b.expected[i], tol);
+        assert_exact(
+            &format!("{label} expected[{i}]"),
+            a.expected[i],
+            b.expected[i],
+            tol,
+        );
     }
     match (a.observed, b.observed) {
         (Some(oa), Some(ob)) => assert_exact(&format!("{label} observed"), oa, ob, tol),
@@ -309,12 +317,22 @@ fn assert_limits_match(label: &str, a: &Limits, b: &Limits, tol: f64) {
 }
 
 fn assert_sig_match(label: &str, a: &Significance, b: &Significance, tol: f64) {
-    assert_exact(&format!("{label} significance"), a.significance, b.significance, tol);
+    assert_exact(
+        &format!("{label} significance"),
+        a.significance,
+        b.significance,
+        tol,
+    );
     assert_exact(&format!("{label} q0"), a.q0, b.q0, tol);
     assert_exact(&format!("{label} best_r"), a.best_r, b.best_r, tol);
     assert_exact(&format!("{label} pvalue"), a.pvalue, b.pvalue, tol);
     assert_eq!(a.uncapped, b.uncapped, "{label} uncapped");
-    assert_exact(&format!("{label} null_signal"), a.null_signal, b.null_signal, tol);
+    assert_exact(
+        &format!("{label} null_signal"),
+        a.null_signal,
+        b.null_signal,
+        tol,
+    );
 }
 
 fn assert_sp_match(label: &str, a: &SinglePointResult, b: &SinglePointResult, tol: f64) {
@@ -324,7 +342,12 @@ fn assert_sp_match(label: &str, a: &SinglePointResult, b: &SinglePointResult, to
     assert_exact(&format!("{label} clsb"), a.clsb, b.clsb, tol);
     assert_exact(&format!("{label} clb"), a.clb, b.clb, tol);
     for i in 0..5 {
-        assert_exact(&format!("{label} expected[{i}]"), a.expected[i], b.expected[i], tol);
+        assert_exact(
+            &format!("{label} expected[{i}]"),
+            a.expected[i],
+            b.expected[i],
+            tol,
+        );
     }
 }
 
@@ -366,12 +389,21 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     let (nll_grad, grad) = model.nll_and_grad(init);
     assert!(nll_only.is_finite(), "{tag}: initial nll must be finite");
     assert_eq!(grad.len(), n);
-    assert_exact(&format!("{tag} nll vs nll_and_grad.0"), nll_only, nll_grad, 1e-12);
+    assert_exact(
+        &format!("{tag} nll vs nll_and_grad.0"),
+        nll_only,
+        nll_grad,
+        1e-12,
+    );
 
     // Finite-difference gradient check on POI coordinate
     let h = 1e-5;
-    let p_plus = model.with_param_value(init, poi_name, init[poi_idx] + h).unwrap();
-    let p_minus = model.with_param_value(init, poi_name, init[poi_idx] - h).unwrap();
+    let p_plus = model
+        .with_param_value(init, poi_name, init[poi_idx] + h)
+        .unwrap();
+    let p_minus = model
+        .with_param_value(init, poi_name, init[poi_idx] - h)
+        .unwrap();
     let fd_poi = (model.nll(&p_plus) - model.nll(&p_minus)) / (2.0 * h);
     let scale = fd_poi.abs().max(grad[poi_idx].abs()).max(1.0);
     assert!(
@@ -390,7 +422,11 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     let nll1 = cache.nll(r_above);
     assert_eq!(cache.cached_len(), 1);
     let nll2 = cache.nll(r_above);
-    assert_eq!(cache.cached_len(), 1, "{tag}: memo hit must not add duplicate entry");
+    assert_eq!(
+        cache.cached_len(),
+        1,
+        "{tag}: memo hit must not add duplicate entry"
+    );
     assert_exact(&format!("{tag} memoized nll"), nll1, nll2, 0.0);
     assert!(cache.q(r_above) >= 0.0);
     assert_exact(
@@ -417,22 +453,26 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
         lim_cls_q1.expected
     );
 
-    let lim_cls_q0 = asymptotic_limits_generic(
-        model,
-        &LimitsOptions::default().with_qtilde(false),
-        &quiet,
-    )
-    .unwrap();
+    let lim_cls_q0 =
+        asymptotic_limits_generic(model, &LimitsOptions::default().with_qtilde(false), &quiet)
+            .unwrap();
     assert!(lim_cls_q0.observed.unwrap().is_finite());
 
     // REV-STAT-03: Pmu native (!legacy_pmu_compat) has exact 0.0 for negative s_q (exp-2 at 95% CL)
     let lim_pmu_native = asymptotic_limits_generic(
         model,
-        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+        &LimitsOptions::default()
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(false),
         &quiet,
     )
     .unwrap();
-    assert_exact(&format!("{tag} Pmu native exp-2 == 0"), lim_pmu_native.expected[0], 0.0, 1e-12);
+    assert_exact(
+        &format!("{tag} Pmu native exp-2 == 0"),
+        lim_pmu_native.expected[0],
+        0.0,
+        1e-12,
+    );
     assert!(
         lim_pmu_native.expected.windows(2).all(|w| w[1] >= w[0]),
         "{tag} Pmu native bands must be non-decreasing: {:?}",
@@ -442,7 +482,9 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     // Legacy compat preserves Combine's positive squared exp-2 while matching exp-1..exp+2
     let lim_pmu_legacy = asymptotic_limits_generic(
         model,
-        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+        &LimitsOptions::default()
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -479,12 +521,9 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
         lim_cls_q1.expected[2]
     );
 
-    let lim_blind = asymptotic_limits_generic(
-        model,
-        &LimitsOptions::default().with_blind(true),
-        &quiet,
-    )
-    .unwrap();
+    let lim_blind =
+        asymptotic_limits_generic(model, &LimitsOptions::default().with_blind(true), &quiet)
+            .unwrap();
     assert!(lim_blind.observed.is_none());
     assert!(lim_blind.expected.iter().all(|v| v.is_finite()));
 
@@ -506,10 +545,8 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     );
     let r_lo = 0.3 * lim_cls_q1.expected[0].min(lim_cls_q1.observed.unwrap());
     let r_hi = 1.5 * lim_cls_q1.expected[4].max(lim_cls_q1.observed.unwrap());
-    let sp_lo =
-        single_point_generic(model, r_lo, &LimitsOptions::default(), &quiet).unwrap();
-    let sp_hi =
-        single_point_generic(model, r_hi, &LimitsOptions::default(), &quiet).unwrap();
+    let sp_lo = single_point_generic(model, r_lo, &LimitsOptions::default(), &quiet).unwrap();
+    let sp_hi = single_point_generic(model, r_hi, &LimitsOptions::default(), &quiet).unwrap();
     let from_grid = limit_from_grid(&[sp_lo, sp_at_median, sp_hi], 0.95, LimitRule::Cls).unwrap();
     assert!(
         (from_grid.expected[2] - r_med).abs() / r_med < 1e-4,
@@ -519,8 +556,7 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
     );
 
     // 5. Significance (capped, uncapped, expected)
-    let sig_capped =
-        significance_generic(model, &SignificanceOptions::default(), &quiet).unwrap();
+    let sig_capped = significance_generic(model, &SignificanceOptions::default(), &quiet).unwrap();
     assert!(sig_capped.significance >= 0.0 && sig_capped.pvalue <= 0.5);
     assert_exact(
         &format!("{tag} capped p == norm_sf(Z)"),
@@ -544,11 +580,16 @@ fn run_inference<L: ProfileableLikelihood>(tag: &str, model: &L) -> PolymorphicS
 
     let sig_expected = significance_generic(
         model,
-        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
+        &SignificanceOptions::default()
+            .with_expected(true)
+            .with_expect_signal(1.0),
         &quiet,
     )
     .unwrap();
-    assert!(sig_expected.significance > 0.5, "{tag} expected Z must be > 0.5");
+    assert!(
+        sig_expected.significance > 0.5,
+        "{tag} expected Z must be > 0.5"
+    );
 
     PolymorphicSummary {
         lim_cls_q1,
@@ -606,8 +647,15 @@ fn polymorphic_run_inference_across_binned_parametric_and_discrete_kernels() {
             fd
         );
     }
-    assert!(parametric.hvp(parametric.param_initial(), &vec![1.0; parametric.n_params()]).is_none());
-    assert!(discrete.hvp(discrete.param_initial(), &vec![1.0; discrete.n_params()]).is_none());
+    assert!(parametric
+        .hvp(
+            parametric.param_initial(),
+            &vec![1.0; parametric.n_params()]
+        )
+        .is_none());
+    assert!(discrete
+        .hvp(discrete.param_initial(), &vec![1.0; discrete.n_params()])
+        .is_none());
 
     // Sanity: excess datasets yield positive observed significance
     assert!(s_binned.sig_capped.significance > 1.0);
@@ -615,20 +663,80 @@ fn polymorphic_run_inference_across_binned_parametric_and_discrete_kernels() {
     assert!(s_disc_auto.sig_capped.significance > 1.0);
 
     // Exhaustive vs Auto (< 2048 combos) must match to < 1e-12
-    assert_limits_match("disc Auto vs Exh CLs q1", &s_disc_auto.lim_cls_q1, &s_disc_exh.lim_cls_q1, 1e-12);
-    assert_sig_match("disc Auto vs Exh sig", &s_disc_auto.sig_capped, &s_disc_exh.sig_capped, 1e-12);
+    assert_limits_match(
+        "disc Auto vs Exh CLs q1",
+        &s_disc_auto.lim_cls_q1,
+        &s_disc_exh.lim_cls_q1,
+        1e-12,
+    );
+    assert_sig_match(
+        "disc Auto vs Exh sig",
+        &s_disc_auto.sig_capped,
+        &s_disc_exh.sig_capped,
+        1e-12,
+    );
 
     // Exhaustive vs BranchAndBound through the trait must agree closely across all outputs
-    assert_limits_match("disc Exh vs BnB CLs q1", &s_disc_exh.lim_cls_q1, &s_disc_bnb.lim_cls_q1, 1e-5);
-    assert_limits_match("disc Exh vs BnB CLs q0", &s_disc_exh.lim_cls_q0, &s_disc_bnb.lim_cls_q0, 1e-5);
-    assert_limits_match("disc Exh vs BnB Pmu native", &s_disc_exh.lim_pmu_native, &s_disc_bnb.lim_pmu_native, 1e-5);
-    assert_limits_match("disc Exh vs BnB Pmu legacy", &s_disc_exh.lim_pmu_legacy, &s_disc_bnb.lim_pmu_legacy, 1e-5);
-    assert_limits_match("disc Exh vs BnB injected", &s_disc_exh.lim_injected, &s_disc_bnb.lim_injected, 1e-5);
-    assert_limits_match("disc Exh vs BnB blind", &s_disc_exh.lim_blind, &s_disc_bnb.lim_blind, 1e-5);
-    assert_sp_match("disc Exh vs BnB sp", &s_disc_exh.sp_at_median, &s_disc_bnb.sp_at_median, 1e-5);
-    assert_sig_match("disc Exh vs BnB capped", &s_disc_exh.sig_capped, &s_disc_bnb.sig_capped, 1e-5);
-    assert_sig_match("disc Exh vs BnB uncapped", &s_disc_exh.sig_uncapped, &s_disc_bnb.sig_uncapped, 1e-5);
-    assert_sig_match("disc Exh vs BnB expected", &s_disc_exh.sig_expected, &s_disc_bnb.sig_expected, 1e-5);
+    assert_limits_match(
+        "disc Exh vs BnB CLs q1",
+        &s_disc_exh.lim_cls_q1,
+        &s_disc_bnb.lim_cls_q1,
+        1e-5,
+    );
+    assert_limits_match(
+        "disc Exh vs BnB CLs q0",
+        &s_disc_exh.lim_cls_q0,
+        &s_disc_bnb.lim_cls_q0,
+        1e-5,
+    );
+    assert_limits_match(
+        "disc Exh vs BnB Pmu native",
+        &s_disc_exh.lim_pmu_native,
+        &s_disc_bnb.lim_pmu_native,
+        1e-5,
+    );
+    assert_limits_match(
+        "disc Exh vs BnB Pmu legacy",
+        &s_disc_exh.lim_pmu_legacy,
+        &s_disc_bnb.lim_pmu_legacy,
+        1e-5,
+    );
+    assert_limits_match(
+        "disc Exh vs BnB injected",
+        &s_disc_exh.lim_injected,
+        &s_disc_bnb.lim_injected,
+        1e-5,
+    );
+    assert_limits_match(
+        "disc Exh vs BnB blind",
+        &s_disc_exh.lim_blind,
+        &s_disc_bnb.lim_blind,
+        1e-5,
+    );
+    assert_sp_match(
+        "disc Exh vs BnB sp",
+        &s_disc_exh.sp_at_median,
+        &s_disc_bnb.sp_at_median,
+        1e-5,
+    );
+    assert_sig_match(
+        "disc Exh vs BnB capped",
+        &s_disc_exh.sig_capped,
+        &s_disc_bnb.sig_capped,
+        1e-5,
+    );
+    assert_sig_match(
+        "disc Exh vs BnB uncapped",
+        &s_disc_exh.sig_uncapped,
+        &s_disc_bnb.sig_uncapped,
+        1e-5,
+    );
+    assert_sig_match(
+        "disc Exh vs BnB expected",
+        &s_disc_exh.sig_expected,
+        &s_disc_bnb.sig_expected,
+        1e-5,
+    );
 }
 
 #[test]
@@ -638,21 +746,25 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
 
     let limit_cases = [
         ("CLs qtilde=1", LimitsOptions::default()),
-        (
-            "CLs qtilde=0",
-            LimitsOptions::default().with_qtilde(false),
-        ),
+        ("CLs qtilde=0", LimitsOptions::default().with_qtilde(false)),
         (
             "Pmu qtilde=1 native",
-            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+            LimitsOptions::default()
+                .with_rule(LimitRule::Pmu)
+                .with_legacy_pmu_compat(false),
         ),
         (
             "Pmu qtilde=1 legacy",
-            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+            LimitsOptions::default()
+                .with_rule(LimitRule::Pmu)
+                .with_legacy_pmu_compat(true),
         ),
         (
             "Pmu qtilde=0 native",
-            LimitsOptions::default().with_rule(LimitRule::Pmu).with_qtilde(false).with_legacy_pmu_compat(false),
+            LimitsOptions::default()
+                .with_rule(LimitRule::Pmu)
+                .with_qtilde(false)
+                .with_legacy_pmu_compat(false),
         ),
         (
             "CLs mu0=1.5",
@@ -660,12 +772,13 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
         ),
         (
             "Pmu mu0=0.1 CL=0.90 native",
-            LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_signal_for_expected(0.1).with_legacy_pmu_compat(false),
+            LimitsOptions::default()
+                .with_cl(0.90)
+                .with_rule(LimitRule::Pmu)
+                .with_signal_for_expected(0.1)
+                .with_legacy_pmu_compat(false),
         ),
-        (
-            "blind",
-            LimitsOptions::default().with_blind(true),
-        ),
+        ("blind", LimitsOptions::default().with_blind(true)),
         (
             "expected_only",
             LimitsOptions::default().with_expected_only(true),
@@ -685,15 +798,17 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
     // Legacy stats::limits vs limits_with on default postfit both
     let legacy_lim = limits(&m_exc, 0.95, false, true, &quiet).unwrap();
     let gen_lim = asymptotic_limits_generic(&m_exc, &LimitsOptions::default(), &quiet).unwrap();
-    assert_limits_match("binned legacy limits vs generic", &legacy_lim, &gen_lim, 1e-12);
+    assert_limits_match(
+        "binned legacy limits vs generic",
+        &legacy_lim,
+        &gen_lim,
+        1e-12,
+    );
 
     // Single-point parity across CLs, Pmu, qtilde=0/1, signal_for_expected
     for (name, opts) in [
         ("sp CLs q1", LimitsOptions::default()),
-        (
-            "sp CLs q0",
-            LimitsOptions::default().with_qtilde(false),
-        ),
+        ("sp CLs q0", LimitsOptions::default().with_qtilde(false)),
         (
             "sp Pmu q1",
             LimitsOptions::default().with_rule(LimitRule::Pmu),
@@ -735,11 +850,15 @@ fn exact_parity_binned_stats_vs_generic_likelihood() {
             ),
             (
                 "expected",
-                SignificanceOptions::default().with_expected(true).with_expect_signal(1.5),
+                SignificanceOptions::default()
+                    .with_expected(true)
+                    .with_expect_signal(1.5),
             ),
             (
                 "null=0.5 uncapped",
-                SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(0.5),
+                SignificanceOptions::default()
+                    .with_uncapped(true)
+                    .with_signal_for_significance(0.5),
             ),
         ] {
             let a = significance_with(m, &opts, &quiet).unwrap();
@@ -769,17 +888,18 @@ fn exact_parity_parametric_vs_generic_likelihood() {
 
     for (name, opts) in [
         ("CLs qtilde=1", LimitsOptions::default()),
-        (
-            "CLs qtilde=0",
-            LimitsOptions::default().with_qtilde(false),
-        ),
+        ("CLs qtilde=0", LimitsOptions::default().with_qtilde(false)),
         (
             "Pmu qtilde=1 native",
-            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+            LimitsOptions::default()
+                .with_rule(LimitRule::Pmu)
+                .with_legacy_pmu_compat(false),
         ),
         (
             "Pmu qtilde=1 legacy",
-            LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+            LimitsOptions::default()
+                .with_rule(LimitRule::Pmu)
+                .with_legacy_pmu_compat(true),
         ),
         (
             "CLs mu0=1.5",
@@ -787,12 +907,14 @@ fn exact_parity_parametric_vs_generic_likelihood() {
         ),
         (
             "Pmu mu0=0.05 CL=0.90 native",
-            LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_signal_for_expected(0.05).with_legacy_pmu_compat(false).with_blind(true),
+            LimitsOptions::default()
+                .with_cl(0.90)
+                .with_rule(LimitRule::Pmu)
+                .with_signal_for_expected(0.05)
+                .with_legacy_pmu_compat(false)
+                .with_blind(true),
         ),
-        (
-            "blind",
-            LimitsOptions::default().with_blind(true),
-        ),
+        ("blind", LimitsOptions::default().with_blind(true)),
     ] {
         let a = asymptotic_limits_parametric(&m_exc, &opts, &quiet).unwrap();
         let b = asymptotic_limits_generic(&m_exc, &opts, &quiet).unwrap();
@@ -808,11 +930,15 @@ fn exact_parity_parametric_vs_generic_likelihood() {
             ),
             (
                 "expected",
-                SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
+                SignificanceOptions::default()
+                    .with_expected(true)
+                    .with_expect_signal(1.0),
             ),
             (
                 "null=0.5 uncapped",
-                SignificanceOptions::default().with_uncapped(true).with_signal_for_significance(0.5),
+                SignificanceOptions::default()
+                    .with_uncapped(true)
+                    .with_signal_for_significance(0.5),
             ),
         ] {
             let a = significance_parametric(m, &opts, &quiet).unwrap();
@@ -835,25 +961,31 @@ fn exact_parity_discrete_exhaustive_and_branch_and_bound_through_trait() {
 
     // 1. Exact < 1e-12 parity between `envelope_limits`/`envelope_significance` and generic
     //    `likelihood::*` for BOTH Exhaustive and BranchAndBound!
-    for strategy in [EnvelopeStrategy::Exhaustive, EnvelopeStrategy::BranchAndBound] {
+    for strategy in [
+        EnvelopeStrategy::Exhaustive,
+        EnvelopeStrategy::BranchAndBound,
+    ] {
         let wrapped = m1.with_strategy(strategy);
         for (name, opts) in [
             ("CLs qtilde=1", LimitsOptions::default()),
-            (
-                "CLs qtilde=0",
-                LimitsOptions::default().with_qtilde(false),
-            ),
+            ("CLs qtilde=0", LimitsOptions::default().with_qtilde(false)),
             (
                 "Pmu qtilde=1 native",
-                LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+                LimitsOptions::default()
+                    .with_rule(LimitRule::Pmu)
+                    .with_legacy_pmu_compat(false),
             ),
             (
                 "Pmu qtilde=1 legacy",
-                LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+                LimitsOptions::default()
+                    .with_rule(LimitRule::Pmu)
+                    .with_legacy_pmu_compat(true),
             ),
             (
                 "CLs mu0=1.2",
-                LimitsOptions::default().with_signal_for_expected(1.2).with_blind(true),
+                LimitsOptions::default()
+                    .with_signal_for_expected(1.2)
+                    .with_blind(true),
             ),
         ] {
             let a = envelope_limits(&m1, &opts, strategy, &quiet).unwrap();
@@ -869,7 +1001,9 @@ fn exact_parity_discrete_exhaustive_and_branch_and_bound_through_trait() {
             ),
             (
                 "expected",
-                SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
+                SignificanceOptions::default()
+                    .with_expected(true)
+                    .with_expect_signal(1.0),
             ),
         ] {
             let a = envelope_significance(&m1, &opts, strategy, &quiet).unwrap();
@@ -890,12 +1024,20 @@ fn exact_parity_discrete_exhaustive_and_branch_and_bound_through_trait() {
     let sig_bnb = significance_generic(&w_bnb, &SignificanceOptions::default(), &quiet).unwrap();
     assert_sig_match("2-cat Exh vs BnB significance", &sig_exh, &sig_bnb, 1e-5);
 
-    let sp_exh =
-        single_point_generic(&w_exh, lim_exh.expected[2], &LimitsOptions::default(), &quiet)
-            .unwrap();
-    let sp_bnb =
-        single_point_generic(&w_bnb, lim_exh.expected[2], &LimitsOptions::default(), &quiet)
-            .unwrap();
+    let sp_exh = single_point_generic(
+        &w_exh,
+        lim_exh.expected[2],
+        &LimitsOptions::default(),
+        &quiet,
+    )
+    .unwrap();
+    let sp_bnb = single_point_generic(
+        &w_bnb,
+        lim_exh.expected[2],
+        &LimitsOptions::default(),
+        &quiet,
+    )
+    .unwrap();
     assert_sp_match("2-cat Exh vs BnB singlePoint", &sp_exh, &sp_bnb, 1e-5);
 }
 
@@ -905,20 +1047,67 @@ fn cross_kernel_binned_vs_embedded_parametric_equivalence_via_trait() {
     // the exact same generic `run_inference` helper on both distinct concrete types!
     let binned = build_binned_model(30.0, 8.0, 20.0, 1.12);
     let mut embedded = ParametricModel::new();
-    embedded.add_binned_template("ch1_tmpl", binned.clone()).unwrap();
+    embedded
+        .add_binned_template("ch1_tmpl", binned.clone())
+        .unwrap();
 
     let s_binned = run_inference("raw_binned", &binned);
     let s_embed = run_inference("embedded_binned_template", &embedded);
 
-    assert_limits_match("cross-kernel CLs q1", &s_binned.lim_cls_q1, &s_embed.lim_cls_q1, 1e-5);
-    assert_limits_match("cross-kernel CLs q0", &s_binned.lim_cls_q0, &s_embed.lim_cls_q0, 1e-5);
-    assert_limits_match("cross-kernel Pmu native", &s_binned.lim_pmu_native, &s_embed.lim_pmu_native, 1e-5);
-    assert_limits_match("cross-kernel Pmu legacy", &s_binned.lim_pmu_legacy, &s_embed.lim_pmu_legacy, 1e-5);
-    assert_limits_match("cross-kernel injected", &s_binned.lim_injected, &s_embed.lim_injected, 1e-5);
-    assert_sp_match("cross-kernel singlePoint", &s_binned.sp_at_median, &s_embed.sp_at_median, 1e-5);
-    assert_sig_match("cross-kernel sig capped", &s_binned.sig_capped, &s_embed.sig_capped, 1e-5);
-    assert_sig_match("cross-kernel sig uncapped", &s_binned.sig_uncapped, &s_embed.sig_uncapped, 1e-5);
-    assert_sig_match("cross-kernel sig expected", &s_binned.sig_expected, &s_embed.sig_expected, 1e-5);
+    assert_limits_match(
+        "cross-kernel CLs q1",
+        &s_binned.lim_cls_q1,
+        &s_embed.lim_cls_q1,
+        1e-5,
+    );
+    assert_limits_match(
+        "cross-kernel CLs q0",
+        &s_binned.lim_cls_q0,
+        &s_embed.lim_cls_q0,
+        1e-5,
+    );
+    assert_limits_match(
+        "cross-kernel Pmu native",
+        &s_binned.lim_pmu_native,
+        &s_embed.lim_pmu_native,
+        1e-5,
+    );
+    assert_limits_match(
+        "cross-kernel Pmu legacy",
+        &s_binned.lim_pmu_legacy,
+        &s_embed.lim_pmu_legacy,
+        1e-5,
+    );
+    assert_limits_match(
+        "cross-kernel injected",
+        &s_binned.lim_injected,
+        &s_embed.lim_injected,
+        1e-5,
+    );
+    assert_sp_match(
+        "cross-kernel singlePoint",
+        &s_binned.sp_at_median,
+        &s_embed.sp_at_median,
+        1e-5,
+    );
+    assert_sig_match(
+        "cross-kernel sig capped",
+        &s_binned.sig_capped,
+        &s_embed.sig_capped,
+        1e-5,
+    );
+    assert_sig_match(
+        "cross-kernel sig uncapped",
+        &s_binned.sig_uncapped,
+        &s_embed.sig_uncapped,
+        1e-5,
+    );
+    assert_sig_match(
+        "cross-kernel sig expected",
+        &s_binned.sig_expected,
+        &s_embed.sig_expected,
+        1e-5,
+    );
 
     // Sanity check normal distribution math round-trips exported from `likelihood`
     for p in [0.025, 0.16, 0.5, 0.84, 0.975] {

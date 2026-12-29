@@ -67,7 +67,11 @@ fn write_model_configs(graph: &RooWorkspaceGraph, out: &mut String) {
             mc.pdf.as_deref().unwrap_or("<none>")
         );
         let _ = writeln!(out, "    POIs               : {}", fmt_list(&mc.pois));
-        let _ = writeln!(out, "    Observables        : {}", fmt_list(&mc.observables));
+        let _ = writeln!(
+            out,
+            "    Observables        : {}",
+            fmt_list(&mc.observables)
+        );
         let _ = writeln!(out, "    Nuisances          : {}", fmt_list(&mc.nuisances));
         let _ = writeln!(
             out,
@@ -292,7 +296,12 @@ fn write_unsupported_warnings(graph: &RooWorkspaceGraph, out: &mut String) {
             servers,
         } = pdef
         {
-            unsupported.push(("PDF", name.as_str(), class_name.as_str(), servers.as_slice()));
+            unsupported.push((
+                "PDF",
+                name.as_str(),
+                class_name.as_str(),
+                servers.as_slice(),
+            ));
         }
     }
     for (name, fdef) in &graph.functions {
@@ -720,10 +729,7 @@ pub(super) fn describe_func(fdef: &RooFuncDef) -> String {
             theta,
         } => format!("{tag}(lo={kappa_low}, hi={kappa_high}, theta={theta})"),
         RooFuncDef::Spline1D {
-            x,
-            xs,
-            interp_type,
-            ..
+            x, xs, interp_type, ..
         } => format!("{tag}(x={x}, knots={}, type={interp_type})", xs.len()),
         RooFuncDef::HistFunc {
             observables,
@@ -749,10 +755,7 @@ pub(super) fn describe_func(fdef: &RooFuncDef) -> String {
             format!("{tag}(x={x}, func={func}, err={err}, idx={idx})")
         }
         RooFuncDef::CmsHistErrorPropagator {
-            x,
-            funcs,
-            binpars,
-            ..
+            x, funcs, binpars, ..
         } => format!(
             "{tag}(x={x}, funcs={}, binpars={})",
             funcs.len(),

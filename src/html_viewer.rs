@@ -258,12 +258,14 @@ pub struct HtmlAnalysisReport {
 // 3. Structured JSON Payload Builders
 // ============================================================================
 
-fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, blind: bool) -> Value {
+fn build_datacard_payload(
+    card: &Datacard,
+    model: Option<&Model>,
+    title: &str,
+    blind: bool,
+) -> Value {
     let processes: Vec<String> = card.processes().into_iter().map(String::from).collect();
-    let proc_is_signal: Vec<bool> = processes
-        .iter()
-        .map(|p| card.signals.contains(p))
-        .collect();
+    let proc_is_signal: Vec<bool> = processes.iter().map(|p| card.signals.contains(p)).collect();
 
     // Map (bin, proc) -> (cell_idx, rate)
     let mut cell_lookup: HashMap<(&str, &str), (usize, f64)> = HashMap::new();
@@ -443,11 +445,7 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
 
     for gm in &card.gammas {
         let mut entries = Map::new();
-        let rel_unc = if gm.n > 0.0 {
-            1.0 / gm.n.sqrt()
-        } else {
-            1.0
-        };
+        let rel_unc = if gm.n > 0.0 { 1.0 / gm.n.sqrt() } else { 1.0 };
         for &(cell, alpha) in &gm.alphas {
             entries.insert(
                 cell.to_string(),
@@ -552,7 +550,10 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
         );
         for (idx, (bin, proc_name)) in card.cells.iter().enumerate() {
             let is_sig = card.signals.contains(proc_name);
-            if glob_matches(&amc.channel, bin) && amc.threshold >= 0.0 && (!is_sig || amc.include_signal) {
+            if glob_matches(&amc.channel, bin)
+                && amc.threshold >= 0.0
+                && (!is_sig || amc.include_signal)
+            {
                 n_matched += 1;
                 entries.insert(
                     idx.to_string(),
@@ -598,8 +599,16 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
                 .filter_map(|&idx| m.names.get(idx).cloned())
                 .collect();
             let bb_count = m.bb.iter().filter(|&&b| b).count();
-            let prefit_nll = if blind { Value::Null } else { json_num(m.nll(&m.initial)) };
-            let warnings = if blind { Vec::new() } else { m.warnings(&m.initial) };
+            let prefit_nll = if blind {
+                Value::Null
+            } else {
+                json_num(m.nll(&m.initial))
+            };
+            let warnings = if blind {
+                Vec::new()
+            } else {
+                m.warnings(&m.initial)
+            };
             json!({
                 "n_params": m.names.len(),
                 "n_free": m.names.len().saturating_sub(m.constant.len()),
@@ -653,10 +662,7 @@ fn build_datacard_payload(card: &Datacard, model: Option<&Model>, title: &str, b
 }
 
 fn build_covariance_payload(names: &[String], covariance: &DMatrix<f64>, title: &str) -> Value {
-    let n = names
-        .len()
-        .min(covariance.nrows())
-        .min(covariance.ncols());
+    let n = names.len().min(covariance.nrows()).min(covariance.ncols());
     let used_names: Vec<String> = names.iter().take(n).cloned().collect();
 
     let sigmas: Vec<f64> = (0..n)
@@ -782,10 +788,7 @@ fn pull_val_json(pv: PullValue) -> Value {
     }
 }
 
-fn build_pulls_impacts_payload(
-    pulls: Option<&PullTable>,
-    impacts: Option<&Impacts>,
-) -> Value {
+fn build_pulls_impacts_payload(pulls: Option<&PullTable>, impacts: Option<&Impacts>) -> Value {
     let mut rows_by_name: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -813,10 +816,19 @@ fn build_pulls_impacts_payload(
             m.insert("name".into(), json!(p.name));
             m.insert("constrained".into(), json!(p.constrained));
             m.insert("groups".into(), json!(p.groups));
-            m.insert("prefit".into(), json!([json_num(pre_lo), json_num(pre_val), json_num(pre_hi)]));
-            m.insert("fit".into(), json!([json_num(fit_lo), json_num(fit_val), json_num(fit_hi)]));
+            m.insert(
+                "prefit".into(),
+                json!([json_num(pre_lo), json_num(pre_val), json_num(pre_hi)]),
+            );
+            m.insert(
+                "fit".into(),
+                json!([json_num(fit_lo), json_num(fit_val), json_num(fit_hi)]),
+            );
             m.insert("pull".into(), pull.map(json_num).unwrap_or(Value::Null));
-            m.insert("constraint".into(), constraint.map(json_num).unwrap_or(Value::Null));
+            m.insert(
+                "constraint".into(),
+                constraint.map(json_num).unwrap_or(Value::Null),
+            );
             m.insert("impact_lo".into(), json_num(r_lo - r_hat));
             m.insert("impact_hi".into(), json_num(r_hi - r_hat));
             m.insert("impact".into(), json_num(p.impact));
@@ -843,7 +855,9 @@ fn build_pulls_impacts_payload(
                 if !entry.contains_key("pull") || entry.get("pull") == Some(&Value::Null) {
                     entry.insert("pull".into(), pull_val_json(fp.rel_diff));
                 }
-                if !entry.contains_key("constraint") || entry.get("constraint") == Some(&Value::Null) {
+                if !entry.contains_key("constraint")
+                    || entry.get("constraint") == Some(&Value::Null)
+                {
                     entry.insert(
                         "constraint".into(),
                         fp.constraint.map(json_num).unwrap_or(Value::Null),
@@ -857,7 +871,10 @@ fn build_pulls_impacts_payload(
                 entry.insert("compat_pull".into(), pull_val_json(fp.compat.pull));
                 entry.insert(
                     "compat_data_only_val".into(),
-                    fp.compat.data_only_value.map(json_num).unwrap_or(Value::Null),
+                    fp.compat
+                        .data_only_value
+                        .map(json_num)
+                        .unwrap_or(Value::Null),
                 );
                 entry.insert(
                     "compat_data_only_err".into(),
@@ -892,7 +909,14 @@ fn build_pulls_impacts_payload(
         .map(|i| i.poi.clone())
         .or_else(|| pulls.map(|p| p.poi.clone()))
         .unwrap_or_else(|| "r".to_string());
-    let poi_fit = impacts.map(|i| json!([json_num(i.poi_fit[0]), json_num(i.poi_fit[1]), json_num(i.poi_fit[2])]))
+    let poi_fit = impacts
+        .map(|i| {
+            json!([
+                json_num(i.poi_fit[0]),
+                json_num(i.poi_fit[1]),
+                json_num(i.poi_fit[2])
+            ])
+        })
         .or_else(|| {
             pulls.and_then(|p| match (p.poi_value, p.poi_error) {
                 (Some(v), Some(e)) => Some(json!([json_num(v - e), json_num(v), json_num(v + e)])),
@@ -981,10 +1005,7 @@ fn build_fit_payload(fit: &FitResult) -> Value {
     })
 }
 
-fn build_scans_payload(
-    scans: &[HtmlScanSeries],
-    envelope: Option<&EnvelopeScanResult>,
-) -> Value {
+fn build_scans_payload(scans: &[HtmlScanSeries], envelope: Option<&EnvelopeScanResult>) -> Value {
     let series_json: Vec<Value> = scans
         .iter()
         .map(|s| {
@@ -1747,11 +1768,7 @@ function renderCovarianceWidget(mountId, data, state) {
 /// - Searchable & type-filterable systematic effect matrix highlighting asymmetric and large `lnN`,
 ///   `shape*`, `gmN`, `rateParam`, and `autoMCStats`
 /// - Dark / light theme toggle and offline JSON download
-pub fn render_datacard_viewer_html(
-    card: &Datacard,
-    model: Option<&Model>,
-    title: &str,
-) -> String {
+pub fn render_datacard_viewer_html(card: &Datacard, model: Option<&Model>, title: &str) -> String {
     render_datacard_viewer_html_with_blind(card, model, title, true)
 }
 
@@ -2376,24 +2393,19 @@ activateTab("overview");
         tabs_html.push_str(r#"<button class="tab-btn" data-tab="datacard">Datacard</button>"#);
     }
     if report.fit.is_some() {
-        tabs_html.push_str(
-            r#"<button class="tab-btn" data-tab="fit">Fit &amp; Covariance</button>"#,
-        );
+        tabs_html
+            .push_str(r#"<button class="tab-btn" data-tab="fit">Fit &amp; Covariance</button>"#);
     }
     if report.pulls.is_some() || report.impacts.is_some() {
-        tabs_html.push_str(
-            r#"<button class="tab-btn" data-tab="pulls">Pulls &amp; Impacts</button>"#,
-        );
+        tabs_html
+            .push_str(r#"<button class="tab-btn" data-tab="pulls">Pulls &amp; Impacts</button>"#);
     }
     if !report.scans.is_empty() || report.envelope.is_some() {
-        tabs_html.push_str(
-            r#"<button class="tab-btn" data-tab="scans">Scans &amp; Envelope</button>"#,
-        );
+        tabs_html
+            .push_str(r#"<button class="tab-btn" data-tab="scans">Scans &amp; Envelope</button>"#);
     }
     if report.limits.is_some() || report.significance.is_some() || report.gof.is_some() {
-        tabs_html.push_str(
-            r#"<button class="tab-btn" data-tab="stats">Limits &amp; GoF</button>"#,
-        );
+        tabs_html.push_str(r#"<button class="tab-btn" data-tab="stats">Limits &amp; GoF</button>"#);
     }
     if !report.svg_plots.is_empty() {
         tabs_html.push_str(r#"<button class="tab-btn" data-tab="plots">Plots</button>"#);

@@ -40,8 +40,7 @@ pub const DELTA_NLL_68: f64 = 0.5;
 
 /// Profile NLL rise corresponding to a 1D 95% CL interval (`0.5 * chi2_1^{-1}(0.95) ≈ 1.92072941`).
 pub fn delta_nll_95() -> f64 {
-    ChiSquared::new(1.0)
-        .map_or(1.9207294103470626, |c| 0.5 * c.inverse_cdf(0.95))
+    ChiSquared::new(1.0).map_or(1.9207294103470626, |c| 0.5 * c.inverse_cdf(0.95))
 }
 
 /// Exact analytic Jacobian `d(yield of cell c) / d(parameter k)` (`cells x parameters`),
@@ -615,7 +614,17 @@ fn yields_scaled(
     prefit: bool,
     scale: f64,
 ) -> Result<Yields, String> {
-    Ok(yields_detailed(model, params, cov, toys, seed, prefit, scale, YieldExtras::default())?.yields)
+    Ok(yields_detailed(
+        model,
+        params,
+        cov,
+        toys,
+        seed,
+        prefit,
+        scale,
+        YieldExtras::default(),
+    )?
+    .yields)
 }
 
 /// Validate that a parameter covariance matrix is square, finite, and has no negative diagonal
@@ -692,7 +701,11 @@ pub(crate) fn bb_conditional_variance(
     scale: f64,
 ) -> f64 {
     let base = model.bb_bin_sensitivity(b, nu_b, t_b, prefit).cond_var;
-    if prefit { base } else { scale * base }
+    if prefit {
+        base
+    } else {
+        scale * base
+    }
 }
 
 /// Compute `Yields` together with optional correlated per-(channel, process) normalizations,
@@ -758,7 +771,11 @@ pub(crate) fn yields_detailed(
     let share: Vec<f64> = (0..nu.len())
         .map(|i| {
             let b = model.cell_bin[i];
-            if model.bb[b] && t[b] > 0.0 { (model.rel_err[i] * coeffs[i] / t[b]).powi(2) } else { 0.0 }
+            if model.bb[b] && t[b] > 0.0 {
+                (model.rel_err[i] * coeffs[i] / t[b]).powi(2)
+            } else {
+                0.0
+            }
         })
         .collect();
     let share_of = |which: Sum| -> Vec<f64> {
@@ -781,7 +798,11 @@ pub(crate) fn yields_detailed(
         });
         entry.push(k);
     }
-    let channel_bins: Vec<Vec<usize>> = model.channel_of.iter().map(|c| of_channel[c.as_str()].clone()).collect();
+    let channel_bins: Vec<Vec<usize>> = model
+        .channel_of
+        .iter()
+        .map(|c| of_channel[c.as_str()].clone())
+        .collect();
     // channel -> (channel, process) layout for integrated normalizations and process-by-process covariance
     let need_norms = extras.norms || extras.process_covariances || extras.toy_predictions;
     let mut norm_keys: Vec<(String, String, bool)> = Vec::new();
@@ -847,543 +868,593 @@ pub(crate) fn yields_detailed(
     };
     let mut toy_predictions: Vec<ToyPrediction> = Vec::new();
 
-    let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) = if !cov_valid {
-        // Non-PD / non-finite covariance in linear FitDiagnostics path: propagate NaN everywhere
-        // (never turn NaN into 0.0 via `.max(0.0).sqrt()`).
-        if need_norms {
-            norm_err = vec![f64::NAN; n_norms];
-        }
-        if extras.process_covariances {
-            proc_cov_mats = channel_norm_indices
-                .iter()
-                .map(|idxs| vec![vec![f64::NAN; idxs.len()]; idxs.len()])
-                .collect();
-        }
-        (
-            vec![f64::NAN; nu.len()],
-            vec![vec![f64::NAN; nb]; 3],
-            channel_bins.iter().map(|c| vec![f64::NAN; c.len()]).collect(),
-        )
-    } else if toys > 0 {
-        let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
-        let (l, is_lower) = if free.is_empty() {
-            (DMatrix::zeros(0, 0), true)
-        } else {
-            let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
-                cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
-            });
-            if let Some(chol) = sub.clone().cholesky() {
-                (chol.l(), true)
-            } else {
-                // PSD eigendecomposition fallback for rank-deficient (e.g. Schur-conditioned) covariances.
-                let sym = (&sub + sub.transpose()) * 0.5;
-                let eig = sym.symmetric_eigen();
-                let max_ev = eig
-                    .eigenvalues
-                    .iter()
-                    .copied()
-                    .fold(0.0_f64, f64::max);
-                let min_ev = eig
-                    .eigenvalues
-                    .iter()
-                    .copied()
-                    .fold(f64::INFINITY, f64::min);
-                if eig.eigenvalues.iter().any(|v| !v.is_finite())
-                    || min_ev < -1e-6 * max_ev.max(1.0)
-                {
-                    return Err("toys: the covariance is not positive definite".into());
-                }
-                let m = free.len();
-                let mut factor = DMatrix::zeros(m, m);
-                for c in 0..m {
-                    let ev = eig.eigenvalues[c];
-                    let s = if ev > 0.0 { ev.sqrt() } else { 0.0 };
-                    for r in 0..m {
-                        factor[(r, c)] = eig.eigenvectors[(r, c)] * s;
-                    }
-                }
-                (factor, false)
+    let (cell_err, bin_err, total_covariance): (Vec<f64>, Vec<Vec<f64>>, Vec<Vec<f64>>) =
+        if !cov_valid {
+            // Non-PD / non-finite covariance in linear FitDiagnostics path: propagate NaN everywhere
+            // (never turn NaN into 0.0 via `.max(0.0).sqrt()`).
+            if need_norms {
+                norm_err = vec![f64::NAN; n_norms];
             }
-        };
-        // Every draw has its own stream, and the draws are added up in a fixed order: in runs of `RUN` draws, each
-        // run summed in order (the runs in parallel in bounded batches), then the runs one after the other. So the
-        // result depends neither on the number of threads nor on how the work happens to be split among them, while
-        // keeping peak memory independent of `toys`.
-        use rayon::prelude::*;
-        const RUN: usize = 64;
-        const BATCH_RUNS: usize = 32;
-        // squared deviations per cell and per bin sum, bin-total covariance products,
-        // optional per-norm squared deviations, process-by-process covariance products, and toy predictions
-        type Squares = (
-            Vec<f64>,
-            Vec<Vec<f64>>,
-            Vec<Vec<f64>>,
-            Vec<f64>,
-            Vec<Vec<Vec<f64>>>,
-            Vec<ToyPrediction>,
-        );
-        let zero = || -> Squares {
+            if extras.process_covariances {
+                proc_cov_mats = channel_norm_indices
+                    .iter()
+                    .map(|idxs| vec![vec![f64::NAN; idxs.len()]; idxs.len()])
+                    .collect();
+            }
             (
-                if bin_totals_only { Vec::new() } else { vec![0.0; nu.len()] },
-                if bin_totals_only {
-                    vec![Vec::new(), Vec::new(), vec![0.0; nb]]
-                } else {
-                    vec![vec![0.0; nb]; 3]
-                },
-                if bin_totals_only {
-                    Vec::new()
-                } else {
-                    channel_bins.iter().map(|c| vec![0.0; c.len()]).collect()
-                },
-                if need_norms { vec![0.0; n_norms] } else { Vec::new() },
-                if extras.process_covariances {
-                    channel_norm_indices
-                        .iter()
-                        .map(|idxs| vec![vec![0.0; idxs.len()]; idxs.len()])
-                        .collect()
-                } else {
-                    Vec::new()
-                },
-                Vec::new(),
+                vec![f64::NAN; nu.len()],
+                vec![vec![f64::NAN; nb]; 3],
+                channel_bins
+                    .iter()
+                    .map(|c| vec![f64::NAN; c.len()])
+                    .collect(),
             )
-        };
-        let add = |a: &mut Squares, b: &Squares| {
-            a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
-            for s in 0..3 {
-                a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
-            }
-            for (x, y) in a.2.iter_mut().zip(&b.2) {
-                x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
-            }
-            a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
-            for (cm_a, cm_b) in a.4.iter_mut().zip(&b.4) {
-                for (row_a, row_b) in cm_a.iter_mut().zip(cm_b) {
-                    row_a.iter_mut().zip(row_b).for_each(|(x, y)| *x += y);
-                }
-            }
-            a.5.extend(b.5.iter().cloned());
-        };
-        // Pre-fit, Combine draws each parameter from its constraint taken as a density of the parameter
-        // (`FitDiagnostics::ToySampler`, the nuisance pdf's `generate`). For a Gaussian constraint that is the normal
-        // draw below. For a Poisson constraint with `gobs` events (a gmN line, a per-process MC-statistics
-        // parameter) it is a gamma density of shape `gobs + 1`: mean and variance `gobs + 1`, not a normal one
-        // around `gobs`. A flat nuisance (lnU, shapeU) has a uniform density over its range. Post-fit, Combine draws
-        // from the fit's covariance, as below.
-        let gamma_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|k| model.poisson.contains(k)).collect() } else { Vec::new() };
-        // Post-fit, Combine's MC-statistics parameters are parameters of its fit like the others, and one normal draw
-        // from the fit's covariance gives them all. Here each bin's parameter is at its best value for the other
-        // parameters, so the same draw is: its best value at the fit, plus its exact analytic slope in every free
-        // parameter times that parameter's deviation, plus a normal deviation of its own width `s_x` (ARCH-02 / INF-15).
-        // Stored per bin (`slopes_by_bin[b][r]`) for contiguous cache access in exact `0..free.len()` order.
-        let slopes_by_bin: Vec<Vec<f64>> = if prefit || !has_bb || free.is_empty() {
-            Vec::new()
-        } else {
-            let jac = model.sparse_yield_jacobian(params);
-            let bb_sens: Vec<BbBinSens> = (0..nb)
-                .map(|b| model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false))
-                .collect();
-            let mut free_pos = vec![None; model.names.len()];
-            for (r, &k) in free.iter().enumerate() {
-                free_pos[k] = Some(r);
-            }
-            let mut out = vec![Vec::new(); nb];
-            for (b, row_slot) in out.iter_mut().enumerate() {
-                let bs = bb_sens[b];
-                if !model.bb[b] || model.channel_mask[b] || model.bb_frozen[b].is_some() {
-                    continue;
-                }
-                let mut row = vec![0.0; free.len()];
-                if bs.dx_dv != 0.0 {
-                    for &(k, dv) in &jac.bin_dv[b] {
-                        if let Some(r) = free_pos[k] {
-                            row[r] += bs.dx_dv * dv;
+        } else if toys > 0 {
+            let free: Vec<usize> = (0..cov.nrows()).filter(|&k| cov[(k, k)] > 0.0).collect();
+            let (l, is_lower) = if free.is_empty() {
+                (DMatrix::zeros(0, 0), true)
+            } else {
+                let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
+                    cov[(free[r], free[c])] + if r == c { 1e-12 } else { 0.0 }
+                });
+                if let Some(chol) = sub.clone().cholesky() {
+                    (chol.l(), true)
+                } else {
+                    // PSD eigendecomposition fallback for rank-deficient (e.g. Schur-conditioned) covariances.
+                    let sym = (&sub + sub.transpose()) * 0.5;
+                    let eig = sym.symmetric_eigen();
+                    let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
+                    let min_ev = eig
+                        .eigenvalues
+                        .iter()
+                        .copied()
+                        .fold(f64::INFINITY, f64::min);
+                    if eig.eigenvalues.iter().any(|v| !v.is_finite())
+                        || min_ev < -1e-6 * max_ev.max(1.0)
+                    {
+                        return Err("toys: the covariance is not positive definite".into());
+                    }
+                    let m = free.len();
+                    let mut factor = DMatrix::zeros(m, m);
+                    for c in 0..m {
+                        let ev = eig.eigenvalues[c];
+                        let s = if ev > 0.0 { ev.sqrt() } else { 0.0 };
+                        for r in 0..m {
+                            factor[(r, c)] = eig.eigenvectors[(r, c)] * s;
                         }
                     }
+                    (factor, false)
                 }
-                if bs.dx_dt != 0.0 {
-                    for &(k, dt) in &jac.bin_dt[b] {
-                        if let Some(r) = free_pos[k] {
-                            row[r] += bs.dx_dt * dt;
-                        }
+            };
+            // Every draw has its own stream, and the draws are added up in a fixed order: in runs of `RUN` draws, each
+            // run summed in order (the runs in parallel in bounded batches), then the runs one after the other. So the
+            // result depends neither on the number of threads nor on how the work happens to be split among them, while
+            // keeping peak memory independent of `toys`.
+            use rayon::prelude::*;
+            const RUN: usize = 64;
+            const BATCH_RUNS: usize = 32;
+            // squared deviations per cell and per bin sum, bin-total covariance products,
+            // optional per-norm squared deviations, process-by-process covariance products, and toy predictions
+            type Squares = (
+                Vec<f64>,
+                Vec<Vec<f64>>,
+                Vec<Vec<f64>>,
+                Vec<f64>,
+                Vec<Vec<Vec<f64>>>,
+                Vec<ToyPrediction>,
+            );
+            let zero = || -> Squares {
+                (
+                    if bin_totals_only {
+                        Vec::new()
+                    } else {
+                        vec![0.0; nu.len()]
+                    },
+                    if bin_totals_only {
+                        vec![Vec::new(), Vec::new(), vec![0.0; nb]]
+                    } else {
+                        vec![vec![0.0; nb]; 3]
+                    },
+                    if bin_totals_only {
+                        Vec::new()
+                    } else {
+                        channel_bins.iter().map(|c| vec![0.0; c.len()]).collect()
+                    },
+                    if need_norms {
+                        vec![0.0; n_norms]
+                    } else {
+                        Vec::new()
+                    },
+                    if extras.process_covariances {
+                        channel_norm_indices
+                            .iter()
+                            .map(|idxs| vec![vec![0.0; idxs.len()]; idxs.len()])
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    Vec::new(),
+                )
+            };
+            let add = |a: &mut Squares, b: &Squares| {
+                a.0.iter_mut().zip(&b.0).for_each(|(x, y)| *x += y);
+                for s in 0..3 {
+                    a.1[s].iter_mut().zip(&b.1[s]).for_each(|(x, y)| *x += y);
+                }
+                for (x, y) in a.2.iter_mut().zip(&b.2) {
+                    x.iter_mut().zip(y).for_each(|(x, y)| *x += y);
+                }
+                a.3.iter_mut().zip(&b.3).for_each(|(x, y)| *x += y);
+                for (cm_a, cm_b) in a.4.iter_mut().zip(&b.4) {
+                    for (row_a, row_b) in cm_a.iter_mut().zip(cm_b) {
+                        row_a.iter_mut().zip(row_b).for_each(|(x, y)| *x += y);
                     }
                 }
-                if row.iter().any(|&v| v != 0.0) {
-                    *row_slot = row;
+                a.5.extend(b.5.iter().cloned());
+            };
+            // Pre-fit, Combine draws each parameter from its constraint taken as a density of the parameter
+            // (`FitDiagnostics::ToySampler`, the nuisance pdf's `generate`). For a Gaussian constraint that is the normal
+            // draw below. For a Poisson constraint with `gobs` events (a gmN line, a per-process MC-statistics
+            // parameter) it is a gamma density of shape `gobs + 1`: mean and variance `gobs + 1`, not a normal one
+            // around `gobs`. A flat nuisance (lnU, shapeU) has a uniform density over its range. Post-fit, Combine draws
+            // from the fit's covariance, as below.
+            let gamma_drawn: Vec<usize> = if prefit {
+                free.iter()
+                    .copied()
+                    .filter(|k| model.poisson.contains(k))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            // Post-fit, Combine's MC-statistics parameters are parameters of its fit like the others, and one normal draw
+            // from the fit's covariance gives them all. Here each bin's parameter is at its best value for the other
+            // parameters, so the same draw is: its best value at the fit, plus its exact analytic slope in every free
+            // parameter times that parameter's deviation, plus a normal deviation of its own width `s_x` (ARCH-02 / INF-15).
+            // Stored per bin (`slopes_by_bin[b][r]`) for contiguous cache access in exact `0..free.len()` order.
+            let slopes_by_bin: Vec<Vec<f64>> = if prefit || !has_bb || free.is_empty() {
+                Vec::new()
+            } else {
+                let jac = model.sparse_yield_jacobian(params);
+                let bb_sens: Vec<BbBinSens> = (0..nb)
+                    .map(|b| model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false))
+                    .collect();
+                let mut free_pos = vec![None; model.names.len()];
+                for (r, &k) in free.iter().enumerate() {
+                    free_pos[k] = Some(r);
+                }
+                let mut out = vec![Vec::new(); nb];
+                for (b, row_slot) in out.iter_mut().enumerate() {
+                    let bs = bb_sens[b];
+                    if !model.bb[b] || model.channel_mask[b] || model.bb_frozen[b].is_some() {
+                        continue;
+                    }
+                    let mut row = vec![0.0; free.len()];
+                    if bs.dx_dv != 0.0 {
+                        for &(k, dv) in &jac.bin_dv[b] {
+                            if let Some(r) = free_pos[k] {
+                                row[r] += bs.dx_dv * dv;
+                            }
+                        }
+                    }
+                    if bs.dx_dt != 0.0 {
+                        for &(k, dt) in &jac.bin_dt[b] {
+                            if let Some(r) = free_pos[k] {
+                                row[r] += bs.dx_dt * dt;
+                            }
+                        }
+                    }
+                    if row.iter().any(|&v| v != 0.0) {
+                        *row_slot = row;
+                    }
+                }
+                out
+            };
+            let flat_drawn: Vec<usize> = if prefit {
+                free.iter().copied().filter(|&k| model.is_flat(k)).collect()
+            } else {
+                Vec::new()
+            };
+            // What a draw is made around: the fit's point, and pre-fit, for a Gaussian constraint, its observable,
+            // which is where the parameter starts unless it was set by hand
+            let mut centre = params.to_vec();
+            if prefit {
+                for c in &model.constraints {
+                    centre[c.index] = model.gobs[c.index];
                 }
             }
-            out
-        };
-        let flat_drawn: Vec<usize> = if prefit { free.iter().copied().filter(|&k| model.is_flat(k)).collect() } else { Vec::new() };
-        // What a draw is made around: the fit's point, and pre-fit, for a Gaussian constraint, its observable,
-        // which is where the parameter starts unless it was set by hand
-        let mut centre = params.to_vec();
-        if prefit {
-            for c in &model.constraints {
-                centre[c.index] = model.gobs[c.index];
-            }
-        }
-        let n_runs = toys.div_ceil(RUN);
-        let mut sum = zero();
-        for batch_start in (0..n_runs).step_by(BATCH_RUNS) {
-            let batch_end = (batch_start + BATCH_RUNS).min(n_runs);
-            let batch: Vec<Squares> = (batch_start..batch_end)
-                .into_par_iter()
-                .map(|run| {
-                    let mut acc = zero();
-                    let mut z = vec![0.0; free.len()];
-                    let mut p = params.to_vec();
-                    let mut deviation = vec![0.0; free.len()];
-                    let mut shift_t = if has_bb { vec![0.0; nb] } else { Vec::new() };
-                    let mut toy_sum = vec![0.0; nb];
-                    let mut toy_share = if has_bb { vec![0.0; nb] } else { Vec::new() };
-                    let mut total_dev = if bin_totals_only { Vec::new() } else { vec![0.0; nb] };
-                    let mut toy_norm = if need_norms { vec![0.0; n_norms] } else { Vec::new() };
-                    let mut norm_dev = if need_norms { vec![0.0; n_norms] } else { Vec::new() };
-
-                    for toy in run * RUN..((run + 1) * RUN).min(toys) {
-                        let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
-                        let mut rng = Rng::new(stream);
-                        for z_slot in &mut z {
-                            *z_slot = rng.normal(0.0, 1.0);
-                        }
-                        p.copy_from_slice(params);
-                        for (r, &k) in free.iter().enumerate() {
-                            deviation[r] = if is_lower {
-                                (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>()
-                            } else {
-                                (0..free.len()).map(|c| l[(r, c)] * z[c]).sum::<f64>()
-                            };
-                            let (lo, hi) = model.bounds[k];
-                            p[k] = (centre[k] + deviation[r]).clamp(lo, hi);
-                        }
-                        if !gamma_drawn.is_empty() {
-                            // a stream of their own, so that the other parameters' draws are the same with or without them
-                            let mut rng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
-                            for &k in &gamma_drawn {
-                                let (lo, hi) = model.bounds[k];
-                                p[k] = rng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
-                            }
-                        }
-                        if !flat_drawn.is_empty() {
-                            let mut rng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
-                            for &k in &flat_drawn {
-                                let (lo, hi) = model.bounds[k];
-                                p[k] = lo + (hi - lo) * rng.uniform();
-                            }
-                        }
-                        let coeff_t = model.cell_coeffs(&p);
-                        let nt_owned = model.cell_yields_from_coeffs(&p, &coeff_t);
-                        let nt: &[f64] = nt_owned.as_deref().unwrap_or(&coeff_t);
-                        // the MC-stat parameters: at their constraint's centre pre-fit, post-fit following the other parameters
-                        // along their slopes; a normal deviation around that, without a range (Combine makes them in -7 to 7 and
-                        // takes the range away for the fit and its draws, as it does for every Gaussian-constrained nuisance:
-                        // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's
-                        // yields, and so is each process's share of the shift (CMSHistErrorPropagator computes both from the
-                        // processes' current normalisations).
-                        let t_t = if has_bb {
-                            let tt = model.mc_error(&coeff_t);
-                            for b in 0..nb {
-                                let zb = rng.normal(0.0, 1.0) * s_x[b];
-                                let best = if prefit {
-                                    x[b]
-                                } else {
-                                    let slope_dot = if slopes_by_bin.is_empty() || slopes_by_bin[b].is_empty() {
-                                        0.0
-                                    } else {
-                                        slopes_by_bin[b]
-                                            .iter()
-                                            .zip(&deviation)
-                                            .map(|(&s, &d)| s * d)
-                                            .sum::<f64>()
-                                    };
-                                    x[b] + slope_dot
-                                };
-                                shift_t[b] = tt[b] * (best + zb);
-                            }
-                            Some(tt)
+            let n_runs = toys.div_ceil(RUN);
+            let mut sum = zero();
+            for batch_start in (0..n_runs).step_by(BATCH_RUNS) {
+                let batch_end = (batch_start + BATCH_RUNS).min(n_runs);
+                let batch: Vec<Squares> = (batch_start..batch_end)
+                    .into_par_iter()
+                    .map(|run| {
+                        let mut acc = zero();
+                        let mut z = vec![0.0; free.len()];
+                        let mut p = params.to_vec();
+                        let mut deviation = vec![0.0; free.len()];
+                        let mut shift_t = if has_bb { vec![0.0; nb] } else { Vec::new() };
+                        let mut toy_sum = vec![0.0; nb];
+                        let mut toy_share = if has_bb { vec![0.0; nb] } else { Vec::new() };
+                        let mut total_dev = if bin_totals_only {
+                            Vec::new()
                         } else {
-                            None
+                            vec![0.0; nb]
                         };
-                        let share_t = |i: usize| -> f64 {
-                            if let Some(ref tt) = t_t {
-                                let b = model.cell_bin[i];
-                                if model.bb[b] && tt[b] > 0.0 {
-                                    (model.rel_err[i] * coeff_t[i] / tt[b]).powi(2)
+                        let mut toy_norm = if need_norms {
+                            vec![0.0; n_norms]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut norm_dev = if need_norms {
+                            vec![0.0; n_norms]
+                        } else {
+                            Vec::new()
+                        };
+
+                        for toy in run * RUN..((run + 1) * RUN).min(toys) {
+                            let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
+                            let mut rng = Rng::new(stream);
+                            for z_slot in &mut z {
+                                *z_slot = rng.normal(0.0, 1.0);
+                            }
+                            p.copy_from_slice(params);
+                            for (r, &k) in free.iter().enumerate() {
+                                deviation[r] = if is_lower {
+                                    (0..=r).map(|c| l[(r, c)] * z[c]).sum::<f64>()
+                                } else {
+                                    (0..free.len()).map(|c| l[(r, c)] * z[c]).sum::<f64>()
+                                };
+                                let (lo, hi) = model.bounds[k];
+                                p[k] = (centre[k] + deviation[r]).clamp(lo, hi);
+                            }
+                            if !gamma_drawn.is_empty() {
+                                // a stream of their own, so that the other parameters' draws are the same with or without them
+                                let mut rng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
+                                for &k in &gamma_drawn {
+                                    let (lo, hi) = model.bounds[k];
+                                    p[k] = rng.gamma(model.gobs[k] + 1.0).clamp(lo, hi);
+                                }
+                            }
+                            if !flat_drawn.is_empty() {
+                                let mut rng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
+                                for &k in &flat_drawn {
+                                    let (lo, hi) = model.bounds[k];
+                                    p[k] = lo + (hi - lo) * rng.uniform();
+                                }
+                            }
+                            let coeff_t = model.cell_coeffs(&p);
+                            let nt_owned = model.cell_yields_from_coeffs(&p, &coeff_t);
+                            let nt: &[f64] = nt_owned.as_deref().unwrap_or(&coeff_t);
+                            // the MC-stat parameters: at their constraint's centre pre-fit, post-fit following the other parameters
+                            // along their slopes; a normal deviation around that, without a range (Combine makes them in -7 to 7 and
+                            // takes the range away for the fit and its draws, as it does for every Gaussian-constrained nuisance:
+                            // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's
+                            // yields, and so is each process's share of the shift (CMSHistErrorPropagator computes both from the
+                            // processes' current normalisations).
+                            let t_t = if has_bb {
+                                let tt = model.mc_error(&coeff_t);
+                                for b in 0..nb {
+                                    let zb = rng.normal(0.0, 1.0) * s_x[b];
+                                    let best = if prefit {
+                                        x[b]
+                                    } else {
+                                        let slope_dot = if slopes_by_bin.is_empty()
+                                            || slopes_by_bin[b].is_empty()
+                                        {
+                                            0.0
+                                        } else {
+                                            slopes_by_bin[b]
+                                                .iter()
+                                                .zip(&deviation)
+                                                .map(|(&s, &d)| s * d)
+                                                .sum::<f64>()
+                                        };
+                                        x[b] + slope_dot
+                                    };
+                                    shift_t[b] = tt[b] * (best + zb);
+                                }
+                                Some(tt)
+                            } else {
+                                None
+                            };
+                            let share_t = |i: usize| -> f64 {
+                                if let Some(ref tt) = t_t {
+                                    let b = model.cell_bin[i];
+                                    if model.bb[b] && tt[b] > 0.0 {
+                                        (model.rel_err[i] * coeff_t[i] / tt[b]).powi(2)
+                                    } else {
+                                        0.0
+                                    }
                                 } else {
                                     0.0
                                 }
-                            } else {
-                                0.0
-                            }
-                        };
-                        if bin_totals_only {
-                            toy_sum.fill(0.0);
-                            if has_bb {
-                                toy_share.fill(0.0);
-                            }
-                            for (i, &nti) in nt.iter().enumerate() {
-                                let b = model.cell_bin[i];
-                                toy_sum[b] += nti;
-                                if has_bb {
-                                    toy_share[b] += share_t(i);
-                                }
-                            }
-                            for b in 0..nb {
-                                let dev = if has_bb {
-                                    let toy_val = toy_sum[b] + toy_share[b] * shift_t[b];
-                                    toy_val - central_sums[2][b] - shares[2][b] * shift[b]
-                                } else {
-                                    toy_sum[b] - central_sums[2][b]
-                                };
-                                acc.1[2][b] += dev.powi(2);
-                            }
-                            continue;
-                        }
-                        for i in 0..nu.len() {
-                            let dev = if has_bb {
-                                let b = model.cell_bin[i];
-                                nt[i] + share_t(i) * shift_t[b] - nu[i] - share[i] * shift[b]
-                            } else {
-                                nt[i] - nu[i]
                             };
-                            acc.0[i] += dev.powi(2);
-                        }
-                        let mut total_toy_vals = if extras.toy_predictions { vec![0.0; nb] } else { Vec::new() };
-                        for (s, which) in Sum::ALL.iter().enumerate() {
-                            toy_sum.fill(0.0);
-                            if has_bb {
-                                toy_share.fill(0.0);
-                            }
-                            for (i, &nti) in nt.iter().enumerate() {
-                                if which.includes(model.is_signal[i]) {
+                            if bin_totals_only {
+                                toy_sum.fill(0.0);
+                                if has_bb {
+                                    toy_share.fill(0.0);
+                                }
+                                for (i, &nti) in nt.iter().enumerate() {
                                     let b = model.cell_bin[i];
                                     toy_sum[b] += nti;
                                     if has_bb {
                                         toy_share[b] += share_t(i);
                                     }
                                 }
+                                for b in 0..nb {
+                                    let dev = if has_bb {
+                                        let toy_val = toy_sum[b] + toy_share[b] * shift_t[b];
+                                        toy_val - central_sums[2][b] - shares[2][b] * shift[b]
+                                    } else {
+                                        toy_sum[b] - central_sums[2][b]
+                                    };
+                                    acc.1[2][b] += dev.powi(2);
+                                }
+                                continue;
                             }
-                            for b in 0..nb {
-                                let (toy_val, dev) = if has_bb {
-                                    let tv = toy_sum[b] + toy_share[b] * shift_t[b];
-                                    (tv, tv - central_sums[s][b] - shares[s][b] * shift[b])
+                            for i in 0..nu.len() {
+                                let dev = if has_bb {
+                                    let b = model.cell_bin[i];
+                                    nt[i] + share_t(i) * shift_t[b] - nu[i] - share[i] * shift[b]
                                 } else {
-                                    (toy_sum[b], toy_sum[b] - central_sums[s][b])
+                                    nt[i] - nu[i]
                                 };
-                                acc.1[s][b] += dev.powi(2);
-                                if *which == Sum::Total {
-                                    total_dev[b] = dev;
-                                    if extras.toy_predictions {
-                                        total_toy_vals[b] = toy_val;
+                                acc.0[i] += dev.powi(2);
+                            }
+                            let mut total_toy_vals = if extras.toy_predictions {
+                                vec![0.0; nb]
+                            } else {
+                                Vec::new()
+                            };
+                            for (s, which) in Sum::ALL.iter().enumerate() {
+                                toy_sum.fill(0.0);
+                                if has_bb {
+                                    toy_share.fill(0.0);
+                                }
+                                for (i, &nti) in nt.iter().enumerate() {
+                                    if which.includes(model.is_signal[i]) {
+                                        let b = model.cell_bin[i];
+                                        toy_sum[b] += nti;
+                                        if has_bb {
+                                            toy_share[b] += share_t(i);
+                                        }
                                     }
                                 }
-                            }
-                        }
-                        // as Combine's total_covar: products of the deviations from the central values (so the diagonal is the
-                        // square summed for the total's error, bit for bit)
-                        for b in 0..nb {
-                            for (k, &c) in channel_bins[b].iter().enumerate() {
-                                acc.2[b][k] += total_dev[b] * total_dev[c];
-                            }
-                        }
-                        if need_norms {
-                            toy_norm.fill(0.0);
-                            for i in 0..nu.len() {
-                                let val = if has_bb {
-                                    let b = model.cell_bin[i];
-                                    nt[i] + share_t(i) * shift_t[b]
-                                } else {
-                                    nt[i]
-                                };
-                                toy_norm[cell_norm_idx[i]] += val;
-                            }
-                            for m in 0..n_norms {
-                                let d = toy_norm[m] - norm_central[m];
-                                norm_dev[m] = d;
-                                acc.3[m] += d.powi(2);
-                            }
-                            if extras.process_covariances {
-                                for (ci, idxs) in channel_norm_indices.iter().enumerate() {
-                                    for (a, &m1) in idxs.iter().enumerate() {
-                                        for (b, &m2) in idxs.iter().enumerate() {
-                                            acc.4[ci][a][b] += norm_dev[m1] * norm_dev[m2];
+                                for b in 0..nb {
+                                    let (toy_val, dev) = if has_bb {
+                                        let tv = toy_sum[b] + toy_share[b] * shift_t[b];
+                                        (tv, tv - central_sums[s][b] - shares[s][b] * shift[b])
+                                    } else {
+                                        (toy_sum[b], toy_sum[b] - central_sums[s][b])
+                                    };
+                                    acc.1[s][b] += dev.powi(2);
+                                    if *which == Sum::Total {
+                                        total_dev[b] = dev;
+                                        if extras.toy_predictions {
+                                            total_toy_vals[b] = toy_val;
                                         }
                                     }
                                 }
                             }
-                            if extras.toy_predictions {
-                                let process_norms = norm_keys
-                                    .iter()
-                                    .zip(&toy_norm)
-                                    .map(|((ch, proc_name, _), &val)| (ch.clone(), proc_name.clone(), val))
-                                    .collect();
-                                acc.5.push(ToyPrediction {
-                                    toy,
-                                    bin_totals: total_toy_vals,
-                                    process_norms,
-                                });
+                            // as Combine's total_covar: products of the deviations from the central values (so the diagonal is the
+                            // square summed for the total's error, bit for bit)
+                            for b in 0..nb {
+                                for (k, &c) in channel_bins[b].iter().enumerate() {
+                                    acc.2[b][k] += total_dev[b] * total_dev[c];
+                                }
+                            }
+                            if need_norms {
+                                toy_norm.fill(0.0);
+                                for i in 0..nu.len() {
+                                    let val = if has_bb {
+                                        let b = model.cell_bin[i];
+                                        nt[i] + share_t(i) * shift_t[b]
+                                    } else {
+                                        nt[i]
+                                    };
+                                    toy_norm[cell_norm_idx[i]] += val;
+                                }
+                                for m in 0..n_norms {
+                                    let d = toy_norm[m] - norm_central[m];
+                                    norm_dev[m] = d;
+                                    acc.3[m] += d.powi(2);
+                                }
+                                if extras.process_covariances {
+                                    for (ci, idxs) in channel_norm_indices.iter().enumerate() {
+                                        for (a, &m1) in idxs.iter().enumerate() {
+                                            for (b, &m2) in idxs.iter().enumerate() {
+                                                acc.4[ci][a][b] += norm_dev[m1] * norm_dev[m2];
+                                            }
+                                        }
+                                    }
+                                }
+                                if extras.toy_predictions {
+                                    let process_norms = norm_keys
+                                        .iter()
+                                        .zip(&toy_norm)
+                                        .map(|((ch, proc_name, _), &val)| {
+                                            (ch.clone(), proc_name.clone(), val)
+                                        })
+                                        .collect();
+                                    acc.5.push(ToyPrediction {
+                                        toy,
+                                        bin_totals: total_toy_vals,
+                                        process_norms,
+                                    });
+                                }
                             }
                         }
-                    }
-                    acc
-                })
-                .collect();
-            for r in &batch {
-                add(&mut sum, r);
-            }
-        }
-        let (dev_cell, dev, products, dev_norm, dev_proc_cov, preds) = sum;
-        let n = toys as f64;
-        if need_norms {
-            norm_err = dev_norm.iter().map(|d| (d / n).sqrt()).collect();
-        }
-        if extras.process_covariances {
-            proc_cov_mats = dev_proc_cov
-                .iter()
-                .map(|cm| cm.iter().map(|row| row.iter().map(|d| d / n).collect()).collect())
-                .collect();
-        }
-        if extras.toy_predictions {
-            toy_predictions = preds;
-        }
-        (
-            dev_cell.iter().map(|d| (d / n).sqrt()).collect(),
-            dev.iter()
-                .map(|d| d.iter().map(|d| (d / n).sqrt()).collect())
-                .collect(),
-            products.iter().map(|row| row.iter().map(|d| d / n).collect()).collect(),
-        )
-    } else {
-        let j = effective_jacobian(model, params, cov, prefit);
-        if j.iter().any(|v| !v.is_finite()) {
-            return Err(
-                "cannot propagate yield uncertainties: non-finite yield Jacobian".into(),
-            );
-        }
-        let jc = &j * cov;
-        let mut cell_err = Vec::with_capacity(nu.len());
-        for i in 0..nu.len() {
-            let b = model.cell_bin[i];
-            let mc_var = (share[i] * t[b] * s_x[b]).powi(2);
-            let var = jc.row(i).dot(&j.row(i)) + mc_var;
-            let ref_scale = (0..j.ncols())
-                .map(|k| j[(i, k)].powi(2) * cov[(k, k)].abs())
-                .sum::<f64>()
-                + mc_var;
-            cell_err.push(checked_variance_sqrt(var, ref_scale)?);
-        }
-        let mut total_covariance = Vec::new();
-        let mut bin_err = Vec::with_capacity(Sum::ALL.len());
-        for (s, &which) in Sum::ALL.iter().enumerate() {
-            // the Jacobian of each bin's sum, and its variance
-            let mut jb = DMatrix::zeros(nb, model.names.len());
-            for i in 0..nu.len() {
-                if which.includes(model.is_signal[i]) {
-                    let mut row = jb.row_mut(model.cell_bin[i]);
-                    row += j.row(i);
+                        acc
+                    })
+                    .collect();
+                for r in &batch {
+                    add(&mut sum, r);
                 }
             }
-            let jbc = &jb * cov;
-            // the MC-statistical term, independent between bins
-            let mc = |b: usize| (shares[s][b] * t[b] * s_x[b]).powi(2);
-            if which == Sum::Total {
-                total_covariance = (0..nb)
-                    .map(|b| {
-                        channel_bins[b]
-                            .iter()
-                            .map(|&c| {
-                                jbc.row(b).dot(&jb.row(c)) + if c == b { mc(b) } else { 0.0 }
-                            })
+            let (dev_cell, dev, products, dev_norm, dev_proc_cov, preds) = sum;
+            let n = toys as f64;
+            if need_norms {
+                norm_err = dev_norm.iter().map(|d| (d / n).sqrt()).collect();
+            }
+            if extras.process_covariances {
+                proc_cov_mats = dev_proc_cov
+                    .iter()
+                    .map(|cm| {
+                        cm.iter()
+                            .map(|row| row.iter().map(|d| d / n).collect())
                             .collect()
                     })
                     .collect();
             }
-            let mut errs = Vec::with_capacity(nb);
-            for b in 0..nb {
-                let mc_var = mc(b);
-                let var = jbc.row(b).dot(&jb.row(b)) + mc_var;
-                let ref_scale = (0..jb.ncols())
-                    .map(|k| jb[(b, k)].powi(2) * cov[(k, k)].abs())
+            if extras.toy_predictions {
+                toy_predictions = preds;
+            }
+            (
+                dev_cell.iter().map(|d| (d / n).sqrt()).collect(),
+                dev.iter()
+                    .map(|d| d.iter().map(|d| (d / n).sqrt()).collect())
+                    .collect(),
+                products
+                    .iter()
+                    .map(|row| row.iter().map(|d| d / n).collect())
+                    .collect(),
+            )
+        } else {
+            let j = effective_jacobian(model, params, cov, prefit);
+            if j.iter().any(|v| !v.is_finite()) {
+                return Err(
+                    "cannot propagate yield uncertainties: non-finite yield Jacobian".into(),
+                );
+            }
+            let jc = &j * cov;
+            let mut cell_err = Vec::with_capacity(nu.len());
+            for i in 0..nu.len() {
+                let b = model.cell_bin[i];
+                let mc_var = (share[i] * t[b] * s_x[b]).powi(2);
+                let var = jc.row(i).dot(&j.row(i)) + mc_var;
+                let ref_scale = (0..j.ncols())
+                    .map(|k| j[(i, k)].powi(2) * cov[(k, k)].abs())
                     .sum::<f64>()
                     + mc_var;
-                errs.push(checked_variance_sqrt(var, ref_scale)?);
+                cell_err.push(checked_variance_sqrt(var, ref_scale)?);
             }
-            bin_err.push(errs);
-        }
-        if need_norms {
-            // Jacobian of each integrated (channel, process) yield across all bins of its channel
-            let mut jn = DMatrix::zeros(n_norms, model.names.len());
-            let mut bin_shares: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nb];
-            for i in 0..nu.len() {
-                let m = cell_norm_idx[i];
-                let mut row = jn.row_mut(m);
-                row += j.row(i);
-                let b = model.cell_bin[i];
-                if model.bb[b] && share[i] > 0.0 && t[b] > 0.0 && s_x[b] > 0.0 {
-                    bin_shares[b].push((m, share[i]));
-                }
-            }
-            let jnc = &jn * cov;
-            if extras.process_covariances {
-                for (ci, idxs) in channel_norm_indices.iter().enumerate() {
-                    let k = idxs.len();
-                    let mut mat = vec![vec![0.0; k]; k];
-                    let mut mc_diag = vec![0.0; k];
-                    let mut pos_in_ch: HashMap<usize, usize> = HashMap::with_capacity(k);
-                    for (a, &m1) in idxs.iter().enumerate() {
-                        pos_in_ch.insert(m1, a);
-                        for (b, &m2) in idxs.iter().enumerate() {
-                            mat[a][b] = jnc.row(m1).dot(&jn.row(m2));
-                        }
+            let mut total_covariance = Vec::new();
+            let mut bin_err = Vec::with_capacity(Sum::ALL.len());
+            for (s, &which) in Sum::ALL.iter().enumerate() {
+                // the Jacobian of each bin's sum, and its variance
+                let mut jb = DMatrix::zeros(nb, model.names.len());
+                for i in 0..nu.len() {
+                    if which.includes(model.is_signal[i]) {
+                        let mut row = jb.row_mut(model.cell_bin[i]);
+                        row += j.row(i);
                     }
-                    // Shared per-bin BB-lite MC-stat variance across processes in the same bin
-                    for &bin in &of_channel[channel_order[ci].as_str()] {
-                        if model.bb[bin] && t[bin] > 0.0 && s_x[bin] > 0.0 {
-                            let mc_var = (t[bin] * s_x[bin]).powi(2);
-                            for &(m1, s1) in &bin_shares[bin] {
-                                let a = pos_in_ch[&m1];
-                                mc_diag[a] += s1 * s1 * mc_var;
-                                for &(m2, s2) in &bin_shares[bin] {
-                                    let b = pos_in_ch[&m2];
-                                    mat[a][b] += s1 * s2 * mc_var;
+                }
+                let jbc = &jb * cov;
+                // the MC-statistical term, independent between bins
+                let mc = |b: usize| (shares[s][b] * t[b] * s_x[b]).powi(2);
+                if which == Sum::Total {
+                    total_covariance = (0..nb)
+                        .map(|b| {
+                            channel_bins[b]
+                                .iter()
+                                .map(|&c| {
+                                    jbc.row(b).dot(&jb.row(c)) + if c == b { mc(b) } else { 0.0 }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                }
+                let mut errs = Vec::with_capacity(nb);
+                for b in 0..nb {
+                    let mc_var = mc(b);
+                    let var = jbc.row(b).dot(&jb.row(b)) + mc_var;
+                    let ref_scale = (0..jb.ncols())
+                        .map(|k| jb[(b, k)].powi(2) * cov[(k, k)].abs())
+                        .sum::<f64>()
+                        + mc_var;
+                    errs.push(checked_variance_sqrt(var, ref_scale)?);
+                }
+                bin_err.push(errs);
+            }
+            if need_norms {
+                // Jacobian of each integrated (channel, process) yield across all bins of its channel
+                let mut jn = DMatrix::zeros(n_norms, model.names.len());
+                let mut bin_shares: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nb];
+                for i in 0..nu.len() {
+                    let m = cell_norm_idx[i];
+                    let mut row = jn.row_mut(m);
+                    row += j.row(i);
+                    let b = model.cell_bin[i];
+                    if model.bb[b] && share[i] > 0.0 && t[b] > 0.0 && s_x[b] > 0.0 {
+                        bin_shares[b].push((m, share[i]));
+                    }
+                }
+                let jnc = &jn * cov;
+                if extras.process_covariances {
+                    for (ci, idxs) in channel_norm_indices.iter().enumerate() {
+                        let k = idxs.len();
+                        let mut mat = vec![vec![0.0; k]; k];
+                        let mut mc_diag = vec![0.0; k];
+                        let mut pos_in_ch: HashMap<usize, usize> = HashMap::with_capacity(k);
+                        for (a, &m1) in idxs.iter().enumerate() {
+                            pos_in_ch.insert(m1, a);
+                            for (b, &m2) in idxs.iter().enumerate() {
+                                mat[a][b] = jnc.row(m1).dot(&jn.row(m2));
+                            }
+                        }
+                        // Shared per-bin BB-lite MC-stat variance across processes in the same bin
+                        for &bin in &of_channel[channel_order[ci].as_str()] {
+                            if model.bb[bin] && t[bin] > 0.0 && s_x[bin] > 0.0 {
+                                let mc_var = (t[bin] * s_x[bin]).powi(2);
+                                for &(m1, s1) in &bin_shares[bin] {
+                                    let a = pos_in_ch[&m1];
+                                    mc_diag[a] += s1 * s1 * mc_var;
+                                    for &(m2, s2) in &bin_shares[bin] {
+                                        let b = pos_in_ch[&m2];
+                                        mat[a][b] += s1 * s2 * mc_var;
+                                    }
                                 }
                             }
                         }
+                        for (a, &m1) in idxs.iter().enumerate() {
+                            let ref_scale = (0..jn.ncols())
+                                .map(|col| jn[(m1, col)].powi(2) * cov[(col, col)].abs())
+                                .sum::<f64>()
+                                + mc_diag[a];
+                            norm_err[m1] = checked_variance_sqrt(mat[a][a], ref_scale)?;
+                        }
+                        proc_cov_mats[ci] = mat;
                     }
-                    for (a, &m1) in idxs.iter().enumerate() {
-                        let ref_scale = (0..jn.ncols())
-                            .map(|col| jn[(m1, col)].powi(2) * cov[(col, col)].abs())
-                            .sum::<f64>()
-                            + mc_diag[a];
-                        norm_err[m1] = checked_variance_sqrt(mat[a][a], ref_scale)?;
-                    }
-                    proc_cov_mats[ci] = mat;
-                }
-            } else {
-                let mut mc_var_norm = vec![0.0; n_norms];
-                for b in 0..nb {
-                    if model.bb[b] && t[b] > 0.0 && s_x[b] > 0.0 {
-                        let mc_var = (t[b] * s_x[b]).powi(2);
-                        for &(m, s_share) in &bin_shares[b] {
-                            mc_var_norm[m] += s_share * s_share * mc_var;
+                } else {
+                    let mut mc_var_norm = vec![0.0; n_norms];
+                    for b in 0..nb {
+                        if model.bb[b] && t[b] > 0.0 && s_x[b] > 0.0 {
+                            let mc_var = (t[b] * s_x[b]).powi(2);
+                            for &(m, s_share) in &bin_shares[b] {
+                                mc_var_norm[m] += s_share * s_share * mc_var;
+                            }
                         }
                     }
-                }
-                for m in 0..n_norms {
-                    let var = jnc.row(m).dot(&jn.row(m)) + mc_var_norm[m];
-                    let ref_scale = (0..jn.ncols())
-                        .map(|col| jn[(m, col)].powi(2) * cov[(col, col)].abs())
-                        .sum::<f64>()
-                        + mc_var_norm[m];
-                    norm_err[m] = checked_variance_sqrt(var, ref_scale)?;
+                    for m in 0..n_norms {
+                        let var = jnc.row(m).dot(&jn.row(m)) + mc_var_norm[m];
+                        let ref_scale = (0..jn.ncols())
+                            .map(|col| jn[(m, col)].powi(2) * cov[(col, col)].abs())
+                            .sum::<f64>()
+                            + mc_var_norm[m];
+                        norm_err[m] = checked_variance_sqrt(var, ref_scale)?;
+                    }
                 }
             }
-        }
-        (cell_err, bin_err, total_covariance)
-    };
+            (cell_err, bin_err, total_covariance)
+        };
 
     let values: Vec<Vec<f64>> = (0..3)
-        .map(|s| (0..nb).map(|b| central_sums[s][b] + shares[s][b] * shift[b]).collect())
+        .map(|s| {
+            (0..nb)
+                .map(|b| central_sums[s][b] + shares[s][b] * shift[b])
+                .collect()
+        })
         .collect();
     let bins = if bin_totals_only {
         (0..nb)
@@ -1399,7 +1470,12 @@ pub(crate) fn yields_detailed(
             .map(|b| BinYields {
                 processes: (0..nu.len())
                     .filter(|&i| model.cell_bin[i] == b)
-                    .map(|i| (model.cells[i].1.clone(), [nu[i] + share[i] * shift[b], cell_err[i]]))
+                    .map(|i| {
+                        (
+                            model.cells[i].1.clone(),
+                            [nu[i] + share[i] * shift[b], cell_err[i]],
+                        )
+                    })
                     .collect(),
                 total_background: [values[0][b], bin_err[0][b]],
                 total_signal: [values[1][b], bin_err[1][b]],
@@ -1438,7 +1514,8 @@ pub(crate) fn yields_detailed(
                             let va = covariance[a][a];
                             let vb = covariance[b][b];
                             if va > 0.0 && vb > 0.0 {
-                                correlation[a][b] = (covariance[a][b] / (va * vb).sqrt()).clamp(-1.0, 1.0);
+                                correlation[a][b] =
+                                    (covariance[a][b] / (va * vb).sqrt()).clamp(-1.0, 1.0);
                             }
                         }
                     }
@@ -1490,7 +1567,9 @@ pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
         Some(v) => v,
         None => return DMatrix::zeros(n, n),
     };
-    let held: Vec<usize> = (0..res.names.len()).filter(|&a| res.at_bound.contains(&res.names[a])).collect();
+    let held: Vec<usize> = (0..res.names.len())
+        .filter(|&a| res.at_bound.contains(&res.names[a]))
+        .collect();
     let already_zeroed = !held.is_empty()
         && held.iter().all(|&i| res.covariance[(i, i)] == 0.0)
         && res.covariance.iter().all(|v| v.is_finite());
@@ -1515,7 +1594,8 @@ pub fn full_covariance(model: &Model, res: &FitResult) -> DMatrix<f64> {
 fn given(cov: &DMatrix<f64>, held: &[usize]) -> Option<DMatrix<f64>> {
     let n = cov.nrows();
     let rest: Vec<usize> = (0..n).filter(|i| !held.contains(i)).collect();
-    let bb = DMatrix::from_fn(held.len(), held.len(), |r, c| cov[(held[r], held[c])]).try_inverse()?;
+    let bb =
+        DMatrix::from_fn(held.len(), held.len(), |r, c| cov[(held[r], held[c])]).try_inverse()?;
     let ab = DMatrix::from_fn(rest.len(), held.len(), |r, c| cov[(rest[r], held[c])]);
     let reduced = &ab * bb * ab.transpose();
     let mut out = DMatrix::zeros(n, n);
@@ -1663,10 +1743,15 @@ impl LinearityCheck {
         };
         let median_rel_diff = median(rel.iter().map(|r| r.0).collect());
         let median_abs_rel_diff = median(rel.iter().map(|r| r.0.abs()).collect());
-        let (worst_rel_diff, worst_bin) = rel.iter().fold(
-            (rel[0].0, rel[0].1.as_str()),
-            |acc, (r, n)| if r.abs() > acc.0.abs() { (*r, n.as_str()) } else { acc },
-        );
+        let (worst_rel_diff, worst_bin) =
+            rel.iter()
+                .fold((rel[0].0, rel[0].1.as_str()), |acc, (r, n)| {
+                    if r.abs() > acc.0.abs() {
+                        (*r, n.as_str())
+                    } else {
+                        acc
+                    }
+                });
         let n_bins_over = rel
             .iter()
             .filter(|r| r.0.abs() > LINEARITY_BIN_TOLERANCE)
@@ -2044,7 +2129,10 @@ impl Diagnostics {
 fn norms_json(norms: &[NormEntry]) -> Value {
     let mut map = Map::new();
     for entry in norms {
-        map.insert(format!("{}/{}", entry.channel, entry.process), entry.to_json());
+        map.insert(
+            format!("{}/{}", entry.channel, entry.process),
+            entry.to_json(),
+        );
     }
     Value::Object(map)
 }
@@ -2080,7 +2168,11 @@ fn correlation(res: &FitResult) -> Value {
 ///
 /// Returns `(err_lo, err_hi)` — both non-negative magnitudes (`r_hat - r_lo`, `r_hi - r_hat`) —
 /// clamped to `model.bounds[poi]` if a bound is reached before the profile NLL rises by `rise`.
-pub fn profile_poi_interval(model: &Model, best: &FitResult, rise: f64) -> Result<(f64, f64), String> {
+pub fn profile_poi_interval(
+    model: &Model,
+    best: &FitResult,
+    rise: f64,
+) -> Result<(f64, f64), String> {
     let metric = Metric::from_model(model, &best.point, &[]);
     profile_poi_interval_with_metric(model, best, rise, metric.as_ref())
 }
@@ -2092,7 +2184,9 @@ fn profile_poi_interval_with_metric(
     metric: Option<&Metric>,
 ) -> Result<(f64, f64), String> {
     if !(rise.is_finite() && rise > 0.0) {
-        return Err(format!("profile_poi_interval: rise must be finite and positive, got {rise}"));
+        return Err(format!(
+            "profile_poi_interval: rise must be finite and positive, got {rise}"
+        ));
     }
     let Some(mut scan) = PoiProfile::new(model, best, metric)? else {
         return Ok((0.0, 0.0));
@@ -2185,8 +2279,7 @@ impl<'a> PoiProfile<'a> {
             self.metric,
         )?;
         if self.solutions[near].0 != self.best.point[self.k] {
-            let cached: Vec<(f64, f64)> =
-                self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
+            let cached: Vec<(f64, f64)> = self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
             if should_retry_from_best(
                 value,
                 Some(res.nll),
@@ -2421,7 +2514,10 @@ fn fit_entry_detailed(
                 );
                 if let Some(check) = &linearity {
                     if check.adequate {
-                        log(&format!("  linear yield uncertainties checked ({})", check.summary()));
+                        log(&format!(
+                            "  linear yield uncertainties checked ({})",
+                            check.summary()
+                        ));
                     } else {
                         let msg = check.warning();
                         log(&format!("  WARNING: {label}: {msg}"));
@@ -2545,8 +2641,7 @@ impl<'a> ParamProfileScan<'a> {
             self.metric,
         )?;
         if self.solutions[near].0 != self.best.point[self.k] {
-            let cached: Vec<(f64, f64)> =
-                self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
+            let cached: Vec<(f64, f64)> = self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
             if should_retry_from_best(
                 value,
                 Some(res.nll),
@@ -2870,7 +2965,10 @@ pub fn fit_diagnostics_profiled(
             names.join(", "),
             poi
         ));
-        log(&format!("background-only fit (all POIs [{}] = 0):", names.join(", ")));
+        log(&format!(
+            "background-only fit (all POIs [{}] = 0):",
+            names.join(", ")
+        ));
     } else {
         log(&format!("background-only fit ({poi} = 0):"));
     }
@@ -2898,11 +2996,10 @@ pub fn fit_diagnostics_profiled(
             log("signal-plus-background fit (r free, >= 0, initialized from B-only):");
             let mut start = fb_point.clone();
             if model.pois.is_empty() {
-                let poi_idx = model
-                    .names
-                    .iter()
-                    .position(|n| n == &poi)
-                    .ok_or_else(|| format!("fit_diagnostics: POI '{poi}' not found in model"))?;
+                let poi_idx =
+                    model.names.iter().position(|n| n == &poi).ok_or_else(|| {
+                        format!("fit_diagnostics: POI '{poi}' not found in model")
+                    })?;
                 let (lo, hi) = model.bounds[poi_idx];
                 start[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
             } else {
@@ -2913,12 +3010,20 @@ pub fn fit_diagnostics_profiled(
             }
             let first = fit(model, &[], Some(&start), log)?;
             let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
-            if alt.nll < first.nll { alt } else { first }
+            if alt.nll < first.nll {
+                alt
+            } else {
+                first
+            }
         } else {
             log("signal-plus-background fit (r free, >= 0):");
             let fs = fit(model, &[], None, log)?;
             let alt = fit(model, &[], Some(&fb_point), &crate::quiet)?;
-            if alt.nll < fs.nll { alt } else { fs }
+            if alt.nll < fs.nll {
+                alt
+            } else {
+                fs
+            }
         };
         if options.robust_hesse {
             crate::robust_hesse::apply(model, &mut fs, log);
@@ -2938,9 +3043,7 @@ pub fn fit_diagnostics_profiled(
         (Some(entry), Some(detail))
     };
 
-    let want_poi_profile = profile_opts
-        .profile_poi
-        .unwrap_or(!options.robust_hesse);
+    let want_poi_profile = profile_opts.profile_poi.unwrap_or(!options.robust_hesse);
     let mut fit_s_metric: Option<Metric> = None;
     let (r_err_68_lo, r_err_68_hi, r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
         let can_profile = if profile_opts.profile_poi == Some(true) {

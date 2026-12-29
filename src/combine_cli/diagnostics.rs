@@ -15,9 +15,7 @@ use crate::diagnostics::{
 use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
-use crate::multidim::{
-    self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D,
-};
+use crate::multidim::{self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
 use crate::parametric;
 use crate::pyfmt::g;
 use crate::toys::ToyDataset;
@@ -207,7 +205,13 @@ fn nuisance_columns(
 /// comes from the slope of the NLL in the parameter, `slope`: 2 / (|slope| (hi - lo)). A standard deviation is that
 /// of a rise of 0.5; Minuit's error is the one of its error level, `level` (`minuit_level`), the square root of
 /// twice the level times as large, in the angle.
-fn minuit_error(value: f64, (lo, hi): (f64, f64), sigma: f64, slope: Option<f64>, level: f64) -> f64 {
+fn minuit_error(
+    value: f64,
+    (lo, hi): (f64, f64),
+    sigma: f64,
+    slope: Option<f64>,
+    level: f64,
+) -> f64 {
     let range = hi - lo;
     let scale = (2.0 * level).sqrt();
     if !range.is_finite() {
@@ -253,7 +257,10 @@ fn fit_tree(
     let (_, x) = model.expected(&r.point);
     Tree::new(
         name,
-        with_header(header, nuisance_columns(nuisances, model, Some((&r.point, &x)))),
+        with_header(
+            header,
+            nuisance_columns(nuisances, model, Some((&r.point, &x))),
+        ),
     )
 }
 
@@ -269,7 +276,10 @@ fn unfitted_tree(
     nll_ratio: Option<f64>,
 ) -> Tree {
     let header = fit_header(&model.poi, -1, (r, 0.0, 0.0, 0.0), -1, nll_min, nll_ratio);
-    Tree::new(name, with_header(header, nuisance_columns(nuisances, model, None)))
+    Tree::new(
+        name,
+        with_header(header, nuisance_columns(nuisances, model, None)),
+    )
 }
 
 /// A channel of the shapes directories, as Combine lays it out.
@@ -328,7 +338,10 @@ fn shape_channels(card: &Datacard, m: &Model) -> Vec<ShapeChannel> {
                             .iter()
                             .position(|n| *n == mo.name)
                             .is_some_and(|k| {
-                                m.lnn[k].cells.iter().any(|&c| cells.contains(&(c as usize)))
+                                m.lnn[k]
+                                    .cells
+                                    .iter()
+                                    .any(|&c| cells.contains(&(c as usize)))
                             })
                     })
             });
@@ -436,18 +449,20 @@ fn shapes_dir(
             dir.add_histogram(hist(p, format!("{p} in {name}"), fill(p), &|j| value(p, j)))?;
         }
         // a total is the sum of its processes' histograms (`TH1::Add`), so it has the entries of them all
-        let total =
-            |h: &str, title: String, signal: Option<bool>, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
-                let mut sum = hist(h, title, fills(signal), pick);
-                sum.entries = Some(
-                    (w * ch
-                        .processes
-                        .iter()
-                        .filter(|q| signal.is_none_or(|s| q.1 == s))
-                        .count()) as f64,
-                );
-                sum
-            };
+        let total = |h: &str,
+                     title: String,
+                     signal: Option<bool>,
+                     pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
+            let mut sum = hist(h, title, fills(signal), pick);
+            sum.entries = Some(
+                (w * ch
+                    .processes
+                    .iter()
+                    .filter(|q| signal.is_none_or(|s| q.1 == s))
+                    .count()) as f64,
+            );
+            sum
+        };
         dir.add_histogram(total(
             "total",
             format!("Total signal+background in {name}"),
@@ -563,9 +578,7 @@ fn fit_diagnostics_skip_b(
     fd_opts: &FitDiagnosticsOptions,
 ) -> Result<CliDiagnostics, String> {
     if o.init_from_bonly {
-        return Err(
-            "FitDiagnostics: cannot combine --skipBOnlyFit with --initFromBonly".into(),
-        );
+        return Err("FitDiagnostics: cannot combine --skipBOnlyFit with --initFromBonly".into());
     }
     for (i, &n) in model.n_obs.iter().enumerate() {
         diagnostics::try_garwood(n).map_err(|e| {
@@ -1175,11 +1188,8 @@ pub(super) fn fit_diagnostics(
                 let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
                 loaded.apply_to_fit(&mut fs.result)?;
             } else if let Some(save_path) = &o.robust_hesse_save {
-                let captured = crate::robust_hesse::apply_and_capture(
-                    &m,
-                    &mut fs.result,
-                    &combine_warn_log,
-                )?;
+                let captured =
+                    crate::robust_hesse::apply_and_capture(&m, &mut fs.result, &combine_warn_log)?;
                 crate::robust_hesse::save_robust_hesse_json(&captured, save_path)?;
             }
             let cov = diagnostics::full_covariance(&m, &fs.result) * fd_opts.cov_scale;
@@ -1589,14 +1599,7 @@ pub(super) fn fit_diagnostics(
         asimov_toys.as_deref().map(|ts| (ts, true)),
     )?;
     if o.save_workspace {
-        save_workspace_snapshot(
-            &root_path,
-            card_path,
-            &m,
-            best_fit_ref,
-            &o.method,
-            mh(o),
-        )?;
+        save_workspace_snapshot(&root_path, card_path, &m, best_fit_ref, &o.method, mh(o))?;
     }
     Ok(())
 }
@@ -1645,43 +1648,44 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
     let mut row_combos: Vec<Vec<usize>> = Vec::new();
     let mut best_fit_for_track: Option<FitResult> = None;
 
-    let mut push_sb_summary = |r_hat: f64,
-                               r_err: f64,
-                               lo: f64,
-                               hi: f64,
-                               best_combo: &[usize],
-                               lo68_c: Vec<usize>,
-                               hi68_c: Vec<usize>,
-                               bounds_95: Option<(f64, f64, Vec<usize>, Vec<usize>)>| {
-        println!(
-            "Best fit {poi_name}: {}  {}/+{}  (68% CL)",
-            g(r_hat, 6),
-            g(-lo, 6),
-            g(hi, 6)
-        );
-        if let Some((lo95, hi95, _, _)) = &bounds_95 {
+    let mut push_sb_summary =
+        |r_hat: f64,
+         r_err: f64,
+         lo: f64,
+         hi: f64,
+         best_combo: &[usize],
+         lo68_c: Vec<usize>,
+         hi68_c: Vec<usize>,
+         bounds_95: Option<(f64, f64, Vec<usize>, Vec<usize>)>| {
             println!(
-                "Best fit {poi_name}: {}  {}/+{}  (95% CL)",
+                "Best fit {poi_name}: {}  {}/+{}  (68% CL)",
                 g(r_hat, 6),
-                g(-lo95, 6),
-                g(*hi95, 6)
+                g(-lo, 6),
+                g(hi, 6)
             );
-        }
-        rows.push((r_hat, 0.0, toy, 0.5f32));
-        row_combos.push(best_combo.to_vec());
-        rows.push((r_hat - lo, 0.0, toy, 0.16f32));
-        row_combos.push(lo68_c);
-        rows.push((r_hat + hi, 0.0, toy, 0.84f32));
-        row_combos.push(hi68_c);
-        if let Some((lo95, hi95, lo95_c, hi95_c)) = bounds_95 {
-            rows.push((r_hat - lo95, 0.0, toy, 0.025f32));
-            row_combos.push(lo95_c);
-            rows.push((r_hat + hi95, 0.0, toy, 0.975f32));
-            row_combos.push(hi95_c);
-        }
-        rows.push((r_hat, hi.max(lo).max(r_err), toy, -1.0f32));
-        row_combos.push(best_combo.to_vec());
-    };
+            if let Some((lo95, hi95, _, _)) = &bounds_95 {
+                println!(
+                    "Best fit {poi_name}: {}  {}/+{}  (95% CL)",
+                    g(r_hat, 6),
+                    g(-lo95, 6),
+                    g(*hi95, 6)
+                );
+            }
+            rows.push((r_hat, 0.0, toy, 0.5f32));
+            row_combos.push(best_combo.to_vec());
+            rows.push((r_hat - lo, 0.0, toy, 0.16f32));
+            row_combos.push(lo68_c);
+            rows.push((r_hat + hi, 0.0, toy, 0.84f32));
+            row_combos.push(hi68_c);
+            if let Some((lo95, hi95, lo95_c, hi95_c)) = bounds_95 {
+                rows.push((r_hat - lo95, 0.0, toy, 0.025f32));
+                row_combos.push(lo95_c);
+                rows.push((r_hat + hi95, 0.0, toy, 0.975f32));
+                row_combos.push(hi95_c);
+            }
+            rows.push((r_hat, hi.max(lo).max(r_err), toy, -1.0f32));
+            row_combos.push(best_combo.to_vec());
+        };
 
     let tree_sb = if o.skip_sb {
         println!("Done with the background-only fit ({poi_name} = 0)");
@@ -1717,18 +1721,27 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
         let lo = (r_hat - lo68_x).max(0.0);
         let hi = (hi68_x - r_hat).max(0.0);
         let bounds_95 = if o.do95 {
-            let ((lo95_x, lo95_c), (hi95_x, hi95_c)) = discrete_poi_interval(
-                dm,
-                &poi_name,
-                &fs,
-                DELTA_NLL_95_1D,
-                EnvelopeStrategy::Auto,
-            )?;
-            Some(((r_hat - lo95_x).max(0.0), (hi95_x - r_hat).max(0.0), lo95_c, hi95_c))
+            let ((lo95_x, lo95_c), (hi95_x, hi95_c)) =
+                discrete_poi_interval(dm, &poi_name, &fs, DELTA_NLL_95_1D, EnvelopeStrategy::Auto)?;
+            Some((
+                (r_hat - lo95_x).max(0.0),
+                (hi95_x - r_hat).max(0.0),
+                lo95_c,
+                hi95_c,
+            ))
         } else {
             None
         };
-        push_sb_summary(r_hat, r_err, lo, hi, &fs.best_combo, lo68_c, hi68_c, bounds_95);
+        push_sb_summary(
+            r_hat,
+            r_err,
+            lo,
+            hi,
+            &fs.best_combo,
+            lo68_c,
+            hi68_c,
+            bounds_95,
+        );
         if !dm.slots.is_empty() {
             let desc: Vec<String> = dm
                 .slots
@@ -1772,7 +1785,11 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
         )?;
         let iv = &singles[0];
         let r_hat = iv.best;
-        let r_err = if iv.hesse_err.is_finite() { iv.hesse_err } else { 0.0 };
+        let r_err = if iv.hesse_err.is_finite() {
+            iv.hesse_err
+        } else {
+            0.0
+        };
         let (lo, hi) = if o.minos.eq_ignore_ascii_case("none") {
             let (lo_b, hi_b) = dm.base.bounds[poi_idx];
             (
@@ -1791,7 +1808,16 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
                 def_c.clone(),
             )
         });
-        push_sb_summary(r_hat, r_err, lo, hi, &def_c, def_c.clone(), def_c.clone(), bounds_95);
+        push_sb_summary(
+            r_hat,
+            r_err,
+            lo,
+            hi,
+            &def_c,
+            def_c.clone(),
+            def_c.clone(),
+            bounds_95,
+        );
         let ratio = if o.skip_b {
             fs.nll - nll0 + 1.0
         } else {

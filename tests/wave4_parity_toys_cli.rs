@@ -63,8 +63,7 @@ impl Scratch {
     fn open(&self, name: &str) -> RootFile<LocalFile> {
         let path = self.0.join(name);
         RootFile::open(
-            LocalFile::open(&path)
-                .unwrap_or_else(|e| panic!("open local {}: {e}", path.display())),
+            LocalFile::open(&path).unwrap_or_else(|e| panic!("open local {}: {e}", path.display())),
         )
         .unwrap_or_else(|e| panic!("open root {}: {e}", path.display()))
     }
@@ -375,7 +374,10 @@ fn toy_loop_fit_diagnostics_i_toy_and_determinism() {
     let fd_b = dir.open("hepFitDiagnosticsRunB.root");
     let fd_c = dir.open("hepFitDiagnosticsRunC.root");
 
-    assert_eq!(column_i32(&fd_a, "tree_fit_sb", "iToy"), vec![1, 2, 3, 4, 5]);
+    assert_eq!(
+        column_i32(&fd_a, "tree_fit_sb", "iToy"),
+        vec![1, 2, 3, 4, 5]
+    );
     assert_eq!(column_i32(&fd_a, "tree_fit_b", "iToy"), vec![1, 2, 3, 4, 5]);
     let r_a = column_f64(&fd_a, "tree_fit_sb", "r");
     let r_b = column_f64(&fd_b, "tree_fit_sb", "r");
@@ -529,7 +531,10 @@ fn toy_loop_hybrid_new_and_feldman_cousins() {
     // CLI-05 protection preserved: -t without -T still fails with guidance naming -T
     let (_, err_hn) = run_err(&dir, &["combine", "-M", "HybridNew", card_s, "-t", "5"]);
     assert!(err_hn.contains("-T") && err_hn.contains("-t 5"));
-    let (_, err_fc) = run_err(&dir, &["combine", "-M", "FeldmanCousins", card_s, "-t", "5"]);
+    let (_, err_fc) = run_err(
+        &dir,
+        &["combine", "-M", "FeldmanCousins", card_s, "-t", "5"],
+    );
     assert!(err_fc.contains("-T") && err_fc.contains("-t 5"));
 
     // HybridNew -t 5 -T 30 --singlePoint 1.5
@@ -603,7 +608,9 @@ fn toy_loop_hybrid_new_and_feldman_cousins() {
     let fc1 = dir.open("hepCombineTest.FeldmanCousins.mH120.42.root");
     assert_eq!(column_i32(&fc1, "limit", "iToy"), vec![1, 2, 3, 4, 5]);
     let pvals = column_f64(&fc1, "limit", "limit");
-    assert!(pvals.iter().all(|p| p.is_finite() && (0.0..=1.0).contains(p)));
+    assert!(pvals
+        .iter()
+        .all(|p| p.is_finite() && (0.0..=1.0).contains(p)));
 }
 
 // ============================================================================
@@ -643,7 +650,10 @@ fn save_toys_and_replay_root_roundtrip_and_pick_toy() {
     {
         let f = dir.open("hepCombineTest.GenerateOnly.mH120.77.root");
         let keys = f.directory_keys_at("toys").expect("toys directory keys");
-        let names: Vec<String> = latest_cycles(&keys).into_iter().map(|k| k.name.clone()).collect();
+        let names: Vec<String> = latest_cycles(&keys)
+            .into_iter()
+            .map(|k| k.name.clone())
+            .collect();
         for k in 1..=5 {
             assert!(
                 names.contains(&format!("toy_{k}")),
@@ -700,7 +710,9 @@ fn save_toys_and_replay_root_roundtrip_and_pick_toy() {
         "pure ROOT toys/toy_3 replay ({r_root}) must match .toys.json ({r_json})"
     );
     let lim_root = dir.open("hepCombineFromRoot.FitDiagnostics.mH120.root");
-    assert!(column_i32(&lim_root, "limit", "iToy").iter().all(|&x| x == 3));
+    assert!(column_i32(&lim_root, "limit", "iToy")
+        .iter()
+        .all(|&x| x == 3));
 
     // Replay all 5 toys from pure ROOT into Significance -t 5
     run_ok(
@@ -742,7 +754,10 @@ fn save_toys_and_replay_root_roundtrip_and_pick_toy() {
     let keys = asym_f
         .directory_keys_at("toys")
         .expect("toys directory in AsymptoticLimits");
-    let names: Vec<String> = latest_cycles(&keys).into_iter().map(|k| k.name.clone()).collect();
+    let names: Vec<String> = latest_cycles(&keys)
+        .into_iter()
+        .map(|k| k.name.clone())
+        .collect();
     assert!(names.contains(&"toy_1".to_string()));
     assert!(names.contains(&"toy_2".to_string()));
     assert!(names.contains(&"toy_3".to_string()));
@@ -803,7 +818,9 @@ fn read_real_combine_v10_toys_root_and_hybrid_grid_root() {
     let loaded_cnt = toys::load_toys_from_root(&cnt_root, &model_cnt)
         .expect("load real Combine counting toys/toy_N via hep-root 0.8.0");
     assert_eq!(loaded_cnt.len(), 3);
-    assert!(loaded_cnt.iter().all(|t| t.n_obs.len() == 1 && t.n_obs[0] >= 0.0));
+    assert!(loaded_cnt
+        .iter()
+        .all(|t| t.n_obs.len() == 1 && t.n_obs[0] >= 0.0));
 
     // Replay real Combine counting toy #2 through hep-combine FitDiagnostics
     run_ok(
@@ -822,7 +839,9 @@ fn read_real_combine_v10_toys_root_and_hybrid_grid_root() {
         ],
     );
     let lim_cnt = dir.open("hepCombineReplayCnt.FitDiagnostics.mH120.root");
-    assert!(column_i32(&lim_cnt, "limit", "iToy").iter().all(|&x| x == 2));
+    assert!(column_i32(&lim_cnt, "limit", "iToy")
+        .iter()
+        .all(|&x| x == 2));
 
     // 2. Shape card (`shapes * * FAKE`): real Combine frequentist toys + `RooArgSet` `_snapshot`
     let card_sh = dir.write("fake_shape.txt", &fake_shape_card(18.0, 10.0, 10.0));
@@ -1009,8 +1028,16 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
             "42",
         ],
     );
-    let fa = column_f64(&dir.open("hepCombineFreqA.HybridNew.mH120.42.root"), "limit", "limit")[0];
-    let fb = column_f64(&dir.open("hepCombineFreqB.HybridNew.mH120.42.root"), "limit", "limit")[0];
+    let fa = column_f64(
+        &dir.open("hepCombineFreqA.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
+    let fb = column_f64(
+        &dir.open("hepCombineFreqB.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
     assert_eq!(fa, fb, "--frequentist must match --toysFrequentist exactly");
 
     // 2. `--generateNuisances` & `--fitNuisances` combinations
@@ -1060,8 +1087,16 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
             "42",
         ],
     );
-    let g0f1 = column_f64(&dir.open("hepCombineGen0Fit1.HybridNew.mH120.42.root"), "limit", "limit")[0];
-    let g0f0 = column_f64(&dir.open("hepCombineGen0Fit0.HybridNew.mH120.42.root"), "limit", "limit")[0];
+    let g0f1 = column_f64(
+        &dir.open("hepCombineGen0Fit1.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
+    let g0f0 = column_f64(
+        &dir.open("hepCombineGen0Fit0.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
     assert!(g0f1.is_finite() && g0f0.is_finite());
 
     // 3. `--testStat TEV`
@@ -1084,7 +1119,11 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
             "42",
         ],
     );
-    let tev_cls = column_f64(&dir.open("hepCombineTev.HybridNew.mH120.42.root"), "limit", "limit")[0];
+    let tev_cls = column_f64(
+        &dir.open("hepCombineTev.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
     assert!(tev_cls.is_finite() && tev_cls >= 0.0);
 
     // 4. `--fork 1` vs `--fork 2` bit-identical + Convergence reporting (`TOY-02`)
@@ -1126,10 +1165,24 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
             "2",
         ],
     );
-    assert!(out1.contains("Convergence:"), "missing convergence status line:\n{out1}");
-    assert!(out2.contains("Convergence:"), "missing convergence status line:\n{out2}");
-    let fk1 = column_f64(&dir.open("hepCombineFork1.HybridNew.mH120.42.root"), "limit", "limit")[0];
-    let fk2 = column_f64(&dir.open("hepCombineFork2.HybridNew.mH120.42.root"), "limit", "limit")[0];
+    assert!(
+        out1.contains("Convergence:"),
+        "missing convergence status line:\n{out1}"
+    );
+    assert!(
+        out2.contains("Convergence:"),
+        "missing convergence status line:\n{out2}"
+    );
+    let fk1 = column_f64(
+        &dir.open("hepCombineFork1.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
+    let fk2 = column_f64(
+        &dir.open("hepCombineFork2.HybridNew.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
     assert_eq!(fk1, fk2, "--fork 1 and --fork 2 must be bit-identical");
 
     // 5. Small-CLb adaptive refinement (`TOY-01`):
@@ -1138,7 +1191,12 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
     let def_card = counting_card(5.0, 5.0, 12.0);
     let dc = datacard::parse("deficit.txt", &def_card).expect("parse deficit card");
     let def_model = Model::new(&dc, None).expect("deficit model");
-    let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(60).with_seed(42);
+    let opts = HybridNewOptions::default()
+        .with_test_stat(TestStatKind::Lhc)
+        .with_toy_mode(ToyMode::Frequentist)
+        .with_rule(HybridRule::Cls)
+        .with_toys_per_point(60)
+        .with_seed(42);
     let pt = toys::eval_hypo_test_with_clb_refinement(&def_model, 1.0, &opts)
         .expect("adaptive small-CLb single point");
     assert!(
@@ -1161,7 +1219,11 @@ fn hybrid_new_frequentist_nuisance_controls_tev_fork_and_small_clb() {
     let ext_opts = opts.with_toys_per_point(20);
     let ext_pt = toys::eval_hypo_test_with_clb_refinement(&ext_model, 1.0, &ext_opts)
         .expect("extreme deficit single point");
-    assert_eq!(ext_pt.q_b.len(), 200, "should reach adaptive B-only ceiling 10*T=200");
+    assert_eq!(
+        ext_pt.q_b.len(),
+        200,
+        "should reach adaptive B-only ceiling 10*T=200"
+    );
     assert_eq!(ext_pt.clb, 0.0);
     assert!(ext_pt.cls.is_nan(), "CLb==0 must report CLs=NaN, never 0.0");
 }
@@ -1216,9 +1278,21 @@ fn feldman_cousins_bisection_auto_extend_lower_limit_and_lhcfc() {
             "42",
         ],
     );
-    let up_vals = column_f64(&dir.open("hepCombineUpper.FeldmanCousins.mH120.42.root"), "limit", "limit");
-    let lo_vals = column_f64(&dir.open("hepCombineLower.FeldmanCousins.mH120.42.root"), "limit", "limit");
-    assert_eq!(up_vals.len(), 1, "default FeldmanCousins writes 1 upper-limit row");
+    let up_vals = column_f64(
+        &dir.open("hepCombineUpper.FeldmanCousins.mH120.42.root"),
+        "limit",
+        "limit",
+    );
+    let lo_vals = column_f64(
+        &dir.open("hepCombineLower.FeldmanCousins.mH120.42.root"),
+        "limit",
+        "limit",
+    );
+    assert_eq!(
+        up_vals.len(),
+        1,
+        "default FeldmanCousins writes 1 upper-limit row"
+    );
     assert_eq!(lo_vals.len(), 1, "--lowerLimit writes 1 lower-limit row");
     assert!(
         lo_vals[0] > 0.0 && lo_vals[0] < 3.0 && up_vals[0] > 3.0 && up_vals[0] < 8.0,
@@ -1246,7 +1320,11 @@ fn feldman_cousins_bisection_auto_extend_lower_limit_and_lhcfc() {
             "42",
         ],
     );
-    let ext_up = column_f64(&dir.open("hepCombineAutoExt.FeldmanCousins.mH120.42.root"), "limit", "limit")[0];
+    let ext_up = column_f64(
+        &dir.open("hepCombineAutoExt.FeldmanCousins.mH120.42.root"),
+        "limit",
+        "limit",
+    )[0];
     assert!(
         ext_up > 6.5 && ext_up < 15.0,
         "auto-range extension should bracket upper limit above initial r=5 edge, got {ext_up}"
@@ -1259,12 +1337,18 @@ fn feldman_cousins_bisection_auto_extend_lower_limit_and_lhcfc() {
     // At mu = 1.0 (< r_hat): q_LHCFC < 0 and |q_LHCFC| == q_Profile
     let q_lhcfc_lo = toys::evaluate_test_stat(&model, TestStatKind::LhcFc, 1.0).expect("lhcfc lo");
     let q_prof_lo = toys::evaluate_test_stat(&model, TestStatKind::Profile, 1.0).expect("prof lo");
-    assert!(q_lhcfc_lo < -0.1, "LHCFC must be negative when r_hat > mu, got {q_lhcfc_lo}");
+    assert!(
+        q_lhcfc_lo < -0.1,
+        "LHCFC must be negative when r_hat > mu, got {q_lhcfc_lo}"
+    );
     assert!((q_lhcfc_lo.abs() - q_prof_lo).abs() < 1e-5);
     // At mu = 5.0 (> r_hat): q_LHCFC > 0 and q_LHCFC == q_Profile
     let q_lhcfc_hi = toys::evaluate_test_stat(&model, TestStatKind::LhcFc, 5.0).expect("lhcfc hi");
     let q_prof_hi = toys::evaluate_test_stat(&model, TestStatKind::Profile, 5.0).expect("prof hi");
-    assert!(q_lhcfc_hi > 0.1, "LHCFC must be positive when r_hat < mu, got {q_lhcfc_hi}");
+    assert!(
+        q_lhcfc_hi > 0.1,
+        "LHCFC must be positive when r_hat < mu, got {q_lhcfc_hi}"
+    );
     assert!((q_lhcfc_hi - q_prof_hi).abs() < 1e-5);
 }
 
@@ -1279,9 +1363,16 @@ fn combine_filenames_and_higgs_combine_name_alias() {
     let card_s = card.to_str().expect("utf8");
 
     // Default uses hepCombine* / hepFitDiagnostics*
-    run_ok(&dir, &["combine", "-M", "AsymptoticLimits", card_s, "-n", "Def"]);
-    assert!(dir.path("hepCombineDef.AsymptoticLimits.mH120.root").is_file());
-    assert!(!dir.path("higgsCombineDef.AsymptoticLimits.mH120.root").exists());
+    run_ok(
+        &dir,
+        &["combine", "-M", "AsymptoticLimits", card_s, "-n", "Def"],
+    );
+    assert!(dir
+        .path("hepCombineDef.AsymptoticLimits.mH120.root")
+        .is_file());
+    assert!(!dir
+        .path("higgsCombineDef.AsymptoticLimits.mH120.root")
+        .exists());
 
     // `--combineFilenames` produces exact CMS Combine names
     run_ok(
@@ -1296,7 +1387,9 @@ fn combine_filenames_and_higgs_combine_name_alias() {
             "--combineFilenames",
         ],
     );
-    assert!(dir.path("higgsCombineCmsA.FitDiagnostics.mH120.root").is_file());
+    assert!(dir
+        .path("higgsCombineCmsA.FitDiagnostics.mH120.root")
+        .is_file());
     assert!(dir.path("fitDiagnosticsCmsA.root").is_file());
 
     // `--higgsCombineName` alias produces exact CMS Combine names
@@ -1312,7 +1405,9 @@ fn combine_filenames_and_higgs_combine_name_alias() {
             "--higgsCombineName",
         ],
     );
-    assert!(dir.path("higgsCombineCmsB.AsymptoticLimits.mH120.root").is_file());
+    assert!(dir
+        .path("higgsCombineCmsB.AsymptoticLimits.mH120.root")
+        .is_file());
 }
 
 #[test]
@@ -1497,7 +1592,16 @@ fn fit_controls_s0_minos_start_from_prefit_and_tolerances() {
     // 1. `-S 0` freezes all constrained nuisances AND sets `syst == 0` in `limit` tree
     run_ok(
         &dir,
-        &["combine", "-M", "AsymptoticLimits", card_s, "-n", "S0", "-S", "0"],
+        &[
+            "combine",
+            "-M",
+            "AsymptoticLimits",
+            card_s,
+            "-n",
+            "S0",
+            "-S",
+            "0",
+        ],
     );
     run_ok(
         &dir,
@@ -1532,17 +1636,47 @@ fn fit_controls_s0_minos_start_from_prefit_and_tolerances() {
         );
     }
     // Verify `-S 0` on FitDiagnostics and Significance too
-    run_ok(&dir, &["combine", "-M", "Significance", card_s, "-n", "SigS0", "-S", "0"]);
+    run_ok(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "Significance",
+            card_s,
+            "-n",
+            "SigS0",
+            "-S",
+            "0",
+        ],
+    );
     assert_eq!(
-        column_i32(&dir.open("hepCombineSigS0.Significance.mH120.root"), "limit", "syst"),
+        column_i32(
+            &dir.open("hepCombineSigS0.Significance.mH120.root"),
+            "limit",
+            "syst"
+        ),
         vec![0]
     );
-    run_ok(&dir, &["combine", "-M", "FitDiagnostics", card_s, "-n", "FdS0", "-S", "0"]);
-    assert!(
-        column_i32(&dir.open("hepCombineFdS0.FitDiagnostics.mH120.root"), "limit", "syst")
-            .iter()
-            .all(|&s| s == 0)
+    run_ok(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "-n",
+            "FdS0",
+            "-S",
+            "0",
+        ],
     );
+    assert!(column_i32(
+        &dir.open("hepCombineFdS0.FitDiagnostics.mH120.root"),
+        "limit",
+        "syst"
+    )
+    .iter()
+    .all(|&s| s == 0));
 
     // 2. `--minos none`, `--minos poi`, `--minos all` on FitDiagnostics
     run_ok(

@@ -124,7 +124,9 @@ fn card13_formula_node_cap_prevents_stack_overflow_on_huge_flat_chains() {
     );
 
     // All flat binary operator families are bounded by MAX_FORMULA_NODES
-    for op in ["+", "-", "*", "/", "&&", "||", "==", "!=", "<", "<=", ">", ">="] {
+    for op in [
+        "+", "-", "*", "/", "&&", "||", "==", "!=", "<", "<=", ">", ">=",
+    ] {
         let chain = vec!["@0"; MAX_FORMULA_NODES / 2 + 10].join(op);
         let e = formula::parse(&chain).unwrap_err();
         assert!(
@@ -502,7 +504,10 @@ bkgn lnN - 1.10
         .iter()
         .find(|l| l.name == "bkgn")
         .expect("bkgn kept with original name");
-    assert!(!bkgn.flat, "changepdf before definition must leave bkgn as lnN");
+    assert!(
+        !bkgn.flat,
+        "changepdf before definition must leave bkgn as lnN"
+    );
     assert!(
         !c_other.frozen_nuisances.contains(&"bkgn".to_string()),
         "freeze before definition must leave bkgn unfrozen"
@@ -792,7 +797,10 @@ alpha rateParam b1 bkg 1.0 0.5,2
     assert!(datacard::parse("rprange.txt", rprange).is_err());
     let rprange_ok = rprange.replace("0.5,2", "[0.5,2]");
     assert_eq!(
-        datacard::parse("rprange_ok.txt", &rprange_ok).unwrap().rate_params[0].bounds,
+        datacard::parse("rprange_ok.txt", &rprange_ok)
+            .unwrap()
+            .rate_params[0]
+            .bounds,
         Some((0.5, 2.0))
     );
 
@@ -928,9 +936,15 @@ lumi lnN 1.05 1.05
         );
         let bad_path = temp_path(tag);
         assert!(bad.save(&bad_path).is_err(), "{tag}: save should fail");
-        assert!(!bad_path.exists(), "{tag}: failed save must not create file");
+        assert!(
+            !bad_path.exists(),
+            "{tag}: failed save must not create file"
+        );
         let mut m_copy = model.clone();
-        assert!(bad.apply(&mut m_copy, false).is_err(), "{tag}: apply should fail");
+        assert!(
+            bad.apply(&mut m_copy, false).is_err(),
+            "{tag}: apply should fail"
+        );
     }
 }
 

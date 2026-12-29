@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use hep_root::write::{Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError};
+use hep_root::write::{
+    Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError,
+};
 
 use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
 use crate::fit::{fit, FitResult};
@@ -131,14 +133,20 @@ pub(super) fn limit_tree(rows: &[(f64, f64, i32, f32)], mh: f64, seed: i32) -> T
     Tree::new(
         "limit",
         vec![
-            ("limit".into(), Column::F64(rows.iter().map(|r| r.0).collect())),
+            (
+                "limit".into(),
+                Column::F64(rows.iter().map(|r| r.0).collect()),
+            ),
             (
                 "limitErr".into(),
                 Column::F64(rows.iter().map(|r| r.1).collect()),
             ),
             ("mh".into(), Column::F64(vec![mh; n])),
             ("syst".into(), Column::I32(vec![1; n])),
-            ("iToy".into(), Column::I32(rows.iter().map(|r| r.2).collect())),
+            (
+                "iToy".into(),
+                Column::I32(rows.iter().map(|r| r.2).collect()),
+            ),
             ("iSeed".into(), Column::I32(vec![seed; n])),
             ("iChannel".into(), Column::I32(vec![0; n])),
             ("t_cpu".into(), Column::F32(vec![0.0; n])),
@@ -214,7 +222,8 @@ pub(super) fn finalize_limit_tree(
     fit_result: Option<&FitResult>,
 ) -> Result<Tree, String> {
     set_limit_syst(&mut tree, o.systematics);
-    let tracked_params = resolve_tracked(model, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let tracked_params =
+        resolve_tracked(model, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_tracked(model, &o.track_errors, SelectorFlag::TrackErrors)?;
     let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
         Column::F64(v) => v.len(),
@@ -296,7 +305,8 @@ pub(super) fn append_wave3_extra_branches_with_tracked(
                     .iter()
                     .map(|row| row.get(s_idx).copied().unwrap_or(slot.default_index) as i32)
                     .collect();
-                tree.columns.push((slot.index_name.clone(), Column::I32(col)));
+                tree.columns
+                    .push((slot.index_name.clone(), Column::I32(col)));
             }
         }
     }
@@ -308,7 +318,8 @@ pub(super) fn append_wave3_extra_branches_with_tracked(
             }
         }
     }
-    let tracked_params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let tracked_params =
+        resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
     if !tracked_params.is_empty() || !tracked_errors.is_empty() {
         if let Some((param_rows, error_rows)) = per_row_tracked {
@@ -398,7 +409,12 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
     for (k, name) in res.poi_names.iter().enumerate() {
         t.columns.push((
             name.clone(),
-            Column::F32(res.points.iter().map(|pt| pt.poi_values[k] as f32).collect()),
+            Column::F32(
+                res.points
+                    .iter()
+                    .map(|pt| pt.poi_values[k] as f32)
+                    .collect(),
+            ),
         ));
     }
     if let Some(imp) = &res.impact {
@@ -410,7 +426,12 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
                 imp.nuisance_fit[2] as f32,
             ];
             let col: Vec<f32> = (0..res.points.len())
-                .map(|i| canonical.get(i).copied().unwrap_or(imp.nuisance_fit[1] as f32))
+                .map(|i| {
+                    canonical
+                        .get(i)
+                        .copied()
+                        .unwrap_or(imp.nuisance_fit[1] as f32)
+                })
                 .collect();
             t.columns.push((imp.nuisance.clone(), Column::F32(col)));
         }
@@ -426,10 +447,8 @@ pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tre
             res.nll0
         };
         let nll_best = (res.best_nll - nll0) as f32;
-        t.columns.push((
-            "nll".into(),
-            Column::F32(vec![nll_best; res.points.len()]),
-        ));
+        t.columns
+            .push(("nll".into(), Column::F32(vec![nll_best; res.points.len()])));
         t.columns.push((
             "nll0".into(),
             Column::F32(vec![nll0 as f32; res.points.len()]),
@@ -533,7 +552,13 @@ pub(super) fn wave3_fit_tree(
 /// A TH1F with the bins `values` and errors `errors` on `[0, n]` (`CMS_th1x`, as Combine's shapes directories), its
 /// entries the number of bins and its statistics summed from the values as given; titled as Combine titles it, with
 /// its x axis named after the observable.
-pub(super) fn th1f(name: &str, title: &str, x_title: &str, values: &[f64], errors: &[f64]) -> Histogram {
+pub(super) fn th1f(
+    name: &str,
+    title: &str,
+    x_title: &str,
+    values: &[f64],
+    errors: &[f64],
+) -> Histogram {
     let n = values.len();
     let err2: Vec<f64> = errors.iter().map(|e| e * e).collect();
     let mut h = Histogram::new(
@@ -627,7 +652,10 @@ pub(super) fn build_toys_directory(
             &toy_name,
             vec![
                 ("bin_index".into(), Column::I32(bin_indices.clone())),
-                ("channel".into(), Column::StdString(model.channel_of.clone())),
+                (
+                    "channel".into(),
+                    Column::StdString(model.channel_of.clone()),
+                ),
                 ("bin".into(), Column::StdString(model.bins.clone())),
                 ("CMS_th1x".into(), Column::F64(cms_th1x.clone())),
                 ("n_obs".into(), Column::F64(n_obs)),

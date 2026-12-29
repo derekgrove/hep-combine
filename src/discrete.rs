@@ -414,7 +414,12 @@ impl DiscreteModel {
 
         base.discrete_indices = slots
             .iter()
-            .map(|s| (s.index_name.clone(), s.frozen_index.unwrap_or(s.default_index)))
+            .map(|s| {
+                (
+                    s.index_name.clone(),
+                    s.frozen_index.unwrap_or(s.default_index),
+                )
+            })
             .collect();
 
         Ok(Self { base, slots })
@@ -439,9 +444,9 @@ impl DiscreteModel {
 
     /// Total number of active discrete combinations $\prod_s K_s^{\text{active}}$ (saturating).
     pub fn total_combinations(&self) -> usize {
-        self.slots
-            .iter()
-            .fold(1usize, |acc, s| acc.saturating_mul(s.active_indices().len()))
+        self.slots.iter().fold(1usize, |acc, s| {
+            acc.saturating_mul(s.active_indices().len())
+        })
     }
 
     /// Default candidate combination (respecting any `frozen_index`).
@@ -665,7 +670,10 @@ impl DiscreteModel {
     /// Like [`DiscreteModel::freeze_constrained_nuisances_keeping_discrete`], but freezes each
     /// constrained nuisance at its post-fit value in `point` (matching Combine's post-fit
     /// `--snapshotName MultiDimFit --freezeParameters allConstrainedNuisances` breakdown).
-    pub fn freeze_constrained_nuisances_at(&self, point: &[f64]) -> Result<Vec<(String, f64)>, String> {
+    pub fn freeze_constrained_nuisances_at(
+        &self,
+        point: &[f64],
+    ) -> Result<Vec<(String, f64)>, String> {
         if point.len() != self.base.names.len() {
             return Err(format!(
                 "freeze_constrained_nuisances_at: point length ({}) does not match model ({})",
@@ -1237,8 +1245,7 @@ impl ParameterPrior {
                     ));
                 }
                 let z = (val - mean) / sigma;
-                let log_p =
-                    -0.5 * (2.0 * std::f64::consts::PI).ln() - sigma.ln() - 0.5 * z * z;
+                let log_p = -0.5 * (2.0 * std::f64::consts::PI).ln() - sigma.ln() - 0.5 * z * z;
                 Ok((log_p, format!("Normal({mean:.6}, {sigma:.6}^2)")))
             }
         }
@@ -1836,7 +1843,8 @@ fn mvn_log_box_prob(mu: &[f64], sigma_mat: &DMatrix<f64>, bounds: &[(f64, f64)])
     let primes = first_n_primes(d_eff.saturating_sub(1).max(1));
     let shifts: Vec<f64> = (0..d_eff)
         .map(|j| {
-            let bits = splitmix64(0x1A91_ACE0_0001 ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let bits =
+                splitmix64(0x1A91_ACE0_0001 ^ (j as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             ((bits >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
         })
         .collect();
@@ -2106,8 +2114,7 @@ fn ghk_is_refine_log_z(
     }
     let ess = (sum_w * sum_w) / sum_w2;
     let log_mean = max_lt + sum_w.ln() - (N_IS_DRAWS as f64).ln();
-    let log_z = 0.5 * (d as f64) * (2.0 * PI).ln()
-        + (d as f64) * PROPOSAL_SCALE.ln()
+    let log_z = 0.5 * (d as f64) * (2.0 * PI).ln() + (d as f64) * PROPOSAL_SCALE.ln()
         - 0.5 * log_det_h_eff
         + c_pi
         + log_mean;
@@ -2446,9 +2453,7 @@ fn compute_laplace_box_evidence(
             };
             ln_active += term;
         }
-        let free_sub: Vec<usize> = (0..d)
-            .filter(|k| !asymptotic_active.contains(k))
-            .collect();
+        let free_sub: Vec<usize> = (0..d).filter(|k| !asymptotic_active.contains(k)).collect();
         if free_sub.is_empty() {
             (-u_hat + c_pi + ln_active, 0.0)
         } else {
@@ -2479,8 +2484,7 @@ fn compute_laplace_box_evidence(
                 let theta_f: Vec<f64> = (0..df).map(|i| x_f[i] - step_f[i]).collect();
                 let lpb_f = mvn_log_box_prob(&theta_f, &sig_ff, &b_f);
                 let lz = if lpb_f.is_finite() {
-                    -(u_hat - u_shift_f) + 0.5 * (df as f64) * (2.0 * PI).ln()
-                        - 0.5 * ld_ff
+                    -(u_hat - u_shift_f) + 0.5 * (df as f64) * (2.0 * PI).ln() - 0.5 * ld_ff
                         + c_pi
                         + ln_active
                         + lpb_f
@@ -2591,10 +2595,7 @@ pub fn model_average_discrete(
 
     let poi_idx = model.base.primary_poi()?;
     let poi_name = model.base.names[poi_idx].clone();
-    let poi_fixed_val = fixed
-        .iter()
-        .find(|(n, _)| n == &poi_name)
-        .map(|(_, v)| *v);
+    let poi_fixed_val = fixed.iter().find(|(n, _)| n == &poi_name).map(|(_, v)| *v);
 
     let combos: Vec<Vec<usize>> = if model.slots.is_empty() {
         vec![Vec::new()]
@@ -2628,7 +2629,9 @@ pub fn model_average_discrete(
         }
         let sum_w: f64 = raw.iter().sum();
         if !(sum_w > 0.0 && sum_w.is_finite()) {
-            return Err("model_average_discrete: model_prior_weights must have positive sum".into());
+            return Err(
+                "model_average_discrete: model_prior_weights must have positive sum".into(),
+            );
         }
         raw.into_iter().map(|w| w / sum_w).collect()
     } else {
@@ -2928,9 +2931,12 @@ pub fn model_average_discrete(
 
     // Selected-method normalized posterior model probabilities.
     let (weights, laplace_weights, log_total_evidence, free_energy) = match method {
-        ModelAveragingMethod::PenalizedProfile => {
-            (penalized_weights.clone(), Vec::new(), -penalized_fe, penalized_fe)
-        }
+        ModelAveragingMethod::PenalizedProfile => (
+            penalized_weights.clone(),
+            Vec::new(),
+            -penalized_fe,
+            penalized_fe,
+        ),
         ModelAveragingMethod::Aic => (aic_weights.clone(), Vec::new(), -aic_fe, aic_fe),
         ModelAveragingMethod::LaplaceEvidence => {
             for c in &candidates {
@@ -2995,49 +3001,54 @@ pub fn model_average_discrete(
         .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
         .map(|(_, (_, w))| *w)
         .sum();
-    let (bma_poi_estimate, bma_within_variance, bma_between_variance, bma_total_variance, bma_poi_err) =
-        if active_w_sum > 0.0 {
-            let mu_bar: f64 = candidates
+    let (
+        bma_poi_estimate,
+        bma_within_variance,
+        bma_between_variance,
+        bma_total_variance,
+        bma_poi_err,
+    ) = if active_w_sum > 0.0 {
+        let mu_bar: f64 = candidates
+            .iter()
+            .zip(&weights)
+            .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
+            .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_estimate)
+            .sum();
+        let v_between: f64 = candidates
+            .iter()
+            .zip(&weights)
+            .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
+            .map(|(c, (_, w))| (*w / active_w_sum) * (c.poi_estimate - mu_bar).powi(2))
+            .sum();
+        let all_within_finite = candidates
+            .iter()
+            .zip(&weights)
+            .filter(|(_, (_, w))| *w > 1e-12)
+            .all(|(c, _)| c.poi_variance.is_finite() && c.poi_variance >= 0.0);
+        let v_within = if all_within_finite {
+            candidates
                 .iter()
                 .zip(&weights)
-                .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
-                .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_estimate)
-                .sum();
-            let v_between: f64 = candidates
-                .iter()
-                .zip(&weights)
-                .filter(|(c, (_, w))| *w > 0.0 && c.poi_estimate.is_finite())
-                .map(|(c, (_, w))| (*w / active_w_sum) * (c.poi_estimate - mu_bar).powi(2))
-                .sum();
-            let all_within_finite = candidates
-                .iter()
-                .zip(&weights)
-                .filter(|(_, (_, w))| *w > 1e-12)
-                .all(|(c, _)| c.poi_variance.is_finite() && c.poi_variance >= 0.0);
-            let v_within = if all_within_finite {
-                candidates
-                    .iter()
-                    .zip(&weights)
-                    .filter(|(c, (_, w))| *w > 0.0 && c.poi_variance.is_finite())
-                    .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_variance)
-                    .sum()
-            } else {
-                f64::NAN
-            };
-            let v_tot = if v_within.is_finite() {
-                v_within + v_between
-            } else {
-                f64::NAN
-            };
-            let err = if v_tot.is_finite() && v_tot >= 0.0 {
-                v_tot.sqrt()
-            } else {
-                f64::NAN
-            };
-            (mu_bar, v_within, v_between, v_tot, err)
+                .filter(|(c, (_, w))| *w > 0.0 && c.poi_variance.is_finite())
+                .map(|(c, (_, w))| (*w / active_w_sum) * c.poi_variance)
+                .sum()
         } else {
-            (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+            f64::NAN
         };
+        let v_tot = if v_within.is_finite() {
+            v_within + v_between
+        } else {
+            f64::NAN
+        };
+        let err = if v_tot.is_finite() && v_tot >= 0.0 {
+            v_tot.sqrt()
+        } else {
+            f64::NAN
+        };
+        (mu_bar, v_within, v_between, v_tot, err)
+    } else {
+        (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+    };
 
     log(&format!(
         "discrete model-averaging ({}): {poi_name} = {:.5} +/- {:.5} (V_within={:.5}, V_between={:.5}, logZ={:.5})",
@@ -3094,14 +3105,19 @@ fn penalized_model_avg_free_energy(records: &[(Vec<usize>, f64, f64, bool)]) -> 
 /// Exact penalized profile-NLL / Akaike model-averaging weights
 /// $w_{\vec k} \propto \exp(-(\mathrm{NLL}_{\text{pen}}(\vec k) - m))$ (no Laplace
 /// Hessian-determinant or prior-volume Occam factor, `PAR-08`, `REV-25`).
-fn compute_penalized_model_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> Vec<(Vec<usize>, f64)> {
+fn compute_penalized_model_weights(
+    records: &[(Vec<usize>, f64, f64, bool)],
+) -> Vec<(Vec<usize>, f64)> {
     let min_pen = records
         .iter()
         .map(|(_, pen, _, _)| *pen)
         .filter(|v| v.is_finite())
         .fold(f64::INFINITY, f64::min);
     if !min_pen.is_finite() {
-        return records.iter().map(|(c, _, _, _)| (c.clone(), 0.0)).collect();
+        return records
+            .iter()
+            .map(|(c, _, _, _)| (c.clone(), 0.0))
+            .collect();
     }
     let unnorm: Vec<f64> = records
         .iter()
@@ -3115,7 +3131,10 @@ fn compute_penalized_model_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> 
         .collect();
     let total: f64 = unnorm.iter().sum();
     if total <= 0.0 || !total.is_finite() {
-        return records.iter().map(|(c, _, _, _)| (c.clone(), 0.0)).collect();
+        return records
+            .iter()
+            .map(|(c, _, _, _)| (c.clone(), 0.0))
+            .collect();
     }
     records
         .iter()
@@ -3125,7 +3144,10 @@ fn compute_penalized_model_weights(records: &[(Vec<usize>, f64, f64, bool)]) -> 
 }
 
 /// Merge user `fixed` parameters with `inactive_fixed` (user `fixed` always wins on name collisions).
-fn merge_fixed(user_fixed: &[(String, f64)], inactive_fixed: &[(String, f64)]) -> Vec<(String, f64)> {
+fn merge_fixed(
+    user_fixed: &[(String, f64)],
+    inactive_fixed: &[(String, f64)],
+) -> Vec<(String, f64)> {
     let mut out = Vec::with_capacity(user_fixed.len() + inactive_fixed.len());
     for (name, val) in inactive_fixed {
         if !user_fixed.iter().any(|(un, _)| un == name) {
@@ -3181,7 +3203,12 @@ fn evaluate_combo(
 
 /// Deterministic comparison: returns true if `cand` is strictly better than `incumbent`,
 /// breaking exact ties (within `1e-12`) in favor of lexicographically smaller `combo`.
-fn is_better_combo(cand_pen: f64, cand_combo: &[usize], best_pen: f64, best_combo: &[usize]) -> bool {
+fn is_better_combo(
+    cand_pen: f64,
+    cand_combo: &[usize],
+    best_pen: f64,
+    best_combo: &[usize],
+) -> bool {
     if !cand_pen.is_finite() {
         return false;
     }
@@ -3224,8 +3251,10 @@ pub fn fit_discrete_with(
     strategy: EnvelopeStrategy,
     log: &dyn Fn(&str),
 ) -> Result<DiscreteFitResult, String> {
-    fit_discrete_with_evals(model, fixed, start_hint, None, fit_opts, strategy, false, log)
-        .map(|(res, _)| res)
+    fit_discrete_with_evals(
+        model, fixed, start_hint, None, fit_opts, strategy, false, log,
+    )
+    .map(|(res, _)| res)
 }
 
 /// Internal discrete fit returning both the [`DiscreteFitResult`] and every evaluated [`ComboEval`]
@@ -3380,7 +3409,10 @@ fn fit_discrete_with_evals(
                 fit_opts,
             )?;
             // Update per_combo_nll and evals[best_pos] if polishing slightly improved the winner.
-            if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
+            if let Some(rec) = per_combo_nll
+                .iter_mut()
+                .find(|(c, _, _, _)| *c == best_combo)
+            {
                 rec.1 = polished.penalized_nll;
                 rec.2 = polished.raw_nll;
                 rec.3 = polished.fit.converged;
@@ -3893,7 +3925,9 @@ fn build_single_channel_relaxation(
                 // this channel), dropping it without its infimum breaks the lower bound when the
                 // normalized Gamma density exceeds 1 (NLL < 0, `REV-24`). Add (weight / k) * inf.
                 let shares = count_shares.get(i).copied().unwrap_or(0);
-                if shares > 0 && refs.iter().all(|a| target_ch_union.contains(a)) && cc.weight != 0.0
+                if shares > 0
+                    && refs.iter().all(|a| target_ch_union.contains(a))
+                    && cc.weight != 0.0
                 {
                     let inf_val = count_constraint_analytic_infimum(cc, base, fixed);
                     dropped_cc_lb += (cc.weight / (shares as f64)) * inf_val;
@@ -3951,12 +3985,7 @@ fn compute_constraint_shares(
         .base
         .constraints
         .iter()
-        .map(|c| {
-            per_ch_union
-                .iter()
-                .filter(|s| s.contains(&c.index))
-                .count()
-        })
+        .map(|c| per_ch_union.iter().filter(|s| s.contains(&c.index)).count())
         .collect();
     let fc_shares: Vec<usize> = model
         .base
@@ -4055,8 +4084,7 @@ fn fit_relaxation_multistart(
     // Determine free parameter indices (excluding model.constant and merged fixed params).
     let free_indices: Vec<usize> = (0..relaxed.names.len())
         .filter(|&p| {
-            !relaxed.constant.contains(&p)
-                && !merged.iter().any(|(n, _)| n == &relaxed.names[p])
+            !relaxed.constant.contains(&p) && !merged.iter().any(|(n, _)| n == &relaxed.names[p])
         })
         .collect();
     if free_indices.is_empty() {
@@ -4107,10 +4135,7 @@ fn fit_relaxation_multistart(
     }
     if let Some(inc) = incumbent_hint {
         let same_as_hint = start_hint.is_some_and(|h| {
-            h.len() == inc.len()
-                && h.iter()
-                    .zip(inc)
-                    .all(|(a, b)| (a - b).abs() <= 1e-12)
+            h.len() == inc.len() && h.iter().zip(inc).all(|(a, b)| (a - b).abs() <= 1e-12)
         });
         if !same_as_hint {
             try_start(&mut best, inc);
@@ -4534,7 +4559,10 @@ pub fn fit_discrete_bnb_audited(
             Some(&evals[best_pos].fit.point),
             &opts.fit_opts,
         )?;
-        if let Some(rec) = per_combo_nll.iter_mut().find(|(c, _, _, _)| *c == best_combo) {
+        if let Some(rec) = per_combo_nll
+            .iter_mut()
+            .find(|(c, _, _, _)| *c == best_combo)
+        {
             rec.1 = polished.penalized_nll;
             rec.2 = polished.raw_nll;
             rec.3 = polished.fit.converged;
@@ -4563,9 +4591,7 @@ pub fn fit_discrete_bnb_audited(
             "BMA weights and free energy were computed over the {candidates_evaluated}/{total_leaves} combinations evaluated by {resolved_strategy:?} and are not exact over the full discrete space; use EnvelopeStrategy::Exhaustive or model_average_discrete for exact BMA"
         ));
     }
-    if audit.false_prune_count > 0
-        && !warnings.iter().any(|w| w.contains("false prune"))
-    {
+    if audit.false_prune_count > 0 && !warnings.iter().any(|w| w.contains("false prune")) {
         warnings.push(format!(
             "BranchAndBound pruned-leaf audit detected {} false prune(s) out of {} audited pruned leaves (worst_winner_gap = {:.6})",
             audit.false_prune_count, audit.audited_pruned_leaves, audit.worst_winner_gap
@@ -4645,12 +4671,9 @@ fn merge_audited_and_complete_exhaustive(
     for ev in bnb_evals.into_iter().chain(audited_evals) {
         let replace = match merged_map.get(&ev.combo) {
             None => true,
-            Some(prev) => is_better_combo(
-                ev.penalized_nll,
-                &ev.combo,
-                prev.penalized_nll,
-                &prev.combo,
-            ),
+            Some(prev) => {
+                is_better_combo(ev.penalized_nll, &ev.combo, prev.penalized_nll, &prev.combo)
+            }
         };
         if replace {
             merged_map.insert(ev.combo.clone(), ev);
@@ -4814,8 +4837,7 @@ fn solve_branch_and_bound_with_audit(
             .map(|p| (solo.names[p].clone(), solo.initial[p]))
             .collect();
         let merged = merge_fixed(fixed, &unused_fixed);
-        let seed =
-            splitmix64(0xCC01_0001 ^ (cc_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let seed = splitmix64(0xCC01_0001 ^ (cc_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let res = fit_relaxation_multistart(
             &solo,
             &merged,
@@ -4965,9 +4987,7 @@ fn solve_branch_and_bound_with_audit(
             .collect::<Result<Vec<_>, _>>()?;
 
         options.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let min_lb = options
-            .first()
-            .map_or(f64::NEG_INFINITY, |(_, v)| *v);
+        let min_lb = options.first().map_or(f64::NEG_INFINITY, |(_, v)| *v);
         let max_lb = options
             .iter()
             .map(|(_, v)| *v)
@@ -5155,9 +5175,7 @@ fn solve_branch_and_bound_with_audit(
                 next_lb,
                 st.best_pen,
             );
-            if st.best_pen.is_finite()
-                && next_lb.is_finite()
-                && next_lb - next_margin > st.best_pen
+            if st.best_pen.is_finite() && next_lb.is_finite() && next_lb - next_margin > st.best_pen
             {
                 // Options are sorted ascending by `lb`: record all pruned remaining siblings.
                 for (rem_local, rem_lb) in &grp.options[opt_idx..] {
@@ -5353,9 +5371,13 @@ fn solve_branch_and_bound_with_audit(
                     let mut def_raw = 0usize;
                     let mut matched = true;
                     for d in sub.depth..n_groups {
-                        let local_def: Vec<usize> =
-                            groups[d].slot_indices.iter().map(|&s| default_combo[s]).collect();
-                        if let Some(pos) = groups[d].options.iter().position(|(l, _)| *l == local_def)
+                        let local_def: Vec<usize> = groups[d]
+                            .slot_indices
+                            .iter()
+                            .map(|&s| default_combo[s])
+                            .collect();
+                        if let Some(pos) =
+                            groups[d].options.iter().position(|(l, _)| *l == local_def)
                         {
                             def_raw += pos * suffix_leaves[d + 1];
                         } else {
@@ -5406,8 +5428,7 @@ fn solve_branch_and_bound_with_audit(
                 if slack < min_slack {
                     min_slack = slack;
                 }
-                let margin =
-                    bnb_prune_margin(fit_opts.tolerance, n_sub_eff, leaf_lb, achieved_pen);
+                let margin = bnb_prune_margin(fit_opts.tolerance, n_sub_eff, leaf_lb, achieved_pen);
                 if leaf_lb > achieved_pen + margin {
                     bound_violation_count += 1;
                 }
@@ -5681,8 +5702,8 @@ fn build_grid_point_info(
     } else {
         f64::NAN
     };
-    let all_combos_evaluated = res.resolved_strategy == EnvelopeStrategy::Exhaustive
-        && combo_evals.len() == total_combos;
+    let all_combos_evaluated =
+        res.resolved_strategy == EnvelopeStrategy::Exhaustive && combo_evals.len() == total_combos;
     GridPointInfo {
         poi_val,
         penalized_nll: res.penalized_nll,
@@ -5967,11 +5988,7 @@ pub fn profile_envelope_1d(
             }
         }
     }
-    if !bma_is_exact
-        && !warnings
-            .iter()
-            .any(|w| w.contains("bma_delta_2nll"))
-    {
+    if !bma_is_exact && !warnings.iter().any(|w| w.contains("bma_delta_2nll")) {
         warnings.push(format!(
             "bma_delta_2nll curve was computed over strategy-dependent evaluated subsets ({resolved_strategy:?}) rather than all {} combinations; use EnvelopeStrategy::Exhaustive for exact BMA",
             all_combos.len()
@@ -6275,10 +6292,12 @@ fn find_one_sided_envelope_crossing(
     if can_prune {
         let mut pruned_with_nll: Vec<(Vec<usize>, f64)> = Vec::new();
         for combo in all_combos {
-            let is_endpoint_winner =
-                combo == &lo_info.best_combo || combo == &hi_info.best_combo;
+            let is_endpoint_winner = combo == &lo_info.best_combo || combo == &hi_info.best_combo;
             let prunable = !is_endpoint_winner
-                && match (lo_info.combo_evals.get(combo), hi_info.combo_evals.get(combo)) {
+                && match (
+                    lo_info.combo_evals.get(combo),
+                    hi_info.combo_evals.get(combo),
+                ) {
                     (Some(ea), Some(eb)) => {
                         ea.converged
                             && eb.converged
@@ -6344,10 +6363,14 @@ fn find_one_sided_envelope_crossing(
             .map(|(c, s)| (c.clone(), s.point.clone()))
             .collect()
     };
-    let mut warm_history: Vec<(f64, ComboHintMap)> =
-        vec![(a, extract_warm_map(&lo_info)), (b, extract_warm_map(&hi_info))];
-    let mut best_pt_history: Vec<(f64, Vec<f64>)> =
-        vec![(a, lo_info.best_point.clone()), (b, hi_info.best_point.clone())];
+    let mut warm_history: Vec<(f64, ComboHintMap)> = vec![
+        (a, extract_warm_map(&lo_info)),
+        (b, extract_warm_map(&hi_info)),
+    ];
+    let mut best_pt_history: Vec<(f64, Vec<f64>)> = vec![
+        (a, lo_info.best_point.clone()),
+        (b, hi_info.best_point.clone()),
+    ];
 
     let mut eval_bracket = |x: f64| -> f64 {
         if let Some(&(_, cached)) = f_cache.iter().find(|&&(cx, _)| cx == x) {
@@ -6980,8 +7003,7 @@ fn find_one_sided_crossing_sigma(
         // Bracketed strictly between r_hat (f = -1) and mu_inj (f > 0).
         let mut x_in = r_hat;
         let mut x_out = mu_inj;
-        let x_guess =
-            r_hat + (mu_inj - r_hat) / (delta_inj / target_2dnll).sqrt().max(1.0 + 1e-6);
+        let x_guess = r_hat + (mu_inj - r_hat) / (delta_inj / target_2dnll).sqrt().max(1.0 + 1e-6);
         if (x_guess - x_in).abs() > xtol && (x_out - x_guess).abs() > xtol {
             let fg = eval_delta_minus_1(x_guess);
             if fg.is_finite() {
@@ -7242,7 +7264,13 @@ fn compute_fixed_toy_sample(
     let target_2dnll_95 = 2.0 * DELTA_NLL_95_1D;
     let eval_delta_minus_1 = |x: f64| -> f64 {
         let fixed = [(poi_name.to_string(), x)];
-        match evaluate_combo(toy_model, fit_combo, &fixed, Some(&fit.point), fit_opts_fast) {
+        match evaluate_combo(
+            toy_model,
+            fit_combo,
+            &fixed,
+            Some(&fit.point),
+            fit_opts_fast,
+        ) {
             Ok(ev) if ev.raw_nll.is_finite() => {
                 (2.0 * (ev.raw_nll - min_raw_nll)).max(0.0) - target_2dnll
             }
@@ -7383,18 +7411,10 @@ fn summarize_bias_cell(
     let median_pull = sample_median(&pulls);
 
     let (pull_width, pull_width_err) = if n_pulls >= 2 {
-        let var: f64 = pulls
-            .iter()
-            .map(|&p| (p - mean_pull).powi(2))
-            .sum::<f64>()
-            / (npf - 1.0);
+        let var: f64 = pulls.iter().map(|&p| (p - mean_pull).powi(2)).sum::<f64>() / (npf - 1.0);
         let sd = var.max(0.0).sqrt();
         let se_sd = if n_pulls >= 4 && sd > 1e-15 {
-            let mu4: f64 = pulls
-                .iter()
-                .map(|&p| (p - mean_pull).powi(4))
-                .sum::<f64>()
-                / npf;
+            let mu4: f64 = pulls.iter().map(|&p| (p - mean_pull).powi(4)).sum::<f64>() / npf;
             let var_s2 = (mu4 - ((npf - 3.0) / (npf - 1.0)) * var * var) / npf;
             if var_s2 > 0.0 && var_s2.is_finite() {
                 var_s2.sqrt() / (2.0 * sd)
@@ -7667,12 +7687,14 @@ pub fn run_bias_study(
                 _ => 10.0_f64.max(2.0 * floor_margin),
             };
             if fit_template.base.bounds[poi_idx].0 > mu_inj - min_margin {
-                fit_template.base.bounds[poi_idx].0 =
-                    fit_template.base.bounds[poi_idx].0.min(mu_inj - expand_margin);
+                fit_template.base.bounds[poi_idx].0 = fit_template.base.bounds[poi_idx]
+                    .0
+                    .min(mu_inj - expand_margin);
             }
             if fit_template.base.bounds[poi_idx].1 < mu_inj + min_margin {
-                fit_template.base.bounds[poi_idx].1 =
-                    fit_template.base.bounds[poi_idx].1.max(mu_inj + expand_margin);
+                fit_template.base.bounds[poi_idx].1 = fit_template.base.bounds[poi_idx]
+                    .1
+                    .max(mu_inj + expand_margin);
             }
 
             // Per-toy parallel generation + fitting.
@@ -7686,7 +7708,8 @@ pub fn run_bias_study(
                 .map(|toy_idx| -> Result<ToyOutcome, String> {
                     let toy_seed = derive_toy_seed(cfg.seed, t_idx, m_idx, toy_idx);
                     let mut rng = Rng::new(toy_seed);
-                    let toy_model = fit_template.with_toy_from(truth_combo, &gen_params, &mut rng)?;
+                    let toy_model =
+                        fit_template.with_toy_from(truth_combo, &gen_params, &mut rng)?;
 
                     let mut fixed_samples = if cfg.fit_fixed_combos {
                         vec![None; all_fit_combos.len()]
@@ -7703,13 +7726,8 @@ pub fn run_bias_study(
                         let mut best_point: Option<Vec<f64>> = None;
 
                         for (c_idx, fit_combo) in all_fit_combos.iter().enumerate() {
-                            let ev = evaluate_combo(
-                                &toy_model,
-                                fit_combo,
-                                &[],
-                                None,
-                                &fit_opts_cov,
-                            )?;
+                            let ev =
+                                evaluate_combo(&toy_model, fit_combo, &[], None, &fit_opts_cov)?;
                             fixed_samples[c_idx] = compute_fixed_toy_sample(
                                 &toy_model,
                                 fit_combo,
@@ -7731,12 +7749,8 @@ pub fn run_bias_study(
                             if better {
                                 best_pen = ev.penalized_nll;
                                 best_combo_idx = Some(c_idx);
-                                best_r_hat = ev
-                                    .fit
-                                    .point
-                                    .get(poi_idx)
-                                    .copied()
-                                    .filter(|v| v.is_finite());
+                                best_r_hat =
+                                    ev.fit.point.get(poi_idx).copied().filter(|v| v.is_finite());
                                 best_hesse_err = extract_poi_val_err(&ev.fit, &poi_name, poi_idx)
                                     .map(|(_, err)| err);
                                 best_point = Some(ev.fit.point);
@@ -7847,8 +7861,7 @@ pub fn run_bias_study(
                 .collect::<Result<Vec<_>, _>>()?;
 
             // Aggregate envelope cell first, then each fixed-combo cell (if requested).
-            let env_collected: Vec<BiasSample> =
-                outcomes.iter().filter_map(|(e, _)| *e).collect();
+            let env_collected: Vec<BiasSample> = outcomes.iter().filter_map(|(e, _)| *e).collect();
             let env_cell = summarize_bias_cell(
                 truth_label.clone(),
                 "envelope".to_string(),
@@ -8150,11 +8163,17 @@ mod tests {
 
         // Large objective scale increases margin proportionally.
         let m_large = bnb_prune_margin(1e-6, 3, 1e8, 1e8);
-        assert!(m_large > 5e-2, "expected scaled margin at NLL=1e8, got {m_large}");
+        assert!(
+            m_large > 5e-2,
+            "expected scaled margin at NLL=1e8, got {m_large}"
+        );
 
         // Looser fit tolerance scales margin proportionally.
         let m_loose = bnb_prune_margin(1e-3, 4, 20.0, 22.0);
-        assert!(m_loose >= 0.1, "expected margin >= 0.1 at fit_tol=1e-3, got {m_loose}");
+        assert!(
+            m_loose >= 0.1,
+            "expected margin >= 0.1 at fit_tol=1e-3, got {m_loose}"
+        );
     }
 
     /// Directly verify 0 of 128 bound violations (`lower_bound(k) <= achieved(k) + margin`) on
@@ -8322,9 +8341,15 @@ mod tests {
                     ("B".into(), 1.0, 200.0, vec![(125.0, -160.0)])
                 };
                 let counts = make_counts(20000.0, f_exp, 2.0, &bumps);
-                let nb = base.add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5)).unwrap();
-                let lam = base.add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4)).unwrap();
-                let alp = base.add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05)).unwrap();
+                let nb = base
+                    .add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5))
+                    .unwrap();
+                let lam = base
+                    .add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4))
+                    .unwrap();
+                let alp = base
+                    .add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05))
+                    .unwrap();
                 let sig = Pdf::Gaussian(Gaussian {
                     obs_idx: 0,
                     mean: ParamRef::Const(125.0),
@@ -8338,7 +8363,8 @@ mod tests {
                     obs_idx: 0,
                     alpha: ParamRef::Param(alp),
                 });
-                let data = BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
+                let data =
+                    BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
                 base.add_channel(ParametricChannel::BinnedParametric {
                     name: format!("cat{tag}"),
                     observable: format!("m_{tag}"),
@@ -8347,7 +8373,8 @@ mod tests {
                         ParamComponent {
                             name: "sig".into(),
                             pdf: sig,
-                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx]).unwrap(),
+                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx])
+                                .unwrap(),
                             is_signal: true,
                         },
                         ParamComponent {
@@ -8394,9 +8421,15 @@ mod tests {
             .enumerate()
             {
                 let counts = make_counts(20000.0, f_exp, sig_w, &bumps);
-                let nb = base.add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5)).unwrap();
-                let lam = base.add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4)).unwrap();
-                let alp = base.add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05)).unwrap();
+                let nb = base
+                    .add_param(format!("nb_{tag}"), 20000.0, (1.0, 4e5))
+                    .unwrap();
+                let lam = base
+                    .add_param(format!("lam_{tag}"), -0.03, (-0.5, -1e-4))
+                    .unwrap();
+                let alp = base
+                    .add_param(format!("alp_{tag}"), -4.083, (-30.0, -0.05))
+                    .unwrap();
                 let sig = Pdf::Gaussian(Gaussian {
                     obs_idx: 0,
                     mean: ParamRef::Param(mh_idx),
@@ -8410,7 +8443,8 @@ mod tests {
                     obs_idx: 0,
                     alpha: ParamRef::Param(alp),
                 });
-                let data = BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
+                let data =
+                    BinnedParametricData::new(format!("m_{tag}"), edges.clone(), counts).unwrap();
                 base.add_channel(ParametricChannel::BinnedParametric {
                     name: format!("cat{tag}"),
                     observable: format!("m_{tag}"),
@@ -8419,7 +8453,8 @@ mod tests {
                         ParamComponent {
                             name: "sig".into(),
                             pdf: sig,
-                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx]).unwrap(),
+                            yield_ref: ParamRef::from_expr_str(&format!("{s} * @0"), vec![r_idx])
+                                .unwrap(),
                             is_signal: true,
                         },
                         ParamComponent {
@@ -8492,14 +8527,7 @@ mod tests {
                 no_crossing: true,
             });
         }
-        let cell = summarize_bias_cell(
-            "exp".into(),
-            "envelope".into(),
-            0.25,
-            10,
-            samples,
-            0.14,
-        );
+        let cell = summarize_bias_cell("exp".into(), "envelope".into(), 0.25, 10, samples, 0.14);
         assert_eq!(cell.n_converged, 10);
         assert_eq!(cell.n_at_poi_bound, 2);
         assert_eq!(cell.n_no_crossing, 2);
@@ -8531,7 +8559,10 @@ mod tests {
         assert!((inc.median_pull - 0.25).abs() < 1e-12);
         assert_eq!(inc.verdict, BiasVerdict::Inconclusive);
         assert!(!inc.statistically_significant_bias);
-        assert!(!inc.passed, "REV-27: Inconclusive cell must NOT report passed=true");
+        assert!(
+            !inc.passed,
+            "REV-27: Inconclusive cell must NOT report passed=true"
+        );
     }
 
     #[test]
@@ -8540,7 +8571,10 @@ mod tests {
         // Exact half-line and symmetric intervals
         assert!((log_norm_interval_prob(f64::NEG_INFINITY, 0.0) + LN_2).abs() < 1e-15);
         assert!((log_norm_interval_prob(0.0, f64::INFINITY) + LN_2).abs() < 1e-15);
-        assert_eq!(log_norm_interval_prob(f64::NEG_INFINITY, f64::INFINITY), 0.0);
+        assert_eq!(
+            log_norm_interval_prob(f64::NEG_INFINITY, f64::INFINITY),
+            0.0
+        );
         // Deep 10-sigma tail stays finite and accurate (no underflow!)
         let lp10 = log_norm_interval_prob(10.0, 20.0);
         assert!(lp10.is_finite() && lp10 < -50.0);
@@ -8607,7 +8641,10 @@ mod tests {
         );
         let inf2 = count_constraint_analytic_infimum(&cc2, &base_clipped, &[]);
         let exact2 = 10.0 - 2.0 * (10.0_f64).ln() + ln_gamma(3.0) + (1e-3_f64).ln();
-        assert!((inf2 - exact2).abs() < 1e-12, "inf2={inf2} vs exact2={exact2}");
+        assert!(
+            (inf2 - exact2).abs() < 1e-12,
+            "inf2={inf2} vs exact2={exact2}"
+        );
 
         // 0 < gamma < 1 with u_lo = 0 => unbounded below => -inf (never falsely prunes).
         let mut base_sing = ParametricModel::new();
@@ -8619,7 +8656,10 @@ mod tests {
             ParamRef::Const(1.0),
             ParamRef::Param(q3),
         );
-        assert_eq!(count_constraint_analytic_infimum(&cc3, &base_sing, &[]), f64::NEG_INFINITY);
+        assert_eq!(
+            count_constraint_analytic_infimum(&cc3, &base_sing, &[]),
+            f64::NEG_INFINITY
+        );
     }
 
     #[test]
@@ -8633,8 +8673,12 @@ mod tests {
         let mut slots = Vec::new();
         for cat in 0..2 {
             let ev: Vec<f64> = (0..60).map(|_| rng.normal(0.5, 0.5)).collect();
-            let m0 = base.add_param(format!("m0_{cat}"), 0.0, (-5.0, 5.0)).unwrap();
-            let m1 = base.add_param(format!("m1_{cat}"), 0.0, (-5.0, 5.0)).unwrap();
+            let m0 = base
+                .add_param(format!("m0_{cat}"), 0.0, (-5.0, 5.0))
+                .unwrap();
+            let m1 = base
+                .add_param(format!("m1_{cat}"), 0.0, (-5.0, 5.0))
+                .unwrap();
             let p0 = Pdf::Gaussian(Gaussian {
                 obs_idx: 0,
                 mean: ParamRef::Param(m0),

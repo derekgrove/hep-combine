@@ -65,10 +65,8 @@ impl Scratch {
 
     fn open(&self, rel: &str) -> RootFile<LocalFile> {
         let p = self.path(rel);
-        RootFile::open(
-            LocalFile::open(&p).unwrap_or_else(|e| panic!("open {}: {e}", p.display())),
-        )
-        .unwrap_or_else(|e| panic!("open root {}: {e}", p.display()))
+        RootFile::open(LocalFile::open(&p).unwrap_or_else(|e| panic!("open {}: {e}", p.display())))
+            .unwrap_or_else(|e| panic!("open root {}: {e}", p.display()))
     }
 }
 
@@ -110,7 +108,9 @@ fn run_err(dir: &Scratch, args: &[&str]) -> (String, String) {
 }
 
 fn column_f64(file: &RootFile<LocalFile>, tree: &str, branch: &str) -> Vec<f64> {
-    let t = file.tree(tree).unwrap_or_else(|e| panic!("tree {tree}: {e}"));
+    let t = file
+        .tree(tree)
+        .unwrap_or_else(|e| panic!("tree {tree}: {e}"));
     let b = t
         .branch(branch)
         .unwrap_or_else(|| panic!("{tree} has no branch {branch}"));
@@ -442,7 +442,8 @@ global_observables = ["pois_gobs", "g2_xobs", "g3_xobs"]
     let expected_g2 = dev(16.0 / 1.85, 8.0);
     // - gamma_p3: obs = 25, gamma = 9.4, beta = 2.6, mu = 1.0 => y = 24, u = 24/2.6
     let u3: f64 = 24.0 / 2.6;
-    let expected_g3 = u3 - (9.4 - 1.0) * u3.ln() + statrs::function::gamma::ln_gamma(9.4) + 2.6_f64.ln();
+    let expected_g3 =
+        u3 - (9.4 - 1.0) * u3.ln() + statrs::function::gamma::ln_gamma(9.4) + 2.6_f64.ln();
     let expected_total = expected_pois + expected_g1 + expected_g2 + expected_g3;
     assert!(
         (nll_masked - expected_total).abs() < 1e-12,
@@ -551,9 +552,8 @@ pdf_index discrete
             ws_path.display()
         ),
     );
-    let cw_gmn =
-        compile_parametric_datacard(&card_path, "125", &CompileOptions::default(), &quiet)
-            .expect("compile parametric gmN card");
+    let cw_gmn = compile_parametric_datacard(&card_path, "125", &CompileOptions::default(), &quiet)
+        .expect("compile parametric gmN card");
     assert_eq!(cw_gmn.model.channels.len(), 1);
     assert_eq!(cw_gmn.model.channels[0].name(), "ch1");
     assert_eq!(cw_gmn.model.count_constraints.len(), 1);
@@ -1057,7 +1057,11 @@ global_observables = ["th_gobs", "exp_gobs"]
         ],
     );
 
-    let r_full = column_f64(&dir.open("hepCombineWsFull.MultiDimFit.mH120.root"), "limit", "r");
+    let r_full = column_f64(
+        &dir.open("hepCombineWsFull.MultiDimFit.mH120.root"),
+        "limit",
+        "r",
+    );
     let r_fth = column_f64(
         &dir.open("hepCombineWsFreezeTh.MultiDimFit.mH120.root"),
         "limit",
@@ -1265,7 +1269,11 @@ bkgsys  lnN  -     1.12  -     1.10
         let c = column_f64(&f_nc, "limit", branch);
         assert_eq!(a.len(), 51, "branch {branch} row count");
         assert_eq!(a.len(), b.len(), "branch {branch} bare vs -P r length");
-        assert_eq!(a.len(), c.len(), "branch {branch} bare vs --no-continuation length");
+        assert_eq!(
+            a.len(),
+            c.len(),
+            "branch {branch} bare vs --no-continuation length"
+        );
         for i in 0..a.len() {
             assert!(
                 (a[i] - b[i]).abs() < 1e-5,
@@ -1328,7 +1336,11 @@ fn arch07_arch08_library_helpers_quiet_and_usage_generated() {
     assert!(runaway_scan(&model, &[], &fr).is_none());
     let gof = saturated_gof(&model, 5, 7, 125.0).expect("saturated_gof");
     assert!(gof.obs.is_finite());
-    let hn_opts = HybridNewOptions::default().with_toys_per_point(20).with_r_min(0.0).with_r_max(15.0).with_max_iters(4);
+    let hn_opts = HybridNewOptions::default()
+        .with_toys_per_point(20)
+        .with_r_min(0.0)
+        .with_r_max(15.0)
+        .with_max_iters(4);
     let expected = hybrid_new_expected_search(&model, &hn_opts, &[0.5], &quiet)
         .expect("hybrid_new_expected_search");
     assert_eq!(expected.expected.len(), 1);
@@ -1368,9 +1380,8 @@ fn ws20_extensionless_root_magic_sniff_and_multichannel_memoization() {
     assert_eq!(cw_orig.model.names, cw_noext.model.names);
     assert_eq!(cw_orig.model.channels.len(), cw_noext.model.channels.len());
     assert!(
-        (cw_orig.model.nll(&cw_orig.model.initial)
-            - cw_noext.model.nll(&cw_noext.model.initial))
-        .abs()
+        (cw_orig.model.nll(&cw_orig.model.initial) - cw_noext.model.nll(&cw_noext.model.initial))
+            .abs()
             < 1e-12
     );
 

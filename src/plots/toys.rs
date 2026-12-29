@@ -56,8 +56,18 @@ pub fn plot_hypo_test(
     if !point.q_obs.is_finite() {
         return Err("plot_hypo_test: observed test statistic q_obs is not finite".into());
     }
-    let sb_finite: Vec<f64> = point.q_sb.iter().copied().filter(|v| v.is_finite()).collect();
-    let b_finite: Vec<f64> = point.q_b.iter().copied().filter(|v| v.is_finite()).collect();
+    let sb_finite: Vec<f64> = point
+        .q_sb
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let b_finite: Vec<f64> = point
+        .q_b
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
     if sb_finite.is_empty() && b_finite.is_empty() {
         return Err("plot_hypo_test: both q_sb and q_b contain no finite toys".into());
     }
@@ -586,7 +596,11 @@ fn draw_summary_box(
     if let Some(t) = title {
         stat_lines.push(t.to_string());
     } else if let Some(ts) = test_stat {
-        stat_lines.push(format!("HybridNew ({})  r = {}", ts.as_str(), g(point.r, 4)));
+        stat_lines.push(format!(
+            "HybridNew ({})  r = {}",
+            ts.as_str(),
+            g(point.r, 4)
+        ));
     } else {
         stat_lines.push(format!("r = {}", g(point.r, 4)));
     }
@@ -642,10 +656,8 @@ fn draw_summary_box(
     let content_w = max_stat_w.max(max_leg_w);
     let sep_gap = pt(5.0);
     let box_w = (content_w + 2.0 * pad).min(ax.width * 0.56);
-    let box_h = 2.0 * pad
-        + stat_lines.len() as f64 * line_h
-        + sep_gap
-        + legend_items.len() as f64 * leg_h;
+    let box_h =
+        2.0 * pad + stat_lines.len() as f64 * line_h + sep_gap + legend_items.len() as f64 * leg_h;
     let margin = pt(8.0);
     let bx = if place_right {
         ax.right() - box_w - margin

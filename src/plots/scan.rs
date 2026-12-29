@@ -359,7 +359,12 @@ pub struct ScanPlotResult {
 pub fn analyze_scan(curve: &ScanCurve, rezero_minimum: bool) -> Result<ScanSummary, String> {
     let clean = clean_points(curve)?;
     let interp = Interpolator::new(&clean);
-    Ok(summarize_curve(&curve.label, &clean, &interp, rezero_minimum))
+    Ok(summarize_curve(
+        &curve.label,
+        &clean,
+        &interp,
+        rezero_minimum,
+    ))
 }
 
 struct PreparedCurve {
@@ -407,10 +412,11 @@ pub fn plot_scan(
     let breakdown = compute_breakdown(&summaries, &opts.breakdown_labels);
 
     // Axis bounds.
-    let (auto_x_min, auto_x_max) = prepared.iter().fold(
-        (f64::INFINITY, f64::NEG_INFINITY),
-        |(lo, hi), p| (lo.min(p.summary.x_min), hi.max(p.summary.x_max)),
-    );
+    let (auto_x_min, auto_x_max) = prepared
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.summary.x_min), hi.max(p.summary.x_max))
+        });
     let (x_lo, x_hi) = opts.x_range.unwrap_or((auto_x_min, auto_x_max));
     if !(x_lo.is_finite() && x_hi.is_finite() && x_hi > x_lo) {
         return Err(format!("plot_scan: invalid x-axis range [{x_lo}, {x_hi}]"));
@@ -821,7 +827,10 @@ fn eval_linear(pts: &[(f64, f64)], x: f64) -> f64 {
     if x >= pts[last].0 {
         return pts[last].1;
     }
-    let idx = pts.partition_point(|p| p.0 < x).saturating_sub(1).min(last - 1);
+    let idx = pts
+        .partition_point(|p| p.0 < x)
+        .saturating_sub(1)
+        .min(last - 1);
     let (x0, y0) = pts[idx];
     let (x1, y1) = pts[idx + 1];
     let frac = (x - x0) / (x1 - x0);
@@ -966,7 +975,8 @@ fn summarize_curve(
     let x_min = pts[0].0;
     let x_max = pts[pts.len() - 1].0;
 
-    let (ci_1sigma, secondary_1sigma) = find_all_intervals(pts, interp, best_x, shift, LEVEL_1SIGMA);
+    let (ci_1sigma, secondary_1sigma) =
+        find_all_intervals(pts, interp, best_x, shift, LEVEL_1SIGMA);
     let (ci_95, secondary_95) = find_all_intervals(pts, interp, best_x, shift, LEVEL_95);
 
     ScanSummary {
@@ -1145,10 +1155,7 @@ fn format_secondary_intervals(intervals: &[LevelInterval]) -> String {
         .join(", ")
 }
 
-fn compute_breakdown(
-    summaries: &[ScanSummary],
-    labels: &[String],
-) -> Vec<BreakdownComponent> {
+fn compute_breakdown(summaries: &[ScanSummary], labels: &[String]) -> Vec<BreakdownComponent> {
     if summaries.len() < 2 || labels.is_empty() {
         return Vec::new();
     }
@@ -1162,8 +1169,10 @@ fn compute_breakdown(
             .get(i)
             .cloned()
             .unwrap_or_else(|| format!("comp{}", i + 1));
-        let (err_lo, inv_lo) = quad_diff(a.ci_1sigma.err_lo(a.best_x), b.ci_1sigma.err_lo(b.best_x));
-        let (err_hi, inv_hi) = quad_diff(a.ci_1sigma.err_hi(a.best_x), b.ci_1sigma.err_hi(b.best_x));
+        let (err_lo, inv_lo) =
+            quad_diff(a.ci_1sigma.err_lo(a.best_x), b.ci_1sigma.err_lo(b.best_x));
+        let (err_hi, inv_hi) =
+            quad_diff(a.ci_1sigma.err_hi(a.best_x), b.ci_1sigma.err_hi(b.best_x));
         out.push(BreakdownComponent {
             label,
             err_lo,
@@ -1220,15 +1229,14 @@ fn format_interval_text(poi: &str, best_x: f64, iv: &LevelInterval) -> String {
             g(edge, 3),
             g((best_x - lo).max(0.0), 3),
         ),
-        (
-            Crossing::Unbounded { edge: e_lo, .. },
-            Crossing::Unbounded { edge: e_hi, .. },
-        ) => format!(
-            "{poi} = {} (< edge {}, > edge {}; unbounded)",
-            g(best_x, 4),
-            g(e_lo, 3),
-            g(e_hi, 3),
-        ),
+        (Crossing::Unbounded { edge: e_lo, .. }, Crossing::Unbounded { edge: e_hi, .. }) => {
+            format!(
+                "{poi} = {} (< edge {}, > edge {}; unbounded)",
+                g(best_x, 4),
+                g(e_lo, 3),
+                g(e_hi, 3),
+            )
+        }
     }
 }
 
@@ -1252,15 +1260,14 @@ fn format_interval_math(poi: &str, best_x: f64, iv: &LevelInterval) -> String {
             g((best_x - lo).max(0.0), 3),
             g(edge, 3),
         ),
-        (
-            Crossing::Unbounded { edge: e_lo, .. },
-            Crossing::Unbounded { edge: e_hi, .. },
-        ) => format!(
-            r"${poi} = {}$ (< edge {}, > edge {})",
-            g(best_x, 4),
-            g(e_lo, 3),
-            g(e_hi, 3),
-        ),
+        (Crossing::Unbounded { edge: e_lo, .. }, Crossing::Unbounded { edge: e_hi, .. }) => {
+            format!(
+                r"${poi} = {}$ (< edge {}, > edge {})",
+                g(best_x, 4),
+                g(e_lo, 3),
+                g(e_hi, 3),
+            )
+        }
     }
 }
 

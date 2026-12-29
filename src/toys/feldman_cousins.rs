@@ -438,7 +438,9 @@ fn feldman_cousins_point_from_state(
             if is_1d_primary {
                 evaluate_fc_profile_with_hint_and_metric(&toy_model, poi_vals[0].1, hint, metric)
             } else {
-                evaluate_test_stat_multi_poi_with_hint_and_metric(&toy_model, poi_vals, hint, metric)
+                evaluate_test_stat_multi_poi_with_hint_and_metric(
+                    &toy_model, poi_vals, hint, metric,
+                )
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -567,9 +569,7 @@ pub fn feldman_cousins_1d_with_refine(
             if last_p < alpha && !peak_is_last {
                 break;
             }
-            if model_hi.is_finite()
-                && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0)
-            {
+            if model_hi.is_finite() && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0) {
                 break;
             }
             let span = (current_r_max - opts.r_min).max(1.0);
@@ -748,7 +748,9 @@ fn feldman_cousins_point_crn_from_state(
             if is_1d_primary {
                 evaluate_fc_profile_with_hint_and_metric(&toy_model, poi_vals[0].1, hint, metric)
             } else {
-                evaluate_test_stat_multi_poi_with_hint_and_metric(&toy_model, poi_vals, hint, metric)
+                evaluate_test_stat_multi_poi_with_hint_and_metric(
+                    &toy_model, poi_vals, hint, metric,
+                )
             }
         })
         .collect::<Result<Vec<f64>, String>>()?;
@@ -879,9 +881,7 @@ pub fn feldman_cousins_1d_crn_with_refine(
             if last_p < alpha && !peak_is_last {
                 break;
             }
-            if model_hi.is_finite()
-                && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0)
-            {
+            if model_hi.is_finite() && current_r_max >= model_hi - 1e-12 * model_hi.abs().max(1.0) {
                 break;
             }
             let span = (current_r_max - opts.r_min).max(1.0);
@@ -1110,7 +1110,16 @@ fn build_fc_1d_result(
         };
         intervals.push((lo_val, hi_val));
         if peak_idx >= start && peak_idx <= end {
-            primary = Some((lo_val, lo_err, hi_val, hi_err, at_lo, at_hi, hit_lo_edge, hit_hi_edge));
+            primary = Some((
+                lo_val,
+                lo_err,
+                hi_val,
+                hi_err,
+                at_lo,
+                at_hi,
+                hit_lo_edge,
+                hit_hi_edge,
+            ));
         }
         idx += 1;
     }

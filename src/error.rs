@@ -725,7 +725,8 @@ fn sanitize_for_classification(msg: &str) -> String {
 }
 
 fn is_path_like_token(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
+    let trimmed =
+        token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';' | ':'));
     if trimmed.is_empty() {
         return false;
     }
@@ -740,7 +741,8 @@ fn is_path_like_token(token: &str) -> bool {
         ".txt", ".root", ".toml", ".json", ".hs3", ".csv", ".tsv", ".py", ".dat", ".card", ".yaml",
         ".yml", ".svg", ".png", ".pdf", ".html", ".log",
     ];
-    EXTS.iter().any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+    EXTS.iter()
+        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
 }
 
 fn has_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
@@ -1091,7 +1093,9 @@ mod tests {
             rtol: 1e-8,
         };
         let ee: EngineError = qe.into();
-        assert!(matches!(ee, EngineError::SubintervalLimit { rtol, .. } if (rtol - 1e-8).abs() < 1e-15));
+        assert!(
+            matches!(ee, EngineError::SubintervalLimit { rtol, .. } if (rtol - 1e-8).abs() < 1e-15)
+        );
         assert_eq!(CombineError::from(ee).kind(), "numerical");
     }
 }

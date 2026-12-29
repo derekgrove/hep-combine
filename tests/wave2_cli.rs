@@ -140,10 +140,9 @@ fn column_f64(file: &RootFile<LocalFile>, tree: &str, branch: &str) -> Vec<f64> 
 }
 
 fn read_json(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
 }
 
 /// Deficit 1-bin counting card: sig=5, bkg=20, obs=10 => unconstrained r_hat = -2.0.
@@ -334,7 +333,10 @@ fn combine_negative_rmin_and_significance_wave2() {
     );
     let mdf = dir.open("hepCombineNegMDF.MultiDimFit.mH120.root");
     let r_vals = column_f64(&mdf, "limit", "r");
-    assert!(r_vals[0] < -1.0, "expected negative best-fit r, got {r_vals:?}");
+    assert!(
+        r_vals[0] < -1.0,
+        "expected negative best-fit r, got {r_vals:?}"
+    );
 
     // Significance --uncapped 1 --rMin -5 => negative Z on deficit data
     let (sig_out, _) = run_ok(
@@ -601,7 +603,11 @@ fn combine_asymptotic_wave2_options_and_grid() {
         );
         let root_name = format!("hepCombine{tag}.AsymptoticLimits.mH120.root");
         let comp_path = dir.path(&format!("{root_name}.grid.json"));
-        assert!(comp_path.is_file(), "missing companion {}", comp_path.display());
+        assert!(
+            comp_path.is_file(),
+            "missing companion {}",
+            comp_path.display()
+        );
         grid_paths.push(root_name);
     }
     let joined = grid_paths.join(",");
@@ -776,7 +782,9 @@ expr = "2.0 * mu_scale"
             mask_s,
         ],
     );
-    assert!(dir.path("hepCombineMaskCRGlob.FitDiagnostics.mH120.root").is_file());
+    assert!(dir
+        .path("hepCombineMaskCRGlob.FitDiagnostics.mH120.root")
+        .is_file());
 }
 
 // ============================================================================
@@ -861,7 +869,15 @@ fn combine_multidimfit_all_ten_algos_and_multipoi() {
     assert!(column_f64(&f, "limit", "deltaNLL").len() >= 10);
 
     // 4. cross
-    let mut args = vec!["combine", "-M", "MultiDimFit", "--algo", "cross", "--cl", "0.68"];
+    let mut args = vec![
+        "combine",
+        "-M",
+        "MultiDimFit",
+        "--algo",
+        "cross",
+        "--cl",
+        "0.68",
+    ];
     args.extend_from_slice(&model_flags);
     args.extend_from_slice(&["-n", "AlgoCross", card_s]);
     run_ok(&dir, &args);
@@ -1006,11 +1022,13 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
     );
     let f = dir.open("hepCombineHNLhc.HybridNew.mH120.101.root");
     let lim = column_f64(&f, "limit", "limit");
-    assert!(lim[0] > 0.5 && lim[0] < 8.0, "unexpected HybridNew limit: {lim:?}");
     assert!(
-        dir.path("hepCombineHNLhc.HybridNew.mH120.101.root.grid.json")
-            .is_file()
+        lim[0] > 0.5 && lim[0] < 8.0,
+        "unexpected HybridNew limit: {lim:?}"
     );
+    assert!(dir
+        .path("hepCombineHNLhc.HybridNew.mH120.101.root.grid.json")
+        .is_file());
 
     // LEP test stat + Pmu rule + --toysNoSystematics
     run_ok(
@@ -1100,7 +1118,10 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
         "limit",
         "limit",
     )[0];
-    assert!((0.0..0.1).contains(&p), "expected small p-value on excess, got {p}");
+    assert!(
+        (0.0..0.1).contains(&p),
+        "expected small p-value on excess, got {p}"
+    );
 
     // Single-point worker grid jobs + --readHybridResults --grid merge (--expectedFromGrid 0.5) without card!
     let g1 = dir.path("g1.json");
@@ -1154,7 +1175,10 @@ fn combine_hybridnew_all_modes_and_grid_merge() {
     let fm = dir.open("hepCombineHNMergeExp.HybridNew.mH120.quant0.500.root");
     let m_lim = column_f64(&fm, "limit", "limit");
     let m_q = column_f64(&fm, "limit", "quantileExpected");
-    assert!(m_lim[0] > 0.5 && m_lim[0] < 6.0, "merged median limit={m_lim:?}");
+    assert!(
+        m_lim[0] > 0.5 && m_lim[0] < 6.0,
+        "merged median limit={m_lim:?}"
+    );
     assert!((m_q[0] - 0.5).abs() < 1e-5, "quantile={m_q:?}");
 }
 
@@ -1315,7 +1339,10 @@ fn combine_feldman_cousins_and_generate_only_replay() {
         );
         let f = dir.open(&format!("hepCombine{tag}.{method}.mH120.root"));
         let itoy = column_f64(&f, "limit", "iToy");
-        assert!(itoy.iter().all(|&t| (t - 2.0).abs() < 1e-6), "{method}: {itoy:?}");
+        assert!(
+            itoy.iter().all(|&t| (t - 2.0).abs() < 1e-6),
+            "{method}: {itoy:?}"
+        );
     }
 
     // Out-of-bounds --pickToy fails cleanly without panic
@@ -1536,7 +1563,10 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
     run_ok(&dir, &hargs);
     let hval = read_json(&hjson);
     let obs = hval["observed"].as_f64().unwrap();
-    assert!(obs > 0.5 && obs < 8.0, "unexpected hybrid-limits obs: {obs}");
+    assert!(
+        obs > 0.5 && obs < 8.0,
+        "unexpected hybrid-limits obs: {obs}"
+    );
     assert!(hgrid.is_file());
     #[cfg(feature = "plots")]
     assert!(std::fs::metadata(&hplot).unwrap().len() > 200);
@@ -1592,8 +1622,14 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
         "expected-only hybrid-limits leaked observed on stdout:\n{exp_out}"
     );
     let hval_exp = read_json(&hjson_exp);
-    assert!(hval_exp["observed"].is_null(), "expected null observed: {hval_exp}");
-    assert!(hval_exp["observed_err"].is_null(), "expected null observed_err: {hval_exp}");
+    assert!(
+        hval_exp["observed"].is_null(),
+        "expected null observed: {hval_exp}"
+    );
+    assert!(
+        hval_exp["observed_err"].is_null(),
+        "expected null observed_err: {hval_exp}"
+    );
     assert_eq!(hval_exp["expected"].as_array().unwrap().len(), 5);
 
     let hjson_exp2 = dir.path("hlim_exp_reload.json");
@@ -1613,7 +1649,10 @@ fn native_hybrid_fc_toys_lee_and_batch_script() {
         "expected-only --from-grid leaked observed on stdout:\n{exp_out2}"
     );
     let hval_exp2 = read_json(&hjson_exp2);
-    assert!(hval_exp2["observed"].is_null(), "expected null observed on reload: {hval_exp2}");
+    assert!(
+        hval_exp2["observed"].is_null(),
+        "expected null observed on reload: {hval_exp2}"
+    );
     assert_eq!(hval_exp2["expected"].as_array().unwrap().len(), 5);
 
     #[cfg(not(feature = "plots"))]
@@ -1830,7 +1869,18 @@ fn native_contour_and_enhanced_existing_commands() {
 
     #[cfg(not(feature = "plots"))]
     {
-        let mut noplot = vec!["contour", two_s, "--pois", "r1,r2", "--algo", "contour2d", "--points", "6", "--out", c_svg.to_str().unwrap()];
+        let mut noplot = vec![
+            "contour",
+            two_s,
+            "--pois",
+            "r1,r2",
+            "--algo",
+            "contour2d",
+            "--points",
+            "6",
+            "--out",
+            c_svg.to_str().unwrap(),
+        ];
         noplot.extend_from_slice(&model_args);
         let err = run_err(&dir, &noplot);
         assert!(err.contains("without the plots feature"), "{err}");
@@ -1886,7 +1936,13 @@ fn native_contour_and_enhanced_existing_commands() {
         ],
     );
     let fmval = read_json(&fit_mask_json);
-    assert!(fmval["parameters"]["bkg_norm"]["value"].as_f64().unwrap().abs() < 0.05);
+    assert!(
+        fmval["parameters"]["bkg_norm"]["value"]
+            .as_f64()
+            .unwrap()
+            .abs()
+            < 0.05
+    );
 
     // `limits` with --qtilde 0, --rule Pmu, --signal-for-expected, --r-min -5, and --single-point
     let lim_json = dir.path("lim.json");

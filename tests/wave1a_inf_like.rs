@@ -18,18 +18,19 @@ use hep_combine::fast_scan::{fast_scan, AnomalyKind, FastScanConfig};
 use hep_combine::fit::{fit, FitResult};
 use hep_combine::impacts::{impacts, profile_interval};
 use hep_combine::likelihood::{
-    asymptotic_limits_generic, bracket_above, cls_at_r, cls_from_q, pmu_at_r,
-    significance_generic, significance_generic_with_asimov, Likelihood, ProfileCache, ProfileFit,
-    ProfileableLikelihood,
+    asymptotic_limits_generic, bracket_above, cls_at_r, cls_from_q, pmu_at_r, significance_generic,
+    significance_generic_with_asimov, Likelihood, ProfileCache, ProfileFit, ProfileableLikelihood,
 };
 use hep_combine::model::Model;
-use hep_combine::parametric::{BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel};
-use hep_combine::pdfs::{Exponential, Gaussian, ParamRef, Pdf};
-use hep_combine::pulls::{compat_asym, diff_pull_asym, linear_impact, PriorKind, PullDef, PullTable};
-use hep_combine::robust_hesse::{self, robust_hesse_with_protected};
-use hep_combine::stats::{
-    asimov_fitted, limits_with, LimitsOptions, SignificanceOptions,
+use hep_combine::parametric::{
+    BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel,
 };
+use hep_combine::pdfs::{Exponential, Gaussian, ParamRef, Pdf};
+use hep_combine::pulls::{
+    compat_asym, diff_pull_asym, linear_impact, PriorKind, PullDef, PullTable,
+};
+use hep_combine::robust_hesse::{self, robust_hesse_with_protected};
+use hep_combine::stats::{asimov_fitted, limits_with, LimitsOptions, SignificanceOptions};
 use hep_combine::{load, quiet};
 use nalgebra::DMatrix;
 
@@ -216,7 +217,11 @@ impl Likelihood for FailingProfileMock {
 }
 
 impl ProfileableLikelihood for FailingProfileMock {
-    fn fit_free(&self, _extra_fixed: &[(String, f64)], _start: Option<&[f64]>) -> Result<ProfileFit, String> {
+    fn fit_free(
+        &self,
+        _extra_fixed: &[(String, f64)],
+        _start: Option<&[f64]>,
+    ) -> Result<ProfileFit, String> {
         let r = self.center.clamp(self.bounds[0].0, self.bounds[0].1);
         let nll = self.nll(&[r]);
         let mut fr = FitResult::empty();
@@ -255,7 +260,12 @@ impl ProfileableLikelihood for FailingProfileMock {
         c.bounds[0] = (lower, upper);
         Ok(c)
     }
-    fn generate_asimov_at(&self, mu0: f64, _prefit: bool, _log: &dyn Fn(&str)) -> Result<Self, String> {
+    fn generate_asimov_at(
+        &self,
+        mu0: f64,
+        _prefit: bool,
+        _log: &dyn Fn(&str),
+    ) -> Result<Self, String> {
         let mut c = self.clone();
         c.center = mu0;
         Ok(c)
@@ -329,9 +339,18 @@ free_k rateParam cr bkg 1.0 [0.2,5.0]
         .iter()
         .map(|v| v.as_f64().unwrap())
         .collect();
-    assert!((fk_pre[1] - 12.0).abs() < 1e-12, "fk prefit center must be 12.0, got {fk_pre:?}");
-    assert!(fk_pre[0] > 7.5 && fk_pre[0] < 9.5, "fk prefit lo ~ 8.58, got {fk_pre:?}");
-    assert!(fk_pre[2] > 15.5 && fk_pre[2] < 17.5, "fk prefit hi ~ 16.58, got {fk_pre:?}");
+    assert!(
+        (fk_pre[1] - 12.0).abs() < 1e-12,
+        "fk prefit center must be 12.0, got {fk_pre:?}"
+    );
+    assert!(
+        fk_pre[0] > 7.5 && fk_pre[0] < 9.5,
+        "fk prefit lo ~ 8.58, got {fk_pre:?}"
+    );
+    assert!(
+        fk_pre[2] > 15.5 && fk_pre[2] < 17.5,
+        "fk prefit hi ~ 16.58, got {fk_pre:?}"
+    );
     // Asymmetric Poisson tail: upper error > lower error
     assert!((fk_pre[2] - fk_pre[1]) > (fk_pre[1] - fk_pre[0]));
 
@@ -421,8 +440,14 @@ sig_syst     lnN    1.10   -      -      -
     // Check that the printed data-only values match JSON values and fixed math stays intact!
     let bkg_row = t_compat.rows.iter().find(|r| r.name == "bkg_syst").unwrap();
     let fs = bkg_row.fit_s.unwrap();
-    let td = fs.compat.data_only_value.expect("bkg_syst constrained -> data_only_value present");
-    let sd = fs.compat.data_only_err.expect("bkg_syst constrained -> data_only_err present");
+    let td = fs
+        .compat
+        .data_only_value
+        .expect("bkg_syst constrained -> data_only_value present");
+    let sd = fs
+        .compat
+        .data_only_err
+        .expect("bkg_syst constrained -> data_only_err present");
     assert!(
         txt_compat.contains(&format!("{td:+.3}")),
         "expected formatted theta_D ({td:+.3}) in:\n{txt_compat}"
@@ -476,7 +501,8 @@ lumi         lnN   1.05  1.05
 
     // 2. Verify on examples/quick_demo/card.txt at default pre-fit model.initial:
     //    previously ALL 10 parameters fired false asymmetry!
-    let quick_demo_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick_demo/card.txt");
+    let quick_demo_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/quick_demo/card.txt");
     let (_, qm) = load(quick_demo_path.to_str().unwrap(), "125", &quiet).unwrap();
     let qscan = fast_scan(&qm, &qm.initial, &FastScanConfig::default()).unwrap();
     let asym_flagged: Vec<&str> = qscan
@@ -518,7 +544,10 @@ skew_syst    lnN   -     0.99/2.50
 ";
     let m_skew = parse_model("skew.txt", skew_card);
     let s_skew = fast_scan(&m_skew, &m_skew.initial, &FastScanConfig::default()).unwrap();
-    assert!(s_skew.slice("skew_syst").unwrap().has_anomaly(AnomalyKind::Asymmetry));
+    assert!(s_skew
+        .slice("skew_syst")
+        .unwrap()
+        .has_anomaly(AnomalyKind::Asymmetry));
 }
 
 // ============================================================================
@@ -654,9 +683,15 @@ fn inf10_discrete_likelihood_uses_coordinate_descent_above_2048_combinations() {
     let mut expected_winner = Vec::with_capacity(n_slots);
 
     for s in 0..n_slots {
-        let nb = base.add_param(format!("nb_{s}"), 400.0, (10.0, 2000.0)).unwrap();
-        let lam0 = base.add_param(format!("lam0_{s}"), -0.08, (-0.5, -0.001)).unwrap();
-        let lam1 = base.add_param(format!("lam1_{s}"), -0.01, (-0.5, -0.001)).unwrap();
+        let nb = base
+            .add_param(format!("nb_{s}"), 400.0, (10.0, 2000.0))
+            .unwrap();
+        let lam0 = base
+            .add_param(format!("lam0_{s}"), -0.08, (-0.5, -0.001))
+            .unwrap();
+        let lam1 = base
+            .add_param(format!("lam1_{s}"), -0.01, (-0.5, -0.001))
+            .unwrap();
         let pdf0 = Pdf::Exponential(Exponential {
             obs_idx: 0,
             lambda: ParamRef::Param(lam0),
@@ -735,7 +770,10 @@ fn inf10_discrete_likelihood_uses_coordinate_descent_above_2048_combinations() {
     assert!((env_nll - env_nll2).abs() < 1e-12);
     assert_eq!(env_grad.len(), grad_opt.len());
     for (g_got, g_exp) in env_grad.iter().zip(&grad_opt) {
-        assert!((g_got - g_exp).abs() < 1e-10, "grad mismatch: {g_got} vs {g_exp}");
+        assert!(
+            (g_got - g_exp).abs() < 1e-10,
+            "grad mismatch: {g_got} vs {g_exp}"
+        );
     }
 }
 
@@ -763,7 +801,9 @@ rate         25    80    0     80
 bkg_norm     lnN   -     1.50  -     1.50
 ";
     let model = parse_model("sig_asimov.txt", card_text);
-    let opts = SignificanceOptions::default().with_expected(true).with_expect_signal(1.0);
+    let opts = SignificanceOptions::default()
+        .with_expected(true)
+        .with_expect_signal(1.0);
 
     let s_default = significance_generic(&model, &opts, &quiet).unwrap();
     let s_prefit = significance_generic_with_asimov(&model, &opts, true, &quiet).unwrap();
@@ -820,7 +860,10 @@ lumi         lnN   1.02  1.02
         &quiet,
     );
     // Expected and observed limits exist cleanly with unbounded lower bound (true best_r ≈ -2.0 < -rMax = -0.5).
-    assert!(lim_q0.is_ok(), "qtilde=0 with small rMax=0.5 should succeed: {lim_q0:?}");
+    assert!(
+        lim_q0.is_ok(),
+        "qtilde=0 with small rMax=0.5 should succeed: {lim_q0:?}"
+    );
 }
 
 // ============================================================================

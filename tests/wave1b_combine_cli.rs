@@ -52,8 +52,7 @@ impl Scratch {
     fn open(&self, name: &str) -> RootFile<LocalFile> {
         let path = self.0.join(name);
         RootFile::open(
-            LocalFile::open(&path)
-                .unwrap_or_else(|e| panic!("open local {}: {e}", path.display())),
+            LocalFile::open(&path).unwrap_or_else(|e| panic!("open local {}: {e}", path.display())),
         )
         .unwrap_or_else(|e| panic!("open root {}: {e}", path.display()))
     }
@@ -250,33 +249,100 @@ fn cli02_ws02_workspace_and_parametric_refuse_unconsumed_options() {
     let root_ws = wave3_fixture("t2w_parametric_ws.root");
 
     let refused_cases: &[(&[&str], &str)] = &[
-        (&["-M", "FitDiagnostics", "--freezeNuisanceGroups", "NOSUCHGROUP"], "--freezeNuisanceGroups"),
-        (&["-M", "FitDiagnostics", "--freezeWithAttributes", "someAttr"], "--freezeWithAttributes"),
-        (&["-M", "FitDiagnostics", "--physicsModel", "NoSuchModel"], "--physicsModel"),
-        (&["-M", "FitDiagnostics", "-P", "NoSuchModel"], "--physicsModel"),
+        (
+            &[
+                "-M",
+                "FitDiagnostics",
+                "--freezeNuisanceGroups",
+                "NOSUCHGROUP",
+            ],
+            "--freezeNuisanceGroups",
+        ),
+        (
+            &["-M", "FitDiagnostics", "--freezeWithAttributes", "someAttr"],
+            "--freezeWithAttributes",
+        ),
+        (
+            &["-M", "FitDiagnostics", "--physicsModel", "NoSuchModel"],
+            "--physicsModel",
+        ),
+        (
+            &["-M", "FitDiagnostics", "-P", "NoSuchModel"],
+            "--physicsModel",
+        ),
         (&["-M", "FitDiagnostics", "--PO", "whatever=1"], "--PO"),
-        (&["-M", "FitDiagnostics", "--saveWorkspace"], "--saveWorkspace"),
+        (
+            &["-M", "FitDiagnostics", "--saveWorkspace"],
+            "--saveWorkspace",
+        ),
         (&["-M", "FitDiagnostics", "--robustFit", "1"], "--robustFit"),
-        (&["-M", "FitDiagnostics", "--robustHesse", "1"], "--robustHesse"),
+        (
+            &["-M", "FitDiagnostics", "--robustHesse", "1"],
+            "--robustHesse",
+        ),
         (&["-M", "FitDiagnostics", "--saveShapes"], "--saveShapes"),
-        (&["-M", "FitDiagnostics", "--saveWithUncertainties"], "--saveWithUncertainties"),
-        (&["-M", "FitDiagnostics", "--saveNormalizations"], "--saveNormalizations"),
-        (&["-M", "FitDiagnostics", "--initFromBonly"], "--initFromBonly"),
+        (
+            &["-M", "FitDiagnostics", "--saveWithUncertainties"],
+            "--saveWithUncertainties",
+        ),
+        (
+            &["-M", "FitDiagnostics", "--saveNormalizations"],
+            "--saveNormalizations",
+        ),
+        (
+            &["-M", "FitDiagnostics", "--initFromBonly"],
+            "--initFromBonly",
+        ),
         (&["-M", "FitDiagnostics", "--runawayScan"], "--runawayScan"),
         (&["-M", "FitDiagnostics", "--deepest"], "--deepest"),
         (&["-M", "MultiDimFit", "--fastScan"], "--fastScan"),
         (&["-M", "MultiDimFit", "--robustFit", "1"], "--robustFit"),
-        (&["-M", "MultiDimFit", "--robustHesse", "1"], "--robustHesse"),
-        (&["-M", "MultiDimFit", "--skipInitialFit"], "--skipInitialFit"),
-        (&["-M", "MultiDimFit", "--autoBoundsPOIs", "r"], "--autoBoundsPOIs"),
-        (&["-M", "MultiDimFit", "--autoMaxPOIs", "r"], "--autoMaxPOIs"),
+        (
+            &["-M", "MultiDimFit", "--robustHesse", "1"],
+            "--robustHesse",
+        ),
+        (
+            &["-M", "MultiDimFit", "--skipInitialFit"],
+            "--skipInitialFit",
+        ),
+        (
+            &["-M", "MultiDimFit", "--autoBoundsPOIs", "r"],
+            "--autoBoundsPOIs",
+        ),
+        (
+            &["-M", "MultiDimFit", "--autoMaxPOIs", "r"],
+            "--autoMaxPOIs",
+        ),
         (&["-M", "AsymptoticLimits", "--fastScan"], "--fastScan"),
-        (&["-M", "AsymptoticLimits", "--X-rtd", "UNBOUND_GAUSSIANS=0"], "UNBOUND_GAUSSIANS"),
-        (&["-M", "AsymptoticLimits", "--X-rtd", "OPTIMIZE_BOUNDS=0"], "OPTIMIZE_BOUNDS"),
-        (&["-M", "AsymptoticLimits", "--X-rtd", "MINIMIZER_no_analytic=1"], "MINIMIZER_no_analytic"),
-        (&["-M", "AsymptoticLimits", "--snapshotFile", "snap.json"], "--snapshotFile"),
-        (&["-M", "AsymptoticLimits", "--toysFile", "toys.json"], "--toysFile"),
-        (&["-M", "AsymptoticLimits", "--X-assign-flatParam-prior"], "--X-assign-flatParam-prior"),
+        (
+            &["-M", "AsymptoticLimits", "--X-rtd", "UNBOUND_GAUSSIANS=0"],
+            "UNBOUND_GAUSSIANS",
+        ),
+        (
+            &["-M", "AsymptoticLimits", "--X-rtd", "OPTIMIZE_BOUNDS=0"],
+            "OPTIMIZE_BOUNDS",
+        ),
+        (
+            &[
+                "-M",
+                "AsymptoticLimits",
+                "--X-rtd",
+                "MINIMIZER_no_analytic=1",
+            ],
+            "MINIMIZER_no_analytic",
+        ),
+        (
+            &["-M", "AsymptoticLimits", "--snapshotFile", "snap.json"],
+            "--snapshotFile",
+        ),
+        (
+            &["-M", "AsymptoticLimits", "--toysFile", "toys.json"],
+            "--toysFile",
+        ),
+        (
+            &["-M", "AsymptoticLimits", "--X-assign-flatParam-prior"],
+            "--X-assign-flatParam-prior",
+        ),
     ];
 
     for (flags, needle) in refused_cases {
@@ -292,9 +358,15 @@ fn cli02_ws02_workspace_and_parametric_refuse_unconsumed_options() {
 
     // Also verify ROOT workspace refuses unconsumed options (WS-02).
     for (flags, needle) in [
-        (&["-M", "FitDiagnostics", "--freezeNuisanceGroups", "g1"][..], "--freezeNuisanceGroups"),
+        (
+            &["-M", "FitDiagnostics", "--freezeNuisanceGroups", "g1"][..],
+            "--freezeNuisanceGroups",
+        ),
         (&["-M", "MultiDimFit", "--fastScan"][..], "--fastScan"),
-        (&["-M", "FitDiagnostics", "--saveWorkspace"][..], "--saveWorkspace"),
+        (
+            &["-M", "FitDiagnostics", "--saveWorkspace"][..],
+            "--saveWorkspace",
+        ),
     ] {
         let mut args = vec!["combine"];
         args.extend_from_slice(flags);
@@ -352,10 +424,7 @@ fn cli04_workspace_multidimfit_tracks_per_point_values_and_errors() {
     // As r increases from 0 to 6, profiled nbkg MUST decrease (anti-correlated with signal yield) —
     // never constant repeated global best-fit!
     let grid_nbkg = &nbkg_vals[1..];
-    let spread = grid_nbkg
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max)
+    let spread = grid_nbkg.iter().copied().fold(f64::NEG_INFINITY, f64::max)
         - grid_nbkg.iter().copied().fold(f64::INFINITY, f64::min);
     assert!(
         spread > 2.0,
@@ -368,7 +437,10 @@ fn cli04_workspace_multidimfit_tracks_per_point_values_and_errors() {
         grid_nbkg[grid_nbkg.len() - 1]
     );
     for &e in &nbkg_errs {
-        assert!(e.is_finite() && e > 0.1, "trackedError_nbkg must be finite and positive: {nbkg_errs:?}");
+        assert!(
+            e.is_finite() && e > 0.1,
+            "trackedError_nbkg must be finite and positive: {nbkg_errs:?}"
+        );
     }
     let err_spread = nbkg_errs[1..]
         .iter()
@@ -745,7 +817,10 @@ fn cli09_cli10_multidimfit_constant_nll_impact_nuisance_branch_and_save_inactive
         nll1.iter().all(|&v| (v - nll1[0]).abs() < 1e-6),
         "1D MultiDimFit `nll` must be constant across all rows (Combine convention): {nll1:?}"
     );
-    assert!(dnll1.iter().any(|&d| d > 0.1), "deltaNLL must vary: {dnll1:?}");
+    assert!(
+        dnll1.iter().any(|&d| d > 0.1),
+        "deltaNLL must vary: {dnll1:?}"
+    );
 
     // CLI-09B: Multi-D code path (`mdf_tree_multi` via explicit `-P r`) -> ALSO constant `nll` matching 1D!
     run_ok(
@@ -784,7 +859,10 @@ fn cli09_cli10_multidimfit_constant_nll_impact_nuisance_branch_and_save_inactive
         nll1[0],
         nllm[0]
     );
-    assert!(dnllm.iter().any(|&d| d > 0.1), "deltaNLL must vary: {dnllm:?}");
+    assert!(
+        dnllm.iter().any(|&d| d > 0.1),
+        "deltaNLL must vary: {dnllm:?}"
+    );
 
     // CLI-09C: Workspace MultiDimFit `--saveNLL` -> constant `nll`
     run_ok(
@@ -844,8 +922,14 @@ fn cli09_cli10_multidimfit_constant_nll_impact_nuisance_branch_and_save_inactive
     let q_imp = column_f64(&f_imp, "limit", "quantileExpected");
     assert_eq!(q_imp.len(), 3);
     assert!((q_imp[0] - (-1.0)).abs() < 1e-5, "q={q_imp:?}");
-    assert!((q_imp[1] - 0.32).abs() < 1e-4, "Combine v10.3.1 writes +0.32 for both impact shifts: {q_imp:?}");
-    assert!((q_imp[2] - 0.32).abs() < 1e-4, "Combine v10.3.1 writes +0.32 for both impact shifts: {q_imp:?}");
+    assert!(
+        (q_imp[1] - 0.32).abs() < 1e-4,
+        "Combine v10.3.1 writes +0.32 for both impact shifts: {q_imp:?}"
+    );
+    assert!(
+        (q_imp[2] - 0.32).abs() < 1e-4,
+        "Combine v10.3.1 writes +0.32 for both impact shifts: {q_imp:?}"
+    );
     let lumi_imp = column_f64(&f_imp, "limit", "lumi");
     assert_eq!(lumi_imp.len(), 3);
     assert!(
@@ -973,7 +1057,10 @@ fn cli11_toy06_feldman_cousins_upper_lower_limit_and_scan_edge_failure() {
         ],
     );
     assert!(out_hi.contains(" -- FeldmanCousins++ -- "), "{out_hi}");
-    assert!(out_hi.contains("Limit: r < ") && out_hi.contains("@ 90% CL"), "{out_hi}");
+    assert!(
+        out_hi.contains("Limit: r < ") && out_hi.contains("@ 90% CL"),
+        "{out_hi}"
+    );
     let f_hi = dir.open("hepCombineFCHi.FeldmanCousins.mH120.55.root");
     let hi_lim = column_f64(&f_hi, "limit", "limit");
     assert_eq!(hi_lim.len(), 1);
@@ -1005,11 +1092,19 @@ fn cli11_toy06_feldman_cousins_upper_lower_limit_and_scan_edge_failure() {
         ],
     );
     assert!(out_lo.contains(" -- FeldmanCousins++ -- "), "{out_lo}");
-    assert!(out_lo.contains("Limit: r > ") && out_lo.contains("@ 90% CL"), "{out_lo}");
+    assert!(
+        out_lo.contains("Limit: r > ") && out_lo.contains("@ 90% CL"),
+        "{out_lo}"
+    );
     let f_lo = dir.open("hepCombineFCLo.FeldmanCousins.mH120.55.root");
     let lo_lim = column_f64(&f_lo, "limit", "limit");
     assert_eq!(lo_lim.len(), 1);
-    assert!(lo_lim[0] <= hi_lim[0], "lower ({}) > upper ({})", lo_lim[0], hi_lim[0]);
+    assert!(
+        lo_lim[0] <= hi_lim[0],
+        "lower ({}) > upper ({})",
+        lo_lim[0],
+        hi_lim[0]
+    );
 
     // TOY-06: Scan edge truncation fails cleanly
     let edge_card = dir.write("edge.txt", &counting_card(80.0, 5.0, 10.0));
@@ -1037,7 +1132,9 @@ fn cli11_toy06_feldman_cousins_upper_lower_limit_and_scan_edge_failure() {
         ],
     );
     assert!(
-        err_edge.contains("scan edge") || err_edge.contains("rMax") || err_edge.contains("truncated"),
+        err_edge.contains("scan edge")
+            || err_edge.contains("rMax")
+            || err_edge.contains("truncated"),
         "expected scan-edge failure message:\n{err_edge}"
     );
 }
@@ -1053,7 +1150,10 @@ fn cli12_fit_diagnostics_runaway_scan_opt_in_and_skip_bonly() {
     let card_s = card.to_str().expect("utf8");
 
     // 1. Default run + opt-in --runawayScan both succeed cleanly
-    run_ok(&dir, &["combine", "-M", "FitDiagnostics", card_s, "-n", "Def"]);
+    run_ok(
+        &dir,
+        &["combine", "-M", "FitDiagnostics", card_s, "-n", "Def"],
+    );
     run_ok(
         &dir,
         &[
@@ -1127,8 +1227,14 @@ fn cli13_ignored_tuning_options_single_deduplicated_notice() {
     let card_s = card.to_str().expect("utf8");
 
     // 1. No ignored options -> clean stderr
-    let (_, stderr_clean) = run_ok(&dir, &["combine", "-M", "AsymptoticLimits", card_s, "-n", "Clean"]);
-    assert!(stderr_clean.is_empty(), "expected empty stderr, got:\n{stderr_clean}");
+    let (_, stderr_clean) = run_ok(
+        &dir,
+        &["combine", "-M", "AsymptoticLimits", card_s, "-n", "Clean"],
+    );
+    assert!(
+        stderr_clean.is_empty(),
+        "expected empty stderr, got:\n{stderr_clean}"
+    );
 
     // 2. AsymptoticLimits actually consumes --rAbsAcc, --rRelAcc, --cminDefaultMinimizerTolerance -> clean stderr
     let (_, stderr_asym) = run_ok(
@@ -1148,7 +1254,10 @@ fn cli13_ignored_tuning_options_single_deduplicated_notice() {
             "AsymUsed",
         ],
     );
-    assert!(stderr_asym.is_empty(), "AsymptoticLimits consumes acc/tol flags: {stderr_asym}");
+    assert!(
+        stderr_asym.is_empty(),
+        "AsymptoticLimits consumes acc/tol flags: {stderr_asym}"
+    );
 
     // 3. Passing ignored tuning/minimizer flags (including repeated --cminFallbackAlgo) -> ONE deduplicated stderr notice
     let (_, stderr_ign) = run_ok(
@@ -1301,16 +1410,34 @@ fn cli22_generate_only_save_toys_refused_on_workspace() {
             "--saveToys",
         ],
     );
-    assert!(err.contains("--saveToys") && err.contains("not supported"), "{err}");
-    assert!(!dir.path("hepCombineTest.GenerateOnly.mH120.7.root.toys.json").exists());
+    assert!(
+        err.contains("--saveToys") && err.contains("not supported"),
+        "{err}"
+    );
+    assert!(!dir
+        .path("hepCombineTest.GenerateOnly.mH120.7.root.toys.json")
+        .exists());
 
     // Succeeds without --saveToys and does not write a non-replayable .toys.json sidecar
     run_ok(
         &dir,
-        &["combine", "-M", "GenerateOnly", toml_s, "-t", "3", "-s", "7"],
+        &[
+            "combine",
+            "-M",
+            "GenerateOnly",
+            toml_s,
+            "-t",
+            "3",
+            "-s",
+            "7",
+        ],
     );
-    assert!(dir.path("hepCombineTest.GenerateOnly.mH120.7.root").exists());
-    assert!(!dir.path("hepCombineTest.GenerateOnly.mH120.7.root.toys.json").exists());
+    assert!(dir
+        .path("hepCombineTest.GenerateOnly.mH120.7.root")
+        .exists());
+    assert!(!dir
+        .path("hepCombineTest.GenerateOnly.mH120.7.root.toys.json")
+        .exists());
 }
 
 // ============================================================================
@@ -1324,10 +1451,15 @@ fn test07_combine_filenames_opt_in_flag() {
     let card_s = card.to_str().expect("utf8");
 
     // Default filenames remain hepCombine* / hepFitDiagnostics*
-    run_ok(&dir, &["combine", "-M", "FitDiagnostics", card_s, "-n", "Def"]);
+    run_ok(
+        &dir,
+        &["combine", "-M", "FitDiagnostics", card_s, "-n", "Def"],
+    );
     assert!(dir.path("hepCombineDef.FitDiagnostics.mH120.root").exists());
     assert!(dir.path("hepFitDiagnosticsDef.root").exists());
-    assert!(!dir.path("higgsCombineDef.FitDiagnostics.mH120.root").exists());
+    assert!(!dir
+        .path("higgsCombineDef.FitDiagnostics.mH120.root")
+        .exists());
     assert!(!dir.path("fitDiagnosticsDef.root").exists());
 
     // Opt-in --combine-filenames switches to higgsCombine* / fitDiagnostics*
@@ -1343,9 +1475,13 @@ fn test07_combine_filenames_opt_in_flag() {
             "Compat",
         ],
     );
-    assert!(dir.path("higgsCombineCompat.FitDiagnostics.mH120.root").exists());
+    assert!(dir
+        .path("higgsCombineCompat.FitDiagnostics.mH120.root")
+        .exists());
     assert!(dir.path("fitDiagnosticsCompat.root").exists());
-    assert!(!dir.path("hepCombineCompat.FitDiagnostics.mH120.root").exists());
+    assert!(!dir
+        .path("hepCombineCompat.FitDiagnostics.mH120.root")
+        .exists());
     assert!(!dir.path("hepFitDiagnosticsCompat.root").exists());
 }
 
@@ -1429,10 +1565,26 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
             "Mass12538",
         ],
     );
-    let kv_12500 = column_f64(&dir.open("hepCombineMass12500.MultiDimFit.mH125.root"), "limit", "kappa_V")[0];
-    let kv_12538 = column_f64(&dir.open("hepCombineMass12538.MultiDimFit.mH125.38.root"), "limit", "kappa_V")[0];
-    let kf_12500 = column_f64(&dir.open("hepCombineMass12500.MultiDimFit.mH125.root"), "limit", "kappa_F")[0];
-    let kf_12538 = column_f64(&dir.open("hepCombineMass12538.MultiDimFit.mH125.38.root"), "limit", "kappa_F")[0];
+    let kv_12500 = column_f64(
+        &dir.open("hepCombineMass12500.MultiDimFit.mH125.root"),
+        "limit",
+        "kappa_V",
+    )[0];
+    let kv_12538 = column_f64(
+        &dir.open("hepCombineMass12538.MultiDimFit.mH125.38.root"),
+        "limit",
+        "kappa_V",
+    )[0];
+    let kf_12500 = column_f64(
+        &dir.open("hepCombineMass12500.MultiDimFit.mH125.root"),
+        "limit",
+        "kappa_F",
+    )[0];
+    let kf_12538 = column_f64(
+        &dir.open("hepCombineMass12538.MultiDimFit.mH125.38.root"),
+        "limit",
+        "kappa_F",
+    )[0];
     assert!(
         (kv_12500 - kv_12538).abs() > 1e-4 || (kf_12500 - kf_12538).abs() > 1e-4,
         "explicit -m 125.38 must change cVcF couplings vs -m 125.00: kv=({kv_12500}, {kv_12538}), kf=({kf_12500}, {kf_12538})"
@@ -1456,7 +1608,10 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
             "none",
         ],
     );
-    assert!(err_m135.contains("135") || err_m135.contains("mass"), "{err_m135}");
+    assert!(
+        err_m135.contains("135") || err_m135.contains("mass"),
+        "{err_m135}"
+    );
 
     // --- PHYS-13: pyhf JSON import warnings printed to stderr ---
     let pyhf_json = r#"{
@@ -1565,8 +1720,16 @@ fn wave1a_wiring_phys08_phys13_toy05_ws10() {
             "KS5",
         ],
     );
-    let ks0 = column_f64(&dir.open("hepCombineKS0.GoodnessOfFit.mH120.42.root"), "limit", "limit");
-    let ks5 = column_f64(&dir.open("hepCombineKS5.GoodnessOfFit.mH120.42.root"), "limit", "limit");
+    let ks0 = column_f64(
+        &dir.open("hepCombineKS0.GoodnessOfFit.mH120.42.root"),
+        "limit",
+        "limit",
+    );
+    let ks5 = column_f64(
+        &dir.open("hepCombineKS5.GoodnessOfFit.mH120.42.root"),
+        "limit",
+        "limit",
+    );
     assert_eq!(ks0.len(), 20);
     assert_eq!(ks5.len(), 20);
     assert!(

@@ -65,22 +65,45 @@ pub fn official_tree<'a>(findings: impl Iterator<Item = &'a Finding>) -> Tree {
     let mut root = Tree::Null;
     for f in findings {
         let a = &f.at;
-        let (c, p, n) = (a.channel.as_deref().unwrap_or(""), a.process.as_deref().unwrap_or(""), a.nuisance.as_deref().unwrap_or(""));
+        let (c, p, n) = (
+            a.channel.as_deref().unwrap_or(""),
+            a.process.as_deref().unwrap_or(""),
+            a.nuisance.as_deref().unwrap_or(""),
+        );
         match f.rule {
             // jsobj[rule][name][bin][process] = {fields}
-            "uncertVarySameDirect" | "uncertTemplSame" | "emptySystematicShape" | "largeNormEff" | "smallShapeEff" | "smallShapeEff1bin" => {
-                let fields = f.values.iter().map(|(k, v)| (k.to_string(), value_tree(v))).collect();
+            "uncertVarySameDirect"
+            | "uncertTemplSame"
+            | "emptySystematicShape"
+            | "largeNormEff"
+            | "smallShapeEff"
+            | "smallShapeEff1bin" => {
+                let fields = f
+                    .values
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), value_tree(v)))
+                    .collect();
                 *root.at(f.rule).at(n).at(c).at(p) = Tree::Object(fields);
             }
             // jsobj[rule][bin].push_back(process)
             "emptyProcessShape" => root.at(f.rule).at(c).push(Tree::Text(p.to_string())),
             // jsobj[rule][bin].push_back(i)
-            "emptyBkgBin" | "largeBinError" => root.at(f.rule).at(c).push(Tree::Integer(a.bin.unwrap_or(0) as i64)),
+            "emptyBkgBin" | "largeBinError" => root
+                .at(f.rule)
+                .at(c)
+                .push(Tree::Integer(a.bin.unwrap_or(0) as i64)),
             // jsobj[rule][bin][process] = "NoSumw2Defined" | "BinErrorIsSqrtN"
-            "binErrorIsNotSumw2" => *root.at(f.rule).at(c).at(p) = f.value("error").map(value_tree).unwrap_or(Tree::Null),
+            "binErrorIsNotSumw2" => {
+                *root.at(f.rule).at(c).at(p) =
+                    f.value("error").map(value_tree).unwrap_or(Tree::Null)
+            }
             // jsobj[rule][bin][process] = {sigrate_tot, procrate}
             "smallSignalProc" => {
-                let fields = f.values.iter().map(|(k, v)| (k.to_string(), value_tree(v))).collect();
+                let fields = f
+                    .values
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), value_tree(v)))
+                    .collect();
                 *root.at(f.rule).at(c).at(p) = Tree::Object(fields);
             }
             _ => {}
@@ -92,9 +115,15 @@ pub fn official_tree<'a>(findings: impl Iterator<Item = &'a Finding>) -> Tree {
 /// The tree as a `serde_json` value (NaN and infinities as null, as nlohmann writes them).
 pub fn tree_to_json(t: &Tree) -> Json {
     match t {
-        Tree::Object(m) => Json::Object(m.iter().map(|(k, v)| (k.clone(), tree_to_json(v))).collect()),
+        Tree::Object(m) => Json::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), tree_to_json(v)))
+                .collect(),
+        ),
         Tree::Array(a) => Json::Array(a.iter().map(tree_to_json).collect()),
-        Tree::Number(x) => serde_json::Number::from_f64(*x).map(Json::Number).unwrap_or(Json::Null),
+        Tree::Number(x) => serde_json::Number::from_f64(*x)
+            .map(Json::Number)
+            .unwrap_or(Json::Null),
         Tree::Integer(i) => json!(i),
         Tree::Text(s) => json!(s),
         Tree::Null => Json::Null,
@@ -107,7 +136,10 @@ fn digits(x: f64) -> (String, i32) {
     let s = format!("{:e}", x.abs());
     let (mantissa, exponent) = s.split_once('e').expect("{:e} has an exponent");
     let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    (digits, exponent.parse::<i32>().expect("an integer exponent") + 1)
+    (
+        digits,
+        exponent.parse::<i32>().expect("an integer exponent") + 1,
+    )
 }
 
 fn exponent_part(e: i32) -> String {
@@ -120,7 +152,11 @@ pub fn nlohmann_number(x: f64) -> String {
         return "null".into();
     }
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     let sign = if x < 0.0 { "-" } else { "" };
     let (d, n) = digits(x);
@@ -145,10 +181,18 @@ pub fn python_repr(x: f64) -> String {
         return "NaN".into(); // json.dumps' spelling
     }
     if x.is_infinite() {
-        return if x > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if x > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     let sign = if x < 0.0 { "-" } else { "" };
     let (d, n) = digits(x);
@@ -233,8 +277,17 @@ pub fn nlohmann(t: &Tree) -> String {
 /// Python's `json.dumps` (default separators, `ensure_ascii`).
 fn python_dumps(t: &Tree) -> String {
     match t {
-        Tree::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{}: {}", python_string(k), python_dumps(v))).collect::<Vec<_>>().join(", ")),
-        Tree::Array(a) => format!("[{}]", a.iter().map(python_dumps).collect::<Vec<_>>().join(", ")),
+        Tree::Object(m) => format!(
+            "{{{}}}",
+            m.iter()
+                .map(|(k, v)| format!("{}: {}", python_string(k), python_dumps(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Tree::Array(a) => format!(
+            "[{}]",
+            a.iter().map(python_dumps).collect::<Vec<_>>().join(", ")
+        ),
         Tree::Number(x) if !x.is_finite() => "null".into(), // written as null by nlohmann, read back as None
         Tree::Number(x) => python_repr(*x),
         Tree::Integer(i) => i.to_string(),
@@ -283,8 +336,17 @@ fn len(t: &Tree) -> usize {
 }
 
 /// `ValidateDatacards.py`'s report of `data` (the loaded `validation.json`) at `level` > 0.
-fn python_block(data: &Tree, level: u8, check_uncert_over: f64, report_bin_err_over: f64) -> Vec<String> {
-    let mut out = vec!["================================".to_string(), "=======Validation results=======".into(), "================================".into()];
+fn python_block(
+    data: &Tree,
+    level: u8,
+    check_uncert_over: f64,
+    report_bin_err_over: f64,
+) -> Vec<String> {
+    let mut out = vec![
+        "================================".to_string(),
+        "=======Validation results=======".into(),
+        "================================".into(),
+    ];
     if len(data) == 0 {
         out.push(">>>There were no warnings".into());
         return out;
@@ -298,15 +360,31 @@ fn python_block(data: &Tree, level: u8, check_uncert_over: f64, report_bin_err_o
             out.push(format!(">>>There were no warnings of type  {msg}"));
             return;
         };
-        let per: Vec<(&String, usize)> = entries(js).into_iter().map(|(u, bins)| (u, entries(bins).iter().map(|(_, procs)| len(procs)).sum())).collect();
-        out.push(format!(">>>There were  {} warnings of type  {msg}", per.iter().map(|(_, n)| n).sum::<usize>()));
+        let per: Vec<(&String, usize)> = entries(js)
+            .into_iter()
+            .map(|(u, bins)| (u, entries(bins).iter().map(|(_, procs)| len(procs)).sum()))
+            .collect();
+        out.push(format!(
+            ">>>There were  {} warnings of type  {msg}",
+            per.iter().map(|(_, n)| n).sum::<usize>()
+        ));
         if level > 1 {
             for ((u, n), (_, bins)) in per.iter().zip(entries(js)) {
-                out.push(format!("    For uncertainty {u} there were  {n}  such warnings"));
+                out.push(format!(
+                    "    For uncertainty {u} there were  {n}  such warnings"
+                ));
                 if level > 2 {
                     for (b, procs) in entries(bins) {
-                        let names = Tree::Array(entries(procs).iter().map(|(p, _)| Tree::Text(p.to_string())).collect());
-                        out.push(format!("        In bin  {b} the affected processes are:  {}", python_dumps(&names)));
+                        let names = Tree::Array(
+                            entries(procs)
+                                .iter()
+                                .map(|(p, _)| Tree::Text(p.to_string()))
+                                .collect(),
+                        );
+                        out.push(format!(
+                            "        In bin  {b} the affected processes are:  {}",
+                            python_dumps(&names)
+                        ));
                     }
                 }
             }
@@ -314,29 +392,102 @@ fn python_block(data: &Tree, level: u8, check_uncert_over: f64, report_bin_err_o
     };
     let print_by_bin = |out: &mut Vec<String>, key: &str, msg: &str, info: bool, what: &str| {
         let Some(js) = get(key) else {
-            out.push(format!(">>>There were no {} of type  {msg}", if info { "alerts" } else { "warnings" }));
+            out.push(format!(
+                ">>>There were no {} of type  {msg}",
+                if info { "alerts" } else { "warnings" }
+            ));
             return;
         };
         let total: usize = entries(js).iter().map(|(_, v)| len(v)).sum();
-        out.push(if info { format!(">>>INFO: there were  {total}  alerts of type  {msg}") } else { format!(">>>There were  {total} warnings of type  {msg}") });
+        out.push(if info {
+            format!(">>>INFO: there were  {total}  alerts of type  {msg}")
+        } else {
+            format!(">>>There were  {total} warnings of type  {msg}")
+        });
         if level > 1 {
             for (b, v) in entries(js) {
                 let noun = if info { "alerts" } else { "warnings" };
-                out.push(format!("    For bin {b} there were  {}  such {noun}. The affected {what} are:  {}", len(v), python_dumps(v)));
+                out.push(format!(
+                    "    For bin {b} there were  {}  such {noun}. The affected {what} are:  {}",
+                    len(v),
+                    python_dumps(v)
+                ));
             }
         }
     };
-    print_uncertainty(&mut out, "uncertVarySameDirect", "'up/down templates vary the yield in the same direction'");
-    print_uncertainty(&mut out, "uncertTemplSame", "'up/down templates are identical'");
-    print_uncertainty(&mut out, "emptySystematicShape", "'At least one of the up/down systematic uncertainty templates is empty'");
-    print_uncertainty(&mut out, "largeNormEff", &format!("'Uncertainty has normalisation effect of more than {:.1}%'", check_uncert_over * 100.0));
-    print_uncertainty(&mut out, "smallShapeEff", "'Uncertainty probably has no genuine shape effect'");
-    print_by_bin(&mut out, "emptyProcessShape", "'Empty process'", false, "processes");
-    print_by_bin(&mut out, "emptyBkgBin", "'Bins of the template empty in background'", false, "bins of the template");
-    print_by_bin(&mut out, "binErrorIsNotSumw2", "'Histogram bin errors are not sqrt(sumw2), needed for accurate bin-by-bin uncertainties'", false, "processes");
-    print_by_bin(&mut out, "largeBinError", &format!("'Bins of the background template have a relative bin error larger than {:.1}%'", report_bin_err_over * 100.0), false, "bins of the template");
-    print_by_bin(&mut out, "smallSignalProc", "'Small signal process'", true, "processes");
-    print_by_bin(&mut out, "smallShapeEff1bin", "'Shape uncertainties with 1 bin only. You can consider replacing them with lnN'", true, "processes");
+    print_uncertainty(
+        &mut out,
+        "uncertVarySameDirect",
+        "'up/down templates vary the yield in the same direction'",
+    );
+    print_uncertainty(
+        &mut out,
+        "uncertTemplSame",
+        "'up/down templates are identical'",
+    );
+    print_uncertainty(
+        &mut out,
+        "emptySystematicShape",
+        "'At least one of the up/down systematic uncertainty templates is empty'",
+    );
+    print_uncertainty(
+        &mut out,
+        "largeNormEff",
+        &format!(
+            "'Uncertainty has normalisation effect of more than {:.1}%'",
+            check_uncert_over * 100.0
+        ),
+    );
+    print_uncertainty(
+        &mut out,
+        "smallShapeEff",
+        "'Uncertainty probably has no genuine shape effect'",
+    );
+    print_by_bin(
+        &mut out,
+        "emptyProcessShape",
+        "'Empty process'",
+        false,
+        "processes",
+    );
+    print_by_bin(
+        &mut out,
+        "emptyBkgBin",
+        "'Bins of the template empty in background'",
+        false,
+        "bins of the template",
+    );
+    print_by_bin(
+        &mut out,
+        "binErrorIsNotSumw2",
+        "'Histogram bin errors are not sqrt(sumw2), needed for accurate bin-by-bin uncertainties'",
+        false,
+        "processes",
+    );
+    print_by_bin(
+        &mut out,
+        "largeBinError",
+        &format!(
+            "'Bins of the background template have a relative bin error larger than {:.1}%'",
+            report_bin_err_over * 100.0
+        ),
+        false,
+        "bins of the template",
+    );
+    print_by_bin(
+        &mut out,
+        "smallSignalProc",
+        "'Small signal process'",
+        true,
+        "processes",
+    );
+    print_by_bin(
+        &mut out,
+        "smallShapeEff1bin",
+        "'Shape uncertainties with 1 bin only. You can consider replacing them with lnN'",
+        true,
+        "processes",
+    );
     out
 }
 
@@ -360,9 +511,18 @@ pub fn summary(r: &Report, level: u8) -> String {
         count(Severity::Error),
         count(Severity::Warning),
         count(Severity::Info),
-        if r.shape_card { "" } else { "; not a shape card for CombineHarvester, so its template checks were skipped" }
+        if r.shape_card {
+            ""
+        } else {
+            "; not a shape card for CombineHarvester, so its template checks were skipped"
+        }
     )];
-    out.extend(python_block(&r.official_tree(), level, r.options.check_uncert_over, r.options.report_bin_err_over));
+    out.extend(python_block(
+        &r.official_tree(),
+        level,
+        r.options.check_uncert_over,
+        r.options.report_bin_err_over,
+    ));
     out.push("================================".into());
     out.push("=======hep-combine checks===========".into());
     out.push("================================".into());
@@ -379,11 +539,24 @@ pub fn summary(r: &Report, level: u8) -> String {
         }
         any = true;
         let worst = list.iter().map(|f| f.severity).min().unwrap();
-        out.push(format!(">>>{} {} ({}): {}", worst.as_str(), rule.code, list.len(), rule.title));
+        out.push(format!(
+            ">>>{} {} ({}): {}",
+            worst.as_str(),
+            rule.code,
+            list.len(),
+            rule.title
+        ));
         // the most affected names: nuisance, else process, else channel
         let mut counts: Vec<(String, usize)> = Vec::new();
         for f in &list {
-            let Some(name) = f.at.nuisance.clone().or_else(|| f.at.process.clone()).or_else(|| f.at.channel.clone()) else { continue };
+            let Some(name) =
+                f.at.nuisance
+                    .clone()
+                    .or_else(|| f.at.process.clone())
+                    .or_else(|| f.at.channel.clone())
+            else {
+                continue;
+            };
             match counts.iter_mut().find(|(n, _)| *n == name) {
                 Some(e) => e.1 += 1,
                 None => counts.push((name, 1)),
@@ -391,13 +564,25 @@ pub fn summary(r: &Report, level: u8) -> String {
         }
         counts.sort_by(|a, b| b.1.cmp(&a.1));
         if list.len() > 1 && !counts.is_empty() {
-            out.push(format!("    most affected: {}", counts.iter().take(5).map(|(n, c)| format!("{n} ({c})")).collect::<Vec<_>>().join(", ")));
+            out.push(format!(
+                "    most affected: {}",
+                counts
+                    .iter()
+                    .take(5)
+                    .map(|(n, c)| format!("{n} ({c})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         for f in list.iter().take(shown) {
             out.push(format!("    {}{}", f.message, place(f)));
         }
         if list.len() > shown {
-            out.push(format!("    ... and {} more (--print-level {} lists them)", list.len() - shown, if level < 2 { 2 } else { 3 }));
+            out.push(format!(
+                "    ... and {} more (--print-level {} lists them)",
+                list.len() - shown,
+                if level < 2 { 2 } else { 3 }
+            ));
         }
     }
     if !any {
@@ -434,7 +619,15 @@ mod tests {
 
     #[test]
     fn numbers_as_python_repr() {
-        for (x, s) in [(1.0, "1.0"), (0.0001, "0.0001"), (0.00001, "1e-05"), (1e15, "1000000000000000.0"), (1e16, "1e+16"), (2.5e-7, "2.5e-07"), (12.25, "12.25")] {
+        for (x, s) in [
+            (1.0, "1.0"),
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (1e15, "1000000000000000.0"),
+            (1e16, "1e+16"),
+            (2.5e-7, "2.5e-07"),
+            (12.25, "12.25"),
+        ] {
             assert_eq!(python_repr(x), s, "{x}");
         }
     }

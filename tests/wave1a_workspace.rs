@@ -172,8 +172,9 @@ jes shape 1.0 -
     );
     let card_bad_path = dir.join("card_bad.txt");
     std::fs::write(&card_bad_path, &card_bad).expect("write bad card");
-    let err = compile_parametric_datacard(&card_bad_path, "125", &CompileOptions::default(), &|_| {})
-        .expect_err("shape syst on parametric cell must fail");
+    let err =
+        compile_parametric_datacard(&card_bad_path, "125", &CompileOptions::default(), &|_| {})
+            .expect_err("shape syst on parametric cell must fail");
     assert!(
         err.contains("jes") && err.contains("shape"),
         "expected error naming shape systematic 'jes', got: {err}"
@@ -286,7 +287,12 @@ data = "data_obs"
     // Expected yield must be 20 + 80 = 100 (NOT 20*999 + 80*777!).
     let (tot_yield, ext) = channel_total_yield(&compiled.model.channels[0], &p0);
     assert!(ext);
-    assert_close(tot_yield, 100.0, 1e-12, "WS-03 AddPdf explicit coefs total yield");
+    assert_close(
+        tot_yield,
+        100.0,
+        1e-12,
+        "WS-03 AddPdf explicit coefs total yield",
+    );
 
     // Part B: Datacard `shapes` binding a RooExtendPdf MUST fail closed!
     let dir = temp_dir_unique("ws03_dc");
@@ -1466,7 +1472,8 @@ fn pdf12_bounded_one_event_poisson_respects_truncation_norm() {
 
     // Bounded [0, 10]: Z(mu) = sum_{k=0}^{10} e^{-mu} mu^k / k! materially < 1 at mu=10.
     let g_bounded = build_poisson_ws(10.0);
-    let c_bounded = compile_workspace(&g_bounded, &CompileOptions::default()).expect("compile bounded");
+    let c_bounded =
+        compile_workspace(&g_bounded, &CompileOptions::default()).expect("compile bounded");
     let dnll_bounded = c_bounded.model.nll(&[10.0]) - c_bounded.model.nll(&[5.0]);
 
     // Compute exact RooPoisson::analyticalIntegral over [0, 10]
@@ -1894,14 +1901,29 @@ fn par04_hs3_full_type_parity_aliases_duplicates_and_required_version() {
 }"#;
     let ws = parse_hs3_json(hs3_all, None).expect("parse all PAR-04 HS3 types");
     assert!(matches!(ws.pdf("d_norm"), Some(RooPdfDef::Gaussian { .. })));
-    assert!(matches!(ws.pdf("d_dcb"), Some(RooPdfDef::DoubleCrystalBall { .. })));
-    assert!(matches!(ws.pdf("d_bifur"), Some(RooPdfDef::BifurGauss { .. })));
-    assert!(matches!(ws.pdf("d_bifur_root"), Some(RooPdfDef::BifurGauss { .. })));
+    assert!(matches!(
+        ws.pdf("d_dcb"),
+        Some(RooPdfDef::DoubleCrystalBall { .. })
+    ));
+    assert!(matches!(
+        ws.pdf("d_bifur"),
+        Some(RooPdfDef::BifurGauss { .. })
+    ));
+    assert!(matches!(
+        ws.pdf("d_bifur_root"),
+        Some(RooPdfDef::BifurGauss { .. })
+    ));
     assert!(matches!(ws.pdf("d_unif"), Some(RooPdfDef::Uniform { .. })));
     assert!(matches!(ws.pdf("d_gamma"), Some(RooPdfDef::Gamma { .. })));
     assert!(matches!(ws.pdf("d_pois"), Some(RooPdfDef::Poisson { .. })));
-    assert!(matches!(ws.pdf("d_phist"), Some(RooPdfDef::ParametricHist { .. })));
-    assert!(matches!(ws.pdf("d_rsum"), Some(RooPdfDef::RealSumPdf { .. })));
+    assert!(matches!(
+        ws.pdf("d_phist"),
+        Some(RooPdfDef::ParametricHist { .. })
+    ));
+    assert!(matches!(
+        ws.pdf("d_rsum"),
+        Some(RooPdfDef::RealSumPdf { .. })
+    ));
 
     let hs3_out = export_hs3_json(&ws).expect("export all PAR-04 types");
     let ws_rt = parse_hs3_json(&hs3_out, None).expect("re-parse all PAR-04 types");
@@ -1953,8 +1975,14 @@ pdf = "g_ext"
 data = "data_obs"
 "#;
     let ws = parse_declarative_toml(toml, None).expect("parse par13");
-    assert!(matches!(ws.pdf("jes_Pdf"), Some(RooPdfDef::BifurGauss { .. })));
-    assert!(matches!(ws.pdf("rate_aux_Pdf"), Some(RooPdfDef::Poisson { .. })));
+    assert!(matches!(
+        ws.pdf("jes_Pdf"),
+        Some(RooPdfDef::BifurGauss { .. })
+    ));
+    assert!(matches!(
+        ws.pdf("rate_aux_Pdf"),
+        Some(RooPdfDef::Poisson { .. })
+    ));
 
     // Round-trip through HS3 before compiling to verify end-to-end PAR-04 + PAR-13 parity!
     let hs3 = export_hs3_json(&ws).expect("export par13 HS3");

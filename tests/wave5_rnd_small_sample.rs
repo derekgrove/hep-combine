@@ -192,7 +192,11 @@ rate         2.5   0.2
     );
 
     assert_eq!(score.regime, AsymptoticRegime::Unreliable);
-    assert!(score.score < 0.50, "expected score < 0.5, got {}", score.score);
+    assert!(
+        score.score < 0.50,
+        "expected score < 0.5, got {}",
+        score.score
+    );
     assert!(score.recommend_toys);
     assert_eq!(score.zero_count_sensitive_bins, 1);
     assert!(score.sensitive_bin_min_expected_b < 0.5);
@@ -299,7 +303,10 @@ rate         1.0    10.0
     let p0_exact = exact_poisson_upper_tail(10.0, 29);
     let z0_exact = stats::norm_isf(p0_exact);
 
-    let is_cfg = ImportanceSamplingConfig::default().with_n_toys(2000).with_toy_mode(ToyMode::NoSystematics).with_seed(55001);
+    let is_cfg = ImportanceSamplingConfig::default()
+        .with_n_toys(2000)
+        .with_toy_mode(ToyMode::NoSystematics)
+        .with_seed(55001);
     let is_5 = hybrid_new_significance_importance(&m5, &is_cfg, &hep_combine::quiet).unwrap();
     let z_pull_5 = (is_5.p_value - p0_exact).abs() / is_5.p_value_err;
 
@@ -328,8 +335,11 @@ rate         1.0    10.0
     // Also verify opt-in `HybridNewOptions::with_importance_sampling(true)` invokes IS cleanly!
     let via_opts = hybrid_new_significance(
         &m5,
-        &HybridNewOptions::default().with_toys_per_point(2000).with_toy_mode(ToyMode::NoSystematics).with_seed(55001)
-        .with_importance_sampling(true),
+        &HybridNewOptions::default()
+            .with_toys_per_point(2000)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_seed(55001)
+            .with_importance_sampling(true),
     )
     .unwrap();
     assert!((via_opts.p_value - is_5.p_value).abs() < 1e-18);
@@ -353,7 +363,10 @@ bg_mc gmN 24 -      0.5    -      -
 
     let brute = hybrid_new_significance(
         &m_2p5,
-        &HybridNewOptions::default().with_toys_per_point(10_000).with_toy_mode(ToyMode::Frequentist).with_seed(25001),
+        &HybridNewOptions::default()
+            .with_toys_per_point(10_000)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_seed(25001),
     )
     .unwrap();
     assert!(
@@ -364,7 +377,10 @@ bg_mc gmN 24 -      0.5    -      -
 
     let is_2p5 = hybrid_new_significance_importance(
         &m_2p5,
-        &ImportanceSamplingConfig::default().with_n_toys(1500).with_toy_mode(ToyMode::Frequentist).with_seed(25002),
+        &ImportanceSamplingConfig::default()
+            .with_n_toys(1500)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_seed(25002),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -407,7 +423,11 @@ bg_mc gmN 24 -      0.5    -      -
     // Part C: Weight degeneracy warning & non-fabricated positive error on bad proposal!
     let deg = hybrid_new_significance_importance(
         &m5,
-        &ImportanceSamplingConfig::default().with_n_toys(200).with_toy_mode(ToyMode::NoSystematics).with_seed(999).with_mu_is(Some(0.05)),
+        &ImportanceSamplingConfig::default()
+            .with_n_toys(200)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_seed(999)
+            .with_mu_is(Some(0.05)),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -441,14 +461,31 @@ rate         5.0   20.0
     let cls_exact = clsb_exact / clb_exact;
 
     // Standard unweighted toys (400 toys) hit 0 B-only tail counts -> CLb = 0, CLs = NaN!
-    let unwt_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(400).with_full_b_toys(true).with_seed(71001).with_cls_acc(0.0);
+    let unwt_opts = HybridNewOptions::default()
+        .with_test_stat(TestStatKind::Lhc)
+        .with_toy_mode(ToyMode::NoSystematics)
+        .with_rule(HybridRule::Cls)
+        .with_toys_per_point(400)
+        .with_full_b_toys(true)
+        .with_seed(71001)
+        .with_cls_acc(0.0);
     let unwt = eval_hypo_test(&m_def, 1.0, &unwt_opts).unwrap();
     assert_eq!(unwt.clb, 0.0, "expected unweighted toys to hit CLb == 0");
-    assert!(unwt.cls.is_nan(), "TOY-01: unweighted CLs must be NaN when CLb == 0");
+    assert!(
+        unwt.cls.is_nan(),
+        "TOY-01: unweighted CLs must be NaN when CLb == 0"
+    );
 
     // Importance-sampled CLs/CLb (1000 toys) richly populates BOTH tails with exact unbiased estimates!
-    let is_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(71002).with_cls_acc(0.0)
-    .with_importance_sampling(true);
+    let is_opts = HybridNewOptions::default()
+        .with_test_stat(TestStatKind::Lhc)
+        .with_toy_mode(ToyMode::NoSystematics)
+        .with_rule(HybridRule::Cls)
+        .with_toys_per_point(1000)
+        .with_full_b_toys(true)
+        .with_seed(71002)
+        .with_cls_acc(0.0)
+        .with_importance_sampling(true);
 
     let is_pt = eval_hypo_test_importance(&m_def, 1.0, &is_opts).unwrap();
     let z_clb = (is_pt.clb - clb_exact).abs() / is_pt.clb_err;
@@ -482,8 +519,19 @@ rate         5.0   20.0
     // Exact 95% CLs limit for B=20, S=5, n=6 solves P(N<=6|20+5r)/P(N<=6|20) = 0.05 -> r ≈ 0.7805.
     let lim_is = hybrid_new_limit(
         &m_def,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(600).with_full_b_toys(true).with_seed(71003).with_r_rel_acc(0.03).with_cls_acc(0.0).with_r_min(0.0).with_r_max(4.0)
-        .with_importance_sampling(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_rule(HybridRule::Cls)
+            .with_cl(0.95)
+            .with_toys_per_point(600)
+            .with_full_b_toys(true)
+            .with_seed(71003)
+            .with_r_rel_acc(0.03)
+            .with_cls_acc(0.0)
+            .with_r_min(0.0)
+            .with_r_max(4.0)
+            .with_importance_sampling(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -525,14 +573,28 @@ lumi lnN     1.08   1.08   1.08   1.08
     let bf_mb = eval_hypo_test(
         &m_mb,
         0.8,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(8000).with_full_b_toys(true).with_seed(72001).with_cls_acc(0.0),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(8000)
+            .with_full_b_toys(true)
+            .with_seed(72001)
+            .with_cls_acc(0.0),
     )
     .unwrap();
     let is_mb = eval_hypo_test_importance(
         &m_mb,
         0.8,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(72002).with_cls_acc(0.0)
-        .with_importance_sampling(true),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(1000)
+            .with_full_b_toys(true)
+            .with_seed(72002)
+            .with_cls_acc(0.0)
+            .with_importance_sampling(true),
     )
     .unwrap();
     let pull_mb_clb = (is_mb.clb - bf_mb.clb).abs() / is_mb.clb_err.hypot(bf_mb.clb_err);
@@ -542,8 +604,14 @@ lumi lnN     1.08   1.08   1.08   1.08
         bf_mb.clb, bf_mb.clb_err, bf_mb.cls, bf_mb.cls_err,
         is_mb.clb, is_mb.clb_err, is_mb.cls, is_mb.cls_err
     );
-    assert!(pull_mb_clb <= 2.5, "Frequentist IS CLb pull = {pull_mb_clb:.2}");
-    assert!(pull_mb_cls <= 2.5, "Frequentist IS CLs pull = {pull_mb_cls:.2}");
+    assert!(
+        pull_mb_clb <= 2.5,
+        "Frequentist IS CLb pull = {pull_mb_clb:.2}"
+    );
+    assert!(
+        pull_mb_cls <= 2.5,
+        "Frequentist IS CLs pull = {pull_mb_cls:.2}"
+    );
     assert!(is_mb.tail_ess_b > 20.0 && is_mb.tail_ess_sb > 20.0);
 
     // Guard: mutually exclusive flags (`use_crn && use_importance_sampling`) rejected cleanly!
@@ -576,15 +644,21 @@ lumi lnN     1.08   1.08
 
     for i in 0..6u64 {
         let seed = 8800 + i * 97;
-        let opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(180).with_seed(seed).with_r_rel_acc(0.025).with_cls_acc(0.0).with_r_min(0.0).with_r_max(8.0);
+        let opts = HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_cl(0.95)
+            .with_toys_per_point(180)
+            .with_seed(seed)
+            .with_r_rel_acc(0.025)
+            .with_cls_acc(0.0)
+            .with_r_min(0.0)
+            .with_r_max(8.0);
         let std_res = hybrid_new_limit(&model, &opts, &hep_combine::quiet).unwrap();
-        let crn_res = hybrid_new_limit_crn_detailed(
-            &model,
-            &opts,
-            CrnSequence::Sobol,
-            &hep_combine::quiet,
-        )
-        .unwrap();
+        let crn_res =
+            hybrid_new_limit_crn_detailed(&model, &opts, CrnSequence::Sobol, &hep_combine::quiet)
+                .unwrap();
         assert!(
             crn_res.crn.mean_paired_delta_err < crn_res.crn.mean_unpaired_delta_err,
             "seed {seed}: paired delta err ({:.4}) must be < unpaired ({:.4})",
@@ -708,7 +782,14 @@ fn build_exp_vs_pow_discrete_model() -> DiscreteModel {
 #[test]
 fn discrete_bias_study_envelope_coverage_and_standard_errors_on_every_summary() {
     let model = build_exp_vs_pow_discrete_model();
-    let cfg = BiasStudyConfig::default().with_truth_combos(Vec::new()).with_fit_fixed_combos(true).with_injected_signals(vec![0.0, 1.0]).with_n_toys(40).with_seed(202605).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
+    let cfg = BiasStudyConfig::default()
+        .with_truth_combos(Vec::new())
+        .with_fit_fixed_combos(true)
+        .with_injected_signals(vec![0.0, 1.0])
+        .with_n_toys(40)
+        .with_seed(202605)
+        .with_strategy(EnvelopeStrategy::Exhaustive)
+        .with_pull_threshold(0.14);
 
     let study = run_bias_study(&model, &cfg, &hep_combine::quiet).unwrap();
     assert_eq!(study.cells.len(), 12); // 2 truths * 2 mu_inj * (1 envelope + 2 fixed)
@@ -833,8 +914,10 @@ fn build_exact_quadratic_discrete_model(
     let ybar = ys.iter().sum::<f64>() / (n as f64);
 
     // Exact NLLs at MLE for Candidate 0 (a0 = xbar) and Candidate 1 (a2 = ybar, a1 = xbar - 0.5*ybar).
-    let const_term = 0.5 * (n as f64) * ((2.0 * std::f64::consts::PI * sx * sx).ln()
-        + (2.0 * std::f64::consts::PI * sy * sy).ln());
+    let const_term = 0.5
+        * (n as f64)
+        * ((2.0 * std::f64::consts::PI * sx * sx).ln()
+            + (2.0 * std::f64::consts::PI * sy * sy).ln());
     let ss_x: f64 = xs.iter().map(|&x| (x - xbar).powi(2)).sum();
     let ss_y0: f64 = ys.iter().map(|&y| y * y).sum();
     let ss_y1: f64 = ys.iter().map(|&y| (y - ybar).powi(2)).sum();
@@ -1045,7 +1128,13 @@ fn laplace_evidence_exact_analytic_match_and_occam_factor_vs_aic() {
 
     // Honest PenalizedProfile vs true AIC label on DiscreteFitResult (`PAR-08`, `REV-25`) + Law of Total Variance on free POI model!
     let dm_phys = build_exp_vs_pow_discrete_model();
-    let std_fit = fit_discrete(&dm_phys, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+    let std_fit = fit_discrete(
+        &dm_phys,
+        &[],
+        EnvelopeStrategy::Exhaustive,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     assert_eq!(
         std_fit.model_averaging_method(),
         ModelAveragingMethod::PenalizedProfile
@@ -1242,7 +1331,13 @@ fn bnb_pruned_leaf_audit_certifies_zero_false_prunes_and_matches_exhaustive() {
     let model = build_3cat_3pdf_bnb_model();
     assert_eq!(model.total_combinations(), 27);
 
-    let exh = fit_discrete(&model, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+    let exh = fit_discrete(
+        &model,
+        &[],
+        EnvelopeStrategy::Exhaustive,
+        &hep_combine::quiet,
+    )
+    .unwrap();
 
     let audited = fit_discrete_bnb_audited(
         &model,

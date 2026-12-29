@@ -202,8 +202,7 @@ pub fn split_top_level(text: &str, sep: char) -> Result<Vec<&str>, String> {
 
 /// Compile a Combine full-string ECMAScript-style regex (`std::regex_match` semantics: anchored `^(?:pattern)$`).
 fn compile_full_regex(pattern: &str) -> Result<Regex, String> {
-    Regex::new(&format!("^(?:{pattern})$"))
-        .map_err(|e| format!("invalid regex '{pattern}': {e}"))
+    Regex::new(&format!("^(?:{pattern})$")).map_err(|e| format!("invalid regex '{pattern}': {e}"))
 }
 
 /// Extract inner regex pattern if `token` is `prefix{...}` (e.g. `rgx{...}` or `var{...}`).
@@ -383,11 +382,7 @@ pub fn resolve_group(
 }
 
 /// Resolve a comma-separated `--freezeWithAttributes` expression against `nuisances`.
-pub fn resolve_attributes(
-    model: &Model,
-    attr_expr: &str,
-    nuisances: &[ParamRef],
-) -> Vec<ParamRef> {
+pub fn resolve_attributes(model: &Model, attr_expr: &str, nuisances: &[ParamRef]) -> Vec<ParamRef> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for raw in attr_expr.split(',') {
@@ -561,12 +556,12 @@ pub fn apply_combine_v11_config(
             if part.is_empty() {
                 continue;
             }
-            let (sel, rhs) = part.split_once('=').ok_or_else(|| {
-                format!("--setParameterRanges '{part}': expected selector=lo,hi")
-            })?;
-            let (lo_s, hi_s) = rhs.split_once(',').ok_or_else(|| {
-                format!("--setParameterRanges '{part}': expected selector=lo,hi")
-            })?;
+            let (sel, rhs) = part
+                .split_once('=')
+                .ok_or_else(|| format!("--setParameterRanges '{part}': expected selector=lo,hi"))?;
+            let (lo_s, hi_s) = rhs
+                .split_once(',')
+                .ok_or_else(|| format!("--setParameterRanges '{part}': expected selector=lo,hi"))?;
             let lo = parse_bound_end(lo_s, "--setParameterRanges")?;
             let hi = parse_bound_end(hi_s, "--setParameterRanges")?;
             if lo > hi {
@@ -592,9 +587,9 @@ pub fn apply_combine_v11_config(
             if part.is_empty() {
                 continue;
             }
-            let (sel, val_s) = part.split_once('=').ok_or_else(|| {
-                format!("--setParameters '{part}': expected selector=value")
-            })?;
+            let (sel, val_s) = part
+                .split_once('=')
+                .ok_or_else(|| format!("--setParameters '{part}': expected selector=value"))?;
             let sel = sel.trim();
             let val = parse_finite_val(val_s, "--setParameters")?;
 
@@ -699,13 +694,8 @@ pub fn apply_combine_v11_config(
 
     // Step 6a: --floatParameters
     for expr in &cfg.float_parameters {
-        let to_float = resolve_selector_against(
-            model,
-            expr,
-            &active_nuis,
-            SelectorScope::Nuisances,
-            true,
-        )?;
+        let to_float =
+            resolve_selector_against(model, expr, &active_nuis, SelectorScope::Nuisances, true)?;
         for p in to_float {
             float_ref(model, p);
         }
@@ -713,13 +703,8 @@ pub fn apply_combine_v11_config(
 
     // Step 6b: --freezeParameters (sets constant AND removes from active_nuis)
     for expr in &cfg.freeze_parameters {
-        let to_freeze = resolve_selector_against(
-            model,
-            expr,
-            &active_nuis,
-            SelectorScope::Nuisances,
-            true,
-        )?;
+        let to_freeze =
+            resolve_selector_against(model, expr, &active_nuis, SelectorScope::Nuisances, true)?;
         for p in &to_freeze {
             freeze_ref(model, *p);
         }

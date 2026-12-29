@@ -432,7 +432,11 @@ pub fn global_observable_impacts(
 
     let total_var = u_p[poi_idx];
     let poi_error = total_var.max(0.0).sqrt();
-    let inv_total_var = if total_var > 0.0 { 1.0 / total_var } else { 0.0 };
+    let inv_total_var = if total_var > 0.0 {
+        1.0 / total_var
+    } else {
+        0.0
+    };
 
     // Single O(nnz) forward-over-reverse pass along u_p gives:
     //  - exact data-Hessian quadratic form v_p^T H_data v_p
@@ -595,11 +599,8 @@ pub fn global_observable_impacts(
     let total_formula_constr = fc_var_sum.sqrt();
     let bb_pinned_curvature_remainder = decomp.bb_pinned_curvature_remainder;
 
-    let sum_var = data_stat_variance
-        + nuis_var_sum
-        + bb_var_sum
-        + fc_var_sum
-        + bb_pinned_curvature_remainder;
+    let sum_var =
+        data_stat_variance + nuis_var_sum + bb_var_sum + fc_var_sum + bb_pinned_curvature_remainder;
     let closure_residual = (sum_var - total_var).abs();
     let poi_error_sandwich = (decomp.data_fisher_var + nuis_var_sum + bb_var_sum + fc_var_sum)
         .max(0.0)
@@ -705,10 +706,9 @@ pub fn global_observable_impacts_from_fit(
     // When `poi` sits at a bound, `fit.covariance` and `full_covariance` zero the POI row/col
     // (`EXT-26`); fall back to a matrix-free PCG solve with `poi` kept active so we compute the
     // exact unconstrained local Hessian tangent rather than all-zero impacts (`EXT-24`).
-    let cov_opt = (!poi_at_bound
-        && cov.iter().all(|v| v.is_finite())
-        && cov[(poi_idx, poi_idx)] > 0.0)
-        .then_some(&cov);
+    let cov_opt =
+        (!poi_at_bound && cov.iter().all(|v| v.is_finite()) && cov[(poi_idx, poi_idx)] > 0.0)
+            .then_some(&cov);
     let mut res = global_observable_impacts(model, &fit.point, &fixed, cov_opt, poi)?;
     if poi_at_bound && res.warnings.is_empty() {
         res.warnings.push(format!(
@@ -964,7 +964,11 @@ impl PropagatedObservables {
         let mut lines = Vec::with_capacity(self.observables.len() + 1);
         lines.push("Propagated Derived Observables:".to_string());
         for o in &self.observables {
-            let tag = if o.from_masked_channel { " [masked]" } else { "" };
+            let tag = if o.from_masked_channel {
+                " [masked]"
+            } else {
+                ""
+            };
             lines.push(format!(
                 "  {:32} {:12.5} ± {:10.5}  (param {}, mc_stat {}){tag}",
                 o.name,
@@ -1008,14 +1012,8 @@ impl YieldSensitivity {
         grad_theta: &mut [f64],
         grad_eps_bb: &mut [f64],
     ) {
-        self.jac.accumulate_cell_postfit(
-            model,
-            &self.bb_sens,
-            cell,
-            val,
-            grad_theta,
-            grad_eps_bb,
-        );
+        self.jac
+            .accumulate_cell_postfit(model, &self.bb_sens, cell, val, grad_theta, grad_eps_bb);
     }
 }
 
@@ -1370,9 +1368,7 @@ pub fn propagate_masked_observables(
         let mut param_var_a = 0.0;
         let mut mc_var_a = 0.0;
         for b in a..m {
-            let p_cov: f64 = (0..n)
-                .map(|k| evals[a].grad_theta[k] * w_vecs[b][k])
-                .sum();
+            let p_cov: f64 = (0..n).map(|k| evals[a].grad_theta[k] * w_vecs[b][k]).sum();
             let mc_cov: f64 = (0..n_bins)
                 .map(|bin| {
                     let sb = sens.s_x[bin];

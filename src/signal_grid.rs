@@ -645,13 +645,7 @@ fn minimize_global_with_bordered_hessian(
             max_evaluations: 120,
             ..lbfgs::Options::default()
         };
-        let out = lbfgs::minimize_preconditioned(
-            &mut fg,
-            &x0,
-            &bounds,
-            &lbfgs_opts,
-            h_full,
-        );
+        let out = lbfgs::minimize_preconditioned(&mut fg, &x0, &bounds, &lbfgs_opts, h_full);
         *evals += out.evaluations;
         let pt = expand(&out.x);
         if out.f.is_finite()
@@ -864,14 +858,13 @@ impl SharedBackgroundCache {
         let bg_invariant = sig_cells
             .iter()
             .all(|&c| work_base.cell_yield_scale[c] == YieldScale::Param(poi_idx));
-        let has_free_nuisances = (0..work_base.names.len())
-            .any(|k| k != poi_idx && !work_base.constant.contains(&k));
+        let has_free_nuisances =
+            (0..work_base.names.len()).any(|k| k != poi_idx && !work_base.constant.contains(&k));
 
         let blind_limits = opts.blind || opts.limits_options.blind;
-        let need_obs_bg = !opts.blind
-            && (opts.compute_significance || !opts.compute_limits || !blind_limits);
-        let need_prefit_bg =
-            (opts.compute_limits && blind_limits) || opts.compute_significance;
+        let need_obs_bg =
+            !opts.blind && (opts.compute_significance || !opts.compute_limits || !blind_limits);
+        let need_prefit_bg = (opts.compute_limits && blind_limits) || opts.compute_significance;
 
         let mut shared_bg_fits = 0usize;
         let mut theta_b_obs = None;
@@ -1097,7 +1090,11 @@ fn build_postfit_asimov_overlay(model: &Model, point: &[f64]) -> (DataOverlay, b
             let raw = nu_b[j] + t[j] * x[j];
             if !raw.is_finite() || raw < 0.0 {
                 clamped_counts = true;
-                if raw.is_nan() { f64::NAN } else { 0.0 }
+                if raw.is_nan() {
+                    f64::NAN
+                } else {
+                    0.0
+                }
             } else {
                 raw
             }
@@ -1185,8 +1182,7 @@ fn is_asimov_exact_minimum(
         }
     }
     for &k in &asimov_model.poisson {
-        if !asimov_model.is_constraint_ignored(k)
-            && (point[k] - asimov_model.gobs[k]).abs() > 1e-12
+        if !asimov_model.is_constraint_ignored(k) && (point[k] - asimov_model.gobs[k]).abs() > 1e-12
         {
             return false;
         }
@@ -1305,10 +1301,7 @@ fn validate_and_resolve_point(
                         None => {
                             return Err(EngineError::invalid_argument(
                                 "signal_grid",
-                                format!(
-                                    "point '{}': unknown signal bin key '{key}'",
-                                    spec.label
-                                ),
+                                format!("point '{}': unknown signal bin key '{key}'", spec.label),
                             ));
                         }
                     }
@@ -1637,7 +1630,11 @@ fn validate_signal_grid_structural_invariance(base_model: &Model) -> EngineResul
     }
     if !sig_morph_names.is_empty() {
         let preview: Vec<&str> = sig_morph_names.iter().take(6).map(String::as_str).collect();
-        let suffix = if sig_morph_names.len() > 6 { ", ..." } else { "" };
+        let suffix = if sig_morph_names.len() > 6 {
+            ", ..."
+        } else {
+            ""
+        };
         return Err(EngineError::unsupported(
             "signal_grid_signal_shape_morphs",
             format!(
@@ -1676,7 +1673,9 @@ pub(crate) fn validate_card_auto_mc_stats_for_signal_grid(
     for a in &card.auto_mc_stats {
         if a.include_signal
             && a.threshold > 0.0
-            && sig_channels.iter().any(|ch| glob_match_channel(&a.channel, ch))
+            && sig_channels
+                .iter()
+                .any(|ch| glob_match_channel(&a.channel, ch))
         {
             let prefix = point_label
                 .map(|lbl| format!("point '{lbl}': "))
@@ -1755,7 +1754,11 @@ fn validate_options_and_model(base_model: &Model, opts: &SignalGridOptions) -> E
                 ),
             ));
         }
-        if !opts.significance_options.signal_for_significance.is_finite() {
+        if !opts
+            .significance_options
+            .signal_for_significance
+            .is_finite()
+        {
             return Err(EngineError::invalid_argument(
                 "signal_grid",
                 format!(
@@ -1999,13 +2002,8 @@ impl<'a> WarmProfile<'a> {
         let mut bg_is_kkt_stationary = false;
 
         if let Some((theta_b, nll_b)) = bg_seed {
-            let (g_r, tan, info, hv_opt) = compute_tangent_info_and_hvp(
-                model,
-                theta_b,
-                poi_idx,
-                chol,
-                has_free_nuisances,
-            );
+            let (g_r, tan, info, hv_opt) =
+                compute_tangent_info_and_hvp(model, theta_b, poi_idx, chol, has_free_nuisances);
             evals += 1;
             tangent_dr = tan;
             info_r = info;
@@ -2135,16 +2133,18 @@ impl<'a> WarmProfile<'a> {
                     Err(e) => return Err(e),
                 }
             } else {
-                let (pt, nll_v, ab) =
-                    minimize_global_with_bordered_hessian(model, None, bordered_h.as_ref(), &mut evals)?;
+                let (pt, nll_v, ab) = minimize_global_with_bordered_hessian(
+                    model,
+                    None,
+                    bordered_h.as_ref(),
+                    &mut evals,
+                )?;
                 best_point = pt;
                 best_nll = nll_v;
                 best_at_bound = ab;
             }
         } else {
-            let primary_start = pred_start
-                .as_deref()
-                .or_else(|| bg_seed.map(|(p, _)| p));
+            let primary_start = pred_start.as_deref().or_else(|| bg_seed.map(|(p, _)| p));
             let (pt, nll_v, ab) = minimize_global_with_bordered_hessian(
                 model,
                 primary_start,
@@ -2173,7 +2173,12 @@ impl<'a> WarmProfile<'a> {
         let alt_start = if let Some(hr) = hint_r {
             let hr_c = hr.clamp(lo, hi);
             if (hr_c - best_point[poi_idx]).abs() > 1e-3 {
-                Some(make_start_at_r(model, bg_seed.map(|(p, _)| p), tangent_dr.as_deref(), hr_c))
+                Some(make_start_at_r(
+                    model,
+                    bg_seed.map(|(p, _)| p),
+                    tangent_dr.as_deref(),
+                    hr_c,
+                ))
             } else {
                 None
             }
@@ -2185,7 +2190,12 @@ impl<'a> WarmProfile<'a> {
                 Some(ir) if ir > 1e-12 => (1.0 / ir.sqrt()).clamp(lo + 1e-3, hi.min(100.0)),
                 _ => 1.0_f64.clamp(lo, hi),
             };
-            Some(make_start_at_r(model, bg_seed.map(|(p, _)| p), tangent_dr.as_deref(), r_probe))
+            Some(make_start_at_r(
+                model,
+                bg_seed.map(|(p, _)| p),
+                tangent_dr.as_deref(),
+                r_probe,
+            ))
         } else if bg_seed.is_none() {
             let r0 = 0.0_f64.clamp(lo, hi);
             if (r0 - best_point[poi_idx]).abs() > 1e-3 {
@@ -3001,7 +3011,13 @@ fn compute_observed_limit_warm(
 
 /// Convert `(null_nll, min_nll, best_r)` into profile-likelihood significance $Z$ with the exact
 /// IEEE-754 ULP subtraction guard of [`crate::likelihood::significance_generic_with_asimov_typed`].
-fn z_from_nlls(null: f64, min_nll: f64, best_r: f64, mu0: f64, uncapped: bool) -> EngineResult<f64> {
+fn z_from_nlls(
+    null: f64,
+    min_nll: f64,
+    best_r: f64,
+    mu0: f64,
+    uncapped: bool,
+) -> EngineResult<f64> {
     if !null.is_finite() || !min_nll.is_finite() || !best_r.is_finite() {
         return Err(EngineError::non_finite(
             "significance",
@@ -3089,8 +3105,8 @@ fn eval_asimov_significance(
             return Ok(0.0);
         }
         // Only ONE conditional fit at r = mu0 needed!
-        let any_free_nuis = (0..work.names.len())
-            .any(|k| k != poi_idx && !work.constant.contains(&k));
+        let any_free_nuis =
+            (0..work.names.len()).any(|k| k != poi_idx && !work.constant.contains(&k));
         let null_nll = if !any_free_nuis {
             let mut pt = gen_point.to_vec();
             pt[poi_idx] = mu0;
@@ -3113,15 +3129,8 @@ fn eval_asimov_significance(
             } else {
                 start_gen
             };
-            let res = minimize_fixed_poi_warm(
-                &work,
-                &poi_name,
-                mu0,
-                Some(&chosen),
-                metric,
-                true,
-                evals,
-            )?;
+            let res =
+                minimize_fixed_poi_warm(&work, &poi_name, mu0, Some(&chosen), metric, true, evals)?;
             res.nll
         };
         z_from_nlls(null_nll, nll_gen, gen_r, mu0, sig_opts.uncapped)
@@ -3233,10 +3242,7 @@ fn evaluate_single_point(
         };
 
     let bg_obs_seed: Option<(&[f64], f64)> = if cache.bg_invariant {
-        cache
-            .theta_b_obs
-            .as_deref()
-            .zip(cache.nll_b_obs)
+        cache.theta_b_obs.as_deref().zip(cache.nll_b_obs)
     } else {
         local_bg_obs.as_ref().map(|(p, n, ..)| (p.as_slice(), *n))
     };
@@ -3347,7 +3353,10 @@ fn evaluate_single_point(
                 }
                 match WarmProfile::solve_global_warm(
                     m_bkg,
-                    cache.theta_b_prefit.as_deref().zip(cache.nll_b_asimov_prefit),
+                    cache
+                        .theta_b_prefit
+                        .as_deref()
+                        .zip(cache.nll_b_asimov_prefit),
                     metric_a,
                     chol_a,
                     cache.has_free_nuisances,
@@ -3388,10 +3397,7 @@ fn evaluate_single_point(
                 }
                 match WarmProfile::solve_global_warm(
                     m_bkg,
-                    cache
-                        .theta_b_obs
-                        .as_deref()
-                        .zip(cache.nll_b_asimov_postfit),
+                    cache.theta_b_obs.as_deref().zip(cache.nll_b_asimov_postfit),
                     metric_a,
                     chol_a,
                     cache.has_free_nuisances,
@@ -3458,7 +3464,8 @@ fn evaluate_single_point(
                             Ok((m_exp, cond.point, cg, cc))
                         }
                     }
-                })();
+                })(
+                );
                 match asimov_exp_res {
                     Ok((m_exp, gen_pt, cg, cc)) => {
                         let metric_e = if prefit_asimov {
@@ -3574,8 +3581,9 @@ fn evaluate_single_point(
                                     }
                                     Ok(_) => {
                                         all_ok = false;
-                                        diagnostics
-                                            .push("observed limit produced non-finite value".into());
+                                        diagnostics.push(
+                                            "observed limit produced non-finite value".into(),
+                                        );
                                     }
                                     Err(e) => {
                                         all_ok = false;
@@ -3639,9 +3647,9 @@ fn evaluate_single_point(
                 } else {
                     mu0
                 };
-                let can_reuse_obs = obs_fit_cache.as_ref().is_some_and(|c| {
-                    c.poi_bounds.0 == sig_lo && c.poi_bounds.1 == cur_hi
-                });
+                let can_reuse_obs = obs_fit_cache
+                    .as_ref()
+                    .is_some_and(|c| c.poi_bounds.0 == sig_lo && c.poi_bounds.1 == cur_hi);
 
                 let (best_r_sig, min_nll_sig, null_nll_sig) = if can_reuse_obs {
                     // Zero extra global fits!
@@ -4112,8 +4120,8 @@ pub fn parse_signal_grid_json(text: &str) -> EngineResult<Vec<SignalPointSpec>> 
 pub fn load_signal_grid_json(path: impl AsRef<Path>) -> EngineResult<Vec<SignalPointSpec>> {
     let path_ref = path.as_ref();
     let path_str = path_ref.display().to_string();
-    let text = std::fs::read_to_string(path_ref)
-        .map_err(|e| EngineError::io_with_path(path_str, e))?;
+    let text =
+        std::fs::read_to_string(path_ref).map_err(|e| EngineError::io_with_path(path_str, e))?;
     parse_signal_grid_json(&text)
 }
 
@@ -4266,10 +4274,13 @@ fn validate_base_point_consistency(
     // Check for any point-only `lnN` systematics (especially touching signal cells, REV-11)
     for (pt_idx, pt_lnn) in point_model.lnn_names.iter().enumerate() {
         if !base_model.lnn_names.iter().any(|n| n == pt_lnn) {
-            let touches_sig = point_model.lnn[pt_idx]
-                .cells
-                .iter()
-                .any(|&c| point_model.is_signal.get(c as usize).copied().unwrap_or(false));
+            let touches_sig = point_model.lnn[pt_idx].cells.iter().any(|&c| {
+                point_model
+                    .is_signal
+                    .get(c as usize)
+                    .copied()
+                    .unwrap_or(false)
+            });
             let kind = if touches_sig {
                 "signal-affecting lnN systematic"
             } else {
@@ -4290,9 +4301,7 @@ fn validate_base_point_consistency(
         if !base_model.names.iter().any(|n| n == pt_name) {
             return Err(EngineError::invalid_argument(
                 "signal_grid",
-                format!(
-                    "point '{label}': introduces parameter '{pt_name}' absent from base model"
-                ),
+                format!("point '{label}': introduces parameter '{pt_name}' absent from base model"),
             ));
         }
     }
@@ -4301,10 +4310,13 @@ fn validate_base_point_consistency(
             // A base-only signal-only lnN systematic is representable via `(1.0, 1.0)` override;
             // any other missing parameter (background lnN, rateParam, stat param, POI) is an error.
             let is_sig_only_lnn = b_idx < base_model.n_lnn
-                && base_model.lnn[b_idx]
-                    .cells
-                    .iter()
-                    .all(|&c| base_model.is_signal.get(c as usize).copied().unwrap_or(false));
+                && base_model.lnn[b_idx].cells.iter().all(|&c| {
+                    base_model
+                        .is_signal
+                        .get(c as usize)
+                        .copied()
+                        .unwrap_or(false)
+                });
             if !is_sig_only_lnn {
                 return Err(EngineError::invalid_argument(
                     "signal_grid",
@@ -4397,7 +4409,9 @@ fn validate_base_point_consistency(
     {
         return Err(EngineError::invalid_argument(
             "signal_grid",
-            format!("point '{label}': rateParam definitions or cell assignments differ from base model"),
+            format!(
+                "point '{label}': rateParam definitions or cell assignments differ from base model"
+            ),
         ));
     }
     for rp_name in &base_model.rp_names {
@@ -4410,10 +4424,22 @@ fn validate_base_point_consistency(
                 format!("point '{label}': missing rateParam '{rp_name}'"),
             ));
         };
-        if !f64_close(base_model.initial[bi], point_model.initial[pi], 1e-12, 1e-12)
-            || !f64_close(base_model.bounds[bi].0, point_model.bounds[pi].0, 1e-12, 1e-12)
-            || !f64_close(base_model.bounds[bi].1, point_model.bounds[pi].1, 1e-12, 1e-12)
-        {
+        if !f64_close(
+            base_model.initial[bi],
+            point_model.initial[pi],
+            1e-12,
+            1e-12,
+        ) || !f64_close(
+            base_model.bounds[bi].0,
+            point_model.bounds[pi].0,
+            1e-12,
+            1e-12,
+        ) || !f64_close(
+            base_model.bounds[bi].1,
+            point_model.bounds[pi].1,
+            1e-12,
+            1e-12,
+        ) {
             return Err(EngineError::invalid_argument(
                 "signal_grid",
                 format!(

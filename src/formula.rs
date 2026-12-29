@@ -278,9 +278,7 @@ impl Parser<'_> {
                     self.at += 1;
                 }
                 let digits = std::str::from_utf8(&self.text[start..self.at]).unwrap();
-                let idx = digits
-                    .parse()
-                    .map_err(|_| "@ needs a number".to_string())?;
+                let idx = digits.parse().map_err(|_| "@ needs a number".to_string())?;
                 self.bump_node()?;
                 Ok(Expr::Arg(idx))
             }
@@ -388,7 +386,11 @@ fn eval_cmp(op: CmpOp, x: f64, y: f64) -> f64 {
         CmpOp::Eq => x == y,
         CmpOp::Ne => x != y,
     };
-    if b { 1.0 } else { 0.0 }
+    if b {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// Value and derivative `df/dx` for all supported 1-argument math functions.
@@ -527,11 +529,19 @@ impl Expr {
                 ("atan2", 2) => list[0].eval_value(args).atan2(list[1].eval_value(args)),
                 ("min", 2) => {
                     let (x, y) = (list[0].eval_value(args), list[1].eval_value(args));
-                    if x < y { x } else { y }
+                    if x < y {
+                        x
+                    } else {
+                        y
+                    }
                 }
                 ("max", 2) => {
                     let (x, y) = (list[0].eval_value(args), list[1].eval_value(args));
-                    if x > y { x } else { y }
+                    if x > y {
+                        x
+                    } else {
+                        y
+                    }
                 }
                 _ => f64::NAN,
             },
@@ -553,10 +563,7 @@ impl Expr {
                 let (v, d) = e.eval(args, wrt);
                 (-v, -d)
             }
-            Expr::Not(e) => (
-                if e.eval_value(args) == 0.0 { 1.0 } else { 0.0 },
-                0.0,
-            ),
+            Expr::Not(e) => (if e.eval_value(args) == 0.0 { 1.0 } else { 0.0 }, 0.0),
             Expr::Compare(op, a, b) => (eval_cmp(*op, a.eval_value(args), b.eval_value(args)), 0.0),
             Expr::Logic(LogicOp::And, a, b) => {
                 let v = if a.eval_value(args) != 0.0 && b.eval_value(args) != 0.0 {
@@ -612,11 +619,19 @@ impl Expr {
                 }
                 ("min", 2) => {
                     let (a, b) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    if a.0 < b.0 { a } else { b }
+                    if a.0 < b.0 {
+                        a
+                    } else {
+                        b
+                    }
                 }
                 ("max", 2) => {
                     let (a, b) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    if a.0 > b.0 { a } else { b }
+                    if a.0 > b.0 {
+                        a
+                    } else {
+                        b
+                    }
                 }
                 _ => (f64::NAN, f64::NAN),
             },
@@ -736,12 +751,20 @@ impl Expr {
                 ("min", 2) => {
                     let (ia, x) = list[0].forward(args, tape, oob);
                     let (ib, y) = list[1].forward(args, tape, oob);
-                    if x < y { (ia, x) } else { (ib, y) }
+                    if x < y {
+                        (ia, x)
+                    } else {
+                        (ib, y)
+                    }
                 }
                 ("max", 2) => {
                     let (ia, x) = list[0].forward(args, tape, oob);
                     let (ib, y) = list[1].forward(args, tape, oob);
-                    if x > y { (ia, x) } else { (ib, y) }
+                    if x > y {
+                        (ia, x)
+                    } else {
+                        (ib, y)
+                    }
                 }
                 _ => {
                     let idx = tape.len();
@@ -758,12 +781,7 @@ impl Expr {
     /// `out` is zeroed before accumulation (or filled with `NaN` when an out-of-bounds `@k`
     /// argument is encountered, matching [`Self::eval_grad`]). Any `@k` with `k >= out.len()` is
     /// ignored for gradient output while still contributing to the returned value.
-    pub fn eval_grad_into(
-        &self,
-        args: &[f64],
-        scratch: &mut ExprScratch,
-        out: &mut [f64],
-    ) -> f64 {
+    pub fn eval_grad_into(&self, args: &[f64], scratch: &mut ExprScratch, out: &mut [f64]) -> f64 {
         scratch.tape.clear();
         let mut oob = false;
         let (root, val) = self.forward(args, &mut scratch.tape, &mut oob);
@@ -970,8 +988,15 @@ mod tests {
                 let fd = (e.eval_value(&up) - e.eval_value(&dn)) / (2.0 * h);
                 let (ev, ed) = e.eval(&args, Some(k));
                 assert!((ev - v).abs() < 1e-12, "{src}: value mismatch");
-                assert!((ed - g[k]).abs() < 1e-12, "{src}: eval vs eval_grad mismatch on arg {k}");
-                assert!((g[k] - fd).abs() < 1e-7, "{src}: arg {k} grad {} vs fd {fd}", g[k]);
+                assert!(
+                    (ed - g[k]).abs() < 1e-12,
+                    "{src}: eval vs eval_grad mismatch on arg {k}"
+                );
+                assert!(
+                    (g[k] - fd).abs() < 1e-7,
+                    "{src}: arg {k} grad {} vs fd {fd}",
+                    g[k]
+                );
             }
         }
     }

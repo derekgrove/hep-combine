@@ -115,7 +115,9 @@ fn run_err(dir: &Scratch, args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 fn column_f64(file: &RootFile<LocalFile>, tree: &str, branch: &str) -> Vec<f64> {
-    let t = file.tree(tree).unwrap_or_else(|e| panic!("tree {tree}: {e}"));
+    let t = file
+        .tree(tree)
+        .unwrap_or_else(|e| panic!("tree {tree}: {e}"));
     let b = t
         .branch(branch)
         .unwrap_or_else(|| panic!("{tree} has no branch {branch}"));
@@ -249,7 +251,12 @@ fn public_api_exports_intact() {
     assert_eq!(gof.toys.len(), 5);
 
     // 5. `hybrid_new_expected_search` & `HybridExpectedResult`
-    let hn_opts = HybridNewOptions::default().with_toys_per_point(20).with_seed(77).with_max_iters(4).with_r_min(0.0).with_r_max(20.0);
+    let hn_opts = HybridNewOptions::default()
+        .with_toys_per_point(20)
+        .with_seed(77)
+        .with_max_iters(4)
+        .with_r_min(0.0)
+        .with_r_max(20.0);
     let hn_res: HybridExpectedResult =
         hybrid_new_expected_search(&model, &hn_opts, &[0.5], &hep_combine::quiet)
             .expect("hybrid_new_expected_search");
@@ -279,7 +286,10 @@ fn public_api_exports_intact() {
             flag,
             name: "ghost".to_string(),
         };
-        assert_eq!(err.to_string(), format!("{expected_str}: no parameter ghost"));
+        assert_eq!(
+            err.to_string(),
+            format!("{expected_str}: no parameter ghost")
+        );
         let _: &dyn std::error::Error = &err;
     }
 }
@@ -374,7 +384,13 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(lim_b_safe[0], 0.0, "safe mode clamps -2sigma Pmu to 0.0");
-    assert_close(lim_b_strict[2], lim_b_safe[2], 1e-6, 1e-6, "binned Pmu median strict vs safe");
+    assert_close(
+        lim_b_strict[2],
+        lim_b_safe[2],
+        1e-6,
+        1e-6,
+        "binned Pmu median strict vs safe",
+    );
 
     // --- (b) Parametric ROOT workspace (`t2w_parametric_ws.root`) ---
     let param_ws = wave3_fixture("t2w_parametric_ws.root");
@@ -432,7 +448,11 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
             "ParamPmuStrict",
         ],
     );
-    assert_eq!(err_p_strict.matches("[quirk Q003]").count(), 1, "{err_p_strict}");
+    assert_eq!(
+        err_p_strict.matches("[quirk Q003]").count(),
+        1,
+        "{err_p_strict}"
+    );
     let lim_p_strict = column_f64(
         &dir.open("hepCombineParamPmuStrict.AsymptoticLimits.mH120.root"),
         "limit",
@@ -463,8 +483,17 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
         "limit",
     );
-    assert_eq!(lim_p_safe[0], 0.0, "parametric safe Pmu -2sigma must be 0.0");
-    assert_close(lim_p_strict[2], lim_p_safe[2], 1e-5, 1e-5, "param Pmu median strict vs safe");
+    assert_eq!(
+        lim_p_safe[0], 0.0,
+        "parametric safe Pmu -2sigma must be 0.0"
+    );
+    assert_close(
+        lim_p_strict[2],
+        lim_p_safe[2],
+        1e-5,
+        1e-5,
+        "param Pmu median strict vs safe",
+    );
 
     // Unified `--singlePoint` on parametric workspace (now enabled via ProfileableLikelihood!)
     let (out_sp, _) = run_ok(
@@ -482,7 +511,10 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     );
     assert!(out_sp.contains("Single point"), "{out_sp}");
     let sp_grid = dir.path("hepCombineParamSP.AsymptoticLimits.mH120.root.grid.json");
-    assert!(sp_grid.is_file(), "expected companion .grid.json for parametric --singlePoint");
+    assert!(
+        sp_grid.is_file(),
+        "expected companion .grid.json for parametric --singlePoint"
+    );
     let sp_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&sp_grid).unwrap()).unwrap();
     assert!(sp_json["cls"].as_f64().unwrap().is_finite());
@@ -507,11 +539,18 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         ],
     );
     assert!(out_d.contains("AsymptoticLimits ( Pmu )"), "{out_d}");
-    assert_eq!(err_d_strict.matches("[quirk Q003]").count(), 1, "{err_d_strict}");
+    assert_eq!(
+        err_d_strict.matches("[quirk Q003]").count(),
+        1,
+        "{err_d_strict}"
+    );
     let f_ds = dir.open("hepCombineDiscPmuStrict.AsymptoticLimits.mH120.root");
     let lim_d_strict = column_f64(&f_ds, "limit", "limit");
     assert_eq!(lim_d_strict.len(), 5);
-    assert!(lim_d_strict[0] > 0.0, "discrete strict Pmu -2sigma should be > 0: {lim_d_strict:?}");
+    assert!(
+        lim_d_strict[0] > 0.0,
+        "discrete strict Pmu -2sigma should be > 0: {lim_d_strict:?}"
+    );
     assert!(
         branch_names(&f_ds, "limit")
             .iter()
@@ -544,7 +583,13 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
         "limit",
     );
     assert_eq!(lim_d_safe[0], 0.0, "discrete safe Pmu -2sigma must be 0.0");
-    assert_close(lim_d_strict[2], lim_d_safe[2], 1e-4, 1e-4, "discrete Pmu median strict vs safe");
+    assert_close(
+        lim_d_strict[2],
+        lim_d_safe[2],
+        1e-4,
+        1e-4,
+        "discrete Pmu median strict vs safe",
+    );
 
     // Cross-check discrete safe Pmu against direct `asymptotic_limits_generic` on `DiscreteModel`
     let mut compiled_d = workspace::load_and_compile(
@@ -558,12 +603,21 @@ fn unified_asymptotic_limits_binned_parametric_and_discrete() {
     let dm = DiscreteModel::from_compiled(&compiled_d).expect("DiscreteModel");
     let ref_d = asymptotic_limits_generic(
         &dm,
-        &LimitsOptions::default().with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+        &LimitsOptions::default()
+            .with_blind(true)
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .expect("direct discrete asymptotic_limits_generic");
     for (i, (&actual, &expected)) in lim_d_safe.iter().zip(&ref_d.expected).enumerate() {
-        assert_close(actual, expected, 1e-4, 1e-4, &format!("discrete Pmu safe exp[{i}]"));
+        assert_close(
+            actual,
+            expected,
+            1e-4,
+            1e-4,
+            &format!("discrete Pmu safe exp[{i}]"),
+        );
     }
 }
 
@@ -580,7 +634,14 @@ fn unified_significance_binned_parametric_and_discrete() {
     // --- (a) Binned datacard with `--nam` prefix matching ---
     let (out_b, _) = run_ok(
         &dir,
-        &["combine", "-M", "Significance", card_s, "--nam", "BinnedSig"],
+        &[
+            "combine",
+            "-M",
+            "Significance",
+            card_s,
+            "--nam",
+            "BinnedSig",
+        ],
     );
     assert!(out_b.contains("Significance:"), "{out_b}");
     let z_b = column_f64(
@@ -593,7 +654,13 @@ fn unified_significance_binned_parametric_and_discrete() {
     let model = Model::new(&card, None).unwrap();
     let ref_b = significance_generic(&model, &SignificanceOptions::default(), &hep_combine::quiet)
         .expect("direct binned significance_generic");
-    assert_close(z_b[0], ref_b.significance, 1e-5, 1e-5, "binned significance");
+    assert_close(
+        z_b[0],
+        ref_b.significance,
+        1e-5,
+        1e-5,
+        "binned significance",
+    );
 
     // `--pvalue` + `--nam` prefix on binned
     let (out_bp, _) = run_ok(
@@ -620,7 +687,14 @@ fn unified_significance_binned_parametric_and_discrete() {
     let param_ws = wave3_fixture("t2w_parametric_ws.root");
     let (out_p, _) = run_ok(
         &dir,
-        &["combine", "-M", "Significance", &param_ws, "--nam", "ParamSig"],
+        &[
+            "combine",
+            "-M",
+            "Significance",
+            &param_ws,
+            "--nam",
+            "ParamSig",
+        ],
     );
     assert!(out_p.contains("Significance:"), "{out_p}");
     let z_p = column_f64(
@@ -642,7 +716,13 @@ fn unified_significance_binned_parametric_and_discrete() {
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close(z_p[0], ref_p.significance, 1e-4, 1e-4, "parametric significance");
+    assert_close(
+        z_p[0],
+        ref_p.significance,
+        1e-4,
+        1e-4,
+        "parametric significance",
+    );
 
     // --- (c) Discrete-profiling RooMultiPdf workspace ---
     let disc_ws = wave3_fixture("hgg_multipdf_ws.root");
@@ -667,7 +747,10 @@ fn unified_significance_binned_parametric_and_discrete() {
     let toy_d = column_f64(&f_d, "limit", "iToy");
     assert_eq!(z_d.len(), 1);
     assert_eq!(toy_d, vec![-1.0]);
-    assert!(z_d[0].is_finite() && z_d[0] > 0.0, "expected positive Asimov significance: {z_d:?}");
+    assert!(
+        z_d[0].is_finite() && z_d[0] > 0.0,
+        "expected positive Asimov significance: {z_d:?}"
+    );
     let mut compiled_d = workspace::load_and_compile(
         Path::new(&disc_ws),
         None,
@@ -679,11 +762,19 @@ fn unified_significance_binned_parametric_and_discrete() {
     let dm = DiscreteModel::from_compiled(&compiled_d).unwrap();
     let ref_d = significance_generic(
         &dm,
-        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
+        &SignificanceOptions::default()
+            .with_expected(true)
+            .with_expect_signal(1.0),
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_close(z_d[0], ref_d.significance, 1e-4, 1e-4, "discrete Asimov significance");
+    assert_close(
+        z_d[0],
+        ref_d.significance,
+        1e-4,
+        1e-4,
+        "discrete Asimov significance",
+    );
 }
 
 // ============================================================================
@@ -698,7 +789,12 @@ fn unknown_parameter_errors_binned_all_selector_flags() {
             "--setParameters: no parameter bogus_p",
         ),
         (
-            &["-M", "Significance", "--setParameters", "lumi=0.5,bogus_p=1"],
+            &[
+                "-M",
+                "Significance",
+                "--setParameters",
+                "lumi=0.5,bogus_p=1",
+            ],
             "--setParameters: no parameter bogus_p",
         ),
         (
@@ -798,7 +894,11 @@ fn unknown_parameter_errors_binned_all_selector_flags() {
             lnu_card.to_str().unwrap(),
         ],
     );
-    assert_eq!(err_strict.matches("[quirk Q005]").count(), 1, "{err_strict}");
+    assert_eq!(
+        err_strict.matches("[quirk Q005]").count(),
+        1,
+        "{err_strict}"
+    );
     let (_, err_safe) = run_ok(
         &dir_q5,
         &[

@@ -210,7 +210,11 @@ impl GenericPdf {
             // walking finds nothing!) and retain every distinct local maximum with its estimated
             // half-width (`EXT-38`), so hidden narrow bumps alongside visible wide features or
             // opaque formulas cannot be missed.
-            let n_scan = if domain.len() <= 1 { 4096usize } else { 256usize };
+            let n_scan = if domain.len() <= 1 {
+                4096usize
+            } else {
+                256usize
+            };
             let mut vals = Vec::with_capacity(n_scan + 1);
             for i in 0..=n_scan {
                 let xv = lo + range * (i as f64 / n_scan as f64);
@@ -1564,7 +1568,9 @@ impl HistPdf {
         }
         for (i, &c) in self.bin_contents.iter().enumerate() {
             if !c.is_finite() || c < 0.0 {
-                return Err(format!("HistPdf bin {i} content must be finite >= 0, got {c}"));
+                return Err(format!(
+                    "HistPdf bin {i} content must be finite >= 0, got {c}"
+                ));
             }
         }
         if let HistInterpolation::Polynomial(ord) = self.interpolation {
@@ -1640,7 +1646,10 @@ impl HistPdf {
         let half_r = eff_order.div_ceil(2) as isize;
         let (idx_lo, idx_hi) = if eff_order.is_multiple_of(2) {
             let center = j.clamp(0, nb as isize - 1);
-            ((center - half_l).max(-1), (center + half_r).min(nb as isize))
+            (
+                (center - half_l).max(-1),
+                (center + half_r).min(nb as isize),
+            )
         } else {
             ((j - half_l).max(-1), (j + half_r).min(nb as isize))
         };
@@ -1686,11 +1695,7 @@ impl HistPdf {
             HistInterpolation::PiecewiseConstant => {
                 // Find i such that bin_edges[i] <= xv < bin_edges[i+1] (include right endpoint in last bin).
                 let idx = self.bin_edges.partition_point(|&e| e <= xv);
-                let i = if idx == 0 {
-                    0
-                } else {
-                    (idx - 1).min(nb - 1)
-                };
+                let i = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
                 self.bin_density(i)
             }
             HistInterpolation::Linear => {
@@ -2039,11 +2044,8 @@ impl AddPdf {
                 let mut weights = vec![0.0_f64; n];
                 if recursive {
                     let mut rem = 1.0_f64;
-                    for (k, (w_slot, c)) in weights
-                        .iter_mut()
-                        .take(n - 1)
-                        .zip(&self.coeffs)
-                        .enumerate()
+                    for (k, (w_slot, c)) in
+                        weights.iter_mut().take(n - 1).zip(&self.coeffs).enumerate()
                     {
                         let fk = c.eval_at(cond_x, params);
                         if !fk.is_finite() {
@@ -2055,11 +2057,8 @@ impl AddPdf {
                     weights[n - 1] = rem;
                 } else {
                     let mut sum = 0.0_f64;
-                    for (k, (w_slot, c)) in weights
-                        .iter_mut()
-                        .take(n - 1)
-                        .zip(&self.coeffs)
-                        .enumerate()
+                    for (k, (w_slot, c)) in
+                        weights.iter_mut().take(n - 1).zip(&self.coeffs).enumerate()
                     {
                         let fk = c.eval_at(cond_x, params);
                         if !fk.is_finite() {
@@ -2096,7 +2095,9 @@ impl AddPdf {
                     total += y;
                 }
                 if total <= 0.0 {
-                    return Err(format!("AddPdf total expected yield must be > 0, got {total}"));
+                    return Err(format!(
+                        "AddPdf total expected yield must be > 0, got {total}"
+                    ));
                 }
                 let inv_tot = 1.0 / total;
                 for y in &mut yields {
@@ -2446,7 +2447,9 @@ impl AddPdf {
         let (weights, _) = self.component_weights(&[], params)?;
         for (k, &w) in weights.iter().enumerate() {
             if w < -1e-12 {
-                return Err(format!("AddPdf component {k} has negative weight {w} for sampling"));
+                return Err(format!(
+                    "AddPdf component {k} has negative weight {w} for sampling"
+                ));
             }
         }
         let mut cdf = Vec::with_capacity(weights.len());
@@ -2716,11 +2719,10 @@ impl ProdPdf {
         for g in &mut groups {
             g.norm_obs.sort_unstable();
             g.norm_obs.dedup();
-            g.depends_on_other_obs = g.factor_indices.iter().any(|&fi| {
-                all_sets[fi]
-                    .iter()
-                    .any(|o| !g.norm_obs.contains(o))
-            });
+            g.depends_on_other_obs = g
+                .factor_indices
+                .iter()
+                .any(|&fi| all_sets[fi].iter().any(|o| !g.norm_obs.contains(o)));
         }
 
         // Verify acyclic cross-group conditioning dependencies via Kahn's algorithm.
@@ -2734,11 +2736,10 @@ impl ProdPdf {
                         continue;
                     }
                     // Group `a` depends on group `b` if a factor in `a` uses an observable normalized by `b`.
-                    let a_uses_b = groups[a].factor_indices.iter().any(|&fi| {
-                        all_sets[fi]
-                            .iter()
-                            .any(|o| groups[b].norm_obs.contains(o))
-                    });
+                    let a_uses_b = groups[a]
+                        .factor_indices
+                        .iter()
+                        .any(|&fi| all_sets[fi].iter().any(|o| groups[b].norm_obs.contains(o)));
                     if a_uses_b {
                         adj[b].push(a);
                         indeg[a] += 1;
@@ -2757,7 +2758,9 @@ impl ProdPdf {
                 }
             }
             if visited < ng {
-                return Err("cyclic observable dependency between conditional ProdPdf factors".into());
+                return Err(
+                    "cyclic observable dependency between conditional ProdPdf factors".into(),
+                );
             }
         }
 
@@ -2789,18 +2792,16 @@ impl ProdPdf {
                     | Pdf::ParametricShapeBin(_)
                     | Pdf::FftConv(_)
                     | Pdf::SumTwoExp(_)
-                    | Pdf::FastVerticalInterpHist2D(_) => {
-                        match &f.conditional_obs {
-                            None => f.pdf.eval_norm_and_grad(x, domain, params, &mut [])?,
-                            Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
-                                x,
-                                cobs,
-                                domain,
-                                params,
-                                &mut [],
-                            )?,
-                        }
-                    }
+                    | Pdf::FastVerticalInterpHist2D(_) => match &f.conditional_obs {
+                        None => f.pdf.eval_norm_and_grad(x, domain, params, &mut [])?,
+                        Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
+                            x,
+                            cobs,
+                            domain,
+                            params,
+                            &mut [],
+                        )?,
+                    },
                     _ => f.pdf.eval_unnorm_and_grad(x, params, &mut []),
                 };
                 prod *= v;
@@ -2818,18 +2819,12 @@ impl ProdPdf {
                 | Pdf::ParametricShapeBin(_)
                 | Pdf::FftConv(_)
                 | Pdf::SumTwoExp(_)
-                | Pdf::FastVerticalInterpHist2D(_) => {
-                    match &f.conditional_obs {
-                        None => f.pdf.eval_norm_and_grad(x, domain, params, &mut fg)?,
-                        Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
-                            x,
-                            cobs,
-                            domain,
-                            params,
-                            &mut fg,
-                        )?,
-                    }
-                }
+                | Pdf::FastVerticalInterpHist2D(_) => match &f.conditional_obs {
+                    None => f.pdf.eval_norm_and_grad(x, domain, params, &mut fg)?,
+                    Some(cobs) => f
+                        .pdf
+                        .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut fg)?,
+                },
                 _ => f.pdf.eval_unnorm_and_grad(x, params, &mut fg),
             };
             vals.push(v);
@@ -2879,7 +2874,11 @@ impl ProdPdf {
         let mut bps = Vec::new();
         for &fi in &g.factor_indices {
             feats.extend(self.factors[fi].pdf.features_at(oi, cond_x, domain, params));
-            bps.extend(self.factors[fi].pdf.breakpoints_at(oi, cond_x, domain, params));
+            bps.extend(
+                self.factors[fi]
+                    .pdf
+                    .breakpoints_at(oi, cond_x, domain, params),
+            );
         }
         dedup_features(&mut feats);
         let edges = graded_mesh_edges_params(lo, hi, 32, &feats, &bps, 0.5, 12.0, 1.4);
@@ -2988,7 +2987,8 @@ impl ProdPdf {
             let z_g = if g.factor_indices.len() == 1 {
                 let f = &self.factors[g.factor_indices[0]];
                 if f.conditional_obs.is_none() {
-                    f.pdf.integral_and_grad_at(cond_x, domain, params, &mut g_grad)?
+                    f.pdf
+                        .integral_and_grad_at(cond_x, domain, params, &mut g_grad)?
                 } else {
                     1.0
                 }
@@ -3004,9 +3004,7 @@ impl ProdPdf {
                     // Verify all conditioning observables for this overlapping group are present and finite.
                     for &fi in &g.factor_indices {
                         for o in self.factors[fi].pdf.observables() {
-                            if o != oi
-                                && !cond_x.get(o).is_some_and(|v| v.is_finite())
-                            {
+                            if o != oi && !cond_x.get(o).is_some_and(|v| v.is_finite()) {
                                 return Err(format!(
                                     "cannot compute x-independent integral of ProdPdf with overlapping conditional factors on observable {oi} (missing conditioning observable {o})"
                                 ));
@@ -3051,10 +3049,9 @@ impl ProdPdf {
                 };
                 let p = match &f.conditional_obs {
                     None => f.pdf.eval_norm_and_grad(x, domain, params, &mut g)?,
-                    Some(cobs) => {
-                        f.pdf
-                            .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut g)?
-                    }
+                    Some(cobs) => f
+                        .pdf
+                        .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut g)?,
                 };
                 vals.push(p);
                 grads.push(g);
@@ -3081,10 +3078,13 @@ impl ProdPdf {
                 let f = &self.factors[g.factor_indices[0]];
                 match &f.conditional_obs {
                     None => f.pdf.eval_norm_and_grad(x, domain, params, &mut p_grad)?,
-                    Some(cobs) => {
-                        f.pdf
-                            .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut p_grad)?
-                    }
+                    Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
+                        x,
+                        cobs,
+                        domain,
+                        params,
+                        &mut p_grad,
+                    )?,
                 }
             } else {
                 if g.norm_obs.len() != 1 {
@@ -3107,7 +3107,9 @@ impl ProdPdf {
                 let val = self.eval_group_unnorm_and_grad(g, x, domain, params, &mut g_x)?;
                 let z = self.integrate_group_1d(g, oi, x, domain, params, &mut g_z)?;
                 if !z.is_finite() || z <= 0.0 {
-                    return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                    return Err(format!(
+                        "overlapping ProdPdf group has non-positive integral {z}"
+                    ));
                 }
                 let p = val / z;
                 if want_grad {
@@ -3172,7 +3174,9 @@ impl ProdPdf {
                 o
             };
             if obs.len() != 1 || groups.len() != 1 || groups[0].norm_obs.len() != 1 {
-                return Err("overlapping ProdPdf sampling only supports 1D shared observable".into());
+                return Err(
+                    "overlapping ProdPdf sampling only supports 1D shared observable".into(),
+                );
             }
             let group = &groups[0];
             let oi = group.norm_obs[0];
@@ -3261,7 +3265,9 @@ impl ProdPdf {
                 }
             }
             if !progressed {
-                return Err("cyclic or unresolved observable dependency in conditional ProdPdf".into());
+                return Err(
+                    "cyclic or unresolved observable dependency in conditional ProdPdf".into(),
+                );
             }
             pending = next_pending;
         }
@@ -3346,10 +3352,7 @@ impl ParametricShapeBinPdf {
     }
 
     /// Compute normalized bin probabilities $p_b(\theta)$ and exact Jacobians $\partial p_b / \partial\theta$.
-    pub fn bin_probs_and_grad(
-        &self,
-        params: &[f64],
-    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+    pub fn bin_probs_and_grad(&self, params: &[f64]) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
         let _ = self.validate()?;
         self.pdf.bin_integrals_and_grad(&self.bin_edges, params)
     }
@@ -3416,7 +3419,9 @@ impl ParametricShapeBinPdf {
         let mut dom = vec![(0.0, 1.0); oi + 1];
         if full {
             dom[oi] = (self.bin_edges[0], self.bin_edges[nb]);
-            return self.pdf.integral_and_grad_at(cond_x, &dom, params, grad_out);
+            return self
+                .pdf
+                .integral_and_grad_at(cond_x, &dom, params, grad_out);
         }
         let want_grad = !grad_out.is_empty();
         let mut total = 0.0_f64;
@@ -3435,13 +3440,18 @@ impl ParametricShapeBinPdf {
                 dom[oi] = (e0, e1);
                 if want_grad {
                     g_bin.fill(0.0);
-                    let ib = self.pdf.integral_and_grad_at(cond_x, &dom, params, &mut g_bin)?;
+                    let ib = self
+                        .pdf
+                        .integral_and_grad_at(cond_x, &dom, params, &mut g_bin)?;
                     total += frac * ib;
                     for (dst, &src) in grad_out.iter_mut().zip(&g_bin) {
                         *dst += frac * src;
                     }
                 } else {
-                    total += frac * self.pdf.integral_and_grad_at(cond_x, &dom, params, &mut [])?;
+                    total += frac
+                        * self
+                            .pdf
+                            .integral_and_grad_at(cond_x, &dom, params, &mut [])?;
                 }
             }
         }
@@ -3463,8 +3473,8 @@ impl ParametricShapeBinPdf {
         if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
             return Ok(0.0);
         }
-        let full = (lo - self.bin_edges[0]).abs() <= 1e-12
-            && (hi - self.bin_edges[nb]).abs() <= 1e-12;
+        let full =
+            (lo - self.bin_edges[0]).abs() <= 1e-12 && (hi - self.bin_edges[nb]).abs() <= 1e-12;
         if full {
             let (probs, grads) = self.bin_probs_and_grad(params)?;
             let idx = self.bin_edges.partition_point(|&e| e <= xv);
@@ -3494,7 +3504,9 @@ impl ParametricShapeBinPdf {
         let val = self.try_eval_unnorm_and_grad(x, params, &mut gx)?;
         let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
         if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ParametricShapeBinPdf has non-positive integral {z}"));
+            return Err(format!(
+                "ParametricShapeBinPdf has non-positive integral {z}"
+            ));
         }
         let p = val / z;
         if want_grad {
@@ -3710,10 +3722,7 @@ impl ParametricHistPdf {
 
     /// Exact normalized bin probabilities $p_b(\theta) = \tilde{Y}_b / \sum_j \tilde{Y}_j$ and
     /// their exact Jacobians $\partial p_b / \partial\theta$ on `self.bin_edges`.
-    pub fn bin_probs_and_grad(
-        &self,
-        params: &[f64],
-    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
+    pub fn bin_probs_and_grad(&self, params: &[f64]) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
         self.validate()?;
         let nb = self.bin_yields.len();
         let n_params = params.len();
@@ -3854,8 +3863,8 @@ impl ParametricHistPdf {
         }
         let (lo, hi) = domain_1d(domain, self.obs_idx)?;
         let nb = self.bin_yields.len();
-        let full = (lo - self.bin_edges[0]).abs() <= 1e-12
-            && (hi - self.bin_edges[nb]).abs() <= 1e-12;
+        let full =
+            (lo - self.bin_edges[0]).abs() <= 1e-12 && (hi - self.bin_edges[nb]).abs() <= 1e-12;
         let col = columns.get(self.obs_idx).ok_or_else(|| {
             format!(
                 "observable {} out of bounds for columns of length {}",
@@ -4047,8 +4056,7 @@ impl ParametricHistPdf {
         for b in 0..nb {
             let d = dens[b];
             let w = self.bin_edges[b + 1] - self.bin_edges[b];
-            let is_local_peak =
-                (b == 0 || d >= dens[b - 1]) && (b + 1 == nb || d >= dens[b + 1]);
+            let is_local_peak = (b == 0 || d >= dens[b - 1]) && (b + 1 == nb || d >= dens[b + 1]);
             if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
                 feats.push((0.5 * (self.bin_edges[b] + self.bin_edges[b + 1]), w));
             }
@@ -4407,7 +4415,9 @@ impl VerticalInterpPdf {
         for (i, &v) in cond_x.iter().enumerate() {
             x_buf[i] = v;
         }
-        let mut feats = self.nominal.features_at(self.obs_idx, cond_x, domain, params);
+        let mut feats = self
+            .nominal
+            .features_at(self.obs_idx, cond_x, domain, params);
         for (_, up, dn) in &self.morphs {
             feats.extend(up.features_at(self.obs_idx, cond_x, domain, params));
             feats.extend(dn.features_at(self.obs_idx, cond_x, domain, params));

@@ -225,7 +225,14 @@ impl H {
         match self.class {
             Class::F | Class::F2 => v as f32 as f64,
             Class::D | Class::D2 => v,
-            Class::C | Class::S | Class::I | Class::L | Class::C2 | Class::S2 | Class::I2 | Class::L2 => v.trunc(),
+            Class::C
+            | Class::S
+            | Class::I
+            | Class::L
+            | Class::C2
+            | Class::S2
+            | Class::I2
+            | Class::L2 => v.trunc(),
         }
     }
 
@@ -237,7 +244,11 @@ impl H {
     /// `TH1::Sumw2()`: keep sums of squared weights, starting from |content| when the histogram has entries.
     fn sumw2_on(&mut self) {
         if self.sumw2.is_none() {
-            self.sumw2 = Some(if self.entries > 0.0 { self.cells.iter().map(|v| v.abs()).collect() } else { vec![0.0; self.cells.len()] });
+            self.sumw2 = Some(if self.entries > 0.0 {
+                self.cells.iter().map(|v| v.abs()).collect()
+            } else {
+                vec![0.0; self.cells.len()]
+            });
         }
     }
 
@@ -261,7 +272,11 @@ impl H {
     /// `TH1::Copy` into a fresh `TH1F` (`Process::ShapeAsTH1F`, which takes a `TH1F` or a `TH1D` only): the contents
     /// rounded to 32-bit floats, the sums of squared weights, the entries and the bin error option as they are.
     pub fn to_th1f(&self) -> H {
-        H { class: Class::F, cells: self.cells.iter().map(|&v| v as f32 as f64).collect(), ..self.clone() }
+        H {
+            class: Class::F,
+            cells: self.cells.iter().map(|&v| v as f32 as f64).collect(),
+            ..self.clone()
+        }
     }
 
     /// `TH1::Reset()`: contents, sums of squared weights (kept, at zero) and entries to zero.
@@ -404,7 +419,11 @@ impl Files {
             let w = opened.file.workspace_at(name.trim_matches('/'))?;
             let mut bases: HashMap<String, Vec<String>> = HashMap::new();
             for info in opened.file.streamer_infos()? {
-                let of = info.elements.iter().filter(|e| e.kind == ElementKind::Base).map(|e| e.name.clone());
+                let of = info
+                    .elements
+                    .iter()
+                    .filter(|e| e.kind == ElementKind::Base)
+                    .map(|e| e.name.clone());
                 bases.entry(info.class).or_default().extend(of);
             }
             Ok::<_, hep_root::Error>(Ws { w, bases })
@@ -419,7 +438,10 @@ impl Files {
         let entry = self.opened.entry(path.to_path_buf()).or_insert_with(|| {
             LocalFile::open(path)
                 .and_then(RootFile::open)
-                .map(|file| Opened { file, directories: HashMap::new() })
+                .map(|file| Opened {
+                    file,
+                    directories: HashMap::new(),
+                })
                 .map_err(|e| e.to_string())
         });
         entry.as_mut().map_err(|e| e.clone())
@@ -436,12 +458,18 @@ impl Files {
             Err(e) => return Fetched::Unreadable(e),
         };
         let Some(class) = Class::of(&k.class_name) else {
-            return Fetched::Unreadable(format!("a {}, not a one- or two-dimensional histogram (TH1F, TH1D, TH2F, TH2D, ...)", k.class_name));
+            return Fetched::Unreadable(format!(
+                "a {}, not a one- or two-dimensional histogram (TH1F, TH1D, TH2F, TH2D, ...)",
+                k.class_name
+            ));
         };
         match opened.file.any_histogram(&k) {
             Ok(hep_root::AnyHistogram::One(h)) => Fetched::Hist(H::from_root(class, &h)),
             Ok(hep_root::AnyHistogram::Two(h)) => Fetched::Hist(H::from_root_2d(class, &h)),
-            Ok(hep_root::AnyHistogram::Three(_)) => Fetched::Unreadable(format!("a {}, not a one- or two-dimensional histogram", k.class_name)),
+            Ok(hep_root::AnyHistogram::Three(_)) => Fetched::Unreadable(format!(
+                "a {}, not a one- or two-dimensional histogram",
+                k.class_name
+            )),
             Err(e) => Fetched::Unreadable(e.to_string()),
         }
     }
@@ -453,7 +481,10 @@ fn key(opened: &mut Opened, name: &str) -> Result<Option<Key>, String> {
     let (dir, object) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
     if !opened.directories.contains_key(dir) {
         let keys = match opened.file.directory_keys_at(dir) {
-            Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
+            Ok(keys) => latest_cycles(&keys)
+                .into_iter()
+                .map(|k| (k.name.clone(), k.clone()))
+                .collect(),
             Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
             Err(e) => return Err(e.to_string()),
         };
@@ -467,7 +498,12 @@ fn key(opened: &mut Opened, name: &str) -> Result<Option<Key>, String> {
 /// `CombineHarvester::GenerateShapeMapAttempts`). `rules` holds (process, channel) of each rule, in card order; the
 /// first rule of a pair wins.
 pub fn resolve(rules: &[(String, String)], process: &str, channel: &str) -> Option<usize> {
-    for (p, c) in [(process, channel), ("*", channel), (process, "*"), ("*", "*")] {
+    for (p, c) in [
+        (process, channel),
+        ("*", channel),
+        (process, "*"),
+        ("*", "*"),
+    ] {
         if let Some(i) = rules.iter().position(|(rp, rc)| rp == p && rc == c) {
             return Some(i);
         }
@@ -504,15 +540,38 @@ mod tests {
                 hypo_test_results: vec![],
                 hypo_test_inverter_results: vec![],
             },
-            bases: bases.iter().map(|(class, of)| (class.to_string(), of.iter().map(|b| b.to_string()).collect())).collect(),
+            bases: bases
+                .iter()
+                .map(|(class, of)| {
+                    (
+                        class.to_string(),
+                        of.iter().map(|b| b.to_string()).collect(),
+                    )
+                })
+                .collect(),
         };
-        let w = ws(&[("RooGaussian", &["RooAbsPdf"]), ("RooAbsPdf", &["RooAbsReal"]), ("RooAbsReal", &["RooAbsArg"]), ("RooAbsArg", &["TNamed", "RooPrintable"]), ("TNamed", &[]), ("RooPrintable", &[])]);
+        let w = ws(&[
+            ("RooGaussian", &["RooAbsPdf"]),
+            ("RooAbsPdf", &["RooAbsReal"]),
+            ("RooAbsReal", &["RooAbsArg"]),
+            ("RooAbsArg", &["TNamed", "RooPrintable"]),
+            ("TNamed", &[]),
+            ("RooPrintable", &[]),
+        ]);
         assert_eq!(w.is_a("RooGaussian", "RooAbsReal"), Some(true));
         assert_eq!(w.is_a("RooGaussian", "RooGaussian"), Some(true));
         assert_eq!(w.is_a("RooAbsReal", "RooAbsPdf"), Some(false));
-        assert_eq!(w.is_a("RooUnknown", "RooAbsReal"), None, "a class the file does not describe");
+        assert_eq!(
+            w.is_a("RooUnknown", "RooAbsReal"),
+            None,
+            "a class the file does not describe"
+        );
         // TNamed's base is not described: found on another branch is still found, not found is open
-        let open = ws(&[("RooAbsArg", &["TNamed", "RooPrintable"]), ("TNamed", &["TObject"]), ("RooPrintable", &[])]);
+        let open = ws(&[
+            ("RooAbsArg", &["TNamed", "RooPrintable"]),
+            ("TNamed", &["TObject"]),
+            ("RooPrintable", &[]),
+        ]);
         assert_eq!(open.is_a("RooAbsArg", "RooPrintable"), Some(true));
         assert_eq!(open.is_a("RooAbsArg", "RooAbsReal"), None);
         // classes described as bases of each other, and of themselves
@@ -552,7 +611,10 @@ mod tests {
             let mut half = h.clone();
             half.scale(0.5);
             assert_eq!(half.bins(), [3.0, 2.0, 1.0]);
-            assert_eq!((half.error(1), half.error(3)), (1.75f64.sqrt(), 0.75f64.sqrt()));
+            assert_eq!(
+                (half.error(1), half.error(3)),
+                (1.75f64.sqrt(), 0.75f64.sqrt())
+            );
             let mut unit = h.clone();
             unit.scale(1.0 / h.integral());
             assert_eq!((unit.bins(), unit.integral()), (&[0.0, 0.0, 0.0][..], 0.0));
@@ -580,8 +642,10 @@ mod tests {
 
     #[test]
     fn precedence_as_combine() {
-        let rules: Vec<(String, String)> =
-            [("*", "*"), ("sig", "*"), ("*", "A")].iter().map(|(p, c)| (p.to_string(), c.to_string())).collect();
+        let rules: Vec<(String, String)> = [("*", "*"), ("sig", "*"), ("*", "A")]
+            .iter()
+            .map(|(p, c)| (p.to_string(), c.to_string()))
+            .collect();
         assert_eq!(resolve(&rules, "sig", "A"), Some(2)); // (*, A) before (sig, *)
         assert_eq!(resolve(&rules, "sig", "B"), Some(1));
         assert_eq!(resolve(&rules, "bkg", "B"), Some(0));

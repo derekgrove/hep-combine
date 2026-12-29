@@ -80,7 +80,8 @@ pub fn validate_root_header(path: &Path) -> Result<u64, String> {
 /// and [`EngineError::ShapeError`] for malformed or out-of-bounds ROOT headers (`ARCH-04`).
 pub fn validate_root_header_typed(path: &Path) -> EngineResult<u64> {
     let path_str = path.display().to_string();
-    let mut file = std::fs::File::open(path).map_err(|err| EngineError::io_with_path(&path_str, err))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|err| EngineError::io_with_path(&path_str, err))?;
     let file_len = file
         .metadata()
         .map_err(|err| EngineError::io_with_path(&path_str, err))?
@@ -331,7 +332,9 @@ impl BinEdges {
 
     /// Flattened 0-based bin index for 2D coordinates `(ix, iy)` in `FastHisto2D` order (`ix * ny + iy`).
     pub fn flat_index_2d(&self, ix: usize, iy: usize) -> Option<usize> {
-        let (nx, Some(ny)) = self.dims() else { return None };
+        let (nx, Some(ny)) = self.dims() else {
+            return None;
+        };
         (ix < nx && iy < ny).then_some(ix * ny + iy)
     }
 
@@ -366,7 +369,11 @@ fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> EngineResult
             let values = h.values().to_vec();
             let errors = h.variances().iter().map(|v| v.sqrt()).collect();
             let edges = BinEdges::OneD(h.x_axis.bin_edges());
-            Ok(ReadHist { values, errors, edges })
+            Ok(ReadHist {
+                values,
+                errors,
+                edges,
+            })
         }
         AnyHistogram::Two(h) => {
             let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
@@ -390,7 +397,11 @@ fn extract_histogram(hist: AnyHistogram, path: &Path, key: &str) -> EngineResult
                 x: h.x_axis.bin_edges(),
                 y: h.y_axis.bin_edges(),
             };
-            Ok(ReadHist { values, errors, edges })
+            Ok(ReadHist {
+                values,
+                errors,
+                edges,
+            })
         }
         AnyHistogram::Three(h) => Err(EngineError::unsupported(
             format!("3D histogram ({})", h.class_name),
@@ -415,10 +426,7 @@ fn rule_in<'a>(shapes: &'a [ShapesLine], process: &str, channel: &str) -> Option
         (process, "*"),
         ("*", "*"),
     ] {
-        if let Some(line) = shapes
-            .iter()
-            .find(|l| l.process == p && l.channel == c)
-        {
+        if let Some(line) = shapes.iter().find(|l| l.process == p && l.channel == c) {
             return Some(line);
         }
     }
@@ -448,9 +456,7 @@ fn is_hist_sentinel(v: f64) -> bool {
 
 /// Build the `(process, channel) -> ShapesLine` lookup map, rejecting duplicate definitions
 /// (`CARD-11`, matching Combine's `ShapeTools` "Duplicate definition" check).
-fn build_rules(
-    shapes: &[ShapesLine],
-) -> EngineResult<HashMap<(&str, &str), &ShapesLine>> {
+fn build_rules(shapes: &[ShapesLine]) -> EngineResult<HashMap<(&str, &str), &ShapesLine>> {
     let mut rules = HashMap::with_capacity(shapes.len());
     for l in shapes {
         if rules
@@ -523,10 +529,10 @@ pub fn read_cells_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Engi
             std::collections::hash_map::Entry::Vacant(e) => {
                 log(&format!("  reading histograms from {}", path.display()));
                 let file_len = validate_root_header_typed(&path)?;
-                let local = LocalFile::open(&path)
-                    .map_err(|err| map_hep_root_error(&path, None, err))?;
-                let file = RootFile::open(local)
-                    .map_err(|err| map_hep_root_error(&path, None, err))?;
+                let local =
+                    LocalFile::open(&path).map_err(|err| map_hep_root_error(&path, None, err))?;
+                let file =
+                    RootFile::open(local).map_err(|err| map_hep_root_error(&path, None, err))?;
                 e.insert(Opened {
                     file,
                     file_len,
@@ -617,7 +623,10 @@ pub struct Expanded {
 impl Expanded {
     /// Physical bin edges recorded for original channel `channel`, if present.
     pub fn edges_of(&self, channel: &str) -> Option<&BinEdges> {
-        self.bin_edges.iter().find(|(c, _)| c == channel).map(|(_, e)| e)
+        self.bin_edges
+            .iter()
+            .find(|(c, _)| c == channel)
+            .map(|(_, e)| e)
     }
 
     /// Unique, sorted, canonicalized paths of all ROOT shape files opened during expansion (`CLI-15`).
@@ -637,8 +646,20 @@ struct Reader<'c> {
 
 impl Reader<'_> {
     /// The rule's histogram with `$SYSTEMATIC` filled: `Ok(None)` when absent (or FAKE).
-    fn get(&mut self, process: &str, channel: &str, syst: Option<&str>) -> EngineResult<Option<ReadHist>> {
-        let found = [(process, channel), ("*", channel), (process, "*"), ("*", "*")].iter().find_map(|k| self.rules.get(k).copied());
+    fn get(
+        &mut self,
+        process: &str,
+        channel: &str,
+        syst: Option<&str>,
+    ) -> EngineResult<Option<ReadHist>> {
+        let found = [
+            (process, channel),
+            ("*", channel),
+            (process, "*"),
+            ("*", "*"),
+        ]
+        .iter()
+        .find_map(|k| self.rules.get(k).copied());
         let Some(line) = found else { return Ok(None) };
         if line.file == "FAKE" {
             return Ok(None);
@@ -660,10 +681,10 @@ impl Reader<'_> {
             std::collections::hash_map::Entry::Vacant(e) => {
                 (self.log)(&format!("  reading histograms from {}", path.display()));
                 let file_len = validate_root_header_typed(&path)?;
-                let local = LocalFile::open(&path)
-                    .map_err(|err| map_hep_root_error(&path, None, err))?;
-                let file = RootFile::open(local)
-                    .map_err(|err| map_hep_root_error(&path, None, err))?;
+                let local =
+                    LocalFile::open(&path).map_err(|err| map_hep_root_error(&path, None, err))?;
+                let file =
+                    RootFile::open(local).map_err(|err| map_hep_root_error(&path, None, err))?;
                 e.insert(Opened {
                     file,
                     file_len,
@@ -678,16 +699,24 @@ impl Reader<'_> {
                 format!("{key}: shapes from a RooWorkspace are not supported yet"),
             ));
         }
-        let (dir, hist) = key.trim_matches('/').rsplit_once('/').unwrap_or(("", key.trim_matches('/')));
+        let (dir, hist) = key
+            .trim_matches('/')
+            .rsplit_once('/')
+            .unwrap_or(("", key.trim_matches('/')));
         if !opened.directories.contains_key(dir) {
             let keys = match opened.file.directory_keys_at(dir) {
-                Ok(keys) => latest_cycles(&keys).into_iter().map(|k| (k.name.clone(), k.clone())).collect(),
+                Ok(keys) => latest_cycles(&keys)
+                    .into_iter()
+                    .map(|k| (k.name.clone(), k.clone()))
+                    .collect(),
                 Err(hep_root::Error::KeyNotFound(_)) => HashMap::new(),
                 Err(e) => return Err(map_hep_root_error(&path, Some(dir), e)),
             };
             opened.directories.insert(dir.to_string(), keys);
         }
-        let Some(k) = opened.directories[dir].get(hist) else { return Ok(None) };
+        let Some(k) = opened.directories[dir].get(hist) else {
+            return Ok(None);
+        };
         validate_key_bounds(k, opened.file_len, &path, &key)?;
         let h = opened
             .file
@@ -721,12 +750,25 @@ pub fn read_bin_edges(card: &Datacard, mass: &str) -> Result<Vec<(String, BinEdg
 /// or [`EngineError::Unsupported`] directly (`ARCH-04`).
 pub fn read_bin_edges_typed(card: &Datacard, mass: &str) -> EngineResult<Vec<(String, BinEdges)>> {
     if card.shapes.is_empty() {
-        return Ok(card.bins.iter().map(|ch| (ch.clone(), BinEdges::counting(1))).collect());
+        return Ok(card
+            .bins
+            .iter()
+            .map(|ch| (ch.clone(), BinEdges::counting(1)))
+            .collect());
     }
-    let base = Path::new(&card.path).parent().unwrap_or(Path::new("")).to_path_buf();
+    let base = Path::new(&card.path)
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
     let rules = build_rules(&card.shapes)?;
     let quiet = crate::quiet;
-    let mut reader = Reader { rules, mass: mass.into(), base, files: HashMap::new(), log: &quiet };
+    let mut reader = Reader {
+        rules,
+        mass: mass.into(),
+        base,
+        files: HashMap::new(),
+        log: &quiet,
+    };
     let mut out = Vec::with_capacity(card.bins.len());
     for ch in &card.bins {
         let mut found: Option<BinEdges> = reader.get("data_obs", ch, None)?.map(|h| h.edges);
@@ -781,13 +823,21 @@ pub fn expand_with_files_typed(
 /// templates: each (channel, process) bin becomes a cell, and every original channel's physical bin edges are
 /// preserved in [`Expanded::bin_edges`] and opened ROOT paths in [`Expanded::shape_files`].
 /// Returns `None` when the card has no non-`FAKE` shapes files and needs no expansion, so the plain path applies.
-pub fn expand(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> Result<Option<ExpandedCard>, String> {
+pub fn expand(
+    card: &Datacard,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> Result<Option<ExpandedCard>, String> {
     expand_typed(card, mass, log).map_err(String::from)
 }
 
 /// Typed variant of [`expand`] returning [`EngineError::Io`], [`EngineError::ShapeError`], or
 /// [`EngineError::Unsupported`] directly (`ARCH-04`).
-pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineResult<Option<ExpandedCard>> {
+pub fn expand_typed(
+    card: &Datacard,
+    mass: &str,
+    log: &dyn Fn(&str),
+) -> EngineResult<Option<ExpandedCard>> {
     use crate::model::{Morph, Template, TemplateMode};
     if card.shapes.is_empty() {
         if !card.shape_systs.is_empty() {
@@ -802,9 +852,18 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
         || !card.auto_mc_stats.is_empty()
         || card.rates.iter().any(|&r| is_hist_sentinel(r))
         || card.observation.iter().any(|&o| is_hist_sentinel(o));
-    let base = Path::new(&card.path).parent().unwrap_or(Path::new("")).to_path_buf();
+    let base = Path::new(&card.path)
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_path_buf();
     let rules = build_rules(&card.shapes)?;
-    let mut reader = Reader { rules, mass: mass.into(), base, files: HashMap::new(), log };
+    let mut reader = Reader {
+        rules,
+        mass: mass.into(),
+        base,
+        files: HashMap::new(),
+        log,
+    };
     // `CARD-01`: always fail closed if a non-FAKE shapes rule points to a missing ROOT file
     // (or unresolved `$KEYWORD` path); only `FAKE` rules return `Ok(None)`.
     let mut nominal = Vec::with_capacity(card.cells.len());
@@ -836,7 +895,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
             }
         }
     }
-    let widths: Vec<usize> = card.bins.iter().map(|b| width_map.get(b.as_str()).copied().unwrap_or(1)).collect();
+    let widths: Vec<usize> = card
+        .bins
+        .iter()
+        .map(|b| width_map.get(b.as_str()).copied().unwrap_or(1))
+        .collect();
     // `CARD-04`: read `data_obs` BEFORE any early return so 1-bin shape channels also fail on
     // missing files, bin mismatches, and `observation` vs `data_obs` normalization discrepancies.
     let mut data_obs_hists = Vec::with_capacity(card.bins.len());
@@ -852,7 +915,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
     let auto_by_bin: Vec<bool> = card
         .bins
         .iter()
-        .map(|ch| card.auto_mc_stats.iter().any(|a| crate::datacard::matches(&a.channel, ch)))
+        .map(|ch| {
+            card.auto_mc_stats
+                .iter()
+                .any(|a| crate::datacard::matches(&a.channel, ch))
+        })
         .collect();
     let bin_index: HashMap<&str, usize> = card
         .bins
@@ -932,7 +999,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
             ));
         }
         for k in 0..widths[j] {
-            bins.push(if widths[j] == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) });
+            bins.push(if widths[j] == 1 {
+                ch.clone()
+            } else {
+                format!("{ch}__b{}", k + 1)
+            });
             channel_of.push(ch.clone());
             observation.push(match data {
                 Some(d) => d.values[k],
@@ -1010,7 +1081,13 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
         })?;
         let width = widths[bin_idx];
         first_cell.push(cells.len());
-        let name_in = |k: usize| if width == 1 { ch.clone() } else { format!("{ch}__b{}", k + 1) };
+        let name_in = |k: usize| {
+            if width == 1 {
+                ch.clone()
+            } else {
+                format!("{ch}__b{}", k + 1)
+            }
+        };
         let is_fake_cell = [
             (p.as_str(), ch.as_str()),
             ("*", ch.as_str()),
@@ -1062,7 +1139,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
         }
         // `CARD-12`: only `-1` means "take rate from histogram integral" (`ShapeTools.py:546`).
         let rate_from_hist = is_hist_sentinel(card.rates[i]);
-        let rate = if rate_from_hist { integral } else { card.rates[i] };
+        let rate = if rate_from_hist {
+            integral
+        } else {
+            card.rates[i]
+        };
         // `CARD-04` & `CARD-12`: cross-check explicit non-zero card rate against histogram integral
         // for both 1-bin and multi-bin shape channels (also catching negative non-`-1` rates).
         if nominal[i].is_some()
@@ -1088,9 +1169,7 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
                     ),
                 ));
             }
-            if rate_from_hist
-                && (alpha * g.n - rate).abs() > (0.05 * rate.max(1.0)).max(alpha)
-            {
+            if rate_from_hist && (alpha * g.n - rate).abs() > (0.05 * rate.max(1.0)).max(alpha) {
                 return Err(EngineError::shape(
                     None,
                     format!(
@@ -1104,7 +1183,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
         let auto = auto_by_bin[bin_idx];
         // with autoMCStats the template carries the rate, but a rate of 0 leaves the process out (ShapeTools.py), whatever
         // its histogram holds
-        let c0 = if auto && card.rates[i] != 0.0 { integral } else { rate };
+        let c0 = if auto && card.rates[i] != 0.0 {
+            integral
+        } else {
+            rate
+        };
         coefficient.push(c0);
         let scale_shape = if integral > 0.0 { 1.0 / integral } else { 0.0 };
         for k in 0..width {
@@ -1117,7 +1200,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
             rates.push(bin_rate);
             mc.push((h0[k], e0[k]));
         }
-        let mode = if auto { TemplateMode::Events } else { TemplateMode::Density };
+        let mode = if auto {
+            TemplateMode::Events
+        } else {
+            TemplateMode::Density
+        };
         let mut t = Template {
             cells: (first_cell[i]..first_cell[i] + width).collect(),
             h0: match mode {
@@ -1160,7 +1247,11 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
                         .get(&(syst.name.as_str(), i))
                         .copied()
                         .unwrap_or((1.0 / scale, scale));
-                    lognormals[at].effects.push(crate::datacard::Effect { cell: i, kappa_down, kappa_up });
+                    lognormals[at].effects.push(crate::datacard::Effect {
+                        cell: i,
+                        kappa_down,
+                        kappa_up,
+                    });
                     continue;
                 }
                 return Err(EngineError::shape(
@@ -1180,7 +1271,9 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
                 ));
             }
             if let Some(expected_edges) = edge_map.get(ch.as_str()) {
-                if up.edges.dims() != expected_edges.dims() || down.edges.dims() != expected_edges.dims() {
+                if up.edges.dims() != expected_edges.dims()
+                    || down.edges.dims() != expected_edges.dims()
+                {
                     return Err(EngineError::shape(
                         None,
                         format!(
@@ -1233,7 +1326,13 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
             let (mut diff, mut sum) = (vec![0.0; width], vec![0.0; width]);
             for k in 0..width {
                 let (hi, lo) = if log_morph {
-                    let ratio = |v: f64| if v > 0.0 && t.h0[k] > 0.0 { (v / t.h0[k]).ln() } else { 0.0 };
+                    let ratio = |v: f64| {
+                        if v > 0.0 && t.h0[k] > 0.0 {
+                            (v / t.h0[k]).ln()
+                        } else {
+                            0.0
+                        }
+                    };
                     (ratio(u[k]), ratio(d[k]))
                 } else {
                     (u[k] - t.h0[k], d[k] - t.h0[k])
@@ -1241,7 +1340,14 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
                 diff[k] = hi - lo;
                 sum[k] = hi + lo;
             }
-            t.morphs.push(Morph { name: syst.name.clone(), param: usize::MAX, scale, region: scale.min(1.0), diff, sum });
+            t.morphs.push(Morph {
+                name: syst.name.clone(),
+                param: usize::MAX,
+                scale,
+                region: scale.min(1.0),
+                diff,
+                sum,
+            });
         }
         // the interpolation range: the smallest scale among this (channel, process)'s morphs, and 1
         let region = t.morphs.iter().map(|m| m.scale).fold(1.0, f64::min);
@@ -1279,45 +1385,68 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
     let total_cells = cells.len();
     let span = |i: usize| first_cell[i]..first_cell.get(i + 1).copied().unwrap_or(total_cells);
     for l in &mut lognormals {
-        l.effects = l.effects.iter().flat_map(|e| span(e.cell).map(move |c| crate::datacard::Effect { cell: c, ..*e })).collect();
+        l.effects = l
+            .effects
+            .iter()
+            .flat_map(|e| span(e.cell).map(move |c| crate::datacard::Effect { cell: c, ..*e }))
+            .collect();
     }
     let mut out = card.clone();
     out.bins = bins;
     out.observation = observation;
     out.cells = cells;
     out.lognormals = lognormals;
-    out.gammas = card.gammas.iter().map(|g| crate::datacard::Gamma {
-        name: g.name.clone(),
-        n: g.n,
-        // with templates that carry the rate the card's value is replaced by 1/N of the integral
-        alphas: g.alphas.iter().flat_map(|&(c, a)| {
-            let self_norm = templates[c].as_ref().is_some_and(|t| t.mode == TemplateMode::Events)
-                || bin_index
-                    .get(card.cells[c].0.as_str())
-                    .is_some_and(|&bj| auto_by_bin[bj]);
-            let total = coefficient[c];
-            let alpha = if self_norm && g.n > 0.0 { total / g.n } else { a };
-            let cell_span = span(c);
-            let span_len = (cell_span.end - cell_span.start).max(1) as f64;
-            let weights: Vec<(usize, f64)> = cell_span
-                .map(|k| {
-                    (
-                        k,
-                        if total > 0.0 {
-                            alpha * rates[k] / total
-                        } else {
-                            alpha / span_len
-                        },
-                    )
+    out.gammas = card
+        .gammas
+        .iter()
+        .map(|g| crate::datacard::Gamma {
+            name: g.name.clone(),
+            n: g.n,
+            // with templates that carry the rate the card's value is replaced by 1/N of the integral
+            alphas: g
+                .alphas
+                .iter()
+                .flat_map(|&(c, a)| {
+                    let self_norm = templates[c]
+                        .as_ref()
+                        .is_some_and(|t| t.mode == TemplateMode::Events)
+                        || bin_index
+                            .get(card.cells[c].0.as_str())
+                            .is_some_and(|&bj| auto_by_bin[bj]);
+                    let total = coefficient[c];
+                    let alpha = if self_norm && g.n > 0.0 {
+                        total / g.n
+                    } else {
+                        a
+                    };
+                    let cell_span = span(c);
+                    let span_len = (cell_span.end - cell_span.start).max(1) as f64;
+                    let weights: Vec<(usize, f64)> = cell_span
+                        .map(|k| {
+                            (
+                                k,
+                                if total > 0.0 {
+                                    alpha * rates[k] / total
+                                } else {
+                                    alpha / span_len
+                                },
+                            )
+                        })
+                        .collect();
+                    weights
                 })
-                .collect();
-            weights
-        }).collect(),
-    }).collect();
+                .collect(),
+        })
+        .collect();
     out.rates = rates;
     // a template's cells carry coefficient only: the unit shape is the template's
     let shape_files = reader.opened_files();
-    let mut extra = Expanded { templates: Vec::new(), channel_of, bin_edges, shape_files };
+    let mut extra = Expanded {
+        templates: Vec::new(),
+        channel_of,
+        bin_edges,
+        shape_files,
+    };
     let mut cell_to_template: HashMap<usize, (usize, usize)> = HashMap::new();
     for (i, t) in templates.into_iter().enumerate() {
         if let Some(t) = t {
@@ -1333,11 +1462,8 @@ pub fn expand_typed(card: &Datacard, mass: &str, log: &dyn Fn(&str)) -> EngineRe
     }
     // gmN alpha on template cells, likewise
     if !out.gammas.is_empty() {
-        let old_gamma_by_name: HashMap<&str, &crate::datacard::Gamma> = card
-            .gammas
-            .iter()
-            .map(|g| (g.name.as_str(), g))
-            .collect();
+        let old_gamma_by_name: HashMap<&str, &crate::datacard::Gamma> =
+            card.gammas.iter().map(|g| (g.name.as_str(), g)).collect();
         for g in &mut out.gammas {
             for a in &mut g.alphas {
                 if let Some(&(old_cell, t_idx)) = cell_to_template.get(&a.0) {

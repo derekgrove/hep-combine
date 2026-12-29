@@ -235,7 +235,12 @@ fn draw_saturated_toy(
 }
 
 /// Run the saturated Goodness-of-Fit test (observed + `toys` frequentist toys) and return a [`GofSummary`].
-pub fn saturated_gof(model: &Model, toys: usize, seed: u64, mass: f64) -> Result<GofSummary, String> {
+pub fn saturated_gof(
+    model: &Model,
+    toys: usize,
+    seed: u64,
+    mass: f64,
+) -> Result<GofSummary, String> {
     let obs = saturated(model, &[])?;
     let mut values = Vec::new();
     if toys > 0 {
@@ -260,7 +265,14 @@ pub fn saturated_gof(model: &Model, toys: usize, seed: u64, mass: f64) -> Result
         let toy_vals: Vec<Option<f64>> = (0..toys)
             .into_par_iter()
             .map(|i| {
-                let toy = draw_saturated_toy(model, &mu, &point, &x, &held, (seed << 20) ^ (i as u64 + 1));
+                let toy = draw_saturated_toy(
+                    model,
+                    &mu,
+                    &point,
+                    &x,
+                    &held,
+                    (seed << 20) ^ (i as u64 + 1),
+                );
                 saturated(&toy, &[]).ok()
             })
             .collect();
@@ -513,10 +525,8 @@ pub(super) fn goodness_of_fit(
         if o.toys == 0 {
             for ch in &observed.channels {
                 if !tree.columns.iter().any(|(name, _)| name == &ch.channel) {
-                    tree.columns.push((
-                        ch.channel.clone(),
-                        Column::F32(vec![ch.statistic as f32]),
-                    ));
+                    tree.columns
+                        .push((ch.channel.clone(), Column::F32(vec![ch.statistic as f32])));
                 }
             }
         }
@@ -601,11 +611,22 @@ pub(super) fn goodness_of_fit(
         println!("\n --- GoodnessOfFit --- ");
         println!("Best fit test statistic: {}", g(t, 6));
         let root_path = file_name(o, "GoodnessOfFit");
-        let tree =
-            finalize_limit_tree(limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed), model, o, None)?;
+        let tree = finalize_limit_tree(
+            limit_tree(&[(t, 0.0, 0, -1.0)], mh(o), o.seed),
+            model,
+            o,
+            None,
+        )?;
         write_result(&root_path, tree)?;
         if o.save_workspace {
-            save_workspace_snapshot(&root_path, card_path, model, Some(&f), "GoodnessOfFit", mh(o))?;
+            save_workspace_snapshot(
+                &root_path,
+                card_path,
+                model,
+                Some(&f),
+                "GoodnessOfFit",
+                mh(o),
+            )?;
         }
         return Ok(());
     }
@@ -651,12 +672,7 @@ pub(super) fn goodness_of_fit(
             signal
         } else {
             let name = &model.names[poi_idx];
-            let explicit = o
-                .set
-                .iter()
-                .rev()
-                .find(|(k, _)| k == name)
-                .map(|(_, v)| *v);
+            let explicit = o.set.iter().rev().find(|(k, _)| k == name).map(|(_, v)| *v);
             explicit
                 .or(o.expect_signal)
                 .unwrap_or(model.initial[poi_idx])
@@ -690,7 +706,9 @@ pub(super) fn goodness_of_fit(
                 ((o.seed as u64) << 20) ^ (i as u64 + 1),
             );
             match saturated_with_fit(&toy, &fixed, &crate::quiet) {
-                Ok((t, f)) if t.is_finite() => (Some((t, 0.0, i as i32 + 1, -1.0f32)), !f.converged),
+                Ok((t, f)) if t.is_finite() => {
+                    (Some((t, 0.0, i as i32 + 1, -1.0f32)), !f.converged)
+                }
                 _ => (None, true),
             }
         })
@@ -797,7 +815,9 @@ pub(super) fn hybrid_new_from_grid(o: &Options, model: Option<&Model>) -> Result
     }
     let paths = split_path_list(&o.grid_files);
     if paths.is_empty() {
-        return Err("HybridNew --readHybridResults requires --grid <file.grid.json|file.root>".into());
+        return Err(
+            "HybridNew --readHybridResults requires --grid <file.grid.json|file.root>".into(),
+        );
     }
     let poi_hint = model.map(|m| m.poi.as_str());
     let mut grids = Vec::with_capacity(paths.len());
@@ -1306,11 +1326,7 @@ pub(super) fn hybrid_new(
             test_stat.as_str()
         ));
     }
-    if o.single_point.is_none()
-        && !is_sig_mode
-        && test_stat == TestStatKind::Lhc
-        && r_max <= 0.0
-    {
+    if o.single_point.is_none() && !is_sig_mode && test_stat == TestStatKind::Lhc && r_max <= 0.0 {
         return Err(format!(
             "HybridNew: --rMax ({}) must be > 0 for upper-limit search with testStat LHC",
             g(r_max, 6)
@@ -1383,62 +1399,58 @@ pub(super) fn hybrid_new(
         let run_sig = is_sig_mode || (test_stat == TestStatKind::Mlz && o.single_point.is_none());
         type HybridBatchEntry = (Vec<(f64, f64, i32, f32)>, Option<HybridNewGrid>);
         let batch_results: Vec<HybridBatchEntry> = run_with_fork(o.fork, || {
-                let mut out = Vec::with_capacity(batch.len());
-                for (toy, toy_idx) in batch {
-                    let toy_m = toy.to_model(&m);
-                    let mut toy_opts = opts.clone();
-                    toy_opts.seed = toys::derive_toy_seed(
-                        o.seed as u64,
-                        0x4859_4252_4944_0001,
-                        *toy_idx as usize,
-                    );
-                    if run_sig {
-                        let sig = toys::hybrid_new_significance(&toy_m, &toy_opts)?;
-                        let (val, err) = if sig.is_lower_bound {
-                            if o.pvalue {
-                                (sig.p_upper, 0.0)
-                            } else {
-                                (sig.z_lower, 0.0)
-                            }
-                        } else if o.pvalue {
-                            (sig.p_value, sig.p_value_err)
+            let mut out = Vec::with_capacity(batch.len());
+            for (toy, toy_idx) in batch {
+                let toy_m = toy.to_model(&m);
+                let mut toy_opts = opts.clone();
+                toy_opts.seed =
+                    toys::derive_toy_seed(o.seed as u64, 0x4859_4252_4944_0001, *toy_idx as usize);
+                if run_sig {
+                    let sig = toys::hybrid_new_significance(&toy_m, &toy_opts)?;
+                    let (val, err) = if sig.is_lower_bound {
+                        if o.pvalue {
+                            (sig.p_upper, 0.0)
                         } else {
-                            (sig.significance, sig.significance_err)
-                        };
-                        out.push((vec![(val, err, *toy_idx, -1.0f32)], None));
-                    } else if let Some(r_pt) = o.single_point {
-                        let pt = toys::eval_hypo_test_with_clb_refinement(&toy_m, r_pt, &toy_opts)?;
-                        let (metric, metric_err) = pt.metric(rule);
-                        let mut g_one = HybridNewGrid::new(test_stat, toy_mode);
-                        g_one.insert(pt);
-                        out.push((vec![(metric, metric_err, *toy_idx, -1.0f32)], Some(g_one)));
-                    } else if let Some(q) = o.expected_from_grid {
-                        let res =
-                            hybrid_new_expected_search(&toy_m, &toy_opts, &[q], &crate::quiet)?;
-                        let rows: Vec<(f64, f64, i32, f32)> = res
-                            .expected
-                            .iter()
-                            .map(|&(qf, lim, err)| (lim, err, *toy_idx, qf as f32))
-                            .collect();
-                        out.push((rows, Some(res.grid)));
+                            (sig.z_lower, 0.0)
+                        }
+                    } else if o.pvalue {
+                        (sig.p_value, sig.p_value_err)
                     } else {
-                        let res = toys::hybrid_new_limit(&toy_m, &toy_opts, &crate::quiet)?;
-                        if !res.converged || !res.observed.is_finite() {
-                            return Err(format!(
+                        (sig.significance, sig.significance_err)
+                    };
+                    out.push((vec![(val, err, *toy_idx, -1.0f32)], None));
+                } else if let Some(r_pt) = o.single_point {
+                    let pt = toys::eval_hypo_test_with_clb_refinement(&toy_m, r_pt, &toy_opts)?;
+                    let (metric, metric_err) = pt.metric(rule);
+                    let mut g_one = HybridNewGrid::new(test_stat, toy_mode);
+                    g_one.insert(pt);
+                    out.push((vec![(metric, metric_err, *toy_idx, -1.0f32)], Some(g_one)));
+                } else if let Some(q) = o.expected_from_grid {
+                    let res = hybrid_new_expected_search(&toy_m, &toy_opts, &[q], &crate::quiet)?;
+                    let rows: Vec<(f64, f64, i32, f32)> = res
+                        .expected
+                        .iter()
+                        .map(|&(qf, lim, err)| (lim, err, *toy_idx, qf as f32))
+                        .collect();
+                    out.push((rows, Some(res.grid)));
+                } else {
+                    let res = toys::hybrid_new_limit(&toy_m, &toy_opts, &crate::quiet)?;
+                    if !res.converged || !res.observed.is_finite() {
+                        return Err(format!(
                                 "HybridNew toy #{toy_idx} limit search did not converge ({}, last estimate {} +/- {})",
                                 res.stop_reason.as_str(),
                                 g(res.observed, 6),
                                 g(res.observed_err, 5)
                             ));
-                        }
-                        out.push((
-                            vec![(res.observed, res.observed_err, *toy_idx, -1.0f32)],
-                            Some(res.grid),
-                        ));
                     }
+                    out.push((
+                        vec![(res.observed, res.observed_err, *toy_idx, -1.0f32)],
+                        Some(res.grid),
+                    ));
                 }
-                Ok(out)
-            })?;
+            }
+            Ok(out)
+        })?;
         for (rows, grid_opt) in batch_results {
             all_rows.extend(rows);
             if let Some(g_one) = grid_opt {
@@ -1700,7 +1712,9 @@ pub(super) fn hybrid_new(
         return Ok(());
     }
 
-    let res = run_with_fork(o.fork, || toys::hybrid_new_limit(&m, &opts, &combine_warn_log))?;
+    let res = run_with_fork(o.fork, || {
+        toys::hybrid_new_limit(&m, &opts, &combine_warn_log)
+    })?;
     if !res.converged || !res.observed.is_finite() {
         let msg = format!(
             "HybridNew limit search did not converge ({:?}, last estimate {} +/- {} after {} iterations)",
@@ -1769,7 +1783,10 @@ pub(super) fn feldman_cousins(
         ));
     }
     if o.toys < -1 {
-        return Err(format!("FeldmanCousins with -t {}: not supported yet", o.toys));
+        return Err(format!(
+            "FeldmanCousins with -t {}: not supported yet",
+            o.toys
+        ));
     }
     if !(o.cl > 0.0 && o.cl < 1.0) {
         return Err(format!(
@@ -1798,7 +1815,11 @@ pub(super) fn feldman_cousins(
     // When `--rMax` is not explicitly restricted, start the initial grid at `5.0` (when `r_min < 5.0`
     // and model bound exceeds `5.0`) so geometric auto-extension (`TOY-06`) expands seamlessly up to
     // `model.bounds[poi].1` while maintaining fine scan resolution.
-    let initial_r_max = if o.r_max.is_none() && o.set_parameter_ranges_raw.is_empty() && r_min < 5.0 && r_max_bound > 5.0 {
+    let initial_r_max = if o.r_max.is_none()
+        && o.set_parameter_ranges_raw.is_empty()
+        && r_min < 5.0
+        && r_max_bound > 5.0
+    {
         5.0
     } else {
         r_max_bound
@@ -1829,11 +1850,8 @@ pub(super) fn feldman_cousins(
             for (toy, toy_idx) in batch {
                 let toy_m = toy.to_model(&m);
                 let mut toy_opts = opts.clone();
-                toy_opts.seed = toys::derive_toy_seed(
-                    o.seed as u64,
-                    0x4645_4C44_434F_0001,
-                    *toy_idx as usize,
-                );
+                toy_opts.seed =
+                    toys::derive_toy_seed(o.seed as u64, 0x4645_4C44_434F_0001, *toy_idx as usize);
                 if let Some(r_pt) = o.single_point {
                     let pt = toys::feldman_cousins_point(
                         &toy_m,
@@ -1894,7 +1912,8 @@ pub(super) fn feldman_cousins(
             if pt.in_belt { "accepted" } else { "excluded" }
         );
         let mut tree = limit_tree(&[(pt.p_value, pt.p_value_err, i_toy, -1.0)], mh(o), o.seed);
-        tree.columns.push((m.poi.clone(), Column::F32(vec![r_pt as f32])));
+        tree.columns
+            .push((m.poi.clone(), Column::F32(vec![r_pt as f32])));
         tree = finalize_limit_tree(tree, &m, o, None)?;
         write_result_with_toys(
             &root_path,
@@ -2003,8 +2022,7 @@ pub(super) fn generate_only(model: &Model, o: &Options, card_path: &str) -> Resu
         // Verify model fit quality honestly (`EXT-29`).
         let _ = check_profile_best_fit("GenerateOnly", &m, Some(r))?;
         if mode == ToyMode::Frequentist && !o.bypass_frequentist_fit {
-            let (base_fit, base_logs) =
-                fit_capturing_warnings(&m, &[(m.poi.clone(), r)], None)?;
+            let (base_fit, base_logs) = fit_capturing_warnings(&m, &[(m.poi.clone(), r)], None)?;
             if !base_fit.converged || !base_fit.warnings.is_empty() {
                 for line in &base_logs {
                     if !line.to_ascii_lowercase().starts_with("warning:") {
@@ -2081,7 +2099,12 @@ pub(super) fn wave3_generate_only(dm: &DiscreteModel, o: &Options) -> Result<(),
                 EnvelopeStrategy::Auto,
                 &combine_warn_log,
             )?;
-            check_fit_quality("GenerateOnly (frequentist fit)", &cond.best_fit, None, false)?;
+            check_fit_quality(
+                "GenerateOnly (frequentist fit)",
+                &cond.best_fit,
+                None,
+                false,
+            )?;
             (cond.best_combo, cond.best_fit.point)
         } else {
             let mat = materialize_locked(dm)?;

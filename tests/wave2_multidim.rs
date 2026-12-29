@@ -127,7 +127,9 @@ rate         1.0  9.0
         "((@1 - ({mu_y:.12})) / ({sy:.12}) - ({rho:.12}) * (@0 - ({mu_x:.12})) / ({sx:.12})) / ({denom:.12})"
     ))
     .unwrap();
-    model.add_formula_constraint("g1", e1, vec![px], 1.0).unwrap();
+    model
+        .add_formula_constraint("g1", e1, vec![px], 1.0)
+        .unwrap();
     model
         .add_formula_constraint("g2", e2, vec![px, py], 1.0)
         .unwrap();
@@ -162,7 +164,9 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     // 1b. Singles (1-sigma = 0.5 vs Combine robustFit = 0.4944732407, plus 95% CL)
     let res_singles = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_do_95(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_do_95(true),
         &quiet,
     )
     .unwrap();
@@ -181,7 +185,9 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     // Combine exact 68.00% CL mode (`DELTA_NLL_68_COMBINE`)
     let res_rob = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -196,7 +202,10 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     let cond_sigma = sx * (1.0 - rho * rho).sqrt();
     let res_f0 = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["x".into()]).with_float_other_pois(false),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["x".into()])
+            .with_float_other_pois(false),
         &quiet,
     )
     .unwrap();
@@ -207,7 +216,10 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
 
     let res_f1 = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["x".into()]).with_float_other_pois(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["x".into()])
+            .with_float_other_pois(true),
         &quiet,
     )
     .unwrap();
@@ -216,11 +228,16 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     assert!((res_f1.singles_intervals[0].err_lo_68 - sx).abs() < 1e-6);
 
     // 1d. Cross at 68% (1-sigma 2D -> 2*dNLL = 2.295749) and 95% (5.991465)
-    for (cl, expected_2dnll) in [(CL_1SIGMA, TWO_DELTA_NLL_2D_68), (0.95, TWO_DELTA_NLL_2D_95)] {
+    for (cl, expected_2dnll) in [
+        (CL_1SIGMA, TWO_DELTA_NLL_2D_68),
+        (0.95, TWO_DELTA_NLL_2D_95),
+    ] {
         // Default `include_diagonal_rays = false` (TOY-19): best fit + 4 axis-aligned extrema = 5 points.
         let res_cross_axis = multi_dim_fit(
             &model,
-            &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(cl),
+            &MultiDimOptions::default()
+                .with_algo(MultiDimAlgo::Cross)
+                .with_cl(cl),
             &quiet,
         )
         .unwrap();
@@ -229,7 +246,10 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
         // Opt-in `include_diagonal_rays = true`: best fit + 4 axis-aligned extrema + 4 diagonal crossings = 9 points.
         let res_cross = multi_dim_fit(
             &model,
-            &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(cl).with_include_diagonal_rays(true),
+            &MultiDimOptions::default()
+                .with_algo(MultiDimAlgo::Cross)
+                .with_cl(cl)
+                .with_include_diagonal_rays(true),
             &quiet,
         )
         .unwrap();
@@ -244,15 +264,7 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
         assert!((res_cross.points[4].poi_values[1] - (mu_y + r_scale * sy)).abs() < 1e-5);
         // Every single boundary point (axis + diagonal) lies strictly on the exact chi2_2 ellipse
         for pt in &res_cross.points[1..] {
-            let q_exact = quad_form_2d(
-                pt.poi_values[0],
-                pt.poi_values[1],
-                mu_x,
-                mu_y,
-                sx,
-                sy,
-                rho,
-            );
+            let q_exact = quad_form_2d(pt.poi_values[0], pt.poi_values[1], mu_x, mu_y, sx, sy, rho);
             assert!(
                 (q_exact - expected_2dnll).abs() < 1e-4,
                 "cl={cl}: point {:?} had exact 2*dNLL={q_exact}, expected {expected_2dnll}",
@@ -266,7 +278,10 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     // 1e. Contour2D default 68% (2.2957) & 95% (5.9915): every contour vertex lies on exact ellipse!
     let res_c2d = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(25)).with_contour_radial_rays(72),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_contour_grid_points(Some(25))
+            .with_contour_radial_rays(72),
         &quiet,
     )
     .unwrap();
@@ -292,7 +307,9 @@ fn analytic_2d_correlated_gaussian_all_modes_exact() {
     // 1f. Fixed at SM (1.0, 1.0)
     let res_fixed = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("x".into(), 1.0), ("y".into(), 1.0)]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("x".into(), 1.0), ("y".into(), 1.0)]),
         &quiet,
     )
     .unwrap();
@@ -329,7 +346,9 @@ fn combine_oracle_2ch_2poi_full_parity() {
     // singles --robustFit 1 (Combine: r1 [0.529614, 1.755391], r2 [0.684689, 1.724250])
     let res_s = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -341,7 +360,11 @@ fn combine_oracle_2ch_2poi_full_parity() {
     // -P r1 --floatOtherPOIs 0 vs 1 (Combine: 1.181173 [0.633952, 1.796527] vs 1.107231 [0.529927, 1.755426])
     let res_f0 = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r1".into()]).with_float_other_pois(false).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["r1".into()])
+            .with_float_other_pois(false)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -351,7 +374,11 @@ fn combine_oracle_2ch_2poi_full_parity() {
 
     let res_f1 = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r1".into()]).with_float_other_pois(true).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["r1".into()])
+            .with_float_other_pois(true)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -362,7 +389,9 @@ fn combine_oracle_2ch_2poi_full_parity() {
     // fixed r1=1.0, r2=1.0 (Combine: deltaNLL = 0.110727, quantileExpected = 0.895183)
     let res_fix = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r1".into(), 1.0), ("r2".into(), 1.0)]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("r1".into(), 1.0), ("r2".into(), 1.0)]),
         &quiet,
     )
     .unwrap();
@@ -372,7 +401,9 @@ fn combine_oracle_2ch_2poi_full_parity() {
     // cross --cl 0.68 (Combine doBox 4 points)
     let res_cross = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Cross)
+            .with_cl(0.68),
         &quiet,
     )
     .unwrap();
@@ -394,7 +425,9 @@ fn combine_oracle_2ch_2poi_full_parity() {
     // impact -P lumi --robustFit 1 (Combine: lumi [-0.994345, +0.994488], r1 [1.221964, 0.998142], r2 [1.307818, 1.055225])
     let res_imp = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Impact("lumi".into())).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Impact("lumi".into()))
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -424,13 +457,20 @@ fn combine_oracle_2ch_2poi_full_parity() {
 
     let res_grid = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(25).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_points(25)
+            .with_align_edges(true),
         &quiet,
     )
     .unwrap();
     let res_fast = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(25).with_align_edges(true).with_fast_scan(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_points(25)
+            .with_align_edges(true)
+            .with_fast_scan(true),
         &quiet,
     )
     .unwrap();
@@ -479,7 +519,9 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     // singles --robustFit 1
     let res_s = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -491,7 +533,11 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     // -P r1 --floatOtherPOIs 0 (Combine: 1.447428 [0.894011, 2.078167])
     let res_f0 = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r1".into()]).with_float_other_pois(false).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["r1".into()])
+            .with_float_other_pois(false)
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -502,7 +548,9 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     // fixed (1, 1) (Combine: deltaNLL = 0.605806, quantileExpected = 0.545634)
     let res_fix = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r1".into(), 1.0), ("r2".into(), 1.0)]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("r1".into(), 1.0), ("r2".into(), 1.0)]),
         &quiet,
     )
     .unwrap();
@@ -512,7 +560,9 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     // cross --cl 0.68 (Combine doBox 4 points)
     let res_cross = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Cross)
+            .with_cl(0.68),
         &quiet,
     )
     .unwrap();
@@ -534,7 +584,9 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     // impact -P bkg_syst --robustFit 1 (Combine: bkg_syst 0.525162 [-0.106033, 1.147247])
     let res_imp = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Impact("bkg_syst".into())).with_robust_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Impact("bkg_syst".into()))
+            .with_robust_fit(true),
         &quiet,
     )
     .unwrap();
@@ -558,13 +610,20 @@ fn combine_oracle_3ch_2poi_pulled_nuisances_parity() {
     ];
     let res_g = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(9).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_points(9)
+            .with_align_edges(true),
         &quiet,
     )
     .unwrap();
     let res_f = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(9).with_align_edges(true).with_fast_scan(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_points(9)
+            .with_align_edges(true)
+            .with_fast_scan(true),
         &quiet,
     )
     .unwrap();
@@ -596,7 +655,12 @@ fn grid_1d_3d_slicing_align_edges_and_square_dist_step() {
     // 1D grid with cell-centering (align_edges=false) vs edge-aligned vs squareDistPoiStep
     let g_center = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r1".into()]).with_float_other_pois(true).with_points(5).with_align_edges(false),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_parameters(vec!["r1".into()])
+            .with_float_other_pois(true)
+            .with_points(5)
+            .with_align_edges(false),
         &quiet,
     )
     .unwrap();
@@ -606,7 +670,13 @@ fn grid_1d_3d_slicing_align_edges_and_square_dist_step() {
 
     let g_sq = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r1".into()]).with_float_other_pois(true).with_points(11).with_align_edges(true).with_square_dist_poi_step(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_parameters(vec!["r1".into()])
+            .with_float_other_pois(true)
+            .with_points(11)
+            .with_align_edges(true)
+            .with_square_dist_poi_step(true),
         &quiet,
     )
     .unwrap();
@@ -625,19 +695,32 @@ fn grid_1d_3d_slicing_align_edges_and_square_dist_step() {
     // 2D rectangular grid_points = [3, 4] stitched from two first_point/last_point slices
     let full = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![3, 4]).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![3, 4])
+            .with_align_edges(true),
         &quiet,
     )
     .unwrap();
     let slice_a = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![3, 4]).with_align_edges(true).with_first_point(Some(0)).with_last_point(Some(5)),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![3, 4])
+            .with_align_edges(true)
+            .with_first_point(Some(0))
+            .with_last_point(Some(5)),
         &quiet,
     )
     .unwrap();
     let slice_b = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![3, 4]).with_align_edges(true).with_first_point(Some(6)).with_last_point(Some(11)),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![3, 4])
+            .with_align_edges(true)
+            .with_first_point(Some(6))
+            .with_last_point(Some(11)),
         &quiet,
     )
     .unwrap();
@@ -662,7 +745,10 @@ fn grid_1d_3d_slicing_align_edges_and_square_dist_step() {
     m3.redefine_pois(vec![r1_idx, r2_idx, lumi_idx]).unwrap();
     let g3 = multi_dim_fit(
         &m3,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![2, 2, 2]).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![2, 2, 2])
+            .with_align_edges(true),
         &quiet,
     )
     .unwrap();
@@ -681,7 +767,10 @@ fn random_uniform_and_lhs_fromfile_and_mus_summary() {
     let model = build_2poi_model(CARD_3CH_2POI);
 
     // Random uniform determinism
-    let opts_r = MultiDimOptions::default().with_algo(MultiDimAlgo::Random).with_points(16).with_seed(4242);
+    let opts_r = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Random)
+        .with_points(16)
+        .with_seed(4242);
     let r1 = multi_dim_fit(&model, &opts_r, &quiet).unwrap();
     let r2 = multi_dim_fit(&model, &opts_r, &quiet).unwrap();
     assert_eq!(r1.points.len(), 17);
@@ -690,7 +779,11 @@ fn random_uniform_and_lhs_fromfile_and_mus_summary() {
     // Random Latin Hypercube: exactly 1 sample per stratum along each dimension!
     let r_lhs = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Random).with_points(10).with_seed(99).with_latin_hypercube(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Random)
+            .with_points(10)
+            .with_seed(99)
+            .with_latin_hypercube(true),
         &quiet,
     )
     .unwrap();
@@ -715,7 +808,10 @@ r1, r2
     let parsed = parse_points_csv(csv).unwrap();
     let res_ff = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::FromFile(parsed)).with_track_parameters(vec!["bkg_syst".into(), "lumi".into()]).with_track_errors(vec!["bkg_syst".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::FromFile(parsed))
+            .with_track_parameters(vec!["bkg_syst".into(), "lumi".into()])
+            .with_track_errors(vec!["bkg_syst".into()]),
         &quiet,
     )
     .unwrap();
@@ -731,7 +827,9 @@ r1, r2
     // Mus mode + JSON & Table formatting
     let res_mus = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Mus).with_do_95(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Mus)
+            .with_do_95(true),
         &quiet,
     )
     .unwrap();
@@ -759,14 +857,19 @@ fn auto_bounds_expansion_and_deeper_minimum_rezeroing() {
 
     let res_auto = multi_dim_fit(
         &tight,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::None).with_auto_max_pois(vec!["*".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::None)
+            .with_auto_max_pois(vec!["*".into()]),
         &quiet,
     )
     .unwrap();
     assert!((res_auto.best_poi_values[0] - 1.253605).abs() < 1e-3);
     assert!((res_auto.best_poi_values[1] - 1.395747).abs() < 1e-3);
     assert!(
-        res_auto.warnings.iter().any(|w| w.contains("auto-expanded")),
+        res_auto
+            .warnings
+            .iter()
+            .any(|w| w.contains("auto-expanded")),
         "expected auto-expanded warning, got {:?}",
         res_auto.warnings
     );
@@ -778,7 +881,11 @@ fn auto_bounds_expansion_and_deeper_minimum_rezeroing() {
     bad_start.initial[k2] = 4.5;
     let res_deep = multi_dim_fit(
         &bad_start,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![5, 5]).with_align_edges(true).with_skip_initial_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![5, 5])
+            .with_align_edges(true)
+            .with_skip_initial_fit(true),
         &quiet,
     )
     .unwrap();
@@ -811,7 +918,10 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
         build_exact_gaussian_2d(0.15, 1.0, 0.45, 0.35, -0.4, ((0.0, 4.0), (-2.0, 4.0)));
     let res_clip = multi_dim_fit(
         &clipped_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(25)).with_contour_radial_rays(32),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_contour_grid_points(Some(25))
+            .with_contour_radial_rays(32),
         &quiet,
     )
     .unwrap();
@@ -841,7 +951,10 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
     );
     let res_inf = multi_dim_fit(
         &inf_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(19)).with_contour_radial_rays(24),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_contour_grid_points(Some(19))
+            .with_contour_radial_rays(24),
         &quiet,
     )
     .unwrap();
@@ -861,7 +974,11 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
     m3.redefine_pois(vec![r1, r2, lumi]).unwrap();
     let res_ndof3 = multi_dim_fit(
         &m3,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_parameters(vec!["r1".into(), "r2".into()]).with_float_other_pois(true).with_cl(0.68),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Cross)
+            .with_parameters(vec!["r1".into(), "r2".into()])
+            .with_float_other_pois(true)
+            .with_cl(0.68),
         &quiet,
     )
     .unwrap();
@@ -887,13 +1004,18 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
     bb_model.structure_mut().rel_err = vec![0.08; bb_model.cells.len()];
     let res_bb_prof = multi_dim_fit(
         &bb_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r1".into(), 2.5), ("r2".into(), 2.5)]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("r1".into(), 2.5), ("r2".into(), 2.5)]),
         &quiet,
     )
     .unwrap();
     let res_bb_fast = multi_dim_fit(
         &bb_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r1".into(), 2.5), ("r2".into(), 2.5)]).with_fast_scan(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("r1".into(), 2.5), ("r2".into(), 2.5)])
+            .with_fast_scan(true),
         &quiet,
     )
     .unwrap();
@@ -902,10 +1024,13 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
     // And at the exact best fit, fast_scan gives deltaNLL == 0
     let res_bb_fast_at_best = multi_dim_fit(
         &bb_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![
                 ("r1".into(), res_bb_prof.best_poi_values[0]),
                 ("r2".into(), res_bb_prof.best_poi_values[1]),
-            ]).with_fast_scan(true),
+            ])
+            .with_fast_scan(true),
         &quiet,
     )
     .unwrap();
@@ -914,14 +1039,18 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
     // 5. Validation & clear error messages
     let err_1d_c2d = multi_dim_fit(
         &inf_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_parameters(vec!["x".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_parameters(vec!["x".into()]),
         &quiet,
     );
     assert!(err_1d_c2d.is_err());
 
     let err_inf_grid = multi_dim_fit(
         &inf_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(9),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_points(9),
         &quiet,
     );
     assert!(err_inf_grid.is_err());
@@ -950,7 +1079,8 @@ fn edge_cases_boundary_clipped_contour_infinite_bounds_ndof3_bb_fastscan_and_err
 fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
     use hep_combine::plots::{plot_contour_2d, ContourPlotOptions};
 
-    let dir = std::env::temp_dir().join(format!("hep_combine_wave2_contour_{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("hep_combine_wave2_contour_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -958,7 +1088,10 @@ fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
     let model = build_2poi_model(CARD_3CH_2POI);
     let res_c2d = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(25)).with_contour_radial_rays(72),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_contour_grid_points(Some(25))
+            .with_contour_radial_rays(72),
         &quiet,
     )
     .unwrap();
@@ -990,7 +1123,11 @@ fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
 
     // Check magic headers & non-trivial sizes
     let png_bytes = std::fs::read(&png_path).unwrap();
-    assert!(png_bytes.len() > 5_000, "PNG unexpectedly small: {}", png_bytes.len());
+    assert!(
+        png_bytes.len() > 5_000,
+        "PNG unexpectedly small: {}",
+        png_bytes.len()
+    );
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
 
     let svg_text = std::fs::read_to_string(&svg_path).unwrap();
@@ -1005,7 +1142,10 @@ fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
     // 4b. From regular 2D Grid scan (without heatmap!)
     let res_grid = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![11, 11]).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_grid_points(vec![11, 11])
+            .with_align_edges(true),
         &quiet,
     )
     .unwrap();
@@ -1027,7 +1167,11 @@ fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
     let g_model = build_exact_gaussian_2d(1.0, 1.0, 0.35, 0.35, 0.45, ((0.0, 2.0), (0.0, 2.0)));
     let res_rand = multi_dim_fit(
         &g_model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Random).with_points(64).with_seed(7).with_latin_hypercube(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Random)
+            .with_points(64)
+            .with_seed(7)
+            .with_latin_hypercube(true),
         &quiet,
     )
     .unwrap();
@@ -1049,11 +1193,18 @@ fn contour_2d_plots_png_svg_pdf_from_contour2d_grid_and_random() {
     .is_err());
     let res_1d = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::None).with_parameters(vec!["r1".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::None)
+            .with_parameters(vec!["r1".into()]),
         &quiet,
     )
     .unwrap();
-    assert!(plot_contour_2d(&res_1d, &dir.join("bad1d.png"), &ContourPlotOptions::default()).is_err());
+    assert!(plot_contour_2d(
+        &res_1d,
+        &dir.join("bad1d.png"),
+        &ContourPlotOptions::default()
+    )
+    .is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

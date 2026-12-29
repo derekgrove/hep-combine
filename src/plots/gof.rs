@@ -108,7 +108,13 @@ pub fn plot_gof(
 
     let width = (x_hi - x_lo) / nbins as f64;
     let bin_edges: Vec<f64> = (0..=nbins)
-        .map(|i| if i == nbins { x_hi } else { x_lo + width * i as f64 })
+        .map(|i| {
+            if i == nbins {
+                x_hi
+            } else {
+                x_lo + width * i as f64
+            }
+        })
         .collect();
 
     let mut counts = vec![0usize; nbins];
@@ -413,7 +419,11 @@ fn draw_observed_arrow(c: &mut Canvas, ax: &Axes, obs: f64, x_lo: f64, x_hi: f64
         if obs > x_hi {
             let tip_x = ax.right() - pt(3.0);
             let start_x = tip_x - pt(26.0);
-            c.line((start_x, y_mid), (tip_x - head_len, y_mid), &Stroke::solid(color, 2.2));
+            c.line(
+                (start_x, y_mid),
+                (tip_x - head_len, y_mid),
+                &Stroke::solid(color, 2.2),
+            );
             c.polygon(
                 &[
                     (tip_x, y_mid),
@@ -436,7 +446,11 @@ fn draw_observed_arrow(c: &mut Canvas, ax: &Axes, obs: f64, x_lo: f64, x_hi: f64
         } else {
             let tip_x = ax.left + pt(3.0);
             let start_x = tip_x + pt(26.0);
-            c.line((start_x, y_mid), (tip_x + head_len, y_mid), &Stroke::solid(color, 2.2));
+            c.line(
+                (start_x, y_mid),
+                (tip_x + head_len, y_mid),
+                &Stroke::solid(color, 2.2),
+            );
             c.polygon(
                 &[
                     (tip_x, y_mid),
@@ -483,10 +497,7 @@ fn draw_gof_info_box(
     if let Some(t) = title {
         stat_lines.push(t.to_string());
     }
-    stat_lines.push(format!(
-        r"$t_{{\mathrm{{obs}}}} = {}$",
-        g(summary.obs, 4)
-    ));
+    stat_lines.push(format!(r"$t_{{\mathrm{{obs}}}} = {}$", g(summary.obs, 4)));
     let toys_line = if summary.n_dropped > 0 {
         format!(
             r"$N_{{\mathrm{{toys}}}} = {}$ ({} dropped)",
@@ -512,7 +523,10 @@ fn draw_gof_info_box(
     }
     let mut legend_items: Vec<(Swatch, String)> = vec![
         (Swatch::Hist, "Toy distribution".to_string()),
-        (Swatch::Tail, r"Tail ($t \geq t_{\mathrm{obs}}$)".to_string()),
+        (
+            Swatch::Tail,
+            r"Tail ($t \geq t_{\mathrm{obs}}$)".to_string(),
+        ),
         (Swatch::Obs, "Observed".to_string()),
     ];
     if let Some(ndof) = chi2_ndof {
@@ -531,10 +545,8 @@ fn draw_gof_info_box(
     let content_w = max_stat_w.max(max_leg_w);
     let sep_gap = pt(5.0);
     let box_w = (content_w + 2.0 * pad).min(ax.width * 0.55);
-    let box_h = 2.0 * pad
-        + stat_lines.len() as f64 * line_h
-        + sep_gap
-        + legend_items.len() as f64 * leg_h;
+    let box_h =
+        2.0 * pad + stat_lines.len() as f64 * line_h + sep_gap + legend_items.len() as f64 * leg_h;
     let margin = pt(8.0);
     let bx = if place_right {
         ax.right() - box_w - margin

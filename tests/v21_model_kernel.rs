@@ -151,7 +151,9 @@ fn lnn_groups_scale_500bin_bitwise_nll_and_grad_hvp_parity() {
     );
 
     let n = model.names.len();
-    let v: Vec<f64> = (0..n).map(|k| ((k % 7) as f64 - 3.0) * 0.25 + 0.1).collect();
+    let v: Vec<f64> = (0..n)
+        .map(|k| ((k % 7) as f64 - 3.0) * 0.25 + 0.1)
+        .collect();
 
     // Test across interior (|theta|<0.5), upper (theta>=0.5), lower (theta<=-0.5), and mixed regimes
     let mut p_interior = model.initial.clone();
@@ -228,7 +230,11 @@ asym  lnN   0.85/1.20 0.92/1.05 0.80/1.30 0.85/1.20 0.92/1.05 1.00/1.00 0.85/1.2
         let st = model.structure_mut();
         let asym_col = &mut st.lnn[1];
         let pos5 = asym_col.cells.iter().position(|&c| c == 5).expect("cell 5");
-        let pos11 = asym_col.cells.iter().position(|&c| c == 11).expect("cell 11");
+        let pos11 = asym_col
+            .cells
+            .iter()
+            .position(|&c| c == 11)
+            .expect("cell 11");
         asym_col.log_hi[pos5] = 0.0_f64;
         asym_col.log_lo[pos5] = -0.0_f64;
         asym_col.avg[pos5] = 0.0_f64;
@@ -246,8 +252,16 @@ asym  lnN   0.85/1.20 0.92/1.05 0.80/1.30 0.85/1.20 0.92/1.05 1.00/1.00 0.85/1.2
         .expect("synthetic card must enable LnnGroups");
 
     // Zero-rate cells (2 and 8) must be skipped (sentinel u32::MAX)
-    assert_eq!(groups.cell_group[2], u32::MAX, "zero-rate cell 2 must be skipped");
-    assert_eq!(groups.cell_group[8], u32::MAX, "zero-rate cell 8 must be skipped");
+    assert_eq!(
+        groups.cell_group[2],
+        u32::MAX,
+        "zero-rate cell 2 must be skipped"
+    );
+    assert_eq!(
+        groups.cell_group[8],
+        u32::MAX,
+        "zero-rate cell 8 must be skipped"
+    );
 
     // Cells 5 and 11 differing only in -0.0 vs +0.0 must canonicalize into the EXACT same group
     assert_ne!(groups.cell_group[5], u32::MAX);
@@ -420,13 +434,8 @@ fn dual_scratch_and_eval_dual_with_data_bitwise_parity() {
 
             let (nll_ref, g_ref, hv_ref) = model.eval_dual(&params, &v);
             let (nll_sc, g_sc, hv_sc) = model.eval_dual_with_scratch(&params, &v, &mut scratch);
-            let (nll_wd, g_wd, hv_wd) = model.eval_dual_with_data(
-                &params,
-                &v,
-                &model.n_obs,
-                &model.gobs,
-                &model.bb_gobs,
-            );
+            let (nll_wd, g_wd, hv_wd) =
+                model.eval_dual_with_data(&params, &v, &model.n_obs, &model.gobs, &model.bb_gobs);
             let (nll_wds, g_wds, hv_wds) = model.eval_dual_with_data_and_scratch(
                 &params,
                 &v,
@@ -643,7 +652,11 @@ bkgscale rateParam b1 bkg (1+0.05*@0) alpha
         .iter()
         .filter(|s| s.kind == KinkKind::BifurcatedConstraint)
         .collect();
-    assert_eq!(bifur.len(), 1, "expected 1 BifurcatedConstraint, got {sites:?}");
+    assert_eq!(
+        bifur.len(),
+        1,
+        "expected 1 BifurcatedConstraint, got {sites:?}"
+    );
     assert_eq!(bifur[0].name, "alpha");
     assert_eq!(bifur[0].param_index, Some(alpha_idx));
     assert_eq!(bifur[0].bin_index, None);
@@ -856,7 +869,11 @@ morph_nuis lnN 1.01 - 1.01 -
         .iter()
         .filter(|s| s.kind == KinkKind::TemplateClampFloor)
         .collect();
-    assert_eq!(tmpl_kinks.len(), 1, "expected 1 TemplateClampFloor, got {tsites:?}");
+    assert_eq!(
+        tmpl_kinks.len(),
+        1,
+        "expected 1 TemplateClampFloor, got {tsites:?}"
+    );
     assert_eq!(tmpl_kinks[0].bin_index, Some(0));
     assert_eq!(tmpl_kinks[0].distance, 0.0);
 }
@@ -913,9 +930,7 @@ scale_all rateParam b0 bkg (1+0.01*(@0+@1+@2+@3+@4)) p_trg,p_unif,p_dfd,p_dfd2,p
         )
         .unwrap();
     model
-        .add_exotic_constraint(
-            ExoticConstraint::from_combine_dfd2("p_dfd2", i_dfd2, 20.0).unwrap(),
-        )
+        .add_exotic_constraint(ExoticConstraint::from_combine_dfd2("p_dfd2", i_dfd2, 20.0).unwrap())
         .unwrap();
 
     // Interior point (r = 1.0, all exotics at 0.0): no exotic boundaries, no active bounds
@@ -950,9 +965,9 @@ scale_all rateParam b0 bkg (1+0.01*(@0+@1+@2+@3+@4)) p_trg,p_unif,p_dfd,p_dfd2,p
         );
     }
     assert!(
-        edge_sites
-            .iter()
-            .any(|s| s.kind == KinkKind::ActiveBound && s.param_index == Some(i_poi) && s.distance == 0.0),
+        edge_sites.iter().any(|s| s.kind == KinkKind::ActiveBound
+            && s.param_index == Some(i_poi)
+            && s.distance == 0.0),
         "expected ActiveBound on free POI r, got {edge_sites:?}"
     );
     assert!(
@@ -966,9 +981,9 @@ scale_all rateParam b0 bkg (1+0.01*(@0+@1+@2+@3+@4)) p_trg,p_unif,p_dfd,p_dfd2,p
     model.ignored_constraints.push(i_trg);
     let ignored_sites = model.kink_report(&p_edge, 1e-5);
     assert!(
-        ignored_sites
-            .iter()
-            .all(|s| !(s.kind == KinkKind::ExoticConstraintBoundary && s.param_index == Some(i_trg))),
+        ignored_sites.iter().all(
+            |s| !(s.kind == KinkKind::ExoticConstraintBoundary && s.param_index == Some(i_trg))
+        ),
         "ignored_constraints must suppress ExoticConstraintBoundary"
     );
 
@@ -1040,7 +1055,9 @@ scale_all rateParam b0 bkg (1+0.01*(@0+@1+@2+@3+@4)) p_trg,p_unif,p_dfd,p_dfd2,p
 fn krylov_hvp_matches_eval_dual_bitwise() {
     let model = load_example("examples/quick_demo/card.txt");
     let n = model.names.len();
-    let p: Vec<f64> = (0..n).map(|k| if k == model.primary_poi() { 1.1 } else { 0.15 }).collect();
+    let p: Vec<f64> = (0..n)
+        .map(|k| if k == model.primary_poi() { 1.1 } else { 0.15 })
+        .collect();
     let v: Vec<f64> = (0..n).map(|k| ((k % 3) as f64) - 1.0).collect();
 
     let (nll1, g1, hv1) = krylov::nll_grad_hvp(&model, &p, &v);

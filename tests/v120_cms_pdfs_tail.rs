@@ -57,8 +57,7 @@ use hep_combine::workspace::declarative::{
 };
 use hep_combine::workspace::graph::{
     extract_workspace_objects, RooDataHistDef, RooDataSetDef, RooModelConfigDef, RooPdfDef,
-    RooVarDef,
-    RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS, MAX_MORPH_PARAMS,
+    RooVarDef, RooWorkspaceGraph, MAX_2D_TEMPLATE_BINS, MAX_MORPH_PARAMS,
 };
 use hep_combine::workspace::read_rooworkspace;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
@@ -76,10 +75,7 @@ fn decode_b64(input: &str) -> Vec<u8> {
             _ => None,
         }
     }
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
     for chunk in clean.chunks(4) {
         if chunk.len() < 2 {
@@ -229,13 +225,7 @@ fn audit_pdf_analytic(
             let v_hi = pdf.eval_norm_and_grad(x, domain, &p_hi, &mut gtmp).unwrap();
             let v_lo = pdf.eval_norm_and_grad(x, domain, &p_lo, &mut gtmp).unwrap();
             let fd = (v_hi - v_lo) / (2.0 * h);
-            assert_close(
-                g[j],
-                fd,
-                tol,
-                tol,
-                &format!("{label} dp/dp[{j}] at {x:?}"),
-            );
+            assert_close(g[j], fd, tol, tol, &format!("{label} dp/dp[{j}] at {x:?}"));
         }
     }
 
@@ -258,7 +248,9 @@ fn audit_pdf_analytic(
     let mut g_ref = vec![0.0; params.len()];
     for (pt, &w) in xs_eval.iter().zip(weights.iter()) {
         let mut g_pt = vec![0.0; params.len()];
-        let p = pdf.eval_norm_and_grad(pt, domain, params, &mut g_pt).unwrap();
+        let p = pdf
+            .eval_norm_and_grad(pt, domain, params, &mut g_pt)
+            .unwrap();
         ll_ref += w * p.ln();
         for j in 0..params.len() {
             g_ref[j] += w * g_pt[j] / p;
@@ -287,7 +279,13 @@ fn audit_pdf_analytic(
         ];
         let (probs, dprobs) = pdf.bin_integrals_and_grad(&edges, params).unwrap();
         let sum_p: f64 = probs.iter().sum();
-        assert_close(sum_p, 1.0, 1e-9, 1e-9, &format!("{label} bin_integrals sum == 1.0"));
+        assert_close(
+            sum_p,
+            1.0,
+            1e-9,
+            1e-9,
+            &format!("{label} bin_integrals sum == 1.0"),
+        );
         for j in 0..params.len() {
             let h = 1e-6 * params[j].abs().max(1e-2);
             let mut p_hi = params.to_vec();
@@ -339,8 +337,20 @@ fn fft_radix2_roundtrip_parseval_and_validation() {
         // Inverse round-trip: ifft(fft(x)) == x to < 1e-13.
         ifft_radix2(&mut buf).expect("inverse fft");
         for (i, (&got, &exp)) in buf.iter().zip(orig.iter()).enumerate() {
-            assert_close(got.re, exp.re, 1e-13, 1e-13, &format!("ifft(fft) N={n} re[{i}]"));
-            assert_close(got.im, exp.im, 1e-13, 1e-13, &format!("ifft(fft) N={n} im[{i}]"));
+            assert_close(
+                got.re,
+                exp.re,
+                1e-13,
+                1e-13,
+                &format!("ifft(fft) N={n} re[{i}]"),
+            );
+            assert_close(
+                got.im,
+                exp.im,
+                1e-13,
+                1e-13,
+                &format!("ifft(fft) N={n} im[{i}]"),
+            );
         }
     }
 
@@ -411,11 +421,21 @@ fn fft_conv_exactness_gauss_gauss_and_bw_gauss_voigtian() {
     );
 
     // Sub-interval integral accuracy vs exact Gaussian CDF difference.
-    let int_got = fft_gg.integral_on(120.0, 130.0, domain_g[0], &params_g).unwrap();
+    let int_got = fft_gg
+        .integral_on(120.0, 130.0, domain_g[0], &params_g)
+        .unwrap();
     let mut g_e = [];
-    let int_sub = exact_g.integral_and_grad(&[(120.0, 130.0)], &[], &mut g_e).unwrap();
+    let int_sub = exact_g
+        .integral_and_grad(&[(120.0, 130.0)], &[], &mut g_e)
+        .unwrap();
     let int_tot = exact_g.integral_and_grad(&domain_g, &[], &mut g_e).unwrap();
-    assert_close(int_got, int_sub / int_tot, 1e-4, 1e-4, "Gauss ⊗ Gauss sub-integral [120,130]");
+    assert_close(
+        int_got,
+        int_sub / int_tot,
+        1e-4,
+        1e-4,
+        "Gauss ⊗ Gauss sub-integral [120,130]",
+    );
 
     // --- Benchmark 2: BreitWigner(m0, Gamma) ⊗ Gaussian(0, sigma) == Voigtian(m0, Gamma, sigma) ---
     let domain_v = [(60.0_f64, 120.0_f64)];
@@ -509,18 +529,33 @@ fn fft_conv_norm_gradients_strategies_sampling_and_asimov_closure() {
     .with_n_bins(1024);
     let pdf = Pdf::FftConv(Box::new(fft.clone()));
 
-    assert!(!pdf.has_constant_norm(1), "FftConvPdf::has_constant_norm must be false");
+    assert!(
+        !pdf.has_constant_norm(1),
+        "FftConvPdf::has_constant_norm must be false"
+    );
 
     // Exact normalization = 1.0 on full domain.
     let full_int = fft.integral_on(95.0, 155.0, domain[0], &params).unwrap();
-    assert_close(full_int, 1.0, 1e-12, 1e-12, "FftConv integral_on full domain");
+    assert_close(
+        full_int,
+        1.0,
+        1e-12,
+        1e-12,
+        "FftConv integral_on full domain",
+    );
 
     // Audit density_and_grad, log_density_and_grad, batch, and bin_integrals vs FD.
     audit_pdf_analytic(
         "FftConvPdf(Gauss⊗Gauss)",
         &pdf,
         &domain,
-        &[vec![118.0], vec![122.5], vec![125.0], vec![128.5], vec![134.0]],
+        &[
+            vec![118.0],
+            vec![122.5],
+            vec![125.0],
+            vec![128.5],
+            vec![134.0],
+        ],
         &params,
         1e-5,
         false,
@@ -529,7 +564,9 @@ fn fft_conv_norm_gradients_strategies_sampling_and_asimov_closure() {
     // Direct log_density_and_grad vs FD check.
     for &x in &[119.0_f64, 125.0, 131.0] {
         let mut g_log = vec![0.0; 3];
-        let lp0 = fft.log_density_and_grad(x, domain[0], &params, &mut g_log).unwrap();
+        let lp0 = fft
+            .log_density_and_grad(x, domain[0], &params, &mut g_log)
+            .unwrap();
         for j in 0..3 {
             let h = 1e-5 * params[j].abs().max(1e-2);
             let mut ph = params;
@@ -539,7 +576,13 @@ fn fft_conv_norm_gradients_strategies_sampling_and_asimov_closure() {
             let lph = fft.density(x, domain[0], &ph).unwrap().ln();
             let lpl = fft.density(x, domain[0], &pl).unwrap().ln();
             let fd = (lph - lpl) / (2.0 * h);
-            assert_close(g_log[j], fd, 1e-5, 1e-5, &format!("FftConv log_density grad[{j}] at x={x}"));
+            assert_close(
+                g_log[j],
+                fd,
+                1e-5,
+                1e-5,
+                &format!("FftConv log_density grad[{j}] at x={x}"),
+            );
         }
         assert!(lp0.is_finite());
     }
@@ -549,21 +592,37 @@ fn fft_conv_norm_gradients_strategies_sampling_and_asimov_closure() {
     for strat in [BufferStrategy::Mirror, BufferStrategy::Flat] {
         let f_s = fft.clone().with_buffer_strategy(strat);
         let norm_s = f_s.integral_on(95.0, 155.0, domain[0], &params).unwrap();
-        assert_close(norm_s, 1.0, 1e-12, 1e-12, &format!("FftConv {strat:?} norm"));
+        assert_close(
+            norm_s,
+            1.0,
+            1e-12,
+            1e-12,
+            &format!("FftConv {strat:?} norm"),
+        );
         let p_s = f_s.density(125.0, domain[0], &params).unwrap();
         assert_close(p_s, p_ext, 1e-4, 1e-4, &format!("FftConv {strat:?} peak"));
     }
 
     // features_at reports combined width sqrt(s1^2 + s2^2) == 3.0 at mu = 125.0.
     let feats = fft.features_at(0, &[125.0], &domain, &params);
-    assert!(!feats.is_empty(), "FftConvPdf::features_at should report convolved peak");
+    assert!(
+        !feats.is_empty(),
+        "FftConvPdf::features_at should report convolved peak"
+    );
     assert_close(feats[0].0, 125.0, 1e-12, 1e-12, "FftConv feature centre");
     assert_close(feats[0].1, 3.0, 1e-12, 1e-12, "FftConv feature width");
 
     // Deterministic sampling check.
     let mut rng = Rng::new(42);
     let draws = fft
-        .sample_1d(&[125.0], domain[0].0, domain[0].1, &params, 20_000, &mut rng)
+        .sample_1d(
+            &[125.0],
+            domain[0].0,
+            domain[0].1,
+            &params,
+            20_000,
+            &mut rng,
+        )
         .unwrap();
     let mean = draws.iter().sum::<f64>() / (draws.len() as f64);
     let var = draws.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (draws.len() as f64);
@@ -634,7 +693,13 @@ fn fft_conv_norm_gradients_strategies_sampling_and_asimov_closure() {
     let fit = fit_parametric(&asimov, &[], Some(&start), &quiet).unwrap();
     assert!(fit.converged, "FftConv Asimov fit did not converge");
     for (i, &t) in truth.iter().enumerate() {
-        assert_close(fit.values[i], t, 1e-7, 1e-7, &format!("FftConv Asimov fit param[{i}]"));
+        assert_close(
+            fit.values[i],
+            t,
+            1e-7,
+            1e-7,
+            &format!("FftConv Asimov fit param[{i}]"),
+        );
     }
 }
 
@@ -675,7 +740,12 @@ fn fft_conv_real_root6_compile_declarative_and_hs3_roundtrip() {
         ..Default::default()
     };
     let compiled = compile_workspace(&ws, &opts).expect("compile RooFFTConvPdf workspace");
-    audit_model_gradient("ROOT6 RooFFTConvPdf", &compiled.model, &compiled.model.initial, 1e-4);
+    audit_model_gradient(
+        "ROOT6 RooFFTConvPdf",
+        &compiled.model,
+        &compiled.model.initial,
+        1e-4,
+    );
 
     // Check compiled PDF matches BOTH exact Voigtian(91.2, 2.5, 2.0) AND live ROOT 6 RooFFTConvPdf!
     let exact_v = Pdf::Voigtian(Voigtian {
@@ -704,14 +774,29 @@ fn fft_conv_real_root6_compile_declarative_and_hs3_roundtrip() {
         let exp = exact_v
             .eval_norm_and_grad(&[xv], &[(60.0, 120.0)], &[], &mut g2)
             .unwrap();
-        assert_close(got, exp, 1e-3, 1e-2, &format!("ROOT6 FFT vs Voigtian x={xv}"));
-        assert_close(got, root_val, 1e-3, 2e-2, &format!("ROOT6 FFT vs live ROOT6 x={xv}"));
+        assert_close(
+            got,
+            exp,
+            1e-3,
+            1e-2,
+            &format!("ROOT6 FFT vs Voigtian x={xv}"),
+        );
+        assert_close(
+            got,
+            root_val,
+            1e-3,
+            2e-2,
+            &format!("ROOT6 FFT vs live ROOT6 x={xv}"),
+        );
     }
 
     // 3. HS3 JSON export -> re-parse -> compile round-trip.
     assert!(validate_workspace(&ws).is_ok());
     let summary = summarize_workspace(&ws);
-    assert!(summary.contains("fft_pdf"), "summary missing fft_pdf: {summary}");
+    assert!(
+        summary.contains("fft_pdf"),
+        "summary missing fft_pdf: {summary}"
+    );
     let hs3 = export_hs3_json(&ws).expect("export HS3");
     let ws_rt = parse_hs3_json(&hs3, None).expect("re-parse HS3");
     let comp_rt = compile_workspace(&ws_rt, &opts).expect("compile HS3 round-trip");
@@ -851,25 +936,56 @@ fn fast_vertical_interp_2d_oracle_norm_gradients_conditional_and_log() {
                 let yc = 0.5 * (y_edges[iy] + y_edges[iy + 1]);
                 let dy = y_edges[iy + 1] - y_edges[iy];
                 gtmp[0] = 0.0;
-                sum2d += pdf.eval_norm_and_grad(&[xc, yc], &domain, &[th], &mut gtmp).unwrap() * dx * dy;
+                sum2d += pdf
+                    .eval_norm_and_grad(&[xc, yc], &domain, &[th], &mut gtmp)
+                    .unwrap()
+                    * dx
+                    * dy;
             }
         }
-        assert_close(sum2d, 1.0, 1e-12, 1e-12, &format!("Morph2D numeric 2D norm(th={th})"));
+        assert_close(
+            sum2d,
+            1.0,
+            1e-12,
+            1e-12,
+            &format!("Morph2D numeric 2D norm(th={th})"),
+        );
 
         // Parity against live Combine oracle.
         let mut ga = [0.0];
-        let got_a = pdf.eval_norm_and_grad(&[115.0, 0.5], &domain, &[th], &mut ga).unwrap();
+        let got_a = pdf
+            .eval_norm_and_grad(&[115.0, 0.5], &domain, &[th], &mut ga)
+            .unwrap();
         let mut gb = [0.0];
-        let got_b = pdf.eval_norm_and_grad(&[125.0, 0.15], &domain, &[th], &mut gb).unwrap();
-        assert_close(got_a, exp_a, 2e-7, 2e-6, &format!("Morph2D oracle A(th={th})"));
-        assert_close(got_b, exp_b, 2e-7, 2e-6, &format!("Morph2D oracle B(th={th})"));
+        let got_b = pdf
+            .eval_norm_and_grad(&[125.0, 0.15], &domain, &[th], &mut gb)
+            .unwrap();
+        assert_close(
+            got_a,
+            exp_a,
+            2e-7,
+            2e-6,
+            &format!("Morph2D oracle A(th={th})"),
+        );
+        assert_close(
+            got_b,
+            exp_b,
+            2e-7,
+            2e-6,
+            &format!("Morph2D oracle B(th={th})"),
+        );
 
         // Exact analytic vs FD morph gradients < 1e-7 across all 5 theta points.
         audit_pdf_analytic(
             &format!("Morph2D additive th={th}"),
             &pdf,
             &domain,
-            &[vec![105.0, 0.15], vec![115.0, 0.5], vec![125.0, 0.15], vec![135.0, 0.85]],
+            &[
+                vec![105.0, 0.15],
+                vec![115.0, 0.5],
+                vec![125.0, 0.15],
+                vec![135.0, 0.85],
+            ],
             &[th],
             1e-7,
             true,
@@ -890,7 +1006,13 @@ fn fast_vertical_interp_2d_oracle_norm_gradients_conditional_and_log() {
         let (pr_lo, _) = f2d.bin_integrals_2d_and_grad(&[th - h]).unwrap();
         for b in 0..12 {
             let fd = (pr_hi[b] - pr_lo[b]) / (2.0 * h);
-            assert_close(dprobs[b][0], fd, 1e-7, 1e-7, &format!("Morph2D d(cell[{b}])/dth at th={th}"));
+            assert_close(
+                dprobs[b][0],
+                fd,
+                1e-7,
+                1e-7,
+                &format!("Morph2D d(cell[{b}])/dth at th={th}"),
+            );
         }
     }
 
@@ -976,21 +1098,39 @@ fn fast_vertical_interp_2d_oracle_norm_gradients_conditional_and_log() {
     for &th in &[-1.3, 0.4] {
         for pt in &[vec![115.0, 0.5], vec![125.0, 0.15]] {
             let mut g = [0.0];
-            let v0 = prod_cond.eval_norm_and_grad(pt, &domain, &[th], &mut g).unwrap();
+            let v0 = prod_cond
+                .eval_norm_and_grad(pt, &domain, &[th], &mut g)
+                .unwrap();
             assert!(v0.is_finite() && v0 > 0.0);
             let h = 1e-6;
             let mut gt = [0.0];
-            let vh = prod_cond.eval_norm_and_grad(pt, &domain, &[th + h], &mut gt).unwrap();
-            let vl = prod_cond.eval_norm_and_grad(pt, &domain, &[th - h], &mut gt).unwrap();
-            assert_close(g[0], (vh - vl) / (2.0 * h), 1e-7, 1e-7, "Prod(Gauss(x) * Morph2D(y|x)) d/dth");
+            let vh = prod_cond
+                .eval_norm_and_grad(pt, &domain, &[th + h], &mut gt)
+                .unwrap();
+            let vl = prod_cond
+                .eval_norm_and_grad(pt, &domain, &[th - h], &mut gt)
+                .unwrap();
+            assert_close(
+                g[0],
+                (vh - vl) / (2.0 * h),
+                1e-7,
+                1e-7,
+                "Prod(Gauss(x) * Morph2D(y|x)) d/dth",
+            );
         }
     }
 
     // features_at hints along x and y.
     let fx = f2d.features_at(0, &[125.0, 0.5], &[0.0]);
     let fy = f2d.features_at(1, &[125.0, 0.5], &[0.0]);
-    assert!(!fx.is_empty(), "Morph2D should report x marginal peak feature");
-    assert!(!fy.is_empty(), "Morph2D should report y marginal peak feature");
+    assert!(
+        !fx.is_empty(),
+        "Morph2D should report x marginal peak feature"
+    );
+    assert!(
+        !fy.is_empty(),
+        "Morph2D should report y marginal peak feature"
+    );
     assert_close(fx[0].0, 125.0, 1e-12, 1e-12, "Morph2D x peak bin center");
     assert_close(fy[0].0, 0.5, 1e-12, 1e-12, "Morph2D y peak bin center");
 
@@ -1023,7 +1163,8 @@ fn fast_vertical_interp_2d_real_root6_transposed_2d2_and_hs3_roundtrip() {
         data_name: Some("data_obs".into()),
         ..Default::default()
     };
-    let compiled = compile_workspace(&ws, &opts).expect("compile ROOT6 FastVerticalInterpHistPdf2D");
+    let compiled =
+        compile_workspace(&ws, &opts).expect("compile ROOT6 FastVerticalInterpHistPdf2D");
     audit_model_gradient("ROOT6 Morph2D th=0.4", &compiled.model, &[0.4], 1e-7);
     audit_model_gradient("ROOT6 Morph2D th=-1.4", &compiled.model, &[-1.4], 1e-7);
 
@@ -1042,11 +1183,27 @@ fn fast_vertical_interp_2d_real_root6_transposed_2d2_and_hs3_roundtrip() {
     ];
     for &(th, exp_a, exp_b) in oracle {
         let mut g = [0.0];
-        let a = compiled_pdf.eval_norm_and_grad(&[115.0, 0.5], &domain, &[th], &mut g).unwrap();
+        let a = compiled_pdf
+            .eval_norm_and_grad(&[115.0, 0.5], &domain, &[th], &mut g)
+            .unwrap();
         g[0] = 0.0;
-        let b = compiled_pdf.eval_norm_and_grad(&[125.0, 0.15], &domain, &[th], &mut g).unwrap();
-        assert_close(a, exp_a, 2e-7, 2e-6, &format!("ROOT6 Morph2D oracle A(th={th})"));
-        assert_close(b, exp_b, 2e-7, 2e-6, &format!("ROOT6 Morph2D oracle B(th={th})"));
+        let b = compiled_pdf
+            .eval_norm_and_grad(&[125.0, 0.15], &domain, &[th], &mut g)
+            .unwrap();
+        assert_close(
+            a,
+            exp_a,
+            2e-7,
+            2e-6,
+            &format!("ROOT6 Morph2D oracle A(th={th})"),
+        );
+        assert_close(
+            b,
+            exp_b,
+            2e-7,
+            2e-6,
+            &format!("ROOT6 Morph2D oracle B(th={th})"),
+        );
     }
 
     // 2. HS3 export -> re-parse -> compile round-trip.
@@ -1079,9 +1236,12 @@ fn fast_vertical_interp_2d_real_root6_transposed_2d2_and_hs3_roundtrip() {
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
     };
-    ws_t.variables.insert("vx".into(), make_var("vx", 120.0, 100.0, 140.0, false));
-    ws_t.variables.insert("vy".into(), make_var("vy", 0.5, 0.0, 1.0, false));
-    ws_t.variables.insert("th".into(), make_var("th", 0.0, -3.0, 3.0, false));
+    ws_t.variables
+        .insert("vx".into(), make_var("vx", 120.0, 100.0, 140.0, false));
+    ws_t.variables
+        .insert("vy".into(), make_var("vy", 0.5, 0.0, 1.0, false));
+    ws_t.variables
+        .insert("th".into(), make_var("th", 0.0, -3.0, 3.0, false));
     let x_edges = vec![100.0, 110.0, 120.0, 130.0, 140.0];
     let y_edges = vec![0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0];
     let transpose_4x3 = |grid_xy: &[f64]| -> Vec<f64> {
@@ -1161,7 +1321,8 @@ fn fast_vertical_interp_2d_real_root6_transposed_2d2_and_hs3_roundtrip() {
         nuisances: Vec::new(),
         global_observables: Vec::new(),
     });
-    let comp_t = compile_workspace(&ws_t, &CompileOptions::default()).expect("compile transposed 2D");
+    let comp_t =
+        compile_workspace(&ws_t, &CompileOptions::default()).expect("compile transposed 2D");
     assert_close(
         comp_t.model.nll(&[0.5]),
         compiled.model.nll(&[0.5]),
@@ -1218,7 +1379,8 @@ data = "data_obs"
 "#;
     let ws_inl = parse_declarative_toml(toml_2d, None).expect("parse inline 2D TOML");
     validate_workspace(&ws_inl).expect("validate inline 2D TOML");
-    let comp_inl = compile_workspace(&ws_inl, &CompileOptions::default()).expect("compile inline 2D");
+    let comp_inl =
+        compile_workspace(&ws_inl, &CompileOptions::default()).expect("compile inline 2D");
     audit_model_gradient("Inline Morph2D TOML", &comp_inl.model, &[0.6], 1e-7);
 
     // Inline FastVerticalInterpHistPdf2D2 streamer object decoding via extract_workspace.
@@ -1230,11 +1392,22 @@ data = "data_obs"
             make_roo_var_obj("vy", 0.5, 0.0, 2.0),
             make_roo_var_obj("th", 0.0, -3.0, 3.0),
         ],
-        make_morph2d2_obj("m2d2", 2, 2, vec![0.0, 1.0, 2.0], vec![0.0, 1.0, 2.0], vec![0.2, 0.3, 0.3, 0.2], 1),
+        make_morph2d2_obj(
+            "m2d2",
+            2,
+            2,
+            vec![0.0, 1.0, 2.0],
+            vec![0.0, 1.0, 2.0],
+            vec![0.2, 0.3, 0.3, 0.2],
+            1,
+        ),
     );
     let ws_2d2 = extract_workspace_objects(&r_2d2, &ws_obj_2d2, "")
         .expect("decode FastVerticalInterpHistPdf2D2");
-    assert_eq!(ws_2d2.pdf("m2d2").unwrap().kind_tag(), "FastVerticalInterpHistPdf2D");
+    assert_eq!(
+        ws_2d2.pdf("m2d2").unwrap().kind_tag(),
+        "FastVerticalInterpHistPdf2D"
+    );
 }
 
 // =============================================================================
@@ -1272,21 +1445,43 @@ fn modz_pdf_oracle_norm_gradients_and_asimov_closure() {
     ];
     for &(xv, exp) in oracle_bwzr {
         let mut g = vec![0.0; 5];
-        let got = bwzr.eval_norm_and_grad(&[xv], &domain, &p_bwzr, &mut g).unwrap();
-        assert_close(got, exp, 1e-8, 2e-5, &format!("RooModZPdf BWZRedux vs ROOT oracle x={xv}"));
+        let got = bwzr
+            .eval_norm_and_grad(&[xv], &domain, &p_bwzr, &mut g)
+            .unwrap();
+        assert_close(
+            got,
+            exp,
+            1e-8,
+            2e-5,
+            &format!("RooModZPdf BWZRedux vs ROOT oracle x={xv}"),
+        );
     }
     // Exact 12-digit high-precision integral check at x = 112.0 (20,000-panel Simpson reference).
     {
         let mut g = vec![0.0; 5];
-        let got = bwzr.eval_norm_and_grad(&[112.0], &domain, &p_bwzr, &mut g).unwrap();
-        assert_close(got, 9.382854835051e-02, 1e-13, 1e-11, "RooModZPdf BWZRedux 12-digit exact x=112");
+        let got = bwzr
+            .eval_norm_and_grad(&[112.0], &domain, &p_bwzr, &mut g)
+            .unwrap();
+        assert_close(
+            got,
+            9.382854835051e-02,
+            1e-13,
+            1e-11,
+            "RooModZPdf BWZRedux 12-digit exact x=112",
+        );
     }
 
     audit_pdf_analytic(
         "RooModZPdf BWZRedux",
         &bwzr,
         &domain,
-        &[vec![112.0], vec![120.0], vec![125.0], vec![135.0], vec![148.0]],
+        &[
+            vec![112.0],
+            vec![120.0],
+            vec![125.0],
+            vec![135.0],
+            vec![148.0],
+        ],
         &p_bwzr,
         1e-7,
         true,
@@ -1312,9 +1507,17 @@ fn modz_pdf_oracle_norm_gradients_and_asimov_closure() {
     ];
     for &(xv, exp) in oracle_bern {
         let mut g = vec![0.0; 3];
-        let got = bwz_bern.eval_norm_and_grad(&[xv], &domain, &p_bern, &mut g).unwrap();
+        let got = bwz_bern
+            .eval_norm_and_grad(&[xv], &domain, &p_bern, &mut g)
+            .unwrap();
         // ROOT's RooRombergIntegrator stops at ~1e-6 relative error; Gauss-Kronrod is 12+ digits exact.
-        assert_close(got, exp, 1e-8, 2e-5, &format!("RooModZPdf BWZ+Bern vs ROOT oracle x={xv}"));
+        assert_close(
+            got,
+            exp,
+            1e-8,
+            2e-5,
+            &format!("RooModZPdf BWZ+Bern vs ROOT oracle x={xv}"),
+        );
     }
     audit_pdf_analytic(
         "RooModZPdf BWZ+Bernstein",
@@ -1380,7 +1583,13 @@ fn modz_pdf_oracle_norm_gradients_and_asimov_closure() {
         (fit.nll - nll_truth).abs()
     );
     for (i, &t) in truth.iter().enumerate() {
-        assert_close(fit.values[i], t, 1e-5, 1e-5, &format!("ModZPdf Asimov fit param[{i}]"));
+        assert_close(
+            fit.values[i],
+            t,
+            1e-5,
+            1e-5,
+            &format!("ModZPdf Asimov fit param[{i}]"),
+        );
     }
 }
 
@@ -1405,8 +1614,16 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
     ];
     for &(xv, exp) in oracle_s2e {
         let mut g = vec![0.0; 3];
-        let got = s2e.eval_norm_and_grad(&[xv], &domain, &params, &mut g).unwrap();
-        assert_close(got, exp, 1e-12, 1e-10, &format!("RooSumTwoExpPdf oracle x={xv}"));
+        let got = s2e
+            .eval_norm_and_grad(&[xv], &domain, &params, &mut g)
+            .unwrap();
+        assert_close(
+            got,
+            exp,
+            1e-12,
+            1e-10,
+            &format!("RooSumTwoExpPdf oracle x={xv}"),
+        );
     }
 
     audit_pdf_analytic(
@@ -1420,11 +1637,7 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
     );
 
     // Smoothness right through a1 = 0.0, a2 = 0.0, and positive slopes (overflow-free)!
-    for &(a1, a2, f) in &[
-        (0.0, -0.05, 0.4),
-        (1e-8, 0.0, 0.7),
-        (0.05, -0.08, 0.5),
-    ] {
+    for &(a1, a2, f) in &[(0.0, -0.05, 0.4), (1e-8, 0.0, 0.7), (0.05, -0.08, 0.5)] {
         audit_pdf_analytic(
             &format!("RooSumTwoExpPdf(a1={a1},a2={a2},f={f})"),
             &s2e,
@@ -1453,9 +1666,18 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
     for i in 0..2000 {
         let x = 115.0 + (i as f64 + 0.5) * dx;
         gtmp.fill(0.0);
-        num_sub += s2e.eval_norm_and_grad(&[x], &domain, &params, &mut gtmp).unwrap() * dx;
+        num_sub += s2e
+            .eval_norm_and_grad(&[x], &domain, &params, &mut gtmp)
+            .unwrap()
+            * dx;
     }
-    assert_close(int_sub, num_sub, 1e-6, 1e-6, "SumTwoExp sub-integral [115,135]");
+    assert_close(
+        int_sub,
+        num_sub,
+        1e-6,
+        1e-6,
+        "SumTwoExp sub-integral [115,135]",
+    );
     for j in 0..3 {
         let h = 1e-6 * params[j].abs().max(1e-2);
         let mut ph = params;
@@ -1463,15 +1685,32 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
         ph[j] += h;
         pl[j] -= h;
         let mut gt = vec![0.0; 3];
-        let ih = s2e_sub.integral_and_grad_at(&[], &sub_dom, &ph, &mut gt).unwrap();
-        let il = s2e_sub.integral_and_grad_at(&[], &sub_dom, &pl, &mut gt).unwrap();
-        assert_close(g_sub[j], (ih - il) / (2.0 * h), 1e-7, 1e-7, &format!("SumTwoExp d(sub_int)/dp[{j}]"));
+        let ih = s2e_sub
+            .integral_and_grad_at(&[], &sub_dom, &ph, &mut gt)
+            .unwrap();
+        let il = s2e_sub
+            .integral_and_grad_at(&[], &sub_dom, &pl, &mut gt)
+            .unwrap();
+        assert_close(
+            g_sub[j],
+            (ih - il) / (2.0 * h),
+            1e-7,
+            1e-7,
+            &format!("SumTwoExp d(sub_int)/dp[{j}]"),
+        );
     }
 
     // Deterministic mixture sampler check.
     let mut rng = Rng::new(0x52E_120);
     let draws = s2e_struct
-        .sample_1d(&[125.0], domain[0].0, domain[0].1, &params, 30_000, &mut rng)
+        .sample_1d(
+            &[125.0],
+            domain[0].0,
+            domain[0].1,
+            &params,
+            30_000,
+            &mut rng,
+        )
         .unwrap();
     let sample_mean = draws.iter().sum::<f64>() / (draws.len() as f64);
     let mut exact_mean = 0.0;
@@ -1479,7 +1718,11 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
     for i in 0..4000 {
         let x = 110.0 + (i as f64 + 0.5) * dxf;
         gtmp.fill(0.0);
-        exact_mean += x * s2e.eval_norm_and_grad(&[x], &domain, &params, &mut gtmp).unwrap() * dxf;
+        exact_mean += x
+            * s2e
+                .eval_norm_and_grad(&[x], &domain, &params, &mut gtmp)
+                .unwrap()
+            * dxf;
     }
     assert_close(sample_mean, exact_mean, 0.2, 1e-2, "SumTwoExp sample mean");
 
@@ -1525,7 +1768,13 @@ fn sum_two_exp_pdf_oracle_norm_gradients_zero_slope_and_asimov_closure() {
     let fit = fit_parametric(&asimov, &[], Some(&start), &quiet).unwrap();
     assert!(fit.converged, "SumTwoExpPdf Asimov fit did not converge");
     for (i, &t) in truth.iter().enumerate() {
-        assert_close(fit.values[i], t, 1e-5, 1e-5, &format!("SumTwoExpPdf Asimov fit param[{i}]"));
+        assert_close(
+            fit.values[i],
+            t,
+            1e-5,
+            1e-5,
+            &format!("SumTwoExpPdf Asimov fit param[{i}]"),
+        );
     }
 }
 
@@ -1558,16 +1807,30 @@ fn hmumu_real_root6_compile_declarative_and_hs3_roundtrip() {
             data_name: Some("data_obs".into()),
             ..Default::default()
         };
-        let comp = compile_workspace(&ws, &opts).unwrap_or_else(|e| panic!("compile {pdf_name}: {e}"));
-        audit_model_gradient(&format!("ROOT6 {pdf_name}"), &comp.model, &comp.model.initial, 1e-7);
+        let comp =
+            compile_workspace(&ws, &opts).unwrap_or_else(|e| panic!("compile {pdf_name}: {e}"));
+        audit_model_gradient(
+            &format!("ROOT6 {pdf_name}"),
+            &comp.model,
+            &comp.model.initial,
+            1e-7,
+        );
 
         let pdf = match &comp.model.channels[0] {
             ParametricChannel::Unbinned { components, .. } => &components[0].pdf,
             _ => panic!("expected unbinned channel"),
         };
         let mut g = vec![0.0; comp.model.initial.len()];
-        let got = pdf.eval_norm_and_grad(&[xv], &domain, &comp.model.initial, &mut g).unwrap();
-        assert_close(got, exp_density, 1e-11, rtol, &format!("ROOT6 {pdf_name} oracle x={xv}"));
+        let got = pdf
+            .eval_norm_and_grad(&[xv], &domain, &comp.model.initial, &mut g)
+            .unwrap();
+        assert_close(
+            got,
+            exp_density,
+            1e-11,
+            rtol,
+            &format!("ROOT6 {pdf_name} oracle x={xv}"),
+        );
 
         let comp_rt = compile_workspace(&ws_rt, &opts).expect("compile HS3 round-trip");
         assert_close(
@@ -1929,7 +2192,6 @@ fn ext06_rejects_corrupted_fft_morph2d_and_modz_allocations() {
         );
     }
 }
-
 
 // =============================================================================
 // Embedded Hermetic Real ROOT 6.30.07 / Combine v10.3.1 Binary Workspace Fixtures

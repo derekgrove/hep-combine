@@ -201,7 +201,11 @@ fn recursive_pdf_features_across_all_types() {
     });
     assert_eq!(landau.features(0, &[]), vec![(200.0, 2.0)]);
 
-    let argus = Pdf::Argus(Argus::standard(0, ParamRef::Const(5.289), ParamRef::Const(-20.0)));
+    let argus = Pdf::Argus(Argus::standard(
+        0,
+        ParamRef::Const(5.289),
+        ParamRef::Const(-20.0),
+    ));
     let af = argus.features(0, &[]);
     assert_eq!(af.len(), 1);
     assert!((af[0].0 - 5.289).abs() < 1e-12);
@@ -262,7 +266,11 @@ fn recursive_pdf_features_across_all_types() {
     let gf = gen.features_at(0, &[], &[(0.0, 1.0)], &[]);
     assert_eq!(gf.len(), 1);
     assert!((gf[0].0 - 0.5519462).abs() < 1e-12);
-    assert!(gf[0].1 >= 0.5e-4 && gf[0].1 <= 2.0e-4, "unexpected GenericPdf scale: {}", gf[0].1);
+    assert!(
+        gf[0].1 >= 0.5e-4 && gf[0].1 <= 2.0e-4,
+        "unexpected GenericPdf scale: {}",
+        gf[0].1
+    );
 }
 
 // ============================================================================
@@ -299,13 +307,19 @@ fn ext03_ext04_ext09_asimov_closure_property_all_shapes_and_widths() {
             }
         }
     }
-    assert!(worst_err <= 1e-9, "worst closure across sweep was {worst_err:.3e}");
+    assert!(
+        worst_err <= 1e-9,
+        "worst closure across sweep was {worst_err:.3e}"
+    );
 
     // Also verify HistPdf and narrow GenericPdf achieve <= 1e-9 Asimov closure!
     let gen_model = build_1d_model(make_signal_pdf("generic", 493.89, 0.5), 10.0, 1e4);
     let gen_asi = generate_asimov_parametric_at(&gen_model, &gen_model.nominal(0.0)).unwrap();
     let gen_eps = asimov_signal_closure_err(&gen_asi, 10.0).abs();
-    assert!(gen_eps <= 1e-9, "GenericPdf Asimov closure {gen_eps:.3e} > 1e-9");
+    assert!(
+        gen_eps <= 1e-9,
+        "GenericPdf Asimov closure {gen_eps:.3e} > 1e-9"
+    );
 
     let hist_pdf = Pdf::Hist(HistPdf {
         obs_idx: 0,
@@ -316,7 +330,10 @@ fn ext03_ext04_ext09_asimov_closure_property_all_shapes_and_widths() {
     let hist_model = build_1d_model(hist_pdf, 10.0, 1e4);
     let hist_asi = generate_asimov_parametric_at(&hist_model, &hist_model.nominal(0.0)).unwrap();
     let hist_eps = asimov_signal_closure_err(&hist_asi, 10.0).abs();
-    assert!(hist_eps <= 1e-9, "HistPdf Asimov closure {hist_eps:.3e} > 1e-9");
+    assert!(
+        hist_eps <= 1e-9,
+        "HistPdf Asimov closure {hist_eps:.3e} > 1e-9"
+    );
 }
 
 // ============================================================================
@@ -438,7 +455,10 @@ fn ext03_2d_exact_closure_and_3d_narrow_fails_loudly() {
     .unwrap();
     let a2 = generate_asimov_parametric_at(&m2, &m2.nominal(0.0)).unwrap();
     let eps2 = asimov_signal_closure_err(&a2, 10.0).abs();
-    assert!(eps2 <= 1e-9, "2D factorized ProdPdf Asimov closure {eps2:.3e} > 1e-9");
+    assert!(
+        eps2 <= 1e-9,
+        "2D factorized ProdPdf Asimov closure {eps2:.3e} > 1e-9"
+    );
 
     // 3D narrow peak (0.5% x 0.5% x 0.5%): tensor product would explode -> MUST fail loudly!
     let mut m3 = ParametricModel::new();
@@ -522,7 +542,9 @@ fn ext05_conditional_asimov_permutation_invariance() {
     let mut base_sigma_m = Vec::with_capacity(n_ev);
     let mut base_m = Vec::with_capacity(n_ev);
     for _ in 0..n_ev {
-        let sm = (1.5_f64.ln() + 0.35 * rng.normal(0.0, 1.0)).exp().clamp(0.4, 6.0);
+        let sm = (1.5_f64.ln() + 0.35 * rng.normal(0.0, 1.0))
+            .exp()
+            .clamp(0.4, 6.0);
         let mv = 100.0 + 80.0 * rng.uniform();
         base_m.push(mv);
         base_sigma_m.push(sm);
@@ -627,13 +649,10 @@ fn ext05_conditional_asimov_permutation_invariance() {
     )
     .unwrap()
     .expected;
-    let lim_b = asymptotic_limits_parametric(
-        &build_cond_model(rev_m, rev_sm),
-        &opts,
-        &hep_combine::quiet,
-    )
-    .unwrap()
-    .expected;
+    let lim_b =
+        asymptotic_limits_parametric(&build_cond_model(rev_m, rev_sm), &opts, &hep_combine::quiet)
+            .unwrap()
+            .expected;
     for q in 0..5 {
         assert!((lim_a[q] - lim_b[q]).abs() < 1e-12);
     }
@@ -716,9 +735,13 @@ fn ext14_generic_pdf_narrow_peaks_scale_invariance_and_2d() {
         )
         .unwrap(),
     );
-    let p_unit = gen_scaled.eval_norm(&[0.52], &dom1, &[0.5, 0.05, 1.0]).unwrap();
+    let p_unit = gen_scaled
+        .eval_norm(&[0.52], &dom1, &[0.5, 0.05, 1.0])
+        .unwrap();
     for &scale in &[1e-12_f64, 1e-24, 1e12] {
-        let p_s = gen_scaled.eval_norm(&[0.52], &dom1, &[0.5, 0.05, scale]).unwrap();
+        let p_s = gen_scaled
+            .eval_norm(&[0.52], &dom1, &[0.5, 0.05, scale])
+            .unwrap();
         let rel = (p_s - p_unit).abs() / p_unit;
         assert!(
             rel < 1e-10,
@@ -791,7 +814,11 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
     });
     let bern_m = Pdf::Bernstein(Bernstein {
         obs_idx: 0,
-        coeffs: vec![ParamRef::Const(1.0), ParamRef::Const(2.0), ParamRef::Const(0.5)],
+        coeffs: vec![
+            ParamRef::Const(1.0),
+            ParamRef::Const(2.0),
+            ParamRef::Const(0.5),
+        ],
         x_min: 100.0,
         x_max: 150.0,
         squared_coeffs: false,
@@ -831,29 +858,21 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
     // Verify int dm p_D(m, sigma_m) / q(sigma_m) == 1 and int dm p_E(m | sigma_m) == 1 for every sigma_m!
     for &sm in &[0.5_f64, 1.5, 5.0, 20.0] {
         let q_sm = exp_sigma.eval_norm(&[125.0, sm], &dom, &params).unwrap();
-        let int_d = hep_combine::pdfs::special::adaptive_integrate(
-            100.0,
-            150.0,
-            1e-9,
-            0.0,
-            14,
-            |m| prod_d.eval_norm(&[m, sm], &dom, &params).unwrap() / q_sm,
-        )
-        .unwrap();
+        let int_d =
+            hep_combine::pdfs::special::adaptive_integrate(100.0, 150.0, 1e-9, 0.0, 14, |m| {
+                prod_d.eval_norm(&[m, sm], &dom, &params).unwrap() / q_sm
+            })
+            .unwrap();
         assert!(
             (int_d - 1.0).abs() < 1e-6,
             "EXT-17 Case D mis-normalized at sigma_m={sm}: integral={int_d:.12}"
         );
 
-        let int_e = hep_combine::pdfs::special::adaptive_integrate(
-            100.0,
-            150.0,
-            1e-9,
-            0.0,
-            14,
-            |m| prod_e.eval_norm(&[m, sm], &dom, &params).unwrap(),
-        )
-        .unwrap();
+        let int_e =
+            hep_combine::pdfs::special::adaptive_integrate(100.0, 150.0, 1e-9, 0.0, 14, |m| {
+                prod_e.eval_norm(&[m, sm], &dom, &params).unwrap()
+            })
+            .unwrap();
         assert!(
             (int_e - 1.0).abs() < 1e-6,
             "EXT-17 Case E mis-normalized at sigma_m={sm}: integral={int_e:.12}"
@@ -880,8 +899,12 @@ fn ext17_prod_pdf_conditional_overlap_and_same_obs_tails() {
         let mut pm = params;
         pp[k] += h;
         pm[k] -= h;
-        let lp = prod_d.eval_log_norm_batch(&cols, &dom, &pp, None, &mut []).unwrap();
-        let lm = prod_d.eval_log_norm_batch(&cols, &dom, &pm, None, &mut []).unwrap();
+        let lp = prod_d
+            .eval_log_norm_batch(&cols, &dom, &pp, None, &mut [])
+            .unwrap();
+        let lm = prod_d
+            .eval_log_norm_batch(&cols, &dom, &pm, None, &mut [])
+            .unwrap();
         let fd = (lp - lm) / (2.0 * h);
         let rel = (grad_batch[k] - fd).abs() / fd.abs().max(1.0);
         assert!(
@@ -982,14 +1005,9 @@ fn ext12_argus_endpoint_dcb_ln1p_and_voigtian_gradient_gap() {
     let z_dcb = dcb.integral_and_grad(&dom_dcb, &p_dcb, &mut g_dcb).unwrap();
     assert!(z_dcb.is_finite() && z_dcb > 0.0);
     // Cross-check integral against direct numerical quadrature of DCB unnorm density!
-    let z_num = hep_combine::pdfs::special::adaptive_integrate(
-        124.9,
-        125.1,
-        1e-12,
-        0.0,
-        14,
-        |x| dcb.eval_unnorm(&[x], &p_dcb),
-    )
+    let z_num = hep_combine::pdfs::special::adaptive_integrate(124.9, 125.1, 1e-12, 0.0, 14, |x| {
+        dcb.eval_unnorm(&[x], &p_dcb)
+    })
     .unwrap();
     let rel_dcb = (z_dcb - z_num).abs() / z_num;
     assert!(
@@ -1040,7 +1058,9 @@ fn ext12_argus_endpoint_dcb_ln1p_and_voigtian_gradient_gap() {
                 let h = if k == 2 && gamma > 0.0 && sigma < 0.05 * gamma {
                     (0.1 * sigma).min(1e-3 * gamma)
                 } else {
-                    (1e-5 * params[k].abs()).min(0.1 * params[k].abs()).max(1e-11)
+                    (1e-5 * params[k].abs())
+                        .min(0.1 * params[k].abs())
+                        .max(1e-11)
                 };
                 let mut pp = params;
                 let mut pm = params;
@@ -1100,11 +1120,18 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    exp-2 has s_q = -1.95996 + 1.64485 = -0.3151 < 0 -> MUST return 0.0 (not positive squared!).
     let lim_95 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+        &LimitsOptions::default()
+            .with_cl(0.95)
+            .with_blind(true)
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
-    assert_eq!(lim_95.expected[0], 0.0, "Pmu 95% CL exp-2 must be 0.0 when s_q < 0");
+    assert_eq!(
+        lim_95.expected[0], 0.0,
+        "Pmu 95% CL exp-2 must be 0.0 when s_q < 0"
+    );
     assert!(
         lim_95.expected.windows(2).all(|w| w[1] >= w[0]),
         "Pmu 95% CL expected bands must be monotonically non-decreasing: {:?}",
@@ -1115,7 +1142,11 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    Both exp-2 (s_q = -0.678) and exp-1 (s_q = +0.287) must be properly ordered (exp-2 == 0.0 < exp-1)!
     let lim_90 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions::default().with_cl(0.90).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(false),
+        &LimitsOptions::default()
+            .with_cl(0.90)
+            .with_blind(true)
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1129,7 +1160,11 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     // 3. Legacy compat mode (legacy_pmu_compat = true): reproduces Combine's squared positive branch.
     let lim_95_legacy = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+        &LimitsOptions::default()
+            .with_cl(0.95)
+            .with_blind(true)
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(true),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1142,7 +1177,13 @@ fn rev_stat_03_parametric_pmu_negative_sq_branch() {
     //    must clamp at left_anchor = 0.0 and NEVER fall through to a value > mu0!
     let lim_mu0 = asymptotic_limits_parametric(
         &model,
-        &LimitsOptions::default().with_cl(0.95).with_blind(true).with_qtilde(true).with_rule(LimitRule::Pmu).with_signal_for_expected(0.1).with_legacy_pmu_compat(false),
+        &LimitsOptions::default()
+            .with_cl(0.95)
+            .with_blind(true)
+            .with_qtilde(true)
+            .with_rule(LimitRule::Pmu)
+            .with_signal_for_expected(0.1)
+            .with_legacy_pmu_compat(false),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -1269,8 +1310,9 @@ fn ext42_asimov_closure_checks_reject_unresolvable_peaks_full_and_conditional() 
             extended: true,
         })
         .unwrap();
-    let err_cond = generate_asimov_parametric_at(&m_cond, &m_cond.nominal(0.0))
-        .expect_err("EXT-42: unresolvable conditional 2D ridge must fail conditional Asimov closure");
+    let err_cond = generate_asimov_parametric_at(&m_cond, &m_cond.nominal(0.0)).expect_err(
+        "EXT-42: unresolvable conditional 2D ridge must fail conditional Asimov closure",
+    );
     assert!(
         err_cond.contains("ch_diag_cond")
             && err_cond.contains("diag_ridge_cond")
@@ -1294,7 +1336,9 @@ fn ext23_floating_shape_asimov_closure_across_entire_mh_corridor() {
 
     let mut m = ParametricModel::new();
     let r = m.add_poi("r", 1.0, (0.0, 1e9)).unwrap();
-    let mh = m.add_param("MH", mean0, (mean0 - 50.0, mean0 + 50.0)).unwrap();
+    let mh = m
+        .add_param("MH", mean0, (mean0 - 50.0, mean0 + 50.0))
+        .unwrap();
     let si = m.add_constant_param("S", s).unwrap();
     let bi = m.add_constant_param("NB", nb).unwrap();
     m.add_channel(ParametricChannel::Unbinned {

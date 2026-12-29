@@ -313,7 +313,8 @@ fn bayesian_jeffreys_prior_exact_reparameterization_invariance() {
         &quiet,
     )
     .expect("Flat on g");
-    let flat_diff = (res_g_flat.upper * res_g_flat.upper - res_r_flat.upper).abs() / res_r_flat.upper;
+    let flat_diff =
+        (res_g_flat.upper * res_g_flat.upper - res_r_flat.upper).abs() / res_r_flat.upper;
     assert!(
         flat_diff > 0.05,
         "Flat prior should be reparameterization-dependent, got rel diff {flat_diff}"
@@ -398,7 +399,10 @@ fn bayesian_1nuis_2nuis_3nuis_and_toymc_combine_oracles() {
         },
         &quiet,
     );
-    assert!(err.is_err(), "expected error when free nuisances exceed max_nuis_dim");
+    assert!(
+        err.is_err(),
+        "expected error when free nuisances exceed max_nuis_dim"
+    );
 }
 
 #[test]
@@ -495,8 +499,16 @@ fn bayesian_mcmc_mh_and_preconditioned_hmc_agreement_and_diagnostics() {
     );
 
     // Publication-grade convergence diagnostics on both
-    assert!(mh.max_split_rhat < 1.05, "MH split-Rhat = {}", mh.max_split_rhat);
-    assert!(hmc.max_split_rhat < 1.02, "HMC split-Rhat = {}", hmc.max_split_rhat);
+    assert!(
+        mh.max_split_rhat < 1.05,
+        "MH split-Rhat = {}",
+        mh.max_split_rhat
+    );
+    assert!(
+        hmc.max_split_rhat < 1.02,
+        "HMC split-Rhat = {}",
+        hmc.max_split_rhat
+    );
     assert!(mh.ess > 500.0, "MH ESS = {}", mh.ess);
     assert!(hmc.ess > 2000.0, "HMC ESS = {}", hmc.ess);
     assert_eq!(hmc.n_divergences, 0, "expected 0 HMC divergences");
@@ -573,8 +585,21 @@ fn make_5bin_shape_model(obs: [f64; 5], bkg: [f64; 5], sig: [f64; 5]) -> Model {
          process      0   1   0   1   0   1   0   1   0   1\n\
          rate         {}  {}  {}  {}  {}  {}  {}  {}  {}  {}\n\
          norm lnN     1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05\n",
-        obs[0], obs[1], obs[2], obs[3], obs[4],
-        sig[0], bkg[0], sig[1], bkg[1], sig[2], bkg[2], sig[3], bkg[3], sig[4], bkg[4]
+        obs[0],
+        obs[1],
+        obs[2],
+        obs[3],
+        obs[4],
+        sig[0],
+        bkg[0],
+        sig[1],
+        bkg[1],
+        sig[2],
+        bkg[2],
+        sig[3],
+        bkg[3],
+        sig[4],
+        bkg[4]
     );
     let (_, mut model) = build_model(&card_txt);
     // Group all 5 bins into a single histogram channel `sr_hist` (matching shapes::expand).
@@ -600,7 +625,11 @@ fn gof_extra_exact_analytic_ks_and_ad_with_zero_count_bin() {
     let ad = ad_statistic(&model, &params).expect("ad_statistic");
 
     assert_eq!(ks.channels.len(), 1);
-    assert!((ks.combined - 0.2).abs() < 1e-12, "KS = {}, expected 0.2", ks.combined);
+    assert!(
+        (ks.combined - 0.2).abs() < 1e-12,
+        "KS = {}, expected 0.2",
+        ks.combined
+    );
     assert_eq!(ks.channels[0].peak_bin, Some(1));
     assert!(!ks.channels[0].empty);
 
@@ -657,8 +686,8 @@ fn gof_extra_well_specified_vs_severely_misspecified_pvalues() {
         mass: 125.0,
     };
 
-    let ks_good =
-        run_gof_extra(&well_model, GofAlgorithm::KolmogorovSmirnov, &opts, &quiet).expect("KS good");
+    let ks_good = run_gof_extra(&well_model, GofAlgorithm::KolmogorovSmirnov, &opts, &quiet)
+        .expect("KS good");
     let ad_good =
         run_gof_extra(&well_model, GofAlgorithm::AndersonDarling, &opts, &quiet).expect("AD good");
 
@@ -1056,7 +1085,11 @@ fn exotic_pdfs_linear_yield_eval_and_fit_with_exotics() {
 
     // Full ML fit with exotic constraints converges with EDM < 1e-6 and PD Hessian.
     let fit_res = fit_with_exotics(&model, &exotics, &[], &quiet).expect("fit with exotics");
-    assert!(fit_res.converged, "fit_with_exotics did not converge: {}", fit_res.message);
+    assert!(
+        fit_res.converged,
+        "fit_with_exotics did not converge: {}",
+        fit_res.message
+    );
     assert!(fit_res.edm < 1e-6);
     assert!(fit_res.nll.is_finite());
 }

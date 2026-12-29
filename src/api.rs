@@ -27,9 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::cards::format_datacard;
 use crate::cards::tools::{prune_uncertainties, PruneOptions, PruneReport};
 use crate::datacard::{self, Datacard};
-use crate::diagnostics::{
-    fit_diagnostics_options, BinYields, Diagnostics, FitDiagnosticsOptions,
-};
+use crate::diagnostics::{fit_diagnostics_options, BinYields, Diagnostics, FitDiagnosticsOptions};
 use crate::discrete::{fit_discrete, profile_envelope_1d, DiscreteModel, EnvelopeStrategy};
 use crate::error::CombineError;
 use crate::fit::{find_minima, fit as kernel_fit, FitResult};
@@ -114,15 +112,14 @@ impl BinnedModel {
             shapes::expand_with_files_typed(&card, mass, &crate::quiet)?;
         let shape_files = hash_shape_paths(&opened_files)?;
 
-        let (final_card, raw_card, shape_payload, model) = if let Some((expanded, mc, extra)) =
-            expanded_opt
-        {
-            let m = Model::build(&expanded, Some(&mc), Some(extra.clone()))?;
-            (expanded, Some(card), Some((mc, extra)), m)
-        } else {
-            let m = Model::new(&card, None)?;
-            (card, None, None, m)
-        };
+        let (final_card, raw_card, shape_payload, model) =
+            if let Some((expanded, mc, extra)) = expanded_opt {
+                let m = Model::build(&expanded, Some(&mc), Some(extra.clone()))?;
+                (expanded, Some(card), Some((mc, extra)), m)
+            } else {
+                let m = Model::new(&card, None)?;
+                (card, None, None, m)
+            };
 
         Ok(Self {
             card: final_card,
@@ -2177,7 +2174,9 @@ pub fn fit<'a>(
                 minima
                     .into_iter()
                     .next()
-                    .ok_or_else(|| CombineError::Numerical("find_minima returned no minimum".into()))?
+                    .ok_or_else(|| {
+                        CombineError::Numerical("find_minima returned no minimum".into())
+                    })?
                     .result
             } else {
                 kernel_fit(&m, &fixed, None, &crate::quiet)?
@@ -2288,7 +2287,10 @@ pub fn asymptotic_limits<'a>(
         ModelRef::Workspace(ws) => {
             let mut compiled = ws.compiled.clone();
             validate_and_apply_parametric_poi_bounds(&mut compiled.model, opts.r_min, None)?;
-            let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
+            let poi_idx = compiled
+                .model
+                .primary_poi()
+                .map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let lim = if compiled.has_multipdf() {
                 let dm = DiscreteModel::from_compiled_typed(&compiled)?;
@@ -2346,7 +2348,10 @@ pub fn significance<'a>(
         ModelRef::Workspace(ws) => {
             let mut compiled = ws.compiled.clone();
             validate_and_apply_parametric_poi_bounds(&mut compiled.model, opts.r_min, None)?;
-            let poi_idx = compiled.model.primary_poi().map_err(CombineError::classify)?;
+            let poi_idx = compiled
+                .model
+                .primary_poi()
+                .map_err(CombineError::classify)?;
             let poi = compiled.model.names[poi_idx].clone();
             let sig = if compiled.has_multipdf() {
                 let dm = DiscreteModel::from_compiled_typed(&compiled)?;
@@ -2420,8 +2425,8 @@ pub fn diagnostics(
         init_from_bonly: opts.init_from_bonly,
         ..FitDiagnosticsOptions::default()
     };
-    let diag = fit_diagnostics_options(&m, &engine_opts, &crate::quiet)
-        .map_err(CombineError::classify)?;
+    let diag =
+        fit_diagnostics_options(&m, &engine_opts, &crate::quiet).map_err(CombineError::classify)?;
 
     let masked_set: std::collections::HashSet<&str> = diag
         .bins
@@ -2497,10 +2502,7 @@ pub fn diagnostics(
 }
 
 /// 7. Compute profile-likelihood nuisance impacts on the target POI.
-pub fn impacts(
-    model: &BinnedModel,
-    opts: &ImpactsConfig,
-) -> Result<ImpactsSummary, CombineError> {
+pub fn impacts(model: &BinnedModel, opts: &ImpactsConfig) -> Result<ImpactsSummary, CombineError> {
     if !opts.r_min.is_finite() {
         return Err(CombineError::Schema("impacts: r_min must be finite".into()));
     }
@@ -2529,8 +2531,14 @@ pub fn impacts(
         }
     }
 
-    let imp = rust_impacts(&m, opts.r_min, &opts.nuisances, opts.expect_signal, &crate::quiet)
-        .map_err(CombineError::classify)?;
+    let imp = rust_impacts(
+        &m,
+        opts.r_min,
+        &opts.nuisances,
+        opts.expect_signal,
+        &crate::quiet,
+    )
+    .map_err(CombineError::classify)?;
 
     let params = imp
         .params
@@ -2699,10 +2707,20 @@ pub fn profile_scan<'a>(
                     let best_val =
                         require_finite("profile_scan best_fit", best.best_fit.point[poi_idx])?;
                     (
-                        opts.r_min
-                            .unwrap_or_else(|| if b_lo.is_finite() { b_lo } else { best_val - 3.0 }),
-                        opts.r_max
-                            .unwrap_or_else(|| if b_hi.is_finite() { b_hi } else { best_val + 3.0 }),
+                        opts.r_min.unwrap_or_else(|| {
+                            if b_lo.is_finite() {
+                                b_lo
+                            } else {
+                                best_val - 3.0
+                            }
+                        }),
+                        opts.r_max.unwrap_or_else(|| {
+                            if b_hi.is_finite() {
+                                b_hi
+                            } else {
+                                best_val + 3.0
+                            }
+                        }),
                     )
                 } else {
                     (opts.r_min.unwrap_or(b_lo), opts.r_max.unwrap_or(b_hi))
@@ -2762,16 +2780,24 @@ pub fn profile_scan<'a>(
                 None => pm.primary_poi().map_err(CombineError::classify)?,
             };
             let poi_name = pm.names[poi_idx].clone();
-            let best = fit_parametric(pm, &[], None, &crate::quiet)
-                .map_err(CombineError::classify)?;
+            let best =
+                fit_parametric(pm, &[], None, &crate::quiet).map_err(CombineError::classify)?;
             let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
             let best_nll = require_finite("profile_scan best_nll", best.nll)?;
             let (b_lo, b_hi) = pm.bounds[poi_idx];
             let lo = opts.r_min.unwrap_or_else(|| {
-                if b_lo.is_finite() { b_lo } else { best_val - 3.0 }
+                if b_lo.is_finite() {
+                    b_lo
+                } else {
+                    best_val - 3.0
+                }
             });
             let hi = opts.r_max.unwrap_or_else(|| {
-                if b_hi.is_finite() { b_hi } else { best_val + 3.0 }
+                if b_hi.is_finite() {
+                    b_hi
+                } else {
+                    best_val + 3.0
+                }
             });
             if !lo.is_finite() || !hi.is_finite() || lo >= hi {
                 return Err(CombineError::Schema(format!(
@@ -3192,8 +3218,8 @@ pub fn load_binned_hs3_json(json_str: &str) -> Result<BinnedModel, CombineError>
 pub fn load_binned_hs3(path: impl AsRef<Path>) -> Result<BinnedModel, CombineError> {
     let path_ref = path.as_ref();
     let path_str = path_ref.display().to_string();
-    let text = std::fs::read_to_string(path_ref)
-        .map_err(|e| CombineError::io_with_path(&path_str, e))?;
+    let text =
+        std::fs::read_to_string(path_ref).map_err(|e| CombineError::io_with_path(&path_str, e))?;
     let sha = sha256_hex(text.as_bytes());
     let model = import_model_from_hs3_json_typed(&text)?;
     let card = synthetic_datacard_for_hs3(&path_str, &model);

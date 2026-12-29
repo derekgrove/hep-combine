@@ -100,9 +100,15 @@ fn run_err(dir: &Scratch, args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 fn column_f64(f: &RootFile<LocalFile>, tree_name: &str, branch: &str) -> Vec<f64> {
-    let t = f.tree(tree_name).unwrap_or_else(|e| panic!("tree {tree_name}: {e}"));
-    let b = t.branch(branch).unwrap_or_else(|| panic!("missing branch {branch} in {tree_name}"));
-    let v = f.read_range(b, 0, t.entries).unwrap_or_else(|e| panic!("read {branch}: {e}"));
+    let t = f
+        .tree(tree_name)
+        .unwrap_or_else(|e| panic!("tree {tree_name}: {e}"));
+    let b = t
+        .branch(branch)
+        .unwrap_or_else(|| panic!("missing branch {branch} in {tree_name}"));
+    let v = f
+        .read_range(b, 0, t.entries)
+        .unwrap_or_else(|e| panic!("read {branch}: {e}"));
     match v.kind {
         Kind::F64 => v
             .bytes
@@ -124,7 +130,9 @@ fn column_f64(f: &RootFile<LocalFile>, tree_name: &str, branch: &str) -> Vec<f64
 }
 
 fn branch_names(f: &RootFile<LocalFile>, tree_name: &str) -> Vec<String> {
-    let t = f.tree(tree_name).unwrap_or_else(|e| panic!("tree {tree_name}: {e}"));
+    let t = f
+        .tree(tree_name)
+        .unwrap_or_else(|e| panic!("tree {tree_name}: {e}"));
     t.branches.iter().map(|b| b.name.clone()).collect()
 }
 
@@ -200,7 +208,10 @@ fn quirks_list_cli_and_registry_api() {
         for id in expected_ids {
             assert!(stdout.contains(id), "{args:?} missing {id}:\n{stdout}");
         }
-        assert!(stdout.contains("strict:") && stdout.contains("safe:"), "{stdout}");
+        assert!(
+            stdout.contains("strict:") && stdout.contains("safe:"),
+            "{stdout}"
+        );
     }
 
     // `hep-combine quirks --json` returns structured JSON array of all 7 quirks
@@ -213,8 +224,14 @@ fn quirks_list_cli_and_registry_api() {
 
     // Invalid `--quirks` value fails loudly with non-zero exit
     let card = dir.write("count.txt", COUNTING_CARD);
-    let (_, _, err) = run_err(&dir, &["combine", "--quirks", "bogus", card.to_str().unwrap()]);
-    assert!(err.contains("--quirks bogus: expected strict, safe, or list"), "{err}");
+    let (_, _, err) = run_err(
+        &dir,
+        &["combine", "--quirks", "bogus", card.to_str().unwrap()],
+    );
+    assert!(
+        err.contains("--quirks bogus: expected strict, safe, or list"),
+        "{err}"
+    );
 }
 
 // ============================================================================
@@ -228,7 +245,10 @@ fn q003_asymptotic_pmu_strict_vs_safe() {
     let card_s = card.to_str().unwrap();
 
     // Default (strict) AND explicit `--quirks strict`: Combine positive -2sigma + `[quirk Q003]`
-    for (tag, extra) in [("StrictDef", &[][..]), ("StrictExp", &["--quirks", "strict"][..])] {
+    for (tag, extra) in [
+        ("StrictDef", &[][..]),
+        ("StrictExp", &["--quirks", "strict"][..]),
+    ] {
         let mut args = vec![
             "combine",
             "-M",
@@ -397,7 +417,10 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
         1,
         "expected [quirk Q012] on stderr:\n{strict_err}"
     );
-    assert!(strict_out.contains("ndof=2"), "strict must report ndof=2:\n{strict_out}");
+    assert!(
+        strict_out.contains("ndof=2"),
+        "strict must report ndof=2:\n{strict_out}"
+    );
 
     let (safe_out, safe_err) = run_ok(
         &dir,
@@ -432,7 +455,10 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
         !safe_err.contains("[quirk Q012]"),
         "safe mode must not emit strict Q012 notice:\n{safe_err}"
     );
-    assert!(safe_out.contains("ndof=1"), "safe must report exact ndof=1:\n{safe_out}");
+    assert!(
+        safe_out.contains("ndof=1"),
+        "safe must report exact ndof=1:\n{safe_out}"
+    );
 
     let f_strict = dir.open("hepCombineQ012Strict.MultiDimFit.mH120.root");
     let f_safe = dir.open("hepCombineQ012Safe.MultiDimFit.mH120.root");
@@ -443,7 +469,10 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
     assert_eq!(dnll_s.len(), dnll_safe.len());
     let mut checked_nonzero = false;
     for i in 1..dnll_s.len() {
-        assert!((dnll_s[i] - dnll_safe[i]).abs() < 1e-4, "deltaNLL must match at row {i}");
+        assert!(
+            (dnll_s[i] - dnll_safe[i]).abs() < 1e-4,
+            "deltaNLL must match at row {i}"
+        );
         if dnll_s[i] > 0.25 {
             checked_nonzero = true;
             let expected_strict = multidim::chi2_pvalue(2.0 * dnll_s[i], 2);
@@ -458,10 +487,16 @@ fn q012_multidimfit_float_other_pois_strict_vs_safe() {
                 "safe row {i}: got {}, expected chi2_pvalue(2*dnll, 1) = {expected_safe}",
                 q_safe[i]
             );
-            assert!(q_safe[i] < q_s[i], "1-DoF p-value must be strictly smaller than 2-DoF p-value");
+            assert!(
+                q_safe[i] < q_s[i],
+                "1-DoF p-value must be strictly smaller than 2-DoF p-value"
+            );
         }
     }
-    assert!(checked_nonzero, "expected at least one grid point with deltaNLL > 0.25");
+    assert!(
+        checked_nonzero,
+        "expected at least one grid point with deltaNLL > 0.25"
+    );
 
     // 2. `--algo cross` at 68.27% CL: safe uses 2*dNLL = 1.0 (1 DoF) vs strict 2.2957 (2 DoF)
     run_ok(
@@ -622,8 +657,14 @@ flat_u  lnU  -     1.50  -     1.50
     );
     assert!(lnu_strict_err.contains("[quirk Q005]"), "{lnu_strict_err}");
     let b_strict = branch_names(&dir.open("hepFitDiagnosticsLnuStrict.root"), "tree_fit_sb");
-    assert!(!b_strict.contains(&"flat_u".to_string()), "strict freezes flat_u: {b_strict:?}");
-    assert!(!b_strict.contains(&"lumi".to_string()), "strict freezes lumi: {b_strict:?}");
+    assert!(
+        !b_strict.contains(&"flat_u".to_string()),
+        "strict freezes flat_u: {b_strict:?}"
+    );
+    assert!(
+        !b_strict.contains(&"lumi".to_string()),
+        "strict freezes lumi: {b_strict:?}"
+    );
 
     let (_, lnu_safe_err) = run_ok(
         &dir,
@@ -642,8 +683,14 @@ flat_u  lnU  -     1.50  -     1.50
     );
     assert!(!lnu_safe_err.contains("[quirk Q005]"), "{lnu_safe_err}");
     let b_safe = branch_names(&dir.open("hepFitDiagnosticsLnuSafe.root"), "tree_fit_sb");
-    assert!(!b_safe.contains(&"lumi".to_string()), "safe freezes constrained lumi: {b_safe:?}");
-    assert!(b_safe.contains(&"flat_u".to_string()), "safe keeps unconstrained lnU floating: {b_safe:?}");
+    assert!(
+        !b_safe.contains(&"lumi".to_string()),
+        "safe freezes constrained lumi: {b_safe:?}"
+    );
+    assert!(
+        b_safe.contains(&"flat_u".to_string()),
+        "safe keeps unconstrained lnU floating: {b_safe:?}"
+    );
 
     // Q008: GoodnessOfFit `-t N` default toy signal strength `r = 0`
     let card = dir.write("count.txt", COUNTING_CARD);
@@ -685,7 +732,10 @@ flat_u  lnU  -     1.50  -     1.50
             "GofSafe",
         ],
     );
-    assert!(gof_safe_err.contains("[quirk Q008 (safe)]"), "{gof_safe_err}");
+    assert!(
+        gof_safe_err.contains("[quirk Q008 (safe)]"),
+        "{gof_safe_err}"
+    );
 
     // With explicit `--expectSignal`, Q008 does NOT trigger
     let (_, gof_exp_err) = run_ok(
@@ -757,8 +807,16 @@ fn q007_multipdf_penalty_and_q006_disjoint_singles() {
     );
     assert!(q7_safe_err.contains("[quirk Q007 (safe)]"), "{q7_safe_err}");
     // Strict retains construction-time penalty (+0.5 higher penalized NLL than safe when b_lam is frozen!)
-    let nll_strict = column_f64(&dir.open("hepCombineQ7Strict.MultiDimFit.mH120.root"), "limit", "nll")[0];
-    let nll_safe = column_f64(&dir.open("hepCombineQ7Safe.MultiDimFit.mH120.root"), "limit", "nll")[0];
+    let nll_strict = column_f64(
+        &dir.open("hepCombineQ7Strict.MultiDimFit.mH120.root"),
+        "limit",
+        "nll",
+    )[0];
+    let nll_safe = column_f64(
+        &dir.open("hepCombineQ7Safe.MultiDimFit.mH120.root"),
+        "limit",
+        "nll",
+    )[0];
     assert!(
         ((nll_strict - nll_safe) - 0.5).abs() < 1e-3,
         "expected strict NLL ({nll_strict}) - safe NLL ({nll_safe}) == 0.5 penalty difference"
@@ -827,11 +885,25 @@ scale   rateParam b1 sig (1.0+5.0*(@0-2.0)*(@0-2.0)-2.95*(@0-2.0)) r
             "Q6Safe",
         ],
     );
-    assert!(bi_strict_err.contains("[quirk Q006]"), "strict must emit Q006:\n{bi_strict_err}");
-    assert!(bi_safe_err.contains("[quirk Q006 (safe)]"), "safe must emit Q006 safe notice:\n{bi_safe_err}");
+    assert!(
+        bi_strict_err.contains("[quirk Q006]"),
+        "strict must emit Q006:\n{bi_strict_err}"
+    );
+    assert!(
+        bi_safe_err.contains("[quirk Q006 (safe)]"),
+        "safe must emit Q006 safe notice:\n{bi_safe_err}"
+    );
 
-    let r_strict = column_f64(&dir.open("hepCombineQ6Strict.MultiDimFit.mH120.root"), "limit", "r");
-    let r_safe = column_f64(&dir.open("hepCombineQ6Safe.MultiDimFit.mH120.root"), "limit", "r");
+    let r_strict = column_f64(
+        &dir.open("hepCombineQ6Strict.MultiDimFit.mH120.root"),
+        "limit",
+        "r",
+    );
+    let r_safe = column_f64(
+        &dir.open("hepCombineQ6Safe.MultiDimFit.mH120.root"),
+        "limit",
+        "r",
+    );
     // Row 0 = best (~3.0), row 1 = lower 68% crossing: strict reports nearest (> 2.0), safe reports outermost (< 2.0)!
     assert!(
         r_strict[1] > 2.0 && r_safe[1] < 2.0,
@@ -853,27 +925,39 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
 
     // Table API direct checks
     assert_eq!(
-        quirks::resolve_long_option("--nam", COMBINE_OPTIONS).unwrap().long,
+        quirks::resolve_long_option("--nam", COMBINE_OPTIONS)
+            .unwrap()
+            .long,
         "--name"
     );
     assert_eq!(
-        quirks::resolve_long_option("--cl", COMBINE_OPTIONS).unwrap().long,
+        quirks::resolve_long_option("--cl", COMBINE_OPTIONS)
+            .unwrap()
+            .long,
         "--cl"
     );
     assert_eq!(
-        quirks::resolve_long_option("--rMi", COMBINE_OPTIONS).unwrap().long,
+        quirks::resolve_long_option("--rMi", COMBINE_OPTIONS)
+            .unwrap()
+            .long,
         "--rMin"
     );
     assert_eq!(
-        quirks::resolve_long_option("--rMa", COMBINE_OPTIONS).unwrap().long,
+        quirks::resolve_long_option("--rMa", COMBINE_OPTIONS)
+            .unwrap()
+            .long,
         "--rMax"
     );
     assert_eq!(
-        quirks::resolve_long_option("--useMinos", COMBINE_OPTIONS).unwrap().kind,
+        quirks::resolve_long_option("--useMinos", COMBINE_OPTIONS)
+            .unwrap()
+            .kind,
         OptionKind::Flag
     );
     assert_eq!(
-        quirks::resolve_long_option("--uncapped", COMBINE_OPTIONS).unwrap().kind,
+        quirks::resolve_long_option("--uncapped", COMBINE_OPTIONS)
+            .unwrap()
+            .kind,
         OptionKind::BoolArg
     );
     assert_eq!(
@@ -923,7 +1007,9 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
             card_s,
         ],
     );
-    assert!(dir.path("hepCombineAlgMdf.MultiDimFit.mH120.root").is_file());
+    assert!(dir
+        .path("hepCombineAlgMdf.MultiDimFit.mH120.root")
+        .is_file());
     run_ok(
         &dir,
         &[
@@ -937,17 +1023,25 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
             card_s,
         ],
     );
-    assert!(dir.path("hepCombineAlgGof.GoodnessOfFit.mH120.root").is_file());
+    assert!(dir
+        .path("hepCombineAlgGof.GoodnessOfFit.mH120.root")
+        .is_file());
 
     // Ambiguous prefixes fail with Boost-style error listing matching candidates
-    let (code, _, err_rm) = run_err(&dir, &["combine", "-M", "AsymptoticLimits", "--rM", "2", card_s]);
+    let (code, _, err_rm) = run_err(
+        &dir,
+        &["combine", "-M", "AsymptoticLimits", "--rM", "2", card_s],
+    );
     assert_eq!(code, Some(1));
     assert!(
         err_rm.contains("option '--rM' is ambiguous; possible matches: --rMin, --rMax"),
         "{err_rm}"
     );
 
-    let (code, _, err_set) = run_err(&dir, &["combine", "-M", "AsymptoticLimits", "--set", "r=1", card_s]);
+    let (code, _, err_set) = run_err(
+        &dir,
+        &["combine", "-M", "AsymptoticLimits", "--set", "r=1", card_s],
+    );
     assert_eq!(code, Some(1));
     assert!(
         err_set.contains("option '--set' is ambiguous; possible matches:")
@@ -957,12 +1051,18 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
     );
 
     // BoolArg (`value<bool>`) requires explicit argument; bare `--uncapped` fails like Combine
-    let (_, _, err_uncapped_end) = run_err(&dir, &["combine", "-M", "Significance", card_s, "--uncapped"]);
+    let (_, _, err_uncapped_end) = run_err(
+        &dir,
+        &["combine", "-M", "Significance", card_s, "--uncapped"],
+    );
     assert!(
         err_uncapped_end.contains("the required argument for option '--uncapped' is missing"),
         "{err_uncapped_end}"
     );
-    let (_, _, err_uncapped_card) = run_err(&dir, &["combine", "-M", "Significance", "--uncapped", card_s]);
+    let (_, _, err_uncapped_card) = run_err(
+        &dir,
+        &["combine", "-M", "Significance", "--uncapped", card_s],
+    );
     assert!(
         err_uncapped_card.contains("for option '--uncapped' is invalid"),
         "{err_uncapped_card}"
@@ -979,7 +1079,14 @@ fn boost_prefix_resolution_and_bool_flag_semantics() {
     );
     let (_, _, err_init) = run_err(
         &dir,
-        &["combine", "-M", "FitDiagnostics", card_s, "--initFromBonly", "1"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "--initFromBonly",
+            "1",
+        ],
     );
     assert!(
         err_init.contains("option '--datacard' cannot be specified more than once"),
@@ -1025,8 +1132,15 @@ fn method_filtered_help_and_filename_parity() {
 
     assert_ne!(h_asym, h_mdf);
     assert_ne!(h_mdf, h_hn);
-    assert!(h_all.contains("-M AsymptoticLimits") && h_all.contains("-M MultiDimFit") && h_all.contains("-M HybridNew"));
-    assert!(h_all.contains("--quirks"), "help must advertise --quirks:\n{h_all}");
+    assert!(
+        h_all.contains("-M AsymptoticLimits")
+            && h_all.contains("-M MultiDimFit")
+            && h_all.contains("-M HybridNew")
+    );
+    assert!(
+        h_all.contains("--quirks"),
+        "help must advertise --quirks:\n{h_all}"
+    );
 
     // `--expectedFromGrid Q` (and prefix `--expected Q`) appends `quant%.3f.` to output filename
     run_ok(

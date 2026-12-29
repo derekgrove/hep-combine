@@ -47,9 +47,7 @@ impl QuirkCliAction {
             "strict" => Ok(QuirkCliAction::Mode(QuirkMode::Strict)),
             "safe" => Ok(QuirkCliAction::Mode(QuirkMode::Safe)),
             "list" => Ok(QuirkCliAction::List),
-            _ => Err(format!(
-                "--quirks {raw}: expected strict, safe, or list"
-            )),
+            _ => Err(format!("--quirks {raw}: expected strict, safe, or list")),
         }
     }
 }
@@ -135,10 +133,7 @@ pub fn format_quirk_notice(id: &str, mode: QuirkMode) -> Option<String> {
             "[quirk {}] {}: {} (Combine {}; pass --quirks safe for exact behavior: {})",
             q.id, q.title, q.strict_behavior, q.combine_version, q.safe_behavior
         ),
-        QuirkMode::Safe => format!(
-            "[quirk {} (safe)] {}: {}",
-            q.id, q.title, q.safe_behavior
-        ),
+        QuirkMode::Safe => format!("[quirk {} (safe)] {}: {}", q.id, q.title, q.safe_behavior),
     })
 }
 
@@ -147,7 +142,9 @@ pub fn format_registry_table() -> String {
     let mut out = String::new();
     out.push_str("CMS Combine Quirk Registry (`hep-combine combine --quirks strict|safe|list`)\n");
     out.push_str("Default in `hep-combine combine`: strict (reproduces Combine and emits `[quirk Qxxx]` notices).\n");
-    out.push_str("Native `hep-combine <command>` subcommands always use statistically exact behavior.\n\n");
+    out.push_str(
+        "Native `hep-combine <command>` subcommands always use statistically exact behavior.\n\n",
+    );
     out.push_str(&format!(
         "{:<6} {:<44} {}\n",
         "ID", "Combine Version Checked", "Title"
@@ -155,7 +152,10 @@ pub fn format_registry_table() -> String {
     out.push_str(&"-".repeat(100));
     out.push('\n');
     for q in REGISTRY {
-        out.push_str(&format!("{:<6} {:<44} {}\n", q.id, q.combine_version, q.title));
+        out.push_str(&format!(
+            "{:<6} {:<44} {}\n",
+            q.id, q.combine_version, q.title
+        ));
         out.push_str(&format!("       strict: {}\n", q.strict_behavior));
         out.push_str(&format!("       safe:   {}\n", q.safe_behavior));
     }
@@ -224,7 +224,10 @@ impl QuirkTracker {
         }
         match self.mode {
             QuirkMode::Strict => {
-                eprintln!("[quirk {}] {}: {detail} (pass --quirks safe for exact behavior)", q.id, q.title);
+                eprintln!(
+                    "[quirk {}] {}: {detail} (pass --quirks safe for exact behavior)",
+                    q.id, q.title
+                );
             }
             QuirkMode::Safe => {
                 eprintln!("[quirk {} (safe)] {}: {detail}", q.id, q.title);
@@ -1622,7 +1625,9 @@ pub fn resolve_long_option_for_method<'a>(
     if let Some(canon_method) = method.and_then(canonical_method_name) {
         let scoped: Vec<&'a CombineOptionSpec> = table
             .iter()
-            .filter(|spec| spec.applies_to(Some(canon_method)) && spec.long.starts_with(&normalized))
+            .filter(|spec| {
+                spec.applies_to(Some(canon_method)) && spec.long.starts_with(&normalized)
+            })
             .collect();
         match scoped.len() {
             1 => return Ok(scoped[0]),
@@ -1754,7 +1759,10 @@ mod tests {
     #[test]
     fn registry_contains_all_seven_documented_quirks() {
         let ids: Vec<&str> = REGISTRY.iter().map(|q| q.id).collect();
-        assert_eq!(ids, vec!["Q003", "Q004", "Q005", "Q006", "Q007", "Q008", "Q012"]);
+        assert_eq!(
+            ids,
+            vec!["Q003", "Q004", "Q005", "Q006", "Q007", "Q008", "Q012"]
+        );
         for id in ids {
             let q = find_quirk(id).unwrap();
             assert!(!q.title.is_empty());
@@ -1777,26 +1785,73 @@ mod tests {
         assert!(!tracker.emit("Q003"));
         assert!(tracker.emit("Q012"));
         assert!(!tracker.emit("Q999"));
-        assert_eq!(tracker.emitted_ids(), vec!["Q003".to_string(), "Q012".to_string()]);
+        assert_eq!(
+            tracker.emitted_ids(),
+            vec!["Q003".to_string(), "Q012".to_string()]
+        );
     }
 
     #[test]
     fn prefix_resolution_exact_unique_ambiguous_and_unknown() {
         // Exact match wins over longer options sharing the prefix
-        assert_eq!(resolve_long_option("--cl", COMBINE_OPTIONS).unwrap().long, "--cl");
-        assert_eq!(resolve_long_option("--toys", COMBINE_OPTIONS).unwrap().long, "--toys");
-        assert_eq!(resolve_long_option("--grid", COMBINE_OPTIONS).unwrap().long, "--grid");
-        assert_eq!(resolve_long_option("--algo", COMBINE_OPTIONS).unwrap().long, "--algo");
+        assert_eq!(
+            resolve_long_option("--cl", COMBINE_OPTIONS).unwrap().long,
+            "--cl"
+        );
+        assert_eq!(
+            resolve_long_option("--toys", COMBINE_OPTIONS).unwrap().long,
+            "--toys"
+        );
+        assert_eq!(
+            resolve_long_option("--grid", COMBINE_OPTIONS).unwrap().long,
+            "--grid"
+        );
+        assert_eq!(
+            resolve_long_option("--algo", COMBINE_OPTIONS).unwrap().long,
+            "--algo"
+        );
 
         // Unique prefixes resolve cleanly
-        assert_eq!(resolve_long_option("--nam", COMBINE_OPTIONS).unwrap().long, "--name");
-        assert_eq!(resolve_long_option("--meth", COMBINE_OPTIONS).unwrap().long, "--method");
-        assert_eq!(resolve_long_option("--rMi", COMBINE_OPTIONS).unwrap().long, "--rMin");
-        assert_eq!(resolve_long_option("--rMa", COMBINE_OPTIONS).unwrap().long, "--rMax");
-        assert_eq!(resolve_long_option("--freezePar", COMBINE_OPTIONS).unwrap().long, "--freezeParameters");
-        assert_eq!(resolve_long_option("--toysFreq", COMBINE_OPTIONS).unwrap().long, "--toysFrequentist");
-        assert_eq!(resolve_long_option("--expected", COMBINE_OPTIONS).unwrap().long, "--expectedFromGrid");
-        assert_eq!(resolve_long_option("--quirk", COMBINE_OPTIONS).unwrap().long, "--quirks");
+        assert_eq!(
+            resolve_long_option("--nam", COMBINE_OPTIONS).unwrap().long,
+            "--name"
+        );
+        assert_eq!(
+            resolve_long_option("--meth", COMBINE_OPTIONS).unwrap().long,
+            "--method"
+        );
+        assert_eq!(
+            resolve_long_option("--rMi", COMBINE_OPTIONS).unwrap().long,
+            "--rMin"
+        );
+        assert_eq!(
+            resolve_long_option("--rMa", COMBINE_OPTIONS).unwrap().long,
+            "--rMax"
+        );
+        assert_eq!(
+            resolve_long_option("--freezePar", COMBINE_OPTIONS)
+                .unwrap()
+                .long,
+            "--freezeParameters"
+        );
+        assert_eq!(
+            resolve_long_option("--toysFreq", COMBINE_OPTIONS)
+                .unwrap()
+                .long,
+            "--toysFrequentist"
+        );
+        assert_eq!(
+            resolve_long_option("--expected", COMBINE_OPTIONS)
+                .unwrap()
+                .long,
+            "--expectedFromGrid"
+        );
+        assert_eq!(
+            resolve_long_option("--quirk", COMBINE_OPTIONS)
+                .unwrap()
+                .long,
+            "--quirks"
+        );
 
         // Ambiguous prefixes report all matching candidates
         match resolve_long_option("--rM", COMBINE_OPTIONS) {
@@ -1806,8 +1861,13 @@ mod tests {
             }
             other => panic!("expected Ambiguous for --rM, got {other:?}"),
         }
-        let ambig_msg = resolve_long_option("--rM", COMBINE_OPTIONS).unwrap_err().to_string();
-        assert_eq!(ambig_msg, "option '--rM' is ambiguous; possible matches: --rMin, --rMax");
+        let ambig_msg = resolve_long_option("--rM", COMBINE_OPTIONS)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            ambig_msg,
+            "option '--rM' is ambiguous; possible matches: --rMin, --rMax"
+        );
 
         match resolve_long_option("--set", COMBINE_OPTIONS) {
             Err(PrefixError::Ambiguous { candidates, .. }) => {

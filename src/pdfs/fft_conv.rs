@@ -14,7 +14,7 @@ use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use super::analytic::domain_1d;
-use super::{Pdf, PreparedPdf, PreparedScratch, validate_batch_columns};
+use super::{validate_batch_columns, Pdf, PreparedPdf, PreparedScratch};
 use crate::fit::Rng;
 
 /// Default power-of-2 FFT grid size matching fast, high-accuracy 1D convolution.
@@ -611,7 +611,11 @@ impl UniformCubicSpline {
         let (idx, t) = self.locate(x);
         let [a, b, c, d] = self.coeffs[idx];
         let val = a + t * (b + t * (c + t * d));
-        if val > 0.0 { val } else { 0.0 }
+        if val > 0.0 {
+            val
+        } else {
+            0.0
+        }
     }
 
     /// Evaluate a signed derivative spline at `x` (without clamping negatives to zero).
@@ -936,7 +940,9 @@ impl FftConvPdf {
 
     /// Validate structural parameters (`n_bins`, `buffer_fraction`, `shift1`, `shift2`, `norm_domain`).
     pub fn validate(&self) -> Result<(), String> {
-        if self.n_bins < MIN_FFT_BINS || !self.n_bins.is_power_of_two() || self.n_bins > MAX_FFT_BINS
+        if self.n_bins < MIN_FFT_BINS
+            || !self.n_bins.is_power_of_two()
+            || self.n_bins > MAX_FFT_BINS
         {
             return Err(format!(
                 "FftConvPdf n_bins must be a power of 2 in [{MIN_FFT_BINS}, {MAX_FFT_BINS}], got {}",
@@ -1108,15 +1114,12 @@ impl FftConvPdf {
         let width = b_buf - a_buf;
         let dx = width / (n as f64);
 
-        let max_obs = self
-            .obs_idx
-            .max(
-                self.conditioning_obs_indices()
-                    .into_iter()
-                    .max()
-                    .unwrap_or(0),
-            )
-            + 1;
+        let max_obs = self.obs_idx.max(
+            self.conditioning_obs_indices()
+                .into_iter()
+                .max()
+                .unwrap_or(0),
+        ) + 1;
         let mut x_buf = vec![0.0_f64; max_obs];
         for (i, &v) in cond_x.iter().enumerate().take(max_obs) {
             x_buf[i] = v;
@@ -1320,11 +1323,7 @@ impl FftConvPdf {
         let mut ys = Vec::with_capacity(n_knots);
         let mut pos_mask = Vec::with_capacity(n_knots);
         for m in 0..n_knots {
-            let idx = if periodic_end {
-                m % n
-            } else {
-                start_idx + m
-            };
+            let idx = if periodic_end { m % n } else { start_idx + m };
             let r = work[idx].re * dx;
             if r.is_finite() && r > 0.0 {
                 ys.push(r);
@@ -1393,11 +1392,7 @@ impl FftConvPdf {
 
                 for m in 0..n_knots {
                     if pos_mask[m] {
-                        let idx = if periodic_end {
-                            m % n
-                        } else {
-                            start_idx + m
-                        };
+                        let idx = if periodic_end { m % n } else { start_idx + m };
                         let dr = work[idx].re * dx;
                         dys[m] = if dr.is_finite() { dr } else { 0.0 };
                     } else {
@@ -1452,9 +1447,8 @@ impl FftConvPdf {
         }
 
         // Slow path: build entry without holding the lock, then populate under a brief write lock.
-        let entry = Arc::new(
-            self.build_convolved_entry(key, lo, hi, cond_x, params, &active, need_grad)?,
-        );
+        let entry =
+            Arc::new(self.build_convolved_entry(key, lo, hi, cond_x, params, &active, need_grad)?);
         let mut guard = match self.cache.inner.write() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -1748,7 +1742,9 @@ impl FftConvPdf {
         } else {
             domain.to_vec()
         };
-        let f_res = self.resolution.features_at(obs_idx, cond_x, &res_dom, params);
+        let f_res = self
+            .resolution
+            .features_at(obs_idx, cond_x, &res_dom, params);
 
         let mut out = Vec::new();
         if f_phys.is_empty() {

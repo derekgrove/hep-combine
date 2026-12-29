@@ -496,11 +496,9 @@ impl HorizontalMorphTable {
             .map(|b| dnom_cnt_dh.get(b).copied().unwrap_or(0.0) * scale_bin(b))
             .collect();
 
-        let n_vm = thetas.len().min(
-            self.vmorph_templates
-                .first()
-                .map_or(0, Vec::len),
-        );
+        let n_vm = thetas
+            .len()
+            .min(self.vmorph_templates.first().map_or(0, Vec::len));
         if n_vm == 0 || self.vmorph_templates.len() != n_hp {
             return Ok((nom_d, dnom_dh, Vec::new()));
         }
@@ -590,8 +588,7 @@ impl HorizontalMorphTable {
                 let dn0 = dnom_dh[b];
                 let mut log_v = n0.ln();
                 let mut dlog_dh = if want_grad { dn0 / n0 } else { 0.0 };
-                for (k, (&th, &(h, d_th_h))) in
-                    thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
+                for (k, (&th, &(h, d_th_h))) in thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
                 {
                     let d0 = dn_d[k][b];
                     let u0 = up_d[k][b];
@@ -625,7 +622,11 @@ impl HorizontalMorphTable {
                 }
             }
 
-            let scale = if raw_sum > 0.0 { nom_sum / raw_sum } else { 1.0 };
+            let scale = if raw_sum > 0.0 {
+                nom_sum / raw_sum
+            } else {
+                1.0
+            };
             let mut out = vec![0.0_f64; nb];
             let mut dout_dh = if want_grad {
                 vec![0.0_f64; nb]
@@ -667,8 +668,7 @@ impl HorizontalMorphTable {
                 let n0 = nom_d[b];
                 let mut v = n0;
                 let mut dv_dh = if want_grad { dnom_dh[b] } else { 0.0 };
-                for (k, (&th, &(h, d_th_h))) in
-                    thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
+                for (k, (&th, &(h, d_th_h))) in thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
                 {
                     let d0 = dn_d[k][b];
                     let u0 = up_d[k][b];
@@ -678,8 +678,8 @@ impl HorizontalMorphTable {
                     if want_grad {
                         let w_u = 0.5 * th * (1.0 + h);
                         let w_d = 0.5 * th * (h - 1.0);
-                        dv_dh += w_u * (dup_dh[k][b] - dnom_dh[b])
-                            + w_d * (ddn_dh[k][b] - dnom_dh[b]);
+                        dv_dh +=
+                            w_u * (dup_dh[k][b] - dnom_dh[b]) + w_d * (ddn_dh[k][b] - dnom_dh[b]);
                         dout_dth[k][b] = 0.5 * ((hi - lo) + d_th_h * (hi + lo));
                     }
                 }
@@ -698,11 +698,7 @@ impl HorizontalMorphTable {
         if !hval.is_finite() {
             return f64::NAN;
         }
-        let thetas: Vec<f64> = self
-            .vmorphs
-            .iter()
-            .map(|r| r.eval_at(x, params))
-            .collect();
+        let thetas: Vec<f64> = self.vmorphs.iter().map(|r| r.eval_at(x, params)).collect();
         if thetas.iter().any(|v| !v.is_finite()) {
             return f64::NAN;
         }
@@ -728,16 +724,11 @@ impl HorizontalMorphTable {
         if !hval.is_finite() {
             return;
         }
-        let thetas: Vec<f64> = self
-            .vmorphs
-            .iter()
-            .map(|r| r.eval_at(x, params))
-            .collect();
+        let thetas: Vec<f64> = self.vmorphs.iter().map(|r| r.eval_at(x, params)).collect();
         if thetas.iter().any(|v| !v.is_finite()) {
             return;
         }
-        let Ok((dens, ddens_dh, ddens_dth)) =
-            self.eval_densities_and_derivs(hval, &thetas, true)
+        let Ok((dens, ddens_dh, ddens_dth)) = self.eval_densities_and_derivs(hval, &thetas, true)
         else {
             return;
         };
@@ -847,9 +838,9 @@ impl ParamRef {
         match self {
             Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => false,
             Self::Obs(_) => true,
-            Self::MixedExpr(_, bindings) => bindings
-                .iter()
-                .any(|b| matches!(b, VarBinding::Obs(_))),
+            Self::MixedExpr(_, bindings) => {
+                bindings.iter().any(|b| matches!(b, VarBinding::Obs(_)))
+            }
             Self::Spline1D(_, arg) => arg.uses_obs(),
             Self::CompositeExpr(_, children) => children.iter().any(Self::uses_obs),
             Self::VerticalMorph(vm) => vm.morphs.iter().any(|(r, _, _)| r.uses_obs()),
@@ -1071,7 +1062,9 @@ impl ParamRef {
                 num_ranges,
                 den_ranges,
             } => {
-                if let Some(ratio) = pdf_integral_ratio_1d_composite(pdf, num_ranges, den_ranges, params, None) {
+                if let Some(ratio) =
+                    pdf_integral_ratio_1d_composite(pdf, num_ranges, den_ranges, params, None)
+                {
                     return ratio;
                 }
                 let mut num = 0.0_f64;
@@ -1679,7 +1672,9 @@ impl Pdf {
                 let val = p.eval_unnorm_and_grad(x, params, &mut gx);
                 let z = p.integral_over_obs_and_grad(cond_obs, x, domain, params, &mut gz)?;
                 if !z.is_finite() || z <= 0.0 {
-                    return Err(format!("conditional GenericPdf has non-positive integral {z}"));
+                    return Err(format!(
+                        "conditional GenericPdf has non-positive integral {z}"
+                    ));
                 }
                 let prob = val / z;
                 if want_grad {
@@ -2001,12 +1996,28 @@ impl Pdf {
 
         let n_params = params.len();
         if merged.is_empty() {
-            return Ok((0.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+            return Ok((
+                0.0,
+                if want_grad {
+                    vec![0.0; n_params]
+                } else {
+                    Vec::new()
+                },
+            ));
         }
         let tol = 1e-12 * (d_hi - d_lo).max(1.0);
-        if merged.len() == 1 && (merged[0].0 - d_lo).abs() <= tol && (merged[0].1 - d_hi).abs() <= tol
+        if merged.len() == 1
+            && (merged[0].0 - d_lo).abs() <= tol
+            && (merged[0].1 - d_hi).abs() <= tol
         {
-            return Ok((1.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+            return Ok((
+                1.0,
+                if want_grad {
+                    vec![0.0; n_params]
+                } else {
+                    Vec::new()
+                },
+            ));
         }
 
         // Exact 1D path via bin_integrals_opt_grad: handles AddPdf, SumTwoExp, FftConv,
@@ -2030,7 +2041,14 @@ impl Pdf {
                 edges.push(p);
             }
             if edges.len() < 2 {
-                return Ok((1.0, if want_grad { vec![0.0; n_params] } else { Vec::new() }));
+                return Ok((
+                    1.0,
+                    if want_grad {
+                        vec![0.0; n_params]
+                    } else {
+                        Vec::new()
+                    },
+                ));
             }
             let (probs, grads) = self.bin_integrals_opt_grad(&edges, params, want_grad)?;
             let mut frac = 0.0_f64;
@@ -2368,7 +2386,12 @@ impl Pdf {
                 let gamma = p.gamma.eval_at(cond_x, params);
                 let beta = p.beta.eval_at(cond_x, params).abs();
                 let mu = p.mu.eval_at(cond_x, params);
-                if gamma.is_finite() && gamma > 0.0 && beta.is_finite() && beta > 0.0 && mu.is_finite() {
+                if gamma.is_finite()
+                    && gamma > 0.0
+                    && beta.is_finite()
+                    && beta > 0.0
+                    && mu.is_finite()
+                {
                     let mode = mu + (gamma - 1.0).max(0.0) * beta;
                     let s = beta * gamma.sqrt();
                     if mode.is_finite() && s.is_finite() && s > 0.0 {
@@ -2733,11 +2756,7 @@ impl Pdf {
 
     /// Expected total event yield $\sum_k \nu_k$ and gradient if this is an extended [`AddPdf`],
     /// otherwise `None`.
-    pub fn expected_events_and_grad(
-        &self,
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Option<f64> {
+    pub fn expected_events_and_grad(&self, params: &[f64], grad_out: &mut [f64]) -> Option<f64> {
         match self {
             Self::Add(p) => p.expected_events_and_grad(params, grad_out),
             _ => None,
@@ -2783,9 +2802,10 @@ impl Pdf {
     pub fn has_constant_norm(&self, domain_len: usize) -> bool {
         match self {
             Self::Add(_) | Self::ParametricShapeBin(_) => false,
-            Self::Prod(p) => p.factors.iter().all(|f| {
-                f.conditional_obs.is_none() && f.pdf.has_constant_norm(domain_len)
-            }),
+            Self::Prod(p) => p
+                .factors
+                .iter()
+                .all(|f| f.conditional_obs.is_none() && f.pdf.has_constant_norm(domain_len)),
             Self::Generic(p) => p.bindings.iter().all(|b| match b {
                 GenericArg::Obs(oi) => *oi < domain_len,
                 GenericArg::Param(r) => !r.uses_obs(),
@@ -2799,10 +2819,7 @@ impl Pdf {
             Self::Gamma(p) => !p.gamma.uses_obs() && !p.beta.uses_obs() && !p.mu.uses_obs(),
             Self::Poisson(p) => !p.mean.uses_obs(),
             Self::CrystalBall(p) => {
-                !p.mean.uses_obs()
-                    && !p.sigma.uses_obs()
-                    && !p.alpha.uses_obs()
-                    && !p.n.uses_obs()
+                !p.mean.uses_obs() && !p.sigma.uses_obs() && !p.alpha.uses_obs() && !p.n.uses_obs()
             }
             Self::DoubleCrystalBall(p) => {
                 !p.mean.uses_obs()
@@ -2812,17 +2829,12 @@ impl Pdf {
                     && !p.alpha_r.uses_obs()
                     && !p.n_r.uses_obs()
             }
-            Self::Voigtian(p) => {
-                !p.mean.uses_obs() && !p.width.uses_obs() && !p.sigma.uses_obs()
-            }
+            Self::Voigtian(p) => !p.mean.uses_obs() && !p.width.uses_obs() && !p.sigma.uses_obs(),
             Self::BreitWigner(p) => !p.mean.uses_obs() && !p.width.uses_obs(),
             Self::Landau(p) => !p.mpv.uses_obs() && !p.sigma.uses_obs(),
             Self::Argus(p) => !p.m0.uses_obs() && !p.c.uses_obs() && !p.p.uses_obs(),
             Self::Exponential(p) => !p.lambda.uses_obs(),
-            Self::SumExp(p) => p
-                .terms
-                .iter()
-                .all(|(c, l)| !c.uses_obs() && !l.uses_obs()),
+            Self::SumExp(p) => p.terms.iter().all(|(c, l)| !c.uses_obs() && !l.uses_obs()),
             Self::PowerLaw(p) => !p.alpha.uses_obs(),
             Self::Bernstein(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
             Self::Chebychev(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
@@ -2834,9 +2846,7 @@ impl Pdf {
             }
             Self::ModZ(p) => p.has_constant_norm(),
             Self::Lognormal(p) => !p.m0.uses_obs() && !p.k.uses_obs(),
-            Self::Novosibirsk(p) => {
-                !p.peak.uses_obs() && !p.width.uses_obs() && !p.tail.uses_obs()
-            }
+            Self::Novosibirsk(p) => !p.peak.uses_obs() && !p.width.uses_obs() && !p.tail.uses_obs(),
             Self::Johnson(p) => {
                 !p.mu.uses_obs()
                     && !p.lambda.uses_obs()
@@ -2898,9 +2908,10 @@ impl Pdf {
                 p.coeffs.iter().any(ParamRef::uses_obs)
                     || p.pdfs.iter().any(|c| c.integral_uses_cond_obs(domain_len))
             }
-            Self::Prod(p) => p.factors.iter().any(|f| {
-                f.conditional_obs.is_some() || f.pdf.integral_uses_cond_obs(domain_len)
-            }),
+            Self::Prod(p) => p
+                .factors
+                .iter()
+                .any(|f| f.conditional_obs.is_some() || f.pdf.integral_uses_cond_obs(domain_len)),
             Self::ParametricShapeBin(p) => p.pdf.integral_uses_cond_obs(domain_len),
             Self::ParametricHist(p) => p.bin_yields.iter().any(ParamRef::uses_obs),
             Self::FftConv(p) => {
@@ -2924,10 +2935,7 @@ impl Pdf {
             Self::Lognormal(p) => p.m0.uses_obs() || p.k.uses_obs(),
             Self::Novosibirsk(p) => p.peak.uses_obs() || p.width.uses_obs() || p.tail.uses_obs(),
             Self::Johnson(p) => {
-                p.mu.uses_obs()
-                    || p.lambda.uses_obs()
-                    || p.gamma.uses_obs()
-                    || p.delta.uses_obs()
+                p.mu.uses_obs() || p.lambda.uses_obs() || p.gamma.uses_obs() || p.delta.uses_obs()
             }
             Self::ExpPdf(p) => p.a1.uses_obs() || p.offset.uses_obs(),
             Self::PowerLawPdf(p) => p.exponent.uses_obs() || p.offset.uses_obs(),
@@ -2994,9 +3002,9 @@ impl Pdf {
             }
             Self::SumExp(p) => {
                 p.obs_idx != target_obs
-                    || p.terms
-                        .iter()
-                        .any(|(c, l)| c.has_obs_other_than(target_obs) || l.has_obs_other_than(target_obs))
+                    || p.terms.iter().any(|(c, l)| {
+                        c.has_obs_other_than(target_obs) || l.has_obs_other_than(target_obs)
+                    })
             }
             Self::PowerLaw(p) => p.obs_idx != target_obs || p.alpha.has_obs_other_than(target_obs),
             Self::Bernstein(p) => {
@@ -3034,7 +3042,10 @@ impl Pdf {
                 p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
                     || p.pdfs.iter().any(|c| c.has_obs_other_than(target_obs))
             }
-            Self::Prod(p) => p.factors.iter().any(|f| f.pdf.has_obs_other_than(target_obs)),
+            Self::Prod(p) => p
+                .factors
+                .iter()
+                .any(|f| f.pdf.has_obs_other_than(target_obs)),
             Self::ParametricShapeBin(p) => p.pdf.has_obs_other_than(target_obs),
             Self::ParametricHist(p) => {
                 p.obs_idx != target_obs
@@ -3569,7 +3580,9 @@ pub(crate) fn sample_1d_rejection<F: FnMut(f64) -> f64>(
             let x = b.a + rng.uniform() * (b.b - b.a);
             let fx = f(x);
             if !fx.is_finite() {
-                return Err(format!("non-finite PDF value {fx} at x={x} during sampling"));
+                return Err(format!(
+                    "non-finite PDF value {fx} at x={x} during sampling"
+                ));
             }
             if fx < -1e-9 * global_max.max(1.0) {
                 return Err(format!("negative PDF value {fx} at x={x} during sampling"));
@@ -3774,9 +3787,7 @@ fn accum_sparse(sparse: &[(usize, f64)], adjoint: f64, grad_out: &mut [f64]) {
 fn any_leaf_pdf_param(pdf: &Pdf, pred: &impl Fn(&ParamRef) -> bool) -> bool {
     match pdf {
         Pdf::Gaussian(p) => pred(&p.mean) || pred(&p.sigma),
-        Pdf::CrystalBall(p) => {
-            pred(&p.mean) || pred(&p.sigma) || pred(&p.alpha) || pred(&p.n)
-        }
+        Pdf::CrystalBall(p) => pred(&p.mean) || pred(&p.sigma) || pred(&p.alpha) || pred(&p.n),
         Pdf::DoubleCrystalBall(p) => {
             pred(&p.mean)
                 || pred(&p.sigma)
@@ -3802,9 +3813,7 @@ fn any_leaf_pdf_param(pdf: &Pdf, pred: &impl Fn(&ParamRef) -> bool) -> bool {
         Pdf::ParametricHist(p) => p.bin_yields.iter().any(pred),
         Pdf::Lognormal(p) => pred(&p.m0) || pred(&p.k),
         Pdf::Novosibirsk(p) => pred(&p.peak) || pred(&p.width) || pred(&p.tail),
-        Pdf::Johnson(p) => {
-            pred(&p.mu) || pred(&p.lambda) || pred(&p.gamma) || pred(&p.delta)
-        }
+        Pdf::Johnson(p) => pred(&p.mu) || pred(&p.lambda) || pred(&p.gamma) || pred(&p.delta),
         Pdf::ExpPdf(p) => pred(&p.a1) || pred(&p.offset),
         Pdf::PowerLawPdf(p) => pred(&p.exponent) || pred(&p.offset),
         Pdf::VerticalInterp(p) => {
@@ -4078,10 +4087,7 @@ impl HoistedLeaf {
 /// Virtual parameter slot inside a prepared dynamic analytic leaf PDF (`PreparedKind::DynamicLeaf`).
 enum DynamicVirtualSlot<'a> {
     /// Hoisted compound non-observable parameter evaluated once per parameter point.
-    Hoisted {
-        val: f64,
-        grad: Vec<(usize, f64)>,
-    },
+    Hoisted { val: f64, grad: Vec<(usize, f64)> },
     /// Observable-dependent (or non-finite fallback) compound parameter evaluated once per event
     /// and differentiated using [`PreparedScratch::expr_scratch`].
     Dynamic(&'a ParamRef),
@@ -4098,10 +4104,7 @@ enum PreparedGenericArg<'a> {
     Obs(usize),
     Const(f64),
     Param(usize),
-    Hoisted {
-        val: f64,
-        grad: Vec<(usize, f64)>,
-    },
+    Hoisted { val: f64, grad: Vec<(usize, f64)> },
     Dynamic(&'a ParamRef),
 }
 
@@ -4456,13 +4459,23 @@ enum PreparedKind<'a> {
         morph_grads: Vec<Vec<(usize, f64)>>,
     },
     /// General per-event fallback (observable-dependent parameters or conditional 2D/FFT PDFs).
-    Dynamic { pdf: &'a Pdf },
+    Dynamic {
+        pdf: &'a Pdf,
+    },
     /// General fallback when called directly on a struct (`AddPdf` / `FastVerticalInterpHist2DPdf` /
     /// `SumTwoExpPdf` / `FftConvPdf`) whose parameters depend on observables.
-    DynamicAdd { add: &'a AddPdf },
-    DynamicSumTwoExp { pdf: &'a SumTwoExpPdf },
-    DynamicFftConv { pdf: &'a FftConvPdf },
-    DynamicFastInterp2D { pdf: &'a FastVerticalInterpHist2DPdf },
+    DynamicAdd {
+        add: &'a AddPdf,
+    },
+    DynamicSumTwoExp {
+        pdf: &'a SumTwoExpPdf,
+    },
+    DynamicFftConv {
+        pdf: &'a FftConvPdf,
+    },
+    DynamicFastInterp2D {
+        pdf: &'a FastVerticalInterpHist2DPdf,
+    },
 }
 
 /// Per-parameter-point precomputed evaluator for any [`Pdf`] AST (`PDF-07`, `PDF-15`, `PDF-17`,
@@ -4751,7 +4764,10 @@ impl<'a> PreparedPdf<'a> {
         } else if pdf.is_pure_analytic_leaf()
             && !pdf.active_params().iter().any(|&idx| idx >= n_params)
             && any_leaf_pdf_param(pdf, &|r| {
-                !matches!(r, ParamRef::Const(_) | ParamRef::Param(_) | ParamRef::Obs(_))
+                !matches!(
+                    r,
+                    ParamRef::Const(_) | ParamRef::Param(_) | ParamRef::Obs(_)
+                )
             })
         {
             let mut slots = Vec::new();
@@ -4974,8 +4990,11 @@ impl<'a> PreparedPdf<'a> {
                         } else {
                             let f_active =
                                 Self::filtered_active(f.pdf.active_params(), params.len());
-                            let hoisted =
-                                HoistedLeaf::try_build(&f.pdf, params, need_grad && !f_active.is_empty());
+                            let hoisted = HoistedLeaf::try_build(
+                                &f.pdf,
+                                params,
+                                need_grad && !f_active.is_empty(),
+                            );
                             ov_factors.push(PreparedOverlapFactor::UnnormLeaf {
                                 pdf: &f.pdf,
                                 hoisted,
@@ -4992,7 +5011,9 @@ impl<'a> PreparedPdf<'a> {
                     };
                     let z = prod.integrate_group_1d(&g, oi, &[], domain, params, &mut gz_full)?;
                     if !z.is_finite() || z <= 0.0 {
-                        return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                        return Err(format!(
+                            "overlapping ProdPdf group has non-positive integral {z}"
+                        ));
                     }
                     let z_grad = if compute_grad {
                         g_active.iter().map(|&idx| gz_full[idx]).collect()
@@ -5036,8 +5057,8 @@ impl<'a> PreparedPdf<'a> {
         let compute_grad = need_grad && !active.is_empty();
         let n_act = active.len();
 
-        let full = (lo - psb.bin_edges[0]).abs() <= 1e-12
-            && (hi - psb.bin_edges[nb]).abs() <= 1e-12;
+        let full =
+            (lo - psb.bin_edges[0]).abs() <= 1e-12 && (hi - psb.bin_edges[nb]).abs() <= 1e-12;
 
         let mut bin_densities = Vec::with_capacity(nb);
         let mut bin_grads = if compute_grad {
@@ -5091,7 +5112,8 @@ impl<'a> PreparedPdf<'a> {
                     for &idx in &active {
                         g_bin[idx] = 0.0;
                     }
-                    psb.pdf.integral_and_grad_at(&[], &dom, params, &mut g_bin)?
+                    psb.pdf
+                        .integral_and_grad_at(&[], &dom, params, &mut g_bin)?
                 } else {
                     psb.pdf.integral_and_grad_at(&[], &dom, params, &mut [])?
                 };
@@ -5110,7 +5132,9 @@ impl<'a> PreparedPdf<'a> {
                 }
             }
             if !total_z.is_finite() || total_z <= 0.0 {
-                return Err(format!("ParametricShapeBinPdf has non-positive integral {total_z}"));
+                return Err(format!(
+                    "ParametricShapeBinPdf has non-positive integral {total_z}"
+                ));
             }
             let inv_z = 1.0 / total_z;
             for b in 0..nb {
@@ -5245,7 +5269,9 @@ impl<'a> PreparedPdf<'a> {
         };
         let z = mz.integral_and_grad_at(&[], domain, params, &mut gz_full)?;
         if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ModZPdf has non-positive normalization integral {z}"));
+            return Err(format!(
+                "ModZPdf has non-positive normalization integral {z}"
+            ));
         }
         let z_grad = if compute_grad {
             active.iter().map(|&idx| gz_full[idx]).collect()
@@ -5379,14 +5405,7 @@ impl<'a> PreparedPdf<'a> {
                 let oy = (h2.y_edges[iy + 1].min(y_hi) - h2.y_edges[iy].max(y_lo)).max(0.0);
                 let area = ox * oy;
                 let b = offs + iy;
-                let ub = h2.eval_bin_unnorm_and_accum(
-                    b,
-                    &[],
-                    params,
-                    &factors,
-                    area,
-                    &mut gz_full,
-                );
+                let ub = h2.eval_bin_unnorm_and_accum(b, &[], params, &factors, area, &mut gz_full);
                 u_bins[b] = ub;
                 if h2.smooth_algo < 0 {
                     above_floor[b] = ub > 0.0 && ub.is_finite();
@@ -5698,7 +5717,9 @@ impl<'a> PreparedPdf<'a> {
                         Ok(zv) => {
                             scratch.return_frame(gx);
                             scratch.return_frame(gz);
-                            return Err(format!("PDF has non-positive normalization integral {zv}"));
+                            return Err(format!(
+                                "PDF has non-positive normalization integral {zv}"
+                            ));
                         }
                         Err(e) => {
                             scratch.return_frame(gx);
@@ -5752,7 +5773,8 @@ impl<'a> PreparedPdf<'a> {
                     gx[s] = 0.0;
                     gz[s] = 0.0;
                 }
-                let val = rewritten.eval_unnorm_and_grad(x, &scratch.dyn_params[..total_len], &mut gx);
+                let val =
+                    rewritten.eval_unnorm_and_grad(x, &scratch.dyn_params[..total_len], &mut gx);
                 let z = match rewritten.integral_and_grad_at(
                     x,
                     self.domain,
@@ -5822,12 +5844,8 @@ impl<'a> PreparedPdf<'a> {
                 for k in 0..n {
                     let wk = weights[k];
                     let child_scale = if want_grad { scale * wk } else { 0.0 };
-                    let pk_res = children[k].eval_scaled_and_accum_grad(
-                        x,
-                        child_scale,
-                        scratch,
-                        grad_out,
-                    );
+                    let pk_res =
+                        children[k].eval_scaled_and_accum_grad(x, child_scale, scratch, grad_out);
                     let pk = match pk_res {
                         Ok(v) => v,
                         Err(e) => {
@@ -6119,11 +6137,7 @@ impl<'a> PreparedPdf<'a> {
                 let p = *fv * p1 + (1.0 - *fv) * p2;
                 if want_grad {
                     accum_sparse(a1_grad, scale * (*fv) * p1 * (t1 - *ratio1), grad_out);
-                    accum_sparse(
-                        a2_grad,
-                        scale * (1.0 - *fv) * p2 * (t2 - *ratio2),
-                        grad_out,
-                    );
+                    accum_sparse(a2_grad, scale * (1.0 - *fv) * p2 * (t2 - *ratio2), grad_out);
                     accum_sparse(f_grad, scale * (p1 - p2), grad_out);
                 }
                 Ok(p)
@@ -6225,16 +6239,16 @@ impl<'a> PreparedPdf<'a> {
                         if pdf.smooth_algo < 0 {
                             let fac_u = fac * u;
                             for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                                let dl_dth = 0.5
-                                    * (pdf.morph_diffs[k][b] + d_th_h * pdf.morph_sums[k][b]);
+                                let dl_dth =
+                                    0.5 * (pdf.morph_diffs[k][b] + d_th_h * pdf.morph_sums[k][b]);
                                 if dl_dth != 0.0 && dl_dth.is_finite() {
                                     accum_sparse(&morph_grads[k], fac_u * dl_dth, grad_out);
                                 }
                             }
                         } else {
                             for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                                let dv_dth = 0.5
-                                    * (pdf.morph_diffs[k][b] + d_th_h * pdf.morph_sums[k][b]);
+                                let dv_dth =
+                                    0.5 * (pdf.morph_diffs[k][b] + d_th_h * pdf.morph_sums[k][b]);
                                 if dv_dth != 0.0 && dv_dth.is_finite() {
                                     accum_sparse(&morph_grads[k], fac * dv_dth, grad_out);
                                 }
@@ -6251,49 +6265,29 @@ impl<'a> PreparedPdf<'a> {
                 Ok(p)
             }
             PreparedKind::Dynamic { pdf } => {
-                self.eval_dynamic_helper(
-                    want_grad,
-                    scale,
-                    scratch,
-                    grad_out,
-                    |g| pdf.eval_norm_and_grad(x, self.domain, self.params, g),
-                )
+                self.eval_dynamic_helper(want_grad, scale, scratch, grad_out, |g| {
+                    pdf.eval_norm_and_grad(x, self.domain, self.params, g)
+                })
             }
             PreparedKind::DynamicAdd { add } => {
-                self.eval_dynamic_helper(
-                    want_grad,
-                    scale,
-                    scratch,
-                    grad_out,
-                    |g| add.eval_norm_and_grad(x, self.domain, self.params, g),
-                )
+                self.eval_dynamic_helper(want_grad, scale, scratch, grad_out, |g| {
+                    add.eval_norm_and_grad(x, self.domain, self.params, g)
+                })
             }
             PreparedKind::DynamicSumTwoExp { pdf } => {
-                self.eval_dynamic_helper(
-                    want_grad,
-                    scale,
-                    scratch,
-                    grad_out,
-                    |g| pdf.eval_norm_and_grad(x, self.domain, self.params, g),
-                )
+                self.eval_dynamic_helper(want_grad, scale, scratch, grad_out, |g| {
+                    pdf.eval_norm_and_grad(x, self.domain, self.params, g)
+                })
             }
             PreparedKind::DynamicFftConv { pdf } => {
-                self.eval_dynamic_helper(
-                    want_grad,
-                    scale,
-                    scratch,
-                    grad_out,
-                    |g| pdf.eval_norm_and_grad(x, self.domain, self.params, g),
-                )
+                self.eval_dynamic_helper(want_grad, scale, scratch, grad_out, |g| {
+                    pdf.eval_norm_and_grad(x, self.domain, self.params, g)
+                })
             }
             PreparedKind::DynamicFastInterp2D { pdf } => {
-                self.eval_dynamic_helper(
-                    want_grad,
-                    scale,
-                    scratch,
-                    grad_out,
-                    |g| pdf.eval_norm_and_grad(x, self.domain, self.params, g),
-                )
+                self.eval_dynamic_helper(want_grad, scale, scratch, grad_out, |g| {
+                    pdf.eval_norm_and_grad(x, self.domain, self.params, g)
+                })
             }
         }
     }
@@ -6356,13 +6350,8 @@ impl<'a> PreparedPdf<'a> {
                 if !do_grad {
                     let mut val = 1.0_f64;
                     for f in factors {
-                        val *= f.eval_and_accum_grad(
-                            x,
-                            self.domain,
-                            self.params,
-                            scratch,
-                            &mut [],
-                        )?;
+                        val *=
+                            f.eval_and_accum_grad(x, self.domain, self.params, scratch, &mut [])?;
                     }
                     return Ok(val * (*inv_z));
                 }
@@ -6379,13 +6368,8 @@ impl<'a> PreparedPdf<'a> {
                         for &idx in f_act {
                             frame[idx] = 0.0;
                         }
-                        let res = f.eval_and_accum_grad(
-                            x,
-                            self.domain,
-                            self.params,
-                            scratch,
-                            &mut frame,
-                        );
+                        let res =
+                            f.eval_and_accum_grad(x, self.domain, self.params, scratch, &mut frame);
                         if res.is_ok() {
                             for &idx in f_act {
                                 scratch.prod_grads.push(frame[idx]);
@@ -6448,16 +6432,12 @@ impl<'a> PreparedPdf<'a> {
                         self.params,
                         &mut [],
                     )?;
-                    let z = prod.integrate_group_1d(
-                        group,
-                        *oi,
-                        x,
-                        self.domain,
-                        self.params,
-                        &mut [],
-                    )?;
+                    let z =
+                        prod.integrate_group_1d(group, *oi, x, self.domain, self.params, &mut [])?;
                     if !z.is_finite() || z <= 0.0 {
-                        return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                        return Err(format!(
+                            "overlapping ProdPdf group has non-positive integral {z}"
+                        ));
                     }
                     return Ok(val / z);
                 }
@@ -6467,22 +6447,12 @@ impl<'a> PreparedPdf<'a> {
                     gx[idx] = 0.0;
                     gz[idx] = 0.0;
                 }
-                let val_res = prod.eval_group_unnorm_and_grad(
-                    group,
-                    x,
-                    self.domain,
-                    self.params,
-                    &mut gx,
-                );
+                let val_res =
+                    prod.eval_group_unnorm_and_grad(group, x, self.domain, self.params, &mut gx);
                 let z_res = match val_res {
-                    Ok(_) => prod.integrate_group_1d(
-                        group,
-                        *oi,
-                        x,
-                        self.domain,
-                        self.params,
-                        &mut gz,
-                    ),
+                    Ok(_) => {
+                        prod.integrate_group_1d(group, *oi, x, self.domain, self.params, &mut gz)
+                    }
                     Err(e) => {
                         scratch.return_frame(gx);
                         scratch.return_frame(gz);
@@ -6500,7 +6470,9 @@ impl<'a> PreparedPdf<'a> {
                 if !z.is_finite() || z <= 0.0 {
                     scratch.return_frame(gx);
                     scratch.return_frame(gz);
-                    return Err(format!("overlapping ProdPdf group has non-positive integral {z}"));
+                    return Err(format!(
+                        "overlapping ProdPdf group has non-positive integral {z}"
+                    ));
                 }
                 let p = val / z;
                 let fac = scale / z;
@@ -6554,7 +6526,9 @@ impl<'a> PreparedPdf<'a> {
             for (e, &xv) in col.iter().enumerate() {
                 let we = weights.map_or(1.0, |w| w[e]);
                 if !xv.is_finite() {
-                    return Err(format!("non-positive unnormalized PDF value 0 at event {e}"));
+                    return Err(format!(
+                        "non-positive unnormalized PDF value 0 at event {e}"
+                    ));
                 }
                 let t = (xv - *mu) * (*inv_sigma);
                 let g = (-0.5 * t * t).exp();
@@ -6600,7 +6574,9 @@ impl<'a> PreparedPdf<'a> {
             for (e, &xv) in col.iter().enumerate() {
                 let we = weights.map_or(1.0, |w| w[e]);
                 if !xv.is_finite() {
-                    return Err(format!("non-positive unnormalized PDF value 0 at event {e}"));
+                    return Err(format!(
+                        "non-positive unnormalized PDF value 0 at event {e}"
+                    ));
                 }
                 let lx = *lam * xv;
                 let g = lx.exp();
@@ -6637,11 +6613,11 @@ impl<'a> PreparedPdf<'a> {
             ..
         } = &self.kind
         {
-            let (eff_pdf, eff_params, hoisted_grads): (&Pdf, &[f64], &[SparseGrad]) =
-                match hoisted {
-                    Some(h) => (&h.pdf, h.eff_params(self.params), &h.hoisted_grads),
-                    None => (pdf, self.params, &[]),
-                };
+            let (eff_pdf, eff_params, hoisted_grads): (&Pdf, &[f64], &[SparseGrad]) = match hoisted
+            {
+                Some(h) => (&h.pdf, h.eff_params(self.params), &h.hoisted_grads),
+                None => (pdf, self.params, &[]),
+            };
             let n_params = self.params.len();
             let n_hoisted = hoisted_grads.len();
             let mut total_ll = 0.0_f64;
@@ -6798,10 +6774,11 @@ impl<'a> PreparedPdf<'a> {
                 for &idx in &self.active {
                     ev_grad[idx] = 0.0;
                 }
-                let p =
-                    self.eval_scaled_and_accum_grad(&x_buf, 1.0, &mut scratch, &mut ev_grad)?;
+                let p = self.eval_scaled_and_accum_grad(&x_buf, 1.0, &mut scratch, &mut ev_grad)?;
                 if !p.is_finite() || p <= 0.0 {
-                    return Err(format!("non-positive normalized PDF value {p} at event {e}"));
+                    return Err(format!(
+                        "non-positive normalized PDF value {p} at event {e}"
+                    ));
                 }
                 total_ll += we * p.ln();
                 let fac = we / p;
@@ -6813,7 +6790,9 @@ impl<'a> PreparedPdf<'a> {
             } else {
                 let p = self.eval(&x_buf, &mut scratch)?;
                 if !p.is_finite() || p <= 0.0 {
-                    return Err(format!("non-positive normalized PDF value {p} at event {e}"));
+                    return Err(format!(
+                        "non-positive normalized PDF value {p} at event {e}"
+                    ));
                 }
                 total_ll += we * p.ln();
             }

@@ -155,11 +155,27 @@ fn apply_q006_disjoint_check(
 
 #[derive(Debug, Clone)]
 enum BinnedSpecifiedFunc {
-    Formula { name: String, idx: usize },
-    YieldExpr { name: String, idx: usize },
-    FormulaConstraint { name: String, idx: usize },
-    ChannelProcYield { name: String, channel: String, process: String },
-    ChannelTotalYield { name: String, channel: String },
+    Formula {
+        name: String,
+        idx: usize,
+    },
+    YieldExpr {
+        name: String,
+        idx: usize,
+    },
+    FormulaConstraint {
+        name: String,
+        idx: usize,
+    },
+    ChannelProcYield {
+        name: String,
+        channel: String,
+        process: String,
+    },
+    ChannelTotalYield {
+        name: String,
+        channel: String,
+    },
 }
 
 impl BinnedSpecifiedFunc {
@@ -372,11 +388,7 @@ fn validate_binned_specified_indices(exprs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn reconstruct_point_params(
-    model: &Model,
-    res: &MultiDimResult,
-    pt: &MultiDimPoint,
-) -> Vec<f64> {
+fn reconstruct_point_params(model: &Model, res: &MultiDimResult, pt: &MultiDimPoint) -> Vec<f64> {
     let mut params = res.best_fit.point.clone();
     for (pname, &val) in res.poi_names.iter().zip(&pt.poi_values) {
         if let Some(idx) = model.names.iter().position(|n| n == pname) {
@@ -603,11 +615,8 @@ pub(super) fn multidimfit(
     with_r_range(&mut m, o);
     let tracked_params = resolve_tracked(&m, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_tracked(&m, &o.track_errors, SelectorFlag::TrackErrors)?;
-    let specified_nuis = resolve_tracked(
-        &m,
-        &o.save_specified_nuis,
-        SelectorFlag::SaveSpecifiedNuis,
-    )?;
+    let specified_nuis =
+        resolve_tracked(&m, &o.save_specified_nuis, SelectorFlag::SaveSpecifiedNuis)?;
     let (specified_funcs, func_dep_names) =
         resolve_binned_specified_funcs(&m, &o.save_specified_func)?;
     validate_binned_specified_indices(&o.save_specified_index)?;
@@ -698,8 +707,10 @@ pub(super) fn multidimfit(
     } else {
         Vec::new()
     };
-    let mut track_param_names: Vec<String> =
-        tracked_params.iter().map(|p| p.name(&m).to_string()).collect();
+    let mut track_param_names: Vec<String> = tracked_params
+        .iter()
+        .map(|p| p.name(&m).to_string())
+        .collect();
     for ipoi in &inactive_pois {
         if !track_param_names.iter().any(|n| n == ipoi) {
             track_param_names.push(ipoi.clone());
@@ -722,7 +733,11 @@ pub(super) fn multidimfit(
         algo,
         parameters,
         float_other_pois: o.float_other_pois,
-        cl: if o.cl_given { o.cl } else { multidim::CL_1SIGMA },
+        cl: if o.cl_given {
+            o.cl
+        } else {
+            multidim::CL_1SIGMA
+        },
         combine_exact_68: o.no_analytic,
         robust_fit: o.robust_fit,
         do_95: o.do95,
@@ -739,7 +754,10 @@ pub(super) fn multidimfit(
         fixed_point: o.fixed_point_pois.clone(),
         seed: o.seed as u64,
         track_parameters: track_param_names,
-        track_errors: tracked_errors.iter().map(|p| p.name(&m).to_string()).collect(),
+        track_errors: tracked_errors
+            .iter()
+            .map(|p| p.name(&m).to_string())
+            .collect(),
         tolerance: effective_crossing_tol(o),
         continuation: o.continuation && !o.start_from_prefit,
         preserve_initial_reference,
@@ -927,7 +945,8 @@ pub(super) fn multidimfit(
                 tree.columns.push((nuis_nm, Column::F32(impact_col)));
             }
         }
-        tree.columns.push(("deltaNLL".into(), Column::F32(dnll_col)));
+        tree.columns
+            .push(("deltaNLL".into(), Column::F32(dnll_col)));
         if o.save_nll {
             tree.columns.push(("nll".into(), Column::F32(nll_col)));
             tree.columns.push(("nll0".into(), Column::F32(nll0_col)));
@@ -1016,17 +1035,16 @@ pub(super) fn multidimfit(
         for (contour, orig_cl) in res.contours.iter_mut().zip(orig_contour_cls.iter()) {
             contour.cl = *orig_cl;
             let pct = orig_cl * 100.0;
-            contour.label = if (orig_cl - multidim::CL_1SIGMA).abs() < 5e-3
-                || (orig_cl - 0.68).abs() < 1e-4
-            {
-                "68% CL".to_string()
-            } else if (orig_cl - 0.95).abs() < 1e-4 {
-                "95% CL".to_string()
-            } else if (pct - pct.round()).abs() < 1e-2 {
-                format!("{:.0}% CL", pct.round())
-            } else {
-                format!("{pct:.1}% CL")
-            };
+            contour.label =
+                if (orig_cl - multidim::CL_1SIGMA).abs() < 5e-3 || (orig_cl - 0.68).abs() < 1e-4 {
+                    "68% CL".to_string()
+                } else if (orig_cl - 0.95).abs() < 1e-4 {
+                    "95% CL".to_string()
+                } else if (pct - pct.round()).abs() < 1e-2 {
+                    format!("{:.0}% CL", pct.round())
+                } else {
+                    format!("{pct:.1}% CL")
+                };
         }
     }
     for w in &res.warnings {
@@ -1073,7 +1091,11 @@ pub(super) fn multidimfit(
         } else {
             res.nll0
         };
-        println!("   nll0 = {}, nll = {}", g(nll0, 6), g(res.best_nll - nll0, 6));
+        println!(
+            "   nll0 = {}, nll = {}",
+            g(nll0, 6),
+            g(res.best_nll - nll0, 6)
+        );
     }
 
     let mut tree = mdf_tree_multi(&res, o, toy);
@@ -1319,7 +1341,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let tracked_params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let tracked_params =
+        resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
     let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
     let specified_nuis =
         resolve_wave3_tracked(dm, &o.save_specified_nuis, SelectorFlag::SaveSpecifiedNuis)?;
@@ -1439,12 +1462,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     let eval_inactive = |fr: &crate::fit::FitResult| -> Vec<f32> {
         inactive_poi_indices
             .iter()
-            .map(|&idx| {
-                fr.point
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(dm.base.initial[idx]) as f32
-            })
+            .map(|&idx| fr.point.get(idx).copied().unwrap_or(dm.base.initial[idx]) as f32)
             .collect()
     };
     let eval_funcs = |fr: &crate::fit::FitResult, combo: &[usize]| -> Vec<f32> {
@@ -1603,9 +1621,9 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             }
         }
         "impact" => {
-            let (nuis_name, nuis_idx) = impact_nuis
-                .as_ref()
-                .ok_or_else(|| "MultiDimFit --algo impact: missing nuisance parameter".to_string())?;
+            let (nuis_name, nuis_idx) = impact_nuis.as_ref().ok_or_else(|| {
+                "MultiDimFit --algo impact: missing nuisance parameter".to_string()
+            })?;
             let nuis_best = best_fit.point[*nuis_idx];
             impact_nuis_rows.push(nuis_best as f32);
             let (nuis_lo, nuis_hi) = if floating_discrete {
@@ -1761,7 +1779,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     }
                 }
             } else if floating_discrete {
-                let df_best = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
+                let df_best =
+                    discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)?;
                 for (k, pname) in active_pois.iter().enumerate() {
                     let best_v = best_poi_vals[k];
                     let ((lo68_x, lo68_c), (hi68_x, hi68_c)) = discrete_poi_interval(
@@ -1773,7 +1792,10 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     )?;
                     let err_lo = (best_v - lo68_x).max(0.0);
                     let err_hi = (hi68_x - best_v).max(0.0);
-                    println!("   {pname} :  {best_v:+8.3}   {:+6.3}/{:+6.3} (68%)", -err_lo, err_hi);
+                    println!(
+                        "   {pname} :  {best_v:+8.3}   {:+6.3}/{:+6.3} (68%)",
+                        -err_lo, err_hi
+                    );
                     push_interval(k, pname, lo68_x, hi68_x, lo68_c, hi68_c, 0.32)?;
 
                     if o.do95 {
@@ -2019,9 +2041,10 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                         vec![o.grid_points[0]; active_pois.len()]
                     }
                 } else {
-                    let side =
-                        ((o.points as f64).powf(1.0 / active_pois.len() as f64).round() as usize)
-                            .max(2);
+                    let side = ((o.points as f64)
+                        .powf(1.0 / active_pois.len() as f64)
+                        .round() as usize)
+                        .max(2);
                     vec![side; active_pois.len()]
                 };
                 let mut specs = Vec::with_capacity(active_pois.len());
@@ -2089,21 +2112,23 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
                     };
                     let evals: Vec<(Vec<f64>, crate::fit::FitResult)> = coords
                         .par_iter()
-                        .map(|coord| -> Result<(Vec<f64>, crate::fit::FitResult), String> {
-                            let fixed: Vec<(String, f64)> = active_pois
-                                .iter()
-                                .zip(coord)
-                                .map(|(n, &v)| (n.clone(), v))
-                                .collect();
-                            let r = parametric::fit_parametric_with(
-                                &mat_default,
-                                &fixed,
-                                Some(&best_fit.point),
-                                &scan_opts,
-                                &crate::quiet,
-                            )?;
-                            Ok((coord.clone(), r))
-                        })
+                        .map(
+                            |coord| -> Result<(Vec<f64>, crate::fit::FitResult), String> {
+                                let fixed: Vec<(String, f64)> = active_pois
+                                    .iter()
+                                    .zip(coord)
+                                    .map(|(n, &v)| (n.clone(), v))
+                                    .collect();
+                                let r = parametric::fit_parametric_with(
+                                    &mat_default,
+                                    &fixed,
+                                    Some(&best_fit.point),
+                                    &scan_opts,
+                                    &crate::quiet,
+                                )?;
+                                Ok((coord.clone(), r))
+                            },
+                        )
                         .collect::<Result<Vec<_>, _>>()?;
                     let min_nll = evals
                         .iter()
@@ -2241,7 +2266,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
             ));
         }
     }
-    tree.columns.push(("deltaNLL".into(), Column::F32(dnll_rows)));
+    tree.columns
+        .push(("deltaNLL".into(), Column::F32(dnll_rows)));
     if o.save_nll {
         // Combine v10.3.1 convention (`CLI-09`): constant `nll = best_nll - nll0`, `abs NLL = nll0 + nll + deltaNLL`.
         tree.columns.push((

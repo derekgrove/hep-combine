@@ -859,9 +859,7 @@ mod tests {
             3,
             3,
             &[
-                10000.0, 9990.0, 50.0,
-                9990.0, 10000.0, 40.0,
-                50.0, 40.0, 10.0,
+                10000.0, 9990.0, 50.0, 9990.0, 10000.0, 40.0, 50.0, 40.0, 10.0,
             ],
         );
         let x_star = DVector::from_vec(vec![1.5, -0.7, -2.0]);
@@ -883,9 +881,17 @@ mod tests {
 
         assert!(out_pre.message.starts_with("CONVERGENCE"), "{out_pre:?}");
         assert_eq!(out_pre.x[2], 0.0, "x[2] must sit on lower bound");
-        assert!((out_pre.f - out_plain.f).abs() < 1e-10, "f diff: {} vs {}", out_pre.f, out_plain.f);
+        assert!(
+            (out_pre.f - out_plain.f).abs() < 1e-10,
+            "f diff: {} vs {}",
+            out_pre.f,
+            out_plain.f
+        );
         for i in 0..3 {
-            assert!((out_pre.x[i] - out_plain.x[i]).abs() < 1e-7, "x[{i}] mismatch");
+            assert!(
+                (out_pre.x[i] - out_plain.x[i]).abs() < 1e-7,
+                "x[{i}] mismatch"
+            );
         }
         assert!(
             out_pre.evaluations < out_plain.evaluations,
@@ -893,7 +899,11 @@ mod tests {
             out_pre.evaluations,
             out_plain.evaluations
         );
-        assert!(out_pre.evaluations <= 12, "expected <= 12 evals, got {}", out_pre.evaluations);
+        assert!(
+            out_pre.evaluations <= 12,
+            "expected <= 12 evals, got {}",
+            out_pre.evaluations
+        );
     }
 
     #[test]
@@ -908,7 +918,8 @@ mod tests {
         };
         let bad_h = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -5.0]);
         let free = [(f64::NEG_INFINITY, f64::INFINITY); 2];
-        let out = minimize_preconditioned(&mut rosen, &[-1.2, 1.0], &free, &Options::default(), &bad_h);
+        let out =
+            minimize_preconditioned(&mut rosen, &[-1.2, 1.0], &free, &Options::default(), &bad_h);
         assert!(out.message.starts_with("CONVERGENCE"), "{out:?}");
         assert!((out.x[0] - 1.0).abs() < 1e-6 && (out.x[1] - 1.0).abs() < 1e-6);
     }

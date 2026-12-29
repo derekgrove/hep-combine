@@ -43,10 +43,7 @@ use crate::physics_model::{
 /// Masked bins skip their observed-data Poisson NLL/gradient terms while keeping auxiliary
 /// nuisance constraints and expected yields active (`--channel-masks` semantics).
 /// Returns an error if any requested channel mask matches zero bins in `model`.
-pub fn apply_channel_masks(
-    model: &mut Model,
-    masks: &[(String, bool)],
-) -> Result<usize, String> {
+pub fn apply_channel_masks(model: &mut Model, masks: &[(String, bool)]) -> Result<usize, String> {
     let mut touched_total = 0usize;
     for (raw_name, masked) in masks {
         let name = raw_name.trim();
@@ -210,7 +207,10 @@ impl RegionTarget {
             }
         };
         if bin_indices.is_empty() {
-            return Err(format!("transfer/ABCD: region {:?} matched zero bins in model", self));
+            return Err(format!(
+                "transfer/ABCD: region {:?} matched zero bins in model",
+                self
+            ));
         }
         let mut cells = Vec::with_capacity(bin_indices.len());
         for b in bin_indices {
@@ -379,25 +379,24 @@ impl TransferRegionSpec {
             .and_then(Value::as_array)
         {
             for (idx, tv) in arr.iter().enumerate() {
-                let t = tv
-                    .as_object()
-                    .ok_or_else(|| format!("TransferRegionSpec: target[{idx}] must be an object"))?;
+                let t = tv.as_object().ok_or_else(|| {
+                    format!("TransferRegionSpec: target[{idx}] must be an object")
+                })?;
                 let region = parse_region_target(
-                    t.get("region")
-                        .or_else(|| t.get("sr"))
-                        .ok_or_else(|| format!("TransferRegionSpec: target[{idx}] missing 'region'"))?,
+                    t.get("region").or_else(|| t.get("sr")).ok_or_else(|| {
+                        format!("TransferRegionSpec: target[{idx}] missing 'region'")
+                    })?,
                     &format!("target[{idx}].region"),
                 )?;
-                let proc_override = t
-                    .get("process")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
+                let proc_override = t.get("process").and_then(Value::as_str).map(str::to_string);
                 let transfer_exprs = parse_expr_vec(
                     t.get("transfer_exprs")
                         .or_else(|| t.get("transfer_expr"))
                         .or_else(|| t.get("tf"))
                         .ok_or_else(|| {
-                            format!("TransferRegionSpec: target[{idx}] missing 'transfer_exprs' / 'tf'")
+                            format!(
+                                "TransferRegionSpec: target[{idx}] missing 'transfer_exprs' / 'tf'"
+                            )
                         })?,
                     &format!("target[{idx}].transfer_exprs"),
                 )?;
@@ -413,7 +412,9 @@ impl TransferRegionSpec {
                 obj.get("transfer_exprs")
                     .or_else(|| obj.get("transfer_expr"))
                     .or_else(|| obj.get("tf"))
-                    .ok_or_else(|| "TransferRegionSpec: missing 'transfer_exprs' / 'tf'".to_string())?,
+                    .ok_or_else(|| {
+                        "TransferRegionSpec: missing 'transfer_exprs' / 'tf'".to_string()
+                    })?,
                 "transfer_exprs",
             )?;
             targets.push(TransferTargetSpec {
@@ -422,7 +423,9 @@ impl TransferRegionSpec {
                 transfer_exprs,
             });
         } else {
-            return Err("TransferRegionSpec: requires 'targets' array or 'sr'/'target_region'".into());
+            return Err(
+                "TransferRegionSpec: requires 'targets' array or 'sr'/'target_region'".into(),
+            );
         }
 
         Ok(Self {
@@ -813,9 +816,7 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
         model
             .constraints
             .retain(|c| !dropped_stat_params.contains(&c.index));
-        model
-            .poisson
-            .retain(|p| !dropped_stat_params.contains(p));
+        model.poisson.retain(|p| !dropped_stat_params.contains(p));
     }
 
     let touched_bins: HashSet<usize> = cells.iter().map(|&c| model.cell_bin[c]).collect();
@@ -1011,7 +1012,9 @@ pub fn apply_transfer_factors(
 
     let helpers = HashMap::new();
     let mut linked_cells = 0usize;
-    for (t_idx, (target, target_cells)) in spec.targets.iter().zip(resolved_targets.iter()).enumerate() {
+    for (t_idx, (target, target_cells)) in
+        spec.targets.iter().zip(resolved_targets.iter()).enumerate()
+    {
         for (k, &(_bin_idx, cell_idx)) in target_cells.iter().enumerate() {
             let tf_s = if target.transfer_exprs.len() == 1 {
                 &target.transfer_exprs[0]
@@ -1242,8 +1245,7 @@ pub fn diagnose_abcd_fit(
     }
 
     let min_hessian_eigenvalue = fit_res.eigenvalues.first().copied();
-    let indefinite_hessian = min_hessian_eigenvalue
-        .is_some_and(|e| !e.is_finite() || e <= 0.0)
+    let indefinite_hessian = min_hessian_eigenvalue.is_some_and(|e| !e.is_finite() || e <= 0.0)
         || fit_res.errors.iter().any(|e| !e.is_finite());
 
     let degenerate_denominator = !denom_at_floor.is_empty();
@@ -1343,7 +1345,9 @@ fn parse_region_target(v: &Value, ctx: &str) -> Result<RegionTarget, String> {
         }
         return Ok(RegionTarget::Bins(bins));
     }
-    Err(format!("{ctx}: expected channel string or array of bin strings"))
+    Err(format!(
+        "{ctx}: expected channel string or array of bin strings"
+    ))
 }
 
 fn parse_expr_vec(v: &Value, ctx: &str) -> Result<Vec<String>, String> {

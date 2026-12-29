@@ -117,7 +117,14 @@ fn build_exp_vs_pow_scaled(r_bounds: (f64, f64), sig_scale: f64) -> DiscreteMode
 /// and verdict as `r in [-20, 20]` (no Pass -> Fail bound flip!).
 #[test]
 fn rev12_default_injection_r_min_zero_matches_symmetric_bounds() {
-    let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![0.0, 1.0]).with_n_toys(400).with_seed(42).with_strategy(EnvelopeStrategy::Auto).with_pull_threshold(0.14);
+    let cfg = BiasStudyConfig::default()
+        .with_truth_combos(vec![vec![0]])
+        .with_fit_fixed_combos(false)
+        .with_injected_signals(vec![0.0, 1.0])
+        .with_n_toys(400)
+        .with_seed(42)
+        .with_strategy(EnvelopeStrategy::Auto)
+        .with_pull_threshold(0.14);
 
     let model_zero = build_exp_vs_pow_scaled((0.0, 20.0), 10.0);
     let model_sym = build_exp_vs_pow_scaled((-20.0, 20.0), 10.0);
@@ -137,8 +144,16 @@ fn rev12_default_injection_r_min_zero_matches_symmetric_bounds() {
     assert!(st_zero.all_passed);
 
     for (c0, c1) in st_zero.cells.iter().zip(&st_sym.cells) {
-        assert_eq!(c0.n_converged, 400, "mu={}: dropped toys in [0,20]", c0.injected_mu);
-        assert_eq!(c1.n_converged, 400, "mu={}: dropped toys in [-20,20]", c1.injected_mu);
+        assert_eq!(
+            c0.n_converged, 400,
+            "mu={}: dropped toys in [0,20]",
+            c0.injected_mu
+        );
+        assert_eq!(
+            c1.n_converged, 400,
+            "mu={}: dropped toys in [-20,20]",
+            c1.injected_mu
+        );
         assert_eq!(c0.n_at_poi_bound, 0);
         assert_eq!(c0.n_no_crossing, 0);
         assert!(
@@ -175,7 +190,14 @@ fn rev12_near_zero_injection_keeps_all_toys_and_json_fields() {
     for mu_inj in [0.10_f64, 0.25] {
         let model_zero = build_exp_vs_pow_scaled((0.0, 10.0), 40.0);
         let model_sym = build_exp_vs_pow_scaled((-10.0, 10.0), 40.0);
-        let cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![mu_inj]).with_n_toys(150).with_seed(20261209).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
+        let cfg = BiasStudyConfig::default()
+            .with_truth_combos(vec![vec![0]])
+            .with_fit_fixed_combos(false)
+            .with_injected_signals(vec![mu_inj])
+            .with_n_toys(150)
+            .with_seed(20261209)
+            .with_strategy(EnvelopeStrategy::Exhaustive)
+            .with_pull_threshold(0.14);
         let st_zero = run_bias_study(&model_zero, &cfg, &hep_combine::quiet).unwrap();
         let st_sym = run_bias_study(&model_sym, &cfg, &hep_combine::quiet).unwrap();
         let c0 = &st_zero.cells[0];
@@ -209,11 +231,21 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     let model = build_exp_vs_pow_scaled((-5.0, 10.0), 40.0);
     // Run once with 40 toys to obtain a deterministic non-zero median pull and its SE, then vary
     // `pull_threshold` to deterministically exercise Pass, Inconclusive, and Fail on the same toys!
-    let base_cfg = BiasStudyConfig::default().with_truth_combos(vec![vec![0]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(40).with_seed(7003).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14);
+    let base_cfg = BiasStudyConfig::default()
+        .with_truth_combos(vec![vec![0]])
+        .with_fit_fixed_combos(false)
+        .with_injected_signals(vec![1.0])
+        .with_n_toys(40)
+        .with_seed(7003)
+        .with_strategy(EnvelopeStrategy::Exhaustive)
+        .with_pull_threshold(0.14);
     let probe = run_bias_study(&model, &base_cfg, &hep_combine::quiet).unwrap();
     let med = probe.cells[0].median_pull.abs();
     let se = probe.cells[0].median_pull_se;
-    assert!(med > 1e-3 && se > 0.05, "unexpected probe med={med}, se={se}");
+    assert!(
+        med > 1e-3 && se > 0.05,
+        "unexpected probe med={med}, se={se}"
+    );
 
     // 1. Pass: threshold strictly above |median_pull|
     let st_pass = run_bias_study(
@@ -336,7 +368,14 @@ fn rev27_three_valued_verdict_and_inconclusive_not_passed() {
     let dm_fail = DiscreteModel::new(base_f, vec![slot_f]).unwrap();
     let st_fail = run_bias_study(
         &dm_fail,
-        &BiasStudyConfig::default().with_truth_combos(vec![vec![1]]).with_fit_fixed_combos(false).with_injected_signals(vec![1.0]).with_n_toys(30).with_seed(42).with_strategy(EnvelopeStrategy::Exhaustive).with_pull_threshold(0.14),
+        &BiasStudyConfig::default()
+            .with_truth_combos(vec![vec![1]])
+            .with_fit_fixed_combos(false)
+            .with_injected_signals(vec![1.0])
+            .with_n_toys(30)
+            .with_seed(42)
+            .with_strategy(EnvelopeStrategy::Exhaustive)
+            .with_pull_threshold(0.14),
         &hep_combine::quiet,
     )
     .unwrap();
@@ -480,8 +519,14 @@ fn rev13_laplace_boundary_mle_matches_quadrature_exact_1d() {
         let c0 = &res.candidates[0];
         let c1 = &res.candidates[1];
         assert!(!c0.at_bound);
-        assert!(c1.at_bound, "z={z}: bounded candidate must record at_bound=true");
-        assert!(!res.is_exact, "z={z}: boundary truncation must set is_exact=false");
+        assert!(
+            c1.at_bound,
+            "z={z}: bounded candidate must record at_bound=true"
+        );
+        assert!(
+            !res.is_exact,
+            "z={z}: boundary truncation must set is_exact=false"
+        );
         assert!(
             res.warnings.iter().any(|w| w.contains("a_bnd")),
             "z={z}: expected named warning for a_bnd, got {:?}",
@@ -530,7 +575,9 @@ fn rev13_laplace_boundary_mle_matches_quadrature_exact_1d() {
     assert!(c.at_bound);
     assert!(!res.is_exact);
     assert!(
-        res.warnings.iter().any(|w| w.contains("first-order boundary asymptotic")),
+        res.warnings
+            .iter()
+            .any(|w| w.contains("first-order boundary asymptotic")),
         "expected asymptotic boundary warning at z=10, got {:?}",
         res.warnings
     );
@@ -674,7 +721,10 @@ fn rev13_laplace_flat_direction_b1_plus_b2_rejected() {
     let c0 = &res.candidates[0];
     let c1 = &res.candidates[1];
     assert!(c0.hessian_positive_definite);
-    assert!(!c1.hessian_positive_definite, "flat_direction must fail box-scaled PD check");
+    assert!(
+        !c1.hessian_positive_definite,
+        "flat_direction must fail box-scaled PD check"
+    );
     assert!(c1.log_evidence.is_nan());
     assert!((c0.weight_laplace - 1.0).abs() < 1e-12);
     assert_eq!(c1.weight_laplace, 0.0);
@@ -781,10 +831,8 @@ fn rev13_laplace_correlated_2d_boundary_matches_2d_quadrature() {
             sum += (-(mat.nll(&pt) - nmin)).exp();
         }
     }
-    let brute = -nmin
-        + (sum * d1 * d2).ln()
-        - (box_a1.1 - box_a1.0).ln()
-        - (box_a2.1 - box_a2.0).ln();
+    let brute =
+        -nmin + (sum * d1 * d2).ln() - (box_a1.1 - box_a1.0).ln() - (box_a2.1 - box_a2.0).ln();
     assert!(
         (c.log_evidence - brute).abs() < 1e-3,
         "2D correlated boundary GHK logZ={:.6} vs quadrature={:.6} (diff={:+.3e})",
@@ -872,7 +920,13 @@ fn rev25_true_aic_vs_penalized_profile_weights_and_methods() {
     let w_aic_1 = 1.0 - w_aic_0;
 
     // 1. Default DiscreteFitResult (slot.correction = 0.5 -> PenalizedProfile)
-    let fit_pval = fit_discrete(&dm, &fixed, EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+    let fit_pval = fit_discrete(
+        &dm,
+        &fixed,
+        EnvelopeStrategy::Exhaustive,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     assert_eq!(
         fit_pval.model_averaging_method(),
         ModelAveragingMethod::PenalizedProfile
@@ -927,8 +981,13 @@ fn rev25_true_aic_vs_penalized_profile_weights_and_methods() {
     );
     slot_aic.correction = 1.0;
     let dm_aic = DiscreteModel::new(base, vec![slot_aic]).unwrap();
-    let fit_aic =
-        fit_discrete(&dm_aic, &fixed, EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+    let fit_aic = fit_discrete(
+        &dm_aic,
+        &fixed,
+        EnvelopeStrategy::Exhaustive,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     assert_eq!(fit_aic.model_averaging_method(), ModelAveragingMethod::Aic);
     assert!((fit_aic.penalized_weights()[0].1 - w_aic_0).abs() < 1e-9);
     assert!((fit_aic.penalized_weights()[1].1 - w_aic_1).abs() < 1e-9);
@@ -1095,7 +1154,10 @@ fn build_bnb_model(o: BnbOpt) -> DiscreteModel {
                             (DiscreteCandidate::new("pow", bkg_pow), 0.5),
                         ],
                     ),
-                    (0.25, vec![(DiscreteCandidate::new("bern2", bkg_bern2), 0.5)]),
+                    (
+                        0.25,
+                        vec![(DiscreteCandidate::new("bern2", bkg_bern2), 0.5)],
+                    ),
                 ],
                 0,
                 &mask,
@@ -1245,9 +1307,15 @@ fn rev24_bnb_adversarial_structures_match_exhaustive() {
         ),
     ] {
         let dm = build_bnb_model(o);
-        let exh = fit_discrete(&dm, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
-        let plain =
-            fit_discrete(&dm, &[], EnvelopeStrategy::BranchAndBound, &hep_combine::quiet).unwrap();
+        let exh =
+            fit_discrete(&dm, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
+        let plain = fit_discrete(
+            &dm,
+            &[],
+            EnvelopeStrategy::BranchAndBound,
+            &hep_combine::quiet,
+        )
+        .unwrap();
         let aud = fit_discrete_bnb_audited(
             &dm,
             &[],
@@ -1259,11 +1327,23 @@ fn rev24_bnb_adversarial_structures_match_exhaustive() {
         )
         .unwrap();
 
-        assert_eq!(plain.best_combo, exh.best_combo, "{tag}: plain BnB mismatch");
-        assert_eq!(aud.fit.best_combo, exh.best_combo, "{tag}: audited BnB mismatch");
+        assert_eq!(
+            plain.best_combo, exh.best_combo,
+            "{tag}: plain BnB mismatch"
+        );
+        assert_eq!(
+            aud.fit.best_combo, exh.best_combo,
+            "{tag}: audited BnB mismatch"
+        );
         assert!((aud.fit.penalized_nll - exh.penalized_nll).abs() < 1e-6);
-        assert_eq!(aud.audit.false_prune_count, 0, "{tag}: false prune detected");
-        assert_eq!(aud.audit.bound_violation_count, 0, "{tag}: bound violation detected");
+        assert_eq!(
+            aud.audit.false_prune_count, 0,
+            "{tag}: false prune detected"
+        );
+        assert_eq!(
+            aud.audit.bound_violation_count, 0,
+            "{tag}: bound violation detected"
+        );
         assert_eq!(aud.audit.audited_pruned_leaves, aud.audit.pruned_leaves);
         assert!(aud.audit.certified, "{tag}: full audit must certify");
     }
@@ -1284,8 +1364,13 @@ fn rev24_bnb_gamma_count_constraint_infimum_and_truthful_certified() {
         ..BnbOpt::default()
     });
     let exh2 = fit_discrete(&dm2, &[], EnvelopeStrategy::Exhaustive, &hep_combine::quiet).unwrap();
-    let plain2 =
-        fit_discrete(&dm2, &[], EnvelopeStrategy::BranchAndBound, &hep_combine::quiet).unwrap();
+    let plain2 = fit_discrete(
+        &dm2,
+        &[],
+        EnvelopeStrategy::BranchAndBound,
+        &hep_combine::quiet,
+    )
+    .unwrap();
     let aud2 = fit_discrete_bnb_audited(
         &dm2,
         &[],
@@ -1331,8 +1416,14 @@ fn rev24_bnb_gamma_count_constraint_infimum_and_truthful_certified() {
     )
     .unwrap();
     assert_eq!(full_aud3.fit.best_combo, exh3.best_combo);
-    assert!(full_aud3.audit.pruned_leaves > 1, "expected >1 pruned leaves in 3-cat model");
-    assert_eq!(full_aud3.audit.audited_pruned_leaves, full_aud3.audit.pruned_leaves);
+    assert!(
+        full_aud3.audit.pruned_leaves > 1,
+        "expected >1 pruned leaves in 3-cat model"
+    );
+    assert_eq!(
+        full_aud3.audit.audited_pruned_leaves,
+        full_aud3.audit.pruned_leaves
+    );
     assert_eq!(full_aud3.audit.false_prune_count, 0);
     assert_eq!(full_aud3.audit.bound_violation_count, 0);
     assert!(full_aud3.audit.certified);

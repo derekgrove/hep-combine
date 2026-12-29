@@ -680,9 +680,12 @@ impl MultiVarGaussianConstraint {
                 "MultiVarGaussianConstraint '{name}': gobs must have {d} finite entries"
             ));
         }
-        let sym = symmetrize_spd_matrix(cov, d, &format!("MultiVarGaussianConstraint '{name}'.cov"))?;
+        let sym =
+            symmetrize_spd_matrix(cov, d, &format!("MultiVarGaussianConstraint '{name}'.cov"))?;
         let chol = sym.cholesky().ok_or_else(|| {
-            format!("MultiVarGaussianConstraint '{name}': covariance matrix is not positive definite")
+            format!(
+                "MultiVarGaussianConstraint '{name}': covariance matrix is not positive definite"
+            )
         })?;
         let inv = chol.inverse();
         let mut precision = Vec::with_capacity(d * d);
@@ -1032,7 +1035,9 @@ impl ParametricModel {
     ) -> Result<usize, String> {
         let name = name.into();
         if self.index(&name).is_some() {
-            return Err(format!("parameter '{name}' already exists in ParametricModel"));
+            return Err(format!(
+                "parameter '{name}' already exists in ParametricModel"
+            ));
         }
         if !initial.is_finite() {
             return Err(format!(
@@ -1233,7 +1238,8 @@ impl ParametricModel {
             self.channel_fit_ranges.remove(&ch_name);
             return Ok(());
         }
-        let canonical = canonicalize_fit_ranges(ranges, &format!("channel '{ch_name}' fit_ranges"))?;
+        let canonical =
+            canonicalize_fit_ranges(ranges, &format!("channel '{ch_name}' fit_ranges"))?;
         self.channel_fit_ranges.insert(ch_name, canonical);
         Ok(())
     }
@@ -1336,10 +1342,7 @@ impl ParametricModel {
     pub fn add_channel(&mut self, mut channel: ParametricChannel) -> Result<usize, String> {
         validate_channel(&channel, self.names.len())?;
         if let ParametricChannel::Unbinned {
-            name,
-            domain,
-            data,
-            ..
+            name, domain, data, ..
         } = &mut channel
         {
             let (filtered, dropped) = filter_dataset_to_domain(data, domain)?;
@@ -1432,12 +1435,7 @@ impl ParametricModel {
     }
 
     /// Return a copy of `params` with named parameter `name` set to `value`.
-    pub fn with_value(
-        &self,
-        params: &[f64],
-        name: &str,
-        value: f64,
-    ) -> Result<Vec<f64>, String> {
+    pub fn with_value(&self, params: &[f64], name: &str, value: f64) -> Result<Vec<f64>, String> {
         if params.len() != self.names.len() {
             return Err(format!(
                 "parameter vector length ({}) does not match model ({})",
@@ -1734,7 +1732,8 @@ impl ParametricModel {
                 continue;
             }
             if matches!(ch, ParametricChannel::Unbinned { .. }) {
-                let ev_grads = ch.per_event_gradients_in_ranges(params, self.fit_ranges_for(ch.name()))?;
+                let ev_grads =
+                    ch.per_event_gradients_in_ranges(params, self.fit_ranges_for(ch.name()))?;
                 for (we, gf) in &ev_grads {
                     let w2 = we * we;
                     if w2 == 0.0 {
@@ -1771,10 +1770,7 @@ impl ParametricModel {
             || !non_unbinned.formula_constraints.is_empty()
             || !non_unbinned.count_constraints.is_empty()
             || !non_unbinned.multivar_constraints.is_empty()
-            || non_unbinned
-                .channels
-                .iter()
-                .any(|c| !c.is_masked());
+            || non_unbinned.channels.iter().any(|c| !c.is_masked());
         if has_other && nf > 0 {
             let x_free: Vec<f64> = free.iter().map(|&i| params[i]).collect();
             let bounds_free: Vec<(f64, f64)> = free.iter().map(|&i| self.bounds[i]).collect();
@@ -1800,7 +1796,12 @@ impl ParametricModel {
     }
 
     /// Core NLL + optional analytic gradient evaluator (both normal weights and weight-squared mode).
-    fn eval_nll_impl(&self, params: &[f64], want_grad: bool, weight_squared: bool) -> (f64, Vec<f64>) {
+    fn eval_nll_impl(
+        &self,
+        params: &[f64],
+        want_grad: bool,
+        weight_squared: bool,
+    ) -> (f64, Vec<f64>) {
         let n_params = params.len();
         if n_params != self.names.len() || params.iter().any(|p| !p.is_finite()) {
             return (f64::INFINITY, vec![0.0; n_params]);
@@ -2036,7 +2037,11 @@ fn event_in_domain(x: &[f64], domain: &[(f64, f64)]) -> bool {
 /// Returns `true` iff `x` lies inside `domain` AND (when `fit_ranges` is `Some`) `x[0]` falls
 /// inside at least one active fit interval `[lo, hi]`.
 #[inline]
-fn event_in_fit_ranges(x: &[f64], domain: &[(f64, f64)], fit_ranges: Option<&[(f64, f64)]>) -> bool {
+fn event_in_fit_ranges(
+    x: &[f64],
+    domain: &[(f64, f64)],
+    fit_ranges: Option<&[(f64, f64)]>,
+) -> bool {
     if !event_in_domain(x, domain) {
         return false;
     }
@@ -2188,7 +2193,9 @@ fn validate_channel(ch: &ParametricChannel, n_model_params: usize) -> Result<(),
             ..
         } => {
             if observables.is_empty() {
-                return Err(format!("unbinned channel '{name}' requires >= 1 observable"));
+                return Err(format!(
+                    "unbinned channel '{name}' requires >= 1 observable"
+                ));
             }
             if domain.is_empty() || domain.len() > observables.len() {
                 return Err(format!(
@@ -2378,7 +2385,10 @@ fn prepare_unbinned_components<'a>(
     for comp in components {
         let nu = comp.yield_ref.eval(params);
         if !nu.is_finite() {
-            return Err(format!("component '{}' has non-finite yield {nu}", comp.name));
+            return Err(format!(
+                "component '{}' has non-finite yield {nu}",
+                comp.name
+            ));
         }
         yields.push(nu);
         n_tot += nu;
@@ -2530,7 +2540,9 @@ fn eval_unbinned_chunk(
                 f_e += nu * p_c;
             }
             if !f_e.is_finite() || f_e <= 0.0 {
-                return Err(format!("non-positive unbinned mixture density {f_e} at event {e}"));
+                return Err(format!(
+                    "non-positive unbinned mixture density {f_e} at event {e}"
+                ));
             }
             sum_ll += we * f_e.ln();
             sum_w += we;
@@ -2551,7 +2563,9 @@ fn eval_unbinned_chunk(
                 f_e += prep.yields[c] * p_c;
             }
             if !f_e.is_finite() || f_e <= 0.0 {
-                return Err(format!("non-positive unbinned mixture density {f_e} at event {e}"));
+                return Err(format!(
+                    "non-positive unbinned mixture density {f_e} at event {e}"
+                ));
             }
             sum_ll += we * f_e.ln();
             sum_w += we;
@@ -2784,8 +2798,7 @@ fn poisson_deviance_and_pull(mu: f64, n: f64) -> Result<(f64, f64), String> {
         // delta - ln(1 + delta) = delta^2 * (1/2 - delta/3 + delta^2/4 - delta^3/5 + delta^4/6)
         let d2 = delta * delta;
         n * d2
-            * (0.5
-                + delta * (-1.0 / 3.0 + delta * (0.25 + delta * (-0.2 + delta * (1.0 / 6.0)))))
+            * (0.5 + delta * (-1.0 / 3.0 + delta * (0.25 + delta * (-0.2 + delta * (1.0 / 6.0)))))
     } else if delta.abs() < 0.25 {
         n * (delta - delta.ln_1p())
     } else {
@@ -2831,9 +2844,14 @@ fn eval_binned_parametric_channel_with_scratch(
     for comp in components {
         let nu = comp.yield_ref.eval(params);
         if !nu.is_finite() {
-            return Err(format!("component '{}' has non-finite yield {nu}", comp.name));
+            return Err(format!(
+                "component '{}' has non-finite yield {nu}",
+                comp.name
+            ));
         }
-        let (probs, grads) = comp.pdf.bin_integrals_opt_grad(bin_edges, params, want_grad)?;
+        let (probs, grads) = comp
+            .pdf
+            .bin_integrals_opt_grad(bin_edges, params, want_grad)?;
         for b in 0..n_bins {
             let pb = probs[b];
             scratch.mu[b] += nu * pb;
@@ -3155,9 +3173,7 @@ fn solve_damped_newton_step(
 
     // Indefinite / saddle / near-singular Hessian: shift diagonal until strictly positive definite.
     let min_eig = smallest_eigenvalue(h_move);
-    let max_diag = (0..m)
-        .map(|i| h_move[(i, i)].abs())
-        .fold(1.0_f64, f64::max);
+    let max_diag = (0..m).map(|i| h_move[(i, i)].abs()).fold(1.0_f64, f64::max);
     let mut mu = if min_eig.is_finite() && min_eig < 0.0 {
         (-min_eig) * 1.5 + 1e-6 * max_diag
     } else {
@@ -3212,7 +3228,8 @@ pub fn fit_parametric_with(
     let t0 = Instant::now();
     model.validate()?;
 
-    let mut held: Vec<(usize, String, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
+    let mut held: Vec<(usize, String, f64)> =
+        Vec::with_capacity(fixed.len() + model.constant.len());
     for (name, val) in fixed {
         let Some(idx) = model.index(name) else {
             return Err(format!("cannot fix '{name}': no such parameter"));
@@ -3874,7 +3891,9 @@ fn collect_quadrature_features(
     match pdf {
         Pdf::Add(a) => {
             for child in &a.pdfs {
-                collect_quadrature_features(child, axis, cond_x, domain, params, out_feats, out_bps);
+                collect_quadrature_features(
+                    child, axis, cond_x, domain, params, out_feats, out_bps,
+                );
             }
         }
         Pdf::Prod(p) => {
@@ -4172,7 +4191,11 @@ fn merge_corridor_edges(
     for &(c_lo_raw, c_hi_raw, scale) in corridors {
         let c_lo = c_lo_raw.max(lo);
         let c_hi = c_hi_raw.min(hi);
-        if !c_lo.is_finite() || !c_hi.is_finite() || c_hi <= c_lo || !scale.is_finite() || scale <= 0.0
+        if !c_lo.is_finite()
+            || !c_hi.is_finite()
+            || c_hi <= c_lo
+            || !scale.is_finite()
+            || scale <= 0.0
         {
             continue;
         }
@@ -4380,10 +4403,7 @@ fn adapt_panel_edges_1d(
         while let Some((a, b, depth)) = stack.pop() {
             let m = 0.5 * (a + b);
             let mut split = false;
-            if depth < max_depth
-                && total_panels < max_panels
-                && (b - a) > 1e-13 * (1.0 + m.abs())
-            {
+            if depth < max_depth && total_panels < max_panels && (b - a) > 1e-13 * (1.0 + m.abs()) {
                 for f in densities.iter_mut() {
                     let i1 = gl8_panel_int(f, a, b);
                     let i2 = gl8_panel_int(f, a, m) + gl8_panel_int(f, m, b);
@@ -4470,8 +4490,7 @@ pub fn generate_asimov_parametric_at(
                 let gv = gamma.eval(params);
                 let bv = beta.eval(params);
                 let mv = mu.eval(params);
-                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0
-                {
+                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0 {
                     return Err(format!(
                         "generate_asimov_parametric_at: Gamma count constraint '{}' has invalid parameters (gamma={gv}, beta={bv}, mu={mv})",
                         cc.name
@@ -4525,8 +4544,7 @@ pub fn generate_asimov_parametric_at(
                     // another integrated observable (e.g. m4l | dm4l in a 2D domain).
                     let probe_coords: Vec<Vec<f64>> = if n_dom >= 2 {
                         let lo_pt: Vec<f64> = domain.iter().map(|&(a, _)| a).collect();
-                        let mid_pt: Vec<f64> =
-                            domain.iter().map(|&(a, b)| 0.5 * (a + b)).collect();
+                        let mid_pt: Vec<f64> = domain.iter().map(|&(a, b)| 0.5 * (a + b)).collect();
                         let hi_pt: Vec<f64> = domain.iter().map(|&(_, b)| b).collect();
                         vec![Vec::new(), lo_pt, mid_pt, hi_pt]
                     } else {
@@ -4708,13 +4726,12 @@ pub fn generate_asimov_parametric_at(
 
                     // Helper to materialize Asimov dataset AND compute exact per-component closure
                     // integrals `sum_i w_i * p_c(x_i)` in a single pass.
-                    type AsimovMeshData =
-                        (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<Vec<(f64, f64)>>);
-                    let eval_mesh_and_closure = |edges: &[Vec<f64>]|
-                     -> Result<AsimovMeshData, String> {
-                        let dim_nodes: Vec<Vec<(f64, f64)>> =
-                            edges.iter().map(|e| gl8_nodes_from_edges(e)).collect();
-                        let total_pts = dim_nodes
+                    type AsimovMeshData = (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<Vec<(f64, f64)>>);
+                    let eval_mesh_and_closure =
+                        |edges: &[Vec<f64>]| -> Result<AsimovMeshData, String> {
+                            let dim_nodes: Vec<Vec<(f64, f64)>> =
+                                edges.iter().map(|e| gl8_nodes_from_edges(e)).collect();
+                            let total_pts = dim_nodes
                             .iter()
                             .try_fold(1usize, |acc, v| acc.checked_mul(v.len()))
                             .ok_or_else(|| {
@@ -4722,58 +4739,57 @@ pub fn generate_asimov_parametric_at(
                                     "generate_asimov_parametric_at: channel '{name}' ({n_dom}D) tensor-product mesh overflows node budget ({node_budget})"
                                 )
                             })?;
-                        if total_pts > node_budget {
-                            let per_axis: Vec<usize> = dim_nodes.iter().map(Vec::len).collect();
-                            return Err(format!(
+                            if total_pts > node_budget {
+                                let per_axis: Vec<usize> = dim_nodes.iter().map(Vec::len).collect();
+                                return Err(format!(
                                 "generate_asimov_parametric_at: channel '{name}' ({n_dom}D) requires {total_pts} quadrature nodes ({per_axis:?}/axis), exceeding node budget {node_budget}; cannot reach <= 1e-9 Asimov closure for narrow multi-D features"
                             ));
-                        }
-                        let mut cols: Vec<Vec<f64>> = (0..n_obs)
-                            .map(|_| Vec::with_capacity(total_pts))
-                            .collect();
-                        let mut weights: Vec<f64> = Vec::with_capacity(total_pts);
-                        let mut comp_ints = vec![0.0_f64; components.len()];
-                        let mut idx = vec![0usize; n_dom];
-                        let mut x_buf = vec![0.0_f64; n_obs];
+                            }
+                            let mut cols: Vec<Vec<f64>> =
+                                (0..n_obs).map(|_| Vec::with_capacity(total_pts)).collect();
+                            let mut weights: Vec<f64> = Vec::with_capacity(total_pts);
+                            let mut comp_ints = vec![0.0_f64; components.len()];
+                            let mut idx = vec![0usize; n_dom];
+                            let mut x_buf = vec![0.0_f64; n_obs];
 
-                        loop {
-                            let mut quad_w = 1.0_f64;
-                            for d in 0..n_dom {
-                                let (xd, wd) = dim_nodes[d][idx[d]];
-                                x_buf[d] = xd;
-                                quad_w *= wd;
-                            }
-                            let mut dens = 0.0_f64;
-                            for (c, eval) in comp_evals.iter().enumerate() {
-                                let pc = eval.eval(&x_buf, domain, params)?;
-                                comp_ints[c] += quad_w * pc;
-                                let nu = prep.yields[c];
-                                if nu != 0.0 {
-                                    dens += nu * pc;
+                            loop {
+                                let mut quad_w = 1.0_f64;
+                                for d in 0..n_dom {
+                                    let (xd, wd) = dim_nodes[d][idx[d]];
+                                    x_buf[d] = xd;
+                                    quad_w *= wd;
                                 }
-                            }
-                            let w_pt = quad_w * dens;
-                            if w_pt.is_finite() && w_pt > 0.0 {
-                                for d in 0..n_obs {
-                                    cols[d].push(x_buf[d]);
+                                let mut dens = 0.0_f64;
+                                for (c, eval) in comp_evals.iter().enumerate() {
+                                    let pc = eval.eval(&x_buf, domain, params)?;
+                                    comp_ints[c] += quad_w * pc;
+                                    let nu = prep.yields[c];
+                                    if nu != 0.0 {
+                                        dens += nu * pc;
+                                    }
                                 }
-                                weights.push(w_pt);
-                            }
-                            let mut carry = true;
-                            for d in (0..n_dom).rev() {
-                                idx[d] += 1;
-                                if idx[d] < dim_nodes[d].len() {
-                                    carry = false;
+                                let w_pt = quad_w * dens;
+                                if w_pt.is_finite() && w_pt > 0.0 {
+                                    for d in 0..n_obs {
+                                        cols[d].push(x_buf[d]);
+                                    }
+                                    weights.push(w_pt);
+                                }
+                                let mut carry = true;
+                                for d in (0..n_dom).rev() {
+                                    idx[d] += 1;
+                                    if idx[d] < dim_nodes[d].len() {
+                                        carry = false;
+                                        break;
+                                    }
+                                    idx[d] = 0;
+                                }
+                                if carry {
                                     break;
                                 }
-                                idx[d] = 0;
                             }
-                            if carry {
-                                break;
-                            }
-                        }
-                        Ok((cols, weights, comp_ints, dim_nodes))
-                    };
+                            Ok((cols, weights, comp_ints, dim_nodes))
+                        };
 
                     // Mandatory closure check: |sum_i w_i * f_c(x_i) - 1.0| <= 1e-9 for EVERY
                     // component at nominal params AND across floating shape parameter sample points (`EXT-23`).
@@ -4792,18 +4808,20 @@ pub fn generate_asimov_parametric_at(
                     };
 
                     type MultiPointClosureFail = (usize, f64, f64, String, Vec<f64>);
-                    let check_multipoint_closure =
-                        |dim_nodes: &[Vec<(f64, f64)>]| -> Result<Option<MultiPointClosureFail>, String> {
-                            if verify_points.is_empty() {
-                                return Ok(None);
-                            }
-                            let mut worst: Option<MultiPointClosureFail> = None;
-                            let mut x_buf = vec![0.0_f64; n_obs];
-                            for (label, p_vec, affected) in &verify_points {
-                                let mut evals: Vec<(usize, AsimovCompEval<'_>)> =
-                                    Vec::with_capacity(affected.len());
-                                for &c in affected {
-                                    let ev = AsimovCompEval::build(
+                    let check_multipoint_closure = |dim_nodes: &[Vec<(f64, f64)>]| -> Result<
+                        Option<MultiPointClosureFail>,
+                        String,
+                    > {
+                        if verify_points.is_empty() {
+                            return Ok(None);
+                        }
+                        let mut worst: Option<MultiPointClosureFail> = None;
+                        let mut x_buf = vec![0.0_f64; n_obs];
+                        for (label, p_vec, affected) in &verify_points {
+                            let mut evals: Vec<(usize, AsimovCompEval<'_>)> =
+                                Vec::with_capacity(affected.len());
+                            for &c in affected {
+                                let ev = AsimovCompEval::build(
                                         &components[c],
                                         domain,
                                         p_vec,
@@ -4814,49 +4832,49 @@ pub fn generate_asimov_parametric_at(
                                             components[c].name
                                         )
                                     })?;
-                                    evals.push((c, ev));
+                                evals.push((c, ev));
+                            }
+                            let mut sub_ints = vec![0.0_f64; evals.len()];
+                            let mut idx = vec![0usize; n_dom];
+                            loop {
+                                let mut quad_w = 1.0_f64;
+                                for d in 0..n_dom {
+                                    let (xd, wd) = dim_nodes[d][idx[d]];
+                                    x_buf[d] = xd;
+                                    quad_w *= wd;
                                 }
-                                let mut sub_ints = vec![0.0_f64; evals.len()];
-                                let mut idx = vec![0usize; n_dom];
-                                loop {
-                                    let mut quad_w = 1.0_f64;
-                                    for d in 0..n_dom {
-                                        let (xd, wd) = dim_nodes[d][idx[d]];
-                                        x_buf[d] = xd;
-                                        quad_w *= wd;
-                                    }
-                                    for (k, (_, eval)) in evals.iter().enumerate() {
-                                        let pc = eval.eval(&x_buf, domain, p_vec)?;
-                                        sub_ints[k] += quad_w * pc;
-                                    }
-                                    let mut carry = true;
-                                    for d in (0..n_dom).rev() {
-                                        idx[d] += 1;
-                                        if idx[d] < dim_nodes[d].len() {
-                                            carry = false;
-                                            break;
-                                        }
-                                        idx[d] = 0;
-                                    }
-                                    if carry {
+                                for (k, (_, eval)) in evals.iter().enumerate() {
+                                    let pc = eval.eval(&x_buf, domain, p_vec)?;
+                                    sub_ints[k] += quad_w * pc;
+                                }
+                                let mut carry = true;
+                                for d in (0..n_dom).rev() {
+                                    idx[d] += 1;
+                                    if idx[d] < dim_nodes[d].len() {
+                                        carry = false;
                                         break;
                                     }
+                                    idx[d] = 0;
                                 }
-                                for ((c, _), v) in evals.iter().zip(sub_ints) {
-                                    let err = if v.is_finite() {
-                                        (v - 1.0).abs()
-                                    } else {
-                                        f64::INFINITY
-                                    };
-                                    if err > ASIMOV_CLOSURE_TOL
-                                        && worst.as_ref().is_none_or(|w| err > w.1)
-                                    {
-                                        worst = Some((*c, err, v, label.clone(), p_vec.clone()));
-                                    }
+                                if carry {
+                                    break;
                                 }
                             }
-                            Ok(worst)
-                        };
+                            for ((c, _), v) in evals.iter().zip(sub_ints) {
+                                let err = if v.is_finite() {
+                                    (v - 1.0).abs()
+                                } else {
+                                    f64::INFINITY
+                                };
+                                if err > ASIMOV_CLOSURE_TOL
+                                    && worst.as_ref().is_none_or(|w| err > w.1)
+                                {
+                                    worst = Some((*c, err, v, label.clone(), p_vec.clone()));
+                                }
+                            }
+                        }
+                        Ok(worst)
+                    };
 
                     let (mut cols, mut weights, mut comp_ints, mut dim_nodes) =
                         eval_mesh_and_closure(&axis_edges)?;
@@ -4878,9 +4896,12 @@ pub fn generate_asimov_parametric_at(
                                 // targeted adaptive panel bisection including that density.
                                 if let Some((bad_c, _, _, _, ref fail_p)) = mp_fail {
                                     let (lo, hi) = domain[0];
-                                    let bps = components[bad_c]
-                                        .pdf
-                                        .breakpoints_at(0, &[], domain, fail_p);
+                                    let bps = components[bad_c].pdf.breakpoints_at(
+                                        0,
+                                        &[],
+                                        domain,
+                                        fail_p,
+                                    );
                                     if !bps.is_empty() {
                                         let mut merged = refined_edges[0].clone();
                                         for bp in bps {
@@ -5026,9 +5047,8 @@ pub fn generate_asimov_parametric_at(
                                 .into(),
                         );
                     }
-                    let ev_weight = |e: usize| -> f64 {
-                        data.weights.as_ref().map_or(1.0, |ws| ws[e])
-                    };
+                    let ev_weight =
+                        |e: usize| -> f64 { data.weights.as_ref().map_or(1.0, |ws| ws[e]) };
 
                     let mut order: Vec<usize> = (0..n_ev).collect();
                     order.sort_by(|&a, &b| {
@@ -5077,9 +5097,7 @@ pub fn generate_asimov_parametric_at(
                             let mut reps = Vec::with_capacity(k);
                             for q in 0..k {
                                 let target = ((q as f64 + 0.5) / k as f64) * total_w;
-                                let pos = cum_w
-                                    .partition_point(|&cw| cw < target)
-                                    .min(n_ev - 1);
+                                let pos = cum_w.partition_point(|&cw| cw < target).min(n_ev - 1);
                                 reps.push((order[pos], prob));
                             }
                             reps
@@ -5231,11 +5249,11 @@ pub fn generate_asimov_parametric_at(
 
                     type CondAsimovMeshData =
                         (Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<Vec<(f64, f64)>>);
-                    let eval_cond_mesh = |edges: &[Vec<f64>]|
-                     -> Result<CondAsimovMeshData, String> {
-                        let dim_nodes: Vec<Vec<(f64, f64)>> =
-                            edges.iter().map(|e| gl8_nodes_from_edges(e)).collect();
-                        let dom_pts = dim_nodes
+                    let eval_cond_mesh =
+                        |edges: &[Vec<f64>]| -> Result<CondAsimovMeshData, String> {
+                            let dim_nodes: Vec<Vec<(f64, f64)>> =
+                                edges.iter().map(|e| gl8_nodes_from_edges(e)).collect();
+                            let dom_pts = dim_nodes
                             .iter()
                             .try_fold(1usize, |acc, v| acc.checked_mul(v.len()))
                             .ok_or_else(|| {
@@ -5243,152 +5261,141 @@ pub fn generate_asimov_parametric_at(
                                     "generate_asimov_parametric_at: conditional channel '{name}' overflows node budget"
                                 )
                             })?;
-                        let total_pts =
+                            let total_pts =
                             dom_pts.checked_mul(selected.len()).ok_or_else(|| {
                                 format!(
                                     "generate_asimov_parametric_at: conditional channel '{name}' overflows node budget"
                                 )
                             })?;
-                        if total_pts > ASIMOV_MAX_COND_POINTS {
-                            return Err(format!(
+                            if total_pts > ASIMOV_MAX_COND_POINTS {
+                                return Err(format!(
                                 "generate_asimov_parametric_at: conditional channel '{name}' requires {total_pts} Asimov points ({} cond x {dom_pts} quad), exceeding budget {ASIMOV_MAX_COND_POINTS}",
                                 selected.len()
                             ));
-                        }
-                        let mut cols: Vec<Vec<f64>> = (0..n_obs)
-                            .map(|_| Vec::with_capacity(total_pts))
-                            .collect();
-                        let mut weights: Vec<f64> = Vec::with_capacity(total_pts);
-                        let mut comp_ints = vec![0.0_f64; components.len()];
-                        let mut x_buf = vec![0.0_f64; n_obs];
-
-                        for &(e, cond_prob) in &selected {
-                            for (dst, col) in x_buf[n_dom..n_obs]
-                                .iter_mut()
-                                .zip(&data.columns[n_dom..n_obs])
-                            {
-                                *dst = col[e];
                             }
-                            let mut idx = vec![0usize; n_dom];
-                            loop {
-                                let mut quad_w = cond_prob;
-                                for d in 0..n_dom {
-                                    let (xd, wd) = dim_nodes[d][idx[d]];
-                                    x_buf[d] = xd;
-                                    quad_w *= wd;
+                            let mut cols: Vec<Vec<f64>> =
+                                (0..n_obs).map(|_| Vec::with_capacity(total_pts)).collect();
+                            let mut weights: Vec<f64> = Vec::with_capacity(total_pts);
+                            let mut comp_ints = vec![0.0_f64; components.len()];
+                            let mut x_buf = vec![0.0_f64; n_obs];
+
+                            for &(e, cond_prob) in &selected {
+                                for (dst, col) in x_buf[n_dom..n_obs]
+                                    .iter_mut()
+                                    .zip(&data.columns[n_dom..n_obs])
+                                {
+                                    *dst = col[e];
                                 }
-                                let mut dens = 0.0_f64;
-                                for (c, eval) in comp_evals.iter().enumerate() {
-                                    let pc = eval.eval(&x_buf, domain, params)?;
-                                    comp_ints[c] += quad_w * pc;
-                                    let nu = prep.yields[c];
-                                    if nu != 0.0 {
-                                        dens += nu * pc;
+                                let mut idx = vec![0usize; n_dom];
+                                loop {
+                                    let mut quad_w = cond_prob;
+                                    for d in 0..n_dom {
+                                        let (xd, wd) = dim_nodes[d][idx[d]];
+                                        x_buf[d] = xd;
+                                        quad_w *= wd;
                                     }
-                                }
-                                let w_pt = quad_w * dens;
-                                if w_pt.is_finite() && w_pt > 0.0 {
-                                    for d in 0..n_obs {
-                                        cols[d].push(x_buf[d]);
+                                    let mut dens = 0.0_f64;
+                                    for (c, eval) in comp_evals.iter().enumerate() {
+                                        let pc = eval.eval(&x_buf, domain, params)?;
+                                        comp_ints[c] += quad_w * pc;
+                                        let nu = prep.yields[c];
+                                        if nu != 0.0 {
+                                            dens += nu * pc;
+                                        }
                                     }
-                                    weights.push(w_pt);
-                                }
-                                let mut carry = true;
-                                for d in (0..n_dom).rev() {
-                                    idx[d] += 1;
-                                    if idx[d] < dim_nodes[d].len() {
-                                        carry = false;
+                                    let w_pt = quad_w * dens;
+                                    if w_pt.is_finite() && w_pt > 0.0 {
+                                        for d in 0..n_obs {
+                                            cols[d].push(x_buf[d]);
+                                        }
+                                        weights.push(w_pt);
+                                    }
+                                    let mut carry = true;
+                                    for d in (0..n_dom).rev() {
+                                        idx[d] += 1;
+                                        if idx[d] < dim_nodes[d].len() {
+                                            carry = false;
+                                            break;
+                                        }
+                                        idx[d] = 0;
+                                    }
+                                    if carry {
                                         break;
                                     }
-                                    idx[d] = 0;
-                                }
-                                if carry {
-                                    break;
                                 }
                             }
-                        }
-                        Ok((cols, weights, comp_ints, dim_nodes))
-                    };
+                            Ok((cols, weights, comp_ints, dim_nodes))
+                        };
 
                     type CondMultiPointClosureFail = (usize, f64, f64, String, Vec<f64>);
-                    let check_cond_multipoint_closure =
-                        |dim_nodes: &[Vec<(f64, f64)>]| -> Result<Option<CondMultiPointClosureFail>, String> {
-                            if verify_points.is_empty() {
-                                return Ok(None);
-                            }
-                            let mut worst: Option<CondMultiPointClosureFail> = None;
-                            let mut x_buf = vec![0.0_f64; n_obs];
-                            // Verify against the representative conditioning probes (min, median, max).
-                            let n_probes = adapt_probes.len().max(1) as f64;
-                            for (label, p_vec, affected) in &verify_points {
-                                for &c in affected {
-                                    let mut avg_int = 0.0_f64;
-                                    for probe in &adapt_probes {
-                                        x_buf[n_dom..n_obs].copy_from_slice(&probe[n_dom..n_obs]);
-                                        let mut p_int = 0.0_f64;
-                                        let mut idx = vec![0usize; n_dom];
-                                        loop {
-                                            let mut quad_w = 1.0_f64;
-                                            for d in 0..n_dom {
-                                                let (xd, wd) = dim_nodes[d][idx[d]];
-                                                x_buf[d] = xd;
-                                                quad_w *= wd;
-                                            }
-                                            let pc = components[c]
-                                                .pdf
-                                                .eval_norm(&x_buf, domain, p_vec)?;
-                                            p_int += quad_w * pc;
-                                            let mut carry = true;
-                                            for d in (0..n_dom).rev() {
-                                                idx[d] += 1;
-                                                if idx[d] < dim_nodes[d].len() {
-                                                    carry = false;
-                                                    break;
-                                                }
-                                                idx[d] = 0;
-                                            }
-                                            if carry {
+                    let check_cond_multipoint_closure = |dim_nodes: &[Vec<(f64, f64)>]| -> Result<
+                        Option<CondMultiPointClosureFail>,
+                        String,
+                    > {
+                        if verify_points.is_empty() {
+                            return Ok(None);
+                        }
+                        let mut worst: Option<CondMultiPointClosureFail> = None;
+                        let mut x_buf = vec![0.0_f64; n_obs];
+                        // Verify against the representative conditioning probes (min, median, max).
+                        let n_probes = adapt_probes.len().max(1) as f64;
+                        for (label, p_vec, affected) in &verify_points {
+                            for &c in affected {
+                                let mut avg_int = 0.0_f64;
+                                for probe in &adapt_probes {
+                                    x_buf[n_dom..n_obs].copy_from_slice(&probe[n_dom..n_obs]);
+                                    let mut p_int = 0.0_f64;
+                                    let mut idx = vec![0usize; n_dom];
+                                    loop {
+                                        let mut quad_w = 1.0_f64;
+                                        for d in 0..n_dom {
+                                            let (xd, wd) = dim_nodes[d][idx[d]];
+                                            x_buf[d] = xd;
+                                            quad_w *= wd;
+                                        }
+                                        let pc =
+                                            components[c].pdf.eval_norm(&x_buf, domain, p_vec)?;
+                                        p_int += quad_w * pc;
+                                        let mut carry = true;
+                                        for d in (0..n_dom).rev() {
+                                            idx[d] += 1;
+                                            if idx[d] < dim_nodes[d].len() {
+                                                carry = false;
                                                 break;
                                             }
+                                            idx[d] = 0;
                                         }
-                                        avg_int += p_int / n_probes;
-                                        let err_p = if p_int.is_finite() {
-                                            (p_int - 1.0).abs()
-                                        } else {
-                                            f64::INFINITY
-                                        };
-                                        if err_p > ASIMOV_CLOSURE_TOL
-                                            && worst.as_ref().is_none_or(|w| err_p > w.1)
-                                        {
-                                            worst = Some((
-                                                c,
-                                                err_p,
-                                                p_int,
-                                                label.clone(),
-                                                p_vec.clone(),
-                                            ));
+                                        if carry {
+                                            break;
                                         }
                                     }
-                                    let err = if avg_int.is_finite() {
-                                        (avg_int - 1.0).abs()
+                                    avg_int += p_int / n_probes;
+                                    let err_p = if p_int.is_finite() {
+                                        (p_int - 1.0).abs()
                                     } else {
                                         f64::INFINITY
                                     };
-                                    if err > ASIMOV_CLOSURE_TOL
-                                        && worst.as_ref().is_none_or(|w| err > w.1)
+                                    if err_p > ASIMOV_CLOSURE_TOL
+                                        && worst.as_ref().is_none_or(|w| err_p > w.1)
                                     {
-                                        worst = Some((
-                                            c,
-                                            err,
-                                            avg_int,
-                                            label.clone(),
-                                            p_vec.clone(),
-                                        ));
+                                        worst =
+                                            Some((c, err_p, p_int, label.clone(), p_vec.clone()));
                                     }
                                 }
+                                let err = if avg_int.is_finite() {
+                                    (avg_int - 1.0).abs()
+                                } else {
+                                    f64::INFINITY
+                                };
+                                if err > ASIMOV_CLOSURE_TOL
+                                    && worst.as_ref().is_none_or(|w| err > w.1)
+                                {
+                                    worst = Some((c, err, avg_int, label.clone(), p_vec.clone()));
+                                }
                             }
-                            Ok(worst)
-                        };
+                        }
+                        Ok(worst)
+                    };
 
                     let (mut cols, mut weights, mut comp_ints, mut dim_nodes) =
                         eval_cond_mesh(&axis_edges)?;
@@ -5644,8 +5651,7 @@ pub fn generate_toy_parametric(
                 let gv = gamma.eval(params);
                 let bv = beta.eval(params);
                 let mv = mu.eval(params);
-                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0
-                {
+                if !gv.is_finite() || !bv.is_finite() || !mv.is_finite() || gv <= 0.0 || bv <= 0.0 {
                     return Err(format!(
                         "generate_toy_parametric: Gamma count constraint '{}' has invalid parameters (gamma={gv}, beta={bv}, mu={mv})",
                         cc.name
@@ -5794,7 +5800,8 @@ pub fn generate_toy_parametric(
                         if let (Some(ws), Some(tw)) = (proto_weights, toy_weights.as_mut()) {
                             let nw = ws.len();
                             for _ in 0..nc {
-                                let pick = ((rng.uniform() * nw as f64).floor() as usize).min(nw - 1);
+                                let pick =
+                                    ((rng.uniform() * nw as f64).floor() as usize).min(nw - 1);
                                 tw.push(ws[pick]);
                             }
                         }
@@ -5817,11 +5824,10 @@ pub fn generate_toy_parametric(
                         let (lo, hi) = domain[0];
                         let mut cond_x = vec![0.0_f64; n_obs];
                         for _ in 0..nc {
-                            let pick = ((rng.uniform() * orig_n as f64).floor() as usize)
-                                .min(orig_n - 1);
-                            for (dst, col) in cond_x[1..n_obs]
-                                .iter_mut()
-                                .zip(&data.columns[1..n_obs])
+                            let pick =
+                                ((rng.uniform() * orig_n as f64).floor() as usize).min(orig_n - 1);
+                            for (dst, col) in
+                                cond_x[1..n_obs].iter_mut().zip(&data.columns[1..n_obs])
                             {
                                 *dst = col[pick];
                             }
@@ -6105,7 +6111,11 @@ fn find_singles_crossing(
         };
         let v = eval_dnll(cand);
         if v >= 0.0 && v.is_finite() {
-            let (a, b) = if dir < 0.0 { (cand, prev) } else { (prev, cand) };
+            let (a, b) = if dir < 0.0 {
+                (cand, prev)
+            } else {
+                (prev, cand)
+            };
             let mut g_fn = |x: f64| eval_dnll(x);
             if let Ok(root) = brentq(&mut g_fn, a, b, 1e-8, 1e-6, 80) {
                 return (root, false);
@@ -6270,10 +6280,7 @@ pub fn multidim_grid_parametric(
             vec![0.5 * (spec.min + spec.max)]
         } else {
             (0..spec.n_points)
-                .map(|i| {
-                    spec.min
-                        + (spec.max - spec.min) * (i as f64 / (spec.n_points - 1) as f64)
-                })
+                .map(|i| spec.min + (spec.max - spec.min) * (i as f64 / (spec.n_points - 1) as f64))
                 .collect()
         };
         axes.push(axis);
@@ -6313,7 +6320,8 @@ pub fn multidim_grid_parametric(
             for (name, &val) in poi_names.iter().zip(coord) {
                 f.push((name.clone(), val));
             }
-            let r = fit_parametric_with(model, &f, Some(&best_fit.point), &scan_opts, &crate::quiet)?;
+            let r =
+                fit_parametric_with(model, &f, Some(&best_fit.point), &scan_opts, &crate::quiet)?;
             Ok((coord.clone(), r.nll, r.converged, r.point))
         })
         .collect::<Result<Vec<_>, _>>()?;

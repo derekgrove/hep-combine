@@ -96,8 +96,7 @@ fn compile_channel_filters(patterns: &[String], flag: &str) -> Result<Vec<Regex>
         }
         // Combine's isVetoed / isIncluded uses Python `re.match` (start-anchored).
         let anchored = format!("^(?:{pat})");
-        let re = Regex::new(&anchored)
-            .map_err(|e| format!("invalid {flag} regex '{pat}': {e}"))?;
+        let re = Regex::new(&anchored).map_err(|e| format!("invalid {flag} regex '{pat}': {e}"))?;
         out.push(re);
     }
     Ok(out)
@@ -153,7 +152,10 @@ fn relative_path(target: &Path, base_dir: &Path) -> PathBuf {
 
     // If roots/prefixes differ, fall back to normalized target
     if t_comps.first() != b_comps.first()
-        && matches!(t_comps.first(), Some(Component::RootDir | Component::Prefix(_)))
+        && matches!(
+            t_comps.first(),
+            Some(Component::RootDir | Component::Prefix(_))
+        )
     {
         return t_abs;
     }
@@ -187,7 +189,9 @@ fn rebase_shape_file(file: &str, card_path: &str, out_dir: Option<&Path>) -> Str
     if file == "FAKE" || Path::new(file).is_absolute() {
         return file.to_string();
     }
-    let card_dir = Path::new(card_path).parent().unwrap_or_else(|| Path::new(""));
+    let card_dir = Path::new(card_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
     let joined = if card_dir.as_os_str().is_empty() || card_dir == Path::new(".") {
         normalize_path(Path::new(file))
     } else {
@@ -258,60 +262,76 @@ fn rewrite_edit(
     retained_bins: &[(String, String)],
     retained_procs: &[String],
 ) -> Option<NuisanceEdit> {
-    let rewrite_chan_proc = |proc_pat: &str, chan_pat: &str, opts: &[String]| -> (String, String, Vec<String>) {
-        let mut new_opts = opts.to_vec();
-        let new_chan = if chan_pat == "*" {
-            if !new_opts.iter().any(|o| o == "ifexists") {
-                new_opts.push("ifexists".into());
-            }
-            if retained_bins.len() == 1 {
-                retained_bins[0].1.clone()
-            } else {
-                let alts: Vec<&str> = retained_bins.iter().map(|(_, bout)| bout.as_str()).collect();
-                format!("({})", alts.join("|"))
-            }
-        } else if singlebin {
-            let b0 = &orig_bins[0];
-            let bout = &retained_bins[0].1;
-            if compile_fullmatch(chan_pat, true).is_ok_and(|re| re.is_match(b0)) {
-                bout.clone()
+    let rewrite_chan_proc =
+        |proc_pat: &str, chan_pat: &str, opts: &[String]| -> (String, String, Vec<String>) {
+            let mut new_opts = opts.to_vec();
+            let new_chan = if chan_pat == "*" {
+                if !new_opts.iter().any(|o| o == "ifexists") {
+                    new_opts.push("ifexists".into());
+                }
+                if retained_bins.len() == 1 {
+                    retained_bins[0].1.clone()
+                } else {
+                    let alts: Vec<&str> = retained_bins
+                        .iter()
+                        .map(|(_, bout)| bout.as_str())
+                        .collect();
+                    format!("({})", alts.join("|"))
+                }
+            } else if singlebin {
+                let b0 = &orig_bins[0];
+                let bout = &retained_bins[0].1;
+                if compile_fullmatch(chan_pat, true).is_ok_and(|re| re.is_match(b0)) {
+                    bout.clone()
+                } else if label_raw == "." {
+                    chan_pat.to_string()
+                } else {
+                    format!("{label_raw}_{chan_pat}")
+                }
             } else if label_raw == "." {
                 chan_pat.to_string()
             } else {
-                format!("{label_raw}_{chan_pat}")
-            }
-        } else if label_raw == "." {
-            chan_pat.to_string()
-        } else {
-            let inner = chan_pat.trim_start_matches('^').trim_end_matches('$');
-            if inner.contains('|') {
-                format!("{label_raw}_(?:{inner})")
-            } else {
-                format!("{label_raw}_{inner}")
-            }
-        };
+                let inner = chan_pat.trim_start_matches('^').trim_end_matches('$');
+                if inner.contains('|') {
+                    format!("{label_raw}_(?:{inner})")
+                } else {
+                    format!("{label_raw}_{inner}")
+                }
+            };
 
-        let new_proc = if proc_pat == "*" {
-            if !new_opts.iter().any(|o| o == "ifexists") {
-                new_opts.push("ifexists".into());
-            }
-            if retained_procs.len() == 1 {
-                retained_procs[0].clone()
+            let new_proc = if proc_pat == "*" {
+                if !new_opts.iter().any(|o| o == "ifexists") {
+                    new_opts.push("ifexists".into());
+                }
+                if retained_procs.len() == 1 {
+                    retained_procs[0].clone()
+                } else {
+                    format!("({})", retained_procs.join("|"))
+                }
             } else {
-                format!("({})", retained_procs.join("|"))
-            }
-        } else {
-            proc_pat.to_string()
-        };
+                proc_pat.to_string()
+            };
 
-        (new_proc, new_chan, new_opts)
-    };
+            (new_proc, new_chan, new_opts)
+        };
 
     match edit {
         NuisanceEdit::ChangePdf { .. }
         | NuisanceEdit::Freeze { .. }
-        | NuisanceEdit::Rename { process: None, channel: None, .. } => Some(edit.clone()),
-        NuisanceEdit::Add { process, channel, name, pdf, gm_n, value, options } => {
+        | NuisanceEdit::Rename {
+            process: None,
+            channel: None,
+            ..
+        } => Some(edit.clone()),
+        NuisanceEdit::Add {
+            process,
+            channel,
+            name,
+            pdf,
+            gm_n,
+            value,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Add {
                 process: p,
@@ -323,7 +343,12 @@ fn rewrite_edit(
                 options: opts,
             })
         }
-        NuisanceEdit::Drop { process, channel, name, options } => {
+        NuisanceEdit::Drop {
+            process,
+            channel,
+            name,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Drop {
                 process: p,
@@ -332,7 +357,13 @@ fn rewrite_edit(
                 options: opts,
             })
         }
-        NuisanceEdit::Rename { process: Some(process), channel: Some(channel), old_name, new_name, options } => {
+        NuisanceEdit::Rename {
+            process: Some(process),
+            channel: Some(channel),
+            old_name,
+            new_name,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Rename {
                 process: Some(p),
@@ -343,7 +374,13 @@ fn rewrite_edit(
             })
         }
         NuisanceEdit::Rename { .. } => Some(edit.clone()),
-        NuisanceEdit::Merge { process, channel, name1, name2, options } => {
+        NuisanceEdit::Merge {
+            process,
+            channel,
+            name1,
+            name2,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Merge {
                 process: p,
@@ -353,7 +390,16 @@ fn rewrite_edit(
                 options: opts,
             })
         }
-        NuisanceEdit::Split { process, channel, old_name, new_name1, new_name2, value1, value2, options } => {
+        NuisanceEdit::Split {
+            process,
+            channel,
+            old_name,
+            new_name1,
+            new_name2,
+            value1,
+            value2,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Split {
                 process: p,
@@ -366,7 +412,12 @@ fn rewrite_edit(
                 options: opts,
             })
         }
-        NuisanceEdit::Flip { process, channel, name, options } => {
+        NuisanceEdit::Flip {
+            process,
+            channel,
+            name,
+            options,
+        } => {
             let (p, c, opts) = rewrite_chan_proc(process, channel, options);
             Some(NuisanceEdit::Flip {
                 process: p,
@@ -674,7 +725,11 @@ pub fn combine_datacards(
                         },
                     );
                 }
-                Some(MergedSyst::Shape { kind, mut scales, mut asym }) => {
+                Some(MergedSyst::Shape {
+                    kind,
+                    mut scales,
+                    mut asym,
+                }) => {
                     let base_old = kind.trim_end_matches('?');
                     let base_new = ss.kind.trim_end_matches('?');
                     if base_old != base_new {
@@ -700,7 +755,10 @@ pub fn combine_datacards(
                         },
                     );
                 }
-                Some(MergedSyst::LogNormal { flat: false, effects }) => {
+                Some(MergedSyst::LogNormal {
+                    flat: false,
+                    effects,
+                }) => {
                     // Promote lnN + shape -> shape?
                     let promoted = convert_lnn_to_shape(
                         effects,
@@ -754,8 +812,7 @@ pub fn combine_datacards(
 
         // Deduplicate & validate `extArg` definitions
         for (name, val, range) in &card.ext_args {
-            let is_const =
-                card.constants.contains(name) && !card.frozen_nuisances.contains(name);
+            let is_const = card.constants.contains(name) && !card.frozen_nuisances.contains(name);
             if let Some(prev) = out_ext_args.iter().find(|(n, ..)| n == name) {
                 let prev_const = out_ext_const.get(name).copied().unwrap_or(false);
                 if !floats_close(prev.1, *val)
@@ -944,10 +1001,17 @@ pub fn combine_datacards(
         .flat_map(|e| match e {
             NuisanceEdit::Add { name, .. } => vec![name.clone()],
             NuisanceEdit::Drop { name, .. } => vec![name.clone()],
-            NuisanceEdit::Rename { old_name, new_name, .. } => vec![old_name.clone(), new_name.clone()],
+            NuisanceEdit::Rename {
+                old_name, new_name, ..
+            } => vec![old_name.clone(), new_name.clone()],
             NuisanceEdit::ChangePdf { name, .. } => vec![name.clone()],
             NuisanceEdit::Merge { name1, name2, .. } => vec![name1.clone(), name2.clone()],
-            NuisanceEdit::Split { old_name, new_name1, new_name2, .. } => {
+            NuisanceEdit::Split {
+                old_name,
+                new_name1,
+                new_name2,
+                ..
+            } => {
                 vec![old_name.clone(), new_name1.clone(), new_name2.clone()]
             }
             NuisanceEdit::Freeze { name, .. } => vec![name.clone()],
@@ -965,7 +1029,9 @@ pub fn combine_datacards(
     let mut out_first_kinds: Vec<String> = Vec::new();
 
     for name in syst_order {
-        let Some(syst) = merged_systs.remove(&name) else { continue };
+        let Some(syst) = merged_systs.remove(&name) else {
+            continue;
+        };
         // Match Combine (`combineCards.py:425`): prune a systematic only when every entry over
         // retained cells is `-` (do NOT drop nuisances / `lnN` on zero-rate processes, e.g. `gmN 0`,
         // `REV-PHYS-03`).
@@ -984,7 +1050,11 @@ pub fn combine_datacards(
                 let kind = if flat { "lnU" } else { "lnN" };
                 out_systematics.push(name.clone());
                 out_first_kinds.push(kind.into());
-                out_lognormals.push(LogNormal { name, effects, flat });
+                out_lognormals.push(LogNormal {
+                    name,
+                    effects,
+                    flat,
+                });
             }
             MergedSyst::Gamma { n, alphas } => {
                 out_systematics.push(name.clone());
@@ -1019,7 +1089,11 @@ pub fn combine_datacards(
     }
 
     // Sort `shapes` deterministically by (channel, process)
-    out_shapes.sort_by(|a, b| a.channel.cmp(&b.channel).then_with(|| a.process.cmp(&b.process)));
+    out_shapes.sort_by(|a, b| {
+        a.channel
+            .cmp(&b.channel)
+            .then_with(|| a.process.cmp(&b.process))
+    });
 
     // Compute aligned process IDs (exact combineCards.py convention: signals <= 0 ending at 0, backgrounds >= 1)
     let out_process_ids = compute_process_ids(&out_cells, &out_signals);
@@ -1082,7 +1156,9 @@ fn rewrite_shape_line(
     let systematic = if rebased == "FAKE" {
         None
     } else {
-        s.systematic.as_ref().map(|t| t.replace("$CHANNEL", old_bin))
+        s.systematic
+            .as_ref()
+            .map(|t| t.replace("$CHANNEL", old_bin))
     };
     ShapesLine {
         process: s.process.clone(),
@@ -1177,7 +1253,10 @@ pub fn format_datacard(card: &Datacard) -> String {
     let n_procs = card.processes().len();
 
     let pending_edits: Vec<String> = if !card.edits_applied {
-        card.nuisance_edits.iter().map(NuisanceEdit::to_line).collect()
+        card.nuisance_edits
+            .iter()
+            .map(NuisanceEdit::to_line)
+            .collect()
     } else {
         card.frozen_nuisances
             .iter()
@@ -1207,15 +1286,21 @@ pub fn format_datacard(card: &Datacard) -> String {
 
     // Shapes block
     if !card.shapes.is_empty() {
-        let pw = card.shapes.iter().map(|s| s.process.len()).max().unwrap_or(1);
-        let cw = card.shapes.iter().map(|s| s.channel.len()).max().unwrap_or(1);
+        let pw = card
+            .shapes
+            .iter()
+            .map(|s| s.process.len())
+            .max()
+            .unwrap_or(1);
+        let cw = card
+            .shapes
+            .iter()
+            .map(|s| s.channel.len())
+            .max()
+            .unwrap_or(1);
         for s in &card.shapes {
             if s.file == "FAKE" {
-                let _ = writeln!(
-                    out,
-                    "shapes {:<pw$} {:<cw$} FAKE",
-                    s.process, s.channel
-                );
+                let _ = writeln!(out, "shapes {:<pw$} {:<cw$} FAKE", s.process, s.channel);
             } else if let Some(syst) = &s.systematic {
                 let _ = writeln!(
                     out,
@@ -1263,9 +1348,8 @@ pub fn format_datacard(card: &Datacard) -> String {
     let rate_strs: Vec<String> = card.rates.iter().map(|&r| fmt_num(r)).collect();
 
     // Build systematic rows in deterministic `card.systematics` order (then any extras) in O(S) (`CARD-18`)
-    let mut syst_rows: Vec<(String, Vec<String>)> = Vec::with_capacity(
-        card.lognormals.len() + card.gammas.len() + card.shape_systs.len(),
-    );
+    let mut syst_rows: Vec<(String, Vec<String>)> =
+        Vec::with_capacity(card.lognormals.len() + card.gammas.len() + card.shape_systs.len());
     let mut emitted_lnn = vec![false; card.lognormals.len()];
     let mut emitted_gamma = vec![false; card.gammas.len()];
     let mut emitted_shape = vec![false; card.shape_systs.len()];
@@ -1278,7 +1362,8 @@ pub fn format_datacard(card: &Datacard) -> String {
     for (i, g) in card.gammas.iter().enumerate() {
         gamma_by_name.entry(g.name.as_str()).or_default().push(i);
     }
-    let mut shape_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.shape_systs.len());
+    let mut shape_by_name: HashMap<&str, Vec<usize>> =
+        HashMap::with_capacity(card.shape_systs.len());
     for (i, ss) in card.shape_systs.iter().enumerate() {
         shape_by_name.entry(ss.name.as_str()).or_default().push(i);
     }
@@ -1509,7 +1594,11 @@ pub fn format_datacard(card: &Datacard) -> String {
     for f in &card.formulas {
         let args = f.args.join(",");
         for (bp, pp) in &f.targets {
-            let _ = writeln!(out, "{} rateParam {} {} {} {}", f.name, bp, pp, f.text, args);
+            let _ = writeln!(
+                out,
+                "{} rateParam {} {} {} {}",
+                f.name, bp, pp, f.text, args
+            );
         }
     }
 

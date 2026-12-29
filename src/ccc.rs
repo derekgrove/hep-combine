@@ -218,7 +218,10 @@ impl ChannelMatcher {
         if trimmed.is_empty() {
             return Err("ccc: empty group pattern".into());
         }
-        if let Some(inner) = trimmed.strip_prefix("rgx{").and_then(|s| s.strip_suffix('}')) {
+        if let Some(inner) = trimmed
+            .strip_prefix("rgx{")
+            .and_then(|s| s.strip_suffix('}'))
+        {
             let re = Regex::new(inner)
                 .map_err(|e| format!("ccc: invalid regex pattern '{pattern}': {e}"))?;
             return Ok(ChannelMatcher::Regex(re));
@@ -349,7 +352,8 @@ fn find_one_sided_crossing(
 
     for _ in 0..40 {
         let raw_cand = x0 + direction * step;
-        let hit_bound = (direction < 0.0 && raw_cand <= bound) || (direction > 0.0 && raw_cand >= bound);
+        let hit_bound =
+            (direction < 0.0 && raw_cand <= bound) || (direction > 0.0 && raw_cand >= bound);
         let cand = if hit_bound { bound } else { raw_cand };
 
         match eval_delta(cand) {
@@ -402,14 +406,7 @@ fn find_one_sided_crossing(
     } else {
         (outside_x, inside_x)
     };
-    let root = brentq(
-        &mut |v| eval_delta(v).unwrap_or(1e6),
-        a,
-        b,
-        1e-6,
-        1e-6,
-        60,
-    );
+    let root = brentq(&mut |v| eval_delta(v).unwrap_or(1e6), a, b, 1e-6, 1e-6, 60);
     match root {
         Ok(r) => {
             let at_b = bound.is_finite() && (r - bound).abs() <= 1e-6;
@@ -474,7 +471,9 @@ pub fn channel_compatibility_check(
     }
     if let Some(r0) = opts.fixed_signal_strength {
         if !r0.is_finite() {
-            return Err(format!("ccc: fixed_signal_strength must be finite, got {r0}"));
+            return Err(format!(
+                "ccc: fixed_signal_strength must be finite, got {r0}"
+            ));
         }
     }
 
@@ -567,7 +566,11 @@ pub fn channel_compatibility_check(
     let mut matcher_hits: Vec<usize> = vec![0; matchers.len()];
 
     for ch in &signal_channels {
-        let gname = match matchers.iter().enumerate().find(|(_, (_, _, m))| m.is_match(ch)) {
+        let gname = match matchers
+            .iter()
+            .enumerate()
+            .find(|(_, (_, _, m))| m.is_match(ch))
+        {
             Some((m_idx, (name, _, _))) => {
                 matcher_hits[m_idx] += 1;
                 name.clone()
@@ -604,7 +607,8 @@ pub fn channel_compatibility_check(
         (opts.r_min, opts.r_max)
     };
     nom_model.bounds[orig_poi_idx] = nom_bounds;
-    nom_model.initial[orig_poi_idx] = nom_model.initial[orig_poi_idx].clamp(nom_bounds.0, nom_bounds.1);
+    nom_model.initial[orig_poi_idx] =
+        nom_model.initial[orig_poi_idx].clamp(nom_bounds.0, nom_bounds.1);
 
     let nom_fixed: Vec<(String, f64)> = match opts.fixed_signal_strength {
         Some(r0) => vec![(orig_poi_name.clone(), r0)],
@@ -619,31 +623,33 @@ pub fn channel_compatibility_check(
         s0[orig_poi_idx] = 0.0_f64.clamp(nom_bounds.0, nom_bounds.1);
         nom_starts.push(s0);
     }
-    let nominal_fit = best_fit_multi_start(&nom_model, &nom_fixed, &nom_starts, opts.tolerance, log)?;
+    let nominal_fit =
+        best_fit_multi_start(&nom_model, &nom_fixed, &nom_starts, opts.tolerance, log)?;
     if !nominal_fit.nll.is_finite() {
         return Err("ccc: nominal fit produced non-finite NLL".into());
     }
     let r_nominal = nominal_fit.point[orig_poi_idx];
-    let (r_nominal_sigma, r_nominal_err_lo, r_nominal_err_hi) = if opts.fixed_signal_strength.is_some() {
-        (0.0, 0.0, 0.0)
-    } else {
-        let sig = nominal_fit
-            .names
-            .iter()
-            .position(|n| n == &orig_poi_name)
-            .map(|i| nominal_fit.errors[i])
-            .unwrap_or(0.0);
-        let nom_metric = Metric::from_model(&nom_model, &nominal_fit.point, &nom_fixed);
-        let ((elo, _), (ehi, _)) = profile_param_interval(
-            &nom_model,
-            &nominal_fit,
-            nom_metric.as_ref(),
-            &orig_poi_name,
-            orig_poi_idx,
-            PROFILE_RISE_1SIGMA,
-        );
-        (sig, elo, ehi)
-    };
+    let (r_nominal_sigma, r_nominal_err_lo, r_nominal_err_hi) =
+        if opts.fixed_signal_strength.is_some() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let sig = nominal_fit
+                .names
+                .iter()
+                .position(|n| n == &orig_poi_name)
+                .map(|i| nominal_fit.errors[i])
+                .unwrap_or(0.0);
+            let nom_metric = Metric::from_model(&nom_model, &nominal_fit.point, &nom_fixed);
+            let ((elo, _), (ehi, _)) = profile_param_interval(
+                &nom_model,
+                &nominal_fit,
+                nom_metric.as_ref(),
+                &orig_poi_name,
+                orig_poi_idx,
+                PROFILE_RISE_1SIGMA,
+            );
+            (sig, elo, ehi)
+        };
 
     // 2. Build alternate split-r_c model, preserving nesting by substituting `orig_poi_idx -> r_g`
     //    or composing multiplicatively with existing `YieldScale::Expr` / other-POI scales (`TOY-17`).
@@ -760,8 +766,7 @@ pub fn channel_compatibility_check(
             warm_start[k] = val.clamp(lo, hi);
         }
     }
-    for (g_idx, (&pidx, &(g_lo, g_hi))) in
-        group_param_indices.iter().zip(&group_bounds).enumerate()
+    for (g_idx, (&pidx, &(g_lo, g_hi))) in group_param_indices.iter().zip(&group_bounds).enumerate()
     {
         let init_val = if group_uses_orig_poi_sub[g_idx] {
             r_nominal
@@ -776,7 +781,8 @@ pub fn channel_compatibility_check(
         alt_start_1[pidx] = 1.0_f64.clamp(g_lo, g_hi);
     }
     let alt_starts = vec![warm_start.clone(), alt_start_1];
-    let mut alternate_fit = best_fit_multi_start(&alt_model, &[], &alt_starts, opts.tolerance, log)?;
+    let mut alternate_fit =
+        best_fit_multi_start(&alt_model, &[], &alt_starts, opts.tolerance, log)?;
     if !alternate_fit.nll.is_finite() {
         return Err("ccc: alternate split-r fit produced non-finite NLL".into());
     }
@@ -885,7 +891,12 @@ pub fn channel_compatibility_check(
             if dnu == 0.0 || !dnu.is_finite() {
                 continue;
             }
-            let var_b = nu_nom[b].max(0.0) + if alt_model.bb[b] { mc_err_nom[b] * mc_err_nom[b] } else { 0.0 };
+            let var_b = nu_nom[b].max(0.0)
+                + if alt_model.bb[b] {
+                    mc_err_nom[b] * mc_err_nom[b]
+                } else {
+                    0.0
+                };
             fisher_exp += (dnu * dnu) / var_b.max(1e-12);
         }
         let sigma_exp = if fisher_exp > 0.0 && fisher_exp.is_finite() {

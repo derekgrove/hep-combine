@@ -65,8 +65,11 @@ fn pdf04_generic_bin_integrals_exact_and_fast_320_bins() {
         lambda: ParamRef::Param(0),
     });
     let gen_pdf = Pdf::Generic(
-        GenericPdf::from_str("exp(@1 * @0)", vec![GenericArg::Obs(0), GenericArg::Param(ParamRef::Param(0))])
-            .expect("parse generic exp"),
+        GenericPdf::from_str(
+            "exp(@1 * @0)",
+            vec![GenericArg::Obs(0), GenericArg::Param(ParamRef::Param(0))],
+        )
+        .expect("parse generic exp"),
     );
 
     let params = [-0.045_f64];
@@ -81,7 +84,13 @@ fn pdf04_generic_bin_integrals_exact_and_fast_320_bins() {
     assert_eq!(p_gen.len(), n_bins);
     for b in 0..n_bins {
         assert_rel_close(&format!("bin prob[{b}]"), p_gen[b], p_exp[b], 1e-10, 1e-14);
-        assert_rel_close(&format!("bin grad[{b}]"), g_gen[b][0], g_exp[b][0], 1e-10, 1e-13);
+        assert_rel_close(
+            &format!("bin grad[{b}]"),
+            g_gen[b][0],
+            g_exp[b][0],
+            1e-10,
+            1e-13,
+        );
     }
 
     // Build 100k-count binned dataset from analytic Exponential(lambda = -0.045) and fit both models.
@@ -106,7 +115,10 @@ fn pdf04_generic_bin_integrals_exact_and_fast_320_bins() {
             _ => Pdf::Generic(
                 GenericPdf::from_str(
                     "exp(@1 * @0)",
-                    vec![GenericArg::Obs(0), GenericArg::Param(ParamRef::Param(c_idx))],
+                    vec![
+                        GenericArg::Obs(0),
+                        GenericArg::Param(ParamRef::Param(c_idx)),
+                    ],
                 )
                 .expect("parse generic exp"),
             ),
@@ -197,7 +209,13 @@ fn pdf04_generic_bin_integrals_exact_and_fast_320_bins() {
     }
     for b in 0..nb_var {
         let pb_ref = raw_i[b] / tot_i;
-        assert_rel_close(&format!("narrow peak prob[{b}]"), probs_fast[b], pb_ref, 1e-10, 1e-13);
+        assert_rel_close(
+            &format!("narrow peak prob[{b}]"),
+            probs_fast[b],
+            pb_ref,
+            1e-10,
+            1e-13,
+        );
         for j in 0..3 {
             let gb_ref = (raw_g[b][j] - pb_ref * tot_g[j]) / tot_i;
             assert_rel_close(
@@ -263,7 +281,11 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
             obs_idx: 0,
             x_min: 100.0,
             x_max: 150.0,
-            coeffs: vec![ParamRef::Const(1.0), ParamRef::Param(6), ParamRef::Const(0.15)],
+            coeffs: vec![
+                ParamRef::Const(1.0),
+                ParamRef::Param(6),
+                ParamRef::Const(0.15),
+            ],
             squared_coeffs: false,
         })
     };
@@ -280,8 +302,8 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
     let sampled_cols = full_nested_pdf
         .sample(&dom, &true_p, 20_000, &mut rng)
         .expect("sample 20k nested events");
-    let dataset = UnbinnedDataset::from_columns(vec!["x".into()], sampled_cols)
-        .expect("build 20k dataset");
+    let dataset =
+        UnbinnedDataset::from_columns(vec!["x".into()], sampled_cols).expect("build 20k dataset");
 
     let add_common_params = |m: &mut ParametricModel| {
         let p0 = m.add_poi("ns", 2000.0, (10.0, 50_000.0)).unwrap();
@@ -444,7 +466,13 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
         pp[j] += h;
         pm[j] -= h;
         let fd = (m_nested.nll(&pp) - m_nested.nll(&pm)) / (2.0 * h);
-        assert_rel_close(&format!("nested NLL grad[{j}] vs FD"), grad_nested[j], fd, 1e-6, 1e-6);
+        assert_rel_close(
+            &format!("nested NLL grad[{j}] vs FD"),
+            grad_nested[j],
+            fd,
+            1e-6,
+            1e-6,
+        );
     }
 
     // 2. Speed parity: 20k-event nested AddPdf fit vs flattened 4-component fit!
@@ -464,7 +492,13 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
     );
 
     assert!(fit_flat.converged && fit_nested.converged);
-    assert_rel_close("nested vs flat fit NLL", fit_nested.nll, fit_flat.nll, 1e-9, 1e-8);
+    assert_rel_close(
+        "nested vs flat fit NLL",
+        fit_nested.nll,
+        fit_flat.nll,
+        1e-9,
+        1e-8,
+    );
     for j in 0..eval_p.len() {
         assert_rel_close(
             &format!("nested vs flat fit param[{j}]"),
@@ -574,7 +608,13 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
     for (e, ((wn, gn), (wf, gf))) in peg_nested.iter().zip(&peg_flat).enumerate().take(100) {
         assert_eq!(wn, wf);
         for j in 0..eval_p.len() {
-            assert_rel_close(&format!("per_event_grad[{e}][{j}]"), gn[j], gf[j], 1e-11, 1e-11);
+            assert_rel_close(
+                &format!("per_event_grad[{e}][{j}]"),
+                gn[j],
+                gf[j],
+                1e-11,
+                1e-11,
+            );
         }
     }
 
@@ -587,7 +627,13 @@ fn pdf07_pdf17_pdf18_nested_add_pdf_prepared_parity_and_speed() {
     let w_fit_flat = fit_parametric_with(&m_w_flat, &[], None, &asym_opts, &quiet)
         .expect("weighted flat asymptotic_error fit");
     assert!(w_fit.converged && w_fit_flat.converged);
-    assert_rel_close("weighted nested vs flat NLL", w_fit.nll, w_fit_flat.nll, 1e-9, 1e-8);
+    assert_rel_close(
+        "weighted nested vs flat NLL",
+        w_fit.nll,
+        w_fit_flat.nll,
+        1e-9,
+        1e-8,
+    );
     assert!(w_fit.errors.iter().all(|e| e.is_finite() && *e >= 0.0));
     assert!(w_fit.errors[0] > 0.0 && w_fit.errors[1] > 0.0);
     for j in 0..eval_p.len() {
@@ -637,7 +683,13 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
             let p_ref = psb_pdf
                 .eval_norm_and_grad(&[xv], &dom, &psb_p, &mut g_ref)
                 .expect("eval ref psb");
-            assert_rel_close(&format!("PSB({label}) p({xv})"), p_prep, p_ref, 1e-12, 1e-14);
+            assert_rel_close(
+                &format!("PSB({label}) p({xv})"),
+                p_prep,
+                p_ref,
+                1e-12,
+                1e-14,
+            );
             for j in 0..2 {
                 assert_rel_close(
                     &format!("PSB({label}) grad[{j}]({xv})"),
@@ -665,12 +717,20 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
                     .eval_log_norm_batch(&[&xs_psb], &dom, &pm, None, &mut [])
                     .unwrap())
                 / (2.0 * h);
-            assert_rel_close(&format!("PSB({label}) batch grad[{j}]"), g_batch[j], fd, 1e-6, 1e-8);
+            assert_rel_close(
+                &format!("PSB({label}) batch grad[{j}]"),
+                g_batch[j],
+                fd,
+                1e-6,
+                1e-8,
+            );
         }
         assert!(ll.is_finite());
     }
     // Inner integral error (sigma = 0) must propagate cleanly, NEVER be swallowed as 0.0.
-    assert!(psb_pdf.prepare(&[(100.0, 150.0)], &[125.0, 0.0], true).is_err());
+    assert!(psb_pdf
+        .prepare(&[(100.0, 150.0)], &[125.0, 0.0], true)
+        .is_err());
     assert!(psb_pdf
         .eval_log_norm_batch(&[&xs_psb], &[(100.0, 150.0)], &[125.0, 0.0], None, &mut [])
         .is_err());
@@ -706,7 +766,13 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
     }
     assert_rel_close("SumTwoExp LL", ll_s2e, ll_s2e_ref, 1e-12, 1e-12);
     for j in 0..3 {
-        assert_rel_close(&format!("SumTwoExp grad[{j}]"), g_s2e_batch[j], g_s2e_ref[j], 1e-11, 1e-11);
+        assert_rel_close(
+            &format!("SumTwoExp grad[{j}]"),
+            g_s2e_batch[j],
+            g_s2e_ref[j],
+            1e-11,
+            1e-11,
+        );
     }
 
     // --- C. ModZPdf (both plain BWZRedux and BWZRedux x Bernstein with xmin/xmax=None) ---
@@ -742,7 +808,13 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
     }
     assert_rel_close("ModZ x Bernstein LL", ll_mz, ll_mz_ref, 1e-12, 1e-12);
     for j in 0..5 {
-        assert_rel_close(&format!("ModZ x Bernstein grad[{j}]"), g_mz_batch[j], g_mz_ref[j], 1e-11, 1e-11);
+        assert_rel_close(
+            &format!("ModZ x Bernstein grad[{j}]"),
+            g_mz_batch[j],
+            g_mz_ref[j],
+            1e-11,
+            1e-11,
+        );
     }
 
     // --- D. ProdPdf (disjoint 2D with nested AddPdf, conditional 2D, and overlapping 1D AddPdf*Gauss) ---
@@ -791,7 +863,13 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
     }
     assert_rel_close("ProdPdf 2D LL", ll_2d, ll_2d_ref, 1e-12, 1e-12);
     for j in 0..5 {
-        assert_rel_close(&format!("ProdPdf 2D grad[{j}]"), g_2d[j], g_2d_ref[j], 1e-11, 1e-11);
+        assert_rel_close(
+            &format!("ProdPdf 2D grad[{j}]"),
+            g_2d[j],
+            g_2d_ref[j],
+            1e-11,
+            1e-11,
+        );
     }
 
     // Overlapping 1D ProdPdf: AddPdf(x) * Gaussian(x)
@@ -831,7 +909,13 @@ fn pdf15_pdf07_parametric_shape_bin_sum_two_exp_prod_modz_prepared() {
     }
     assert_rel_close("ProdPdf overlap LL", ll_ov, ll_ov_ref, 1e-12, 1e-12);
     for j in 0..5 {
-        assert_rel_close(&format!("ProdPdf overlap grad[{j}]"), g_ov[j], g_ov_ref[j], 1e-10, 1e-10);
+        assert_rel_close(
+            &format!("ProdPdf overlap grad[{j}]"),
+            g_ov[j],
+            g_ov_ref[j],
+            1e-10,
+            1e-10,
+        );
     }
 }
 
@@ -858,7 +942,11 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
     let params = [125.0, 2.5, 1.8];
 
     // 1. Analytic child-derivative gradients vs central FD (< 1e-6 relative) across all 3 buffer strategies.
-    for strat in [BufferStrategy::Extend, BufferStrategy::Mirror, BufferStrategy::Flat] {
+    for strat in [
+        BufferStrategy::Extend,
+        BufferStrategy::Mirror,
+        BufferStrategy::Flat,
+    ] {
         let fft_s = fft_bw.clone().with_buffer_strategy(strat);
         for &xv in &[118.0_f64, 123.5, 125.0, 127.5, 134.0] {
             let mut g = vec![0.0; 3];
@@ -902,12 +990,20 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
     .with_buffer_fraction(0.2);
     for &xv in &[120.0_f64, 125.0, 129.0] {
         let mut g = vec![0.0; 1];
-        let _ = shared_fft.density_and_grad(xv, dom[0], &[2.0], &mut g).unwrap();
+        let _ = shared_fft
+            .density_and_grad(xv, dom[0], &[2.0], &mut g)
+            .unwrap();
         let h = 1e-5;
         let fd = (shared_fft.density(xv, dom[0], &[2.0 + h]).unwrap()
             - shared_fft.density(xv, dom[0], &[2.0 - h]).unwrap())
             / (2.0 * h);
-        assert_rel_close(&format!("FftConv shared-param grad at x={xv}"), g[0], fd, 1e-6, 1e-7);
+        assert_rel_close(
+            &format!("FftConv shared-param grad at x={xv}"),
+            g[0],
+            fd,
+            1e-6,
+            1e-7,
+        );
     }
 
     // 3. bin_integrals_and_grad analytic gradients vs central FD (< 1e-6 relative).
@@ -923,7 +1019,13 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
         let (p_minus, _) = fft_bw.bin_integrals_and_grad(&bin_edges, &pm).unwrap();
         for b in 0..probs.len() {
             let fd = (p_plus[b] - p_minus[b]) / (2.0 * h);
-            assert_rel_close(&format!("FftConv bin_grad[{b}][{j}]"), grads[b][j], fd, 1e-6, 1e-7);
+            assert_rel_close(
+                &format!("FftConv bin_grad[{b}][{j}]"),
+                grads[b][j],
+                fd,
+                1e-6,
+                1e-7,
+            );
         }
     }
 
@@ -945,7 +1047,13 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
 
     // Warm the cache on fft_exp_01
     let p149_orig = fft_exp_01.density(149.0, dom[0], &[]).unwrap();
-    assert_rel_close("PDF-02 bufFrac=0.1 p(149)", p149_orig, 0.013_952_141_63, 2e-3, 1e-5);
+    assert_rel_close(
+        "PDF-02 bufFrac=0.1 p(149)",
+        p149_orig,
+        0.013_952_141_63,
+        2e-3,
+        1e-5,
+    );
 
     // Clone preserves warm cache (1000 evals on clone take < 5 ms locally, vs ~5+ s uncached).
     let fft_cloned = fft_exp_01.clone();
@@ -964,19 +1072,31 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
     // Builder mutation on clone invalidates cache properly and reproduces RooFit bufFrac=0.2 oracle!
     let fft_02 = fft_exp_01.clone().with_buffer_fraction(0.2);
     let p149_02 = fft_02.density(149.0, dom[0], &[]).unwrap();
-    assert_rel_close("PDF-02 bufFrac=0.2 p(149)", p149_02, 0.004_000_687_608, 2e-3, 1e-5);
+    assert_rel_close(
+        "PDF-02 bufFrac=0.2 p(149)",
+        p149_02,
+        0.004_000_687_608,
+        2e-3,
+        1e-5,
+    );
 
     // 5. eval_unnorm_and_grad never returns 0.0 or depends on cache history when norm_domain is None.
     assert!(
-        fft_exp_01.try_eval_unnorm_and_grad(&[125.0], &[], &mut []).is_err(),
+        fft_exp_01
+            .try_eval_unnorm_and_grad(&[125.0], &[], &mut [])
+            .is_err(),
         "try_eval_unnorm_and_grad must error when norm_domain is None even with warm cache"
     );
     assert!(
-        fft_exp_01.eval_unnorm_and_grad(&[125.0], &[], &mut []).is_nan(),
+        fft_exp_01
+            .eval_unnorm_and_grad(&[125.0], &[], &mut [])
+            .is_nan(),
         "eval_unnorm_and_grad must return NaN (not 0.0) when norm_domain is None"
     );
     let fft_with_dom = fft_exp_01.clone().with_norm_domain(100.0, 150.0);
-    let v_unnorm = fft_with_dom.try_eval_unnorm_and_grad(&[149.0], &[], &mut []).unwrap();
+    let v_unnorm = fft_with_dom
+        .try_eval_unnorm_and_grad(&[149.0], &[], &mut [])
+        .unwrap();
     assert_rel_close("FftConv with norm_domain", v_unnorm, p149_orig, 1e-13, 0.0);
 
     // 6. Benchmark 20k-event BW⊗Gauss + Exponential unbinned fit (PDF-11 end-to-end speed).
@@ -1008,7 +1128,9 @@ fn pdf11_fft_conv_analytic_child_derivs_clone_cache_and_domain_guard() {
         mode: AddMode::Extended,
     });
     let fft_true = [4000.0, 16000.0, 125.0, 2.2, 1.5, -0.03];
-    let fft_cols = fft_mix.sample(&dom, &fft_true, 20_000, &mut rng_fft).unwrap();
+    let fft_cols = fft_mix
+        .sample(&dom, &fft_true, 20_000, &mut rng_fft)
+        .unwrap();
     let fft_ds = UnbinnedDataset::from_columns(vec!["x".into()], fft_cols).unwrap();
     let mut m_fft = ParametricModel::new();
     let f_ns = m_fft.add_poi("ns", 3500.0, (10.0, 50_000.0)).unwrap();
@@ -1225,19 +1347,40 @@ fn pdf14_landau_chebyshev_accuracy_left_tail_and_speed() {
             ((1.0 - c_got) - (1.0 - c_ref)).abs() / (1.0 - c_ref).abs().max(1e-300)
         };
         assert!(rel_p < 1e-12, "PDF-14 pdf rel err {rel_p:.3e} at lam={lam}");
-        assert!(rel_dp < 1e-12, "PDF-14 dpdf rel err {rel_dp:.3e} at lam={lam}");
+        assert!(
+            rel_dp < 1e-12,
+            "PDF-14 dpdf rel err {rel_dp:.3e} at lam={lam}"
+        );
         assert!(rel_c < 1e-11, "PDF-14 cdf rel err {rel_c:.3e} at lam={lam}");
     }
 
     // 2. Smooth PDF-08 deep left tail around lam = -5, -6, -7, -7.5, -10.
-    assert_rel_close("PDF-08 landau(-5)", landau_pdf(-5.0), 5.729_968_270_573e-24, 1e-9, 0.0);
-    assert_rel_close("PDF-08 landau(-6)", landau_pdf(-6.0), 1.705_107_444_785e-64, 1e-9, 0.0);
+    assert_rel_close(
+        "PDF-08 landau(-5)",
+        landau_pdf(-5.0),
+        5.729_968_270_573e-24,
+        1e-9,
+        0.0,
+    );
+    assert_rel_close(
+        "PDF-08 landau(-6)",
+        landau_pdf(-6.0),
+        1.705_107_444_785e-64,
+        1e-9,
+        0.0,
+    );
     let (lp_m10, dlp_m10) = landau_log_pdf_and_deriv(-10.0);
     assert!(lp_m10.is_finite() && lp_m10 < -8000.0 && dlp_m10 > 0.0);
     let (lp_above, dlp_above) = landau_log_pdf_and_deriv(-7.499);
     let (lp_below, dlp_below) = landau_log_pdf_and_deriv(-7.501);
     let fd_seam = (lp_above - lp_below) / 0.002;
-    assert_rel_close("PDF-08 seam deriv at -7.5", 0.5 * (dlp_above + dlp_below), fd_seam, 1e-3, 1e-3);
+    assert_rel_close(
+        "PDF-08 seam deriv at -7.5",
+        0.5 * (dlp_above + dlp_below),
+        fd_seam,
+        1e-3,
+        1e-3,
+    );
 
     // 3. Benchmark 20k-event unbinned Landau fit vs BifurGauss fit.
     let dom = [(0.0_f64, 100.0_f64)];
@@ -1482,23 +1625,53 @@ fn par18_parametric_profile_fast_path_binned_scratch_and_multidim_parity() {
         max: 240.0,
         n_points: 7,
     }];
-    let grid = multidim_grid_parametric(&model, &specs, &[], &quiet)
-        .expect("multidim_grid_parametric 1D");
+    let grid =
+        multidim_grid_parametric(&model, &specs, &[], &quiet).expect("multidim_grid_parametric 1D");
     let prof = profile_nll_1d_parametric(&model, "ns", &grid.axes[0], &[], &quiet)
         .expect("profile_nll_1d_parametric");
-    let singles = singles_parametric(&model, &["ns".to_string()], &[], &quiet)
-        .expect("singles_parametric");
+    let singles =
+        singles_parametric(&model, &["ns".to_string()], &[], &quiet).expect("singles_parametric");
 
     assert_eq!(grid.points.len(), prof.len());
     for (gp, &(_, td_prof, conv_prof)) in grid.points.iter().zip(&prof) {
         assert!(gp.converged && conv_prof);
-        assert_rel_close("PAR-18 grid vs profile 2dNLL", gp.two_delta_nll, td_prof, 1e-7, 1e-7);
+        assert_rel_close(
+            "PAR-18 grid vs profile 2dNLL",
+            gp.two_delta_nll,
+            td_prof,
+            1e-7,
+            1e-7,
+        );
     }
     assert_eq!(grid.singles.len(), 1);
-    assert_rel_close("PAR-18 singles lo_68", grid.singles[0].lo_68, singles[0].lo_68, 1e-7, 1e-6);
-    assert_rel_close("PAR-18 singles hi_68", grid.singles[0].hi_68, singles[0].hi_68, 1e-7, 1e-6);
-    assert_rel_close("PAR-18 singles lo_95", grid.singles[0].lo_95, singles[0].lo_95, 1e-7, 1e-6);
-    assert_rel_close("PAR-18 singles hi_95", grid.singles[0].hi_95, singles[0].hi_95, 1e-7, 1e-6);
+    assert_rel_close(
+        "PAR-18 singles lo_68",
+        grid.singles[0].lo_68,
+        singles[0].lo_68,
+        1e-7,
+        1e-6,
+    );
+    assert_rel_close(
+        "PAR-18 singles hi_68",
+        grid.singles[0].hi_68,
+        singles[0].hi_68,
+        1e-7,
+        1e-6,
+    );
+    assert_rel_close(
+        "PAR-18 singles lo_95",
+        grid.singles[0].lo_95,
+        singles[0].lo_95,
+        1e-7,
+        1e-6,
+    );
+    assert_rel_close(
+        "PAR-18 singles hi_95",
+        grid.singles[0].hi_95,
+        singles[0].hi_95,
+        1e-7,
+        1e-6,
+    );
 
     // 3. Verify thread-local binned scratch produces identical results under Rayon concurrency.
     let pts: Vec<[f64; 4]> = (0..64)
@@ -1514,7 +1687,11 @@ fn par18_parametric_profile_fast_path_binned_scratch_and_multidim_parity() {
     let seq: Vec<(f64, Vec<f64>)> = pts.iter().map(|p| model.nll_and_grad(p)).collect();
     let par: Vec<(f64, Vec<f64>)> = pts.par_iter().map(|p| model.nll_and_grad(p)).collect();
     for (k, ((ns, gs), (np, gp))) in seq.iter().zip(&par).enumerate() {
-        assert_eq!(ns.to_bits(), np.to_bits(), "binned scratch NLL mismatch at {k}");
+        assert_eq!(
+            ns.to_bits(),
+            np.to_bits(),
+            "binned scratch NLL mismatch at {k}"
+        );
         assert_eq!(gs, gp, "binned scratch grad mismatch at {k}");
     }
 }

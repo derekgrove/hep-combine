@@ -50,7 +50,10 @@ struct Entry {
 /// The findings for `model`: lnN factors beyond `max_kappa`, same-sided factors, cells with MC error above their
 /// yield, and empty bins whose MC-stat parameter can pin them at zero. Lists show the `show` most common names.
 pub fn lint(model: &Model, max_kappa: f64, show: usize) -> Vec<String> {
-    lint_coded(model, max_kappa, show).into_iter().map(|(_, text)| text).collect()
+    lint_coded(model, max_kappa, show)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
 }
 
 /// `lint`'s findings, each with the code of its check: `lintLargeKappa`, `lintSameSidedKappa`,
@@ -117,11 +120,14 @@ pub fn lint_coded(model: &Model, max_kappa: f64, show: usize) -> Vec<(&'static s
             .filter(|&i| model.rel_err[i] > 1.0)
             .collect();
         if !over.is_empty() {
-            findings.push(("lintMcErrorAboveYield", format!(
-                "{} cells with MC error above their yield: {}",
-                over.len(),
-                most_common(over.iter().map(|&i| model.cells[i].1.clone()), show),
-            )));
+            findings.push((
+                "lintMcErrorAboveYield",
+                format!(
+                    "{} cells with MC error above their yield: {}",
+                    over.len(),
+                    most_common(over.iter().map(|&i| model.cells[i].1.clone()), show),
+                ),
+            ));
         }
         let nu = model.cell_yields(&model.initial);
         // yield reachable at |theta| = 1 on every lnN: exp(sum of the largest |log kappa| on the cell)

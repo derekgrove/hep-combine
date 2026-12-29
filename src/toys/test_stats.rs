@@ -90,7 +90,9 @@ impl TestStatKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "lhc" | "modifiedprofilelikelihood" | "mpl" | "atlas" => Ok(TestStatKind::Lhc),
             "lhcfc" | "signflipprofilelikelihood" | "sfpl" => Ok(TestStatKind::LhcFc),
-            "profile" | "profilelikelihood" | "pl" | "profilefc" | "fc" => Ok(TestStatKind::Profile),
+            "profile" | "profilelikelihood" | "pl" | "profilefc" | "fc" => {
+                Ok(TestStatKind::Profile)
+            }
             "lep" | "simplelikelihoodratio" | "slr" => Ok(TestStatKind::Lep),
             "tev" | "ratioofprofiledlikelihoods" | "ropl" => Ok(TestStatKind::Tev),
             "mlz" | "q0" | "discovery" => Ok(TestStatKind::Mlz),
@@ -375,7 +377,9 @@ pub(crate) fn evaluate_fc_profile_with_hat_hint_and_metric(
     metric: Option<&fit::Metric>,
 ) -> Result<(f64, f64), String> {
     if !mu.is_finite() {
-        return Err(format!("evaluate_test_stat({ctx}): mu must be finite, got {mu}"));
+        return Err(format!(
+            "evaluate_test_stat({ctx}): mu must be finite, got {mu}"
+        ));
     }
     let poi_idx = model.primary_poi();
     let poi_name = model.names[poi_idx].clone();
@@ -603,11 +607,7 @@ fn poi_lower_bound_override(
     }
 }
 
-fn poi_span_override(
-    model: &Model,
-    poi_idx: usize,
-    mu: f64,
-) -> Option<(usize, (f64, f64))> {
+fn poi_span_override(model: &Model, poi_idx: usize, mu: f64) -> Option<(usize, (f64, f64))> {
     let (lo, hi) = model.bounds[poi_idx];
     let new_lo = if mu < lo { mu } else { lo };
     let new_hi = if mu > hi {
@@ -647,7 +647,8 @@ fn unconstrained_best(
     metric: Option<&fit::Metric>,
 ) -> Result<(f64, Vec<f64>), String> {
     let valid_hint = gen_hint.filter(|h| h.len() == model.names.len());
-    let first = fast_minimize_with_bounds_and_metric(model, &[], valid_hint, bound_overrides, metric);
+    let first =
+        fast_minimize_with_bounds_and_metric(model, &[], valid_hint, bound_overrides, metric);
     let mut best: Option<(f64, Vec<f64>, bool)> = None;
     let mut first_err: Option<String> = None;
     let mut consider = |res: Result<(f64, Vec<f64>, bool), String>| match res {
@@ -757,7 +758,8 @@ pub(crate) fn fast_minimize_best_with_bounds_and_metric(
         return first.map(|(nll, pt, _)| (nll, pt));
     }
 
-    let fallback = fast_minimize_with_bounds_and_metric(model, fixed, None, bound_overrides, metric);
+    let fallback =
+        fast_minimize_with_bounds_and_metric(model, fixed, None, bound_overrides, metric);
     match (first, fallback) {
         (Ok((n1, p1, c1)), Ok((n2, p2, c2))) => {
             let pick_second = if !n1.is_finite() {
@@ -851,7 +853,8 @@ pub(crate) fn fast_minimize(
     fixed: &[(String, f64)],
     start: Option<&[f64]>,
 ) -> Result<(f64, Vec<f64>), String> {
-    fast_minimize_with_bounds_and_metric(model, fixed, start, &[], None).map(|(nll, pt, _)| (nll, pt))
+    fast_minimize_with_bounds_and_metric(model, fixed, start, &[], None)
+        .map(|(nll, pt, _)| (nll, pt))
 }
 
 /// Lightweight box-constrained NLL minimizer supporting per-parameter `bound_overrides` and
@@ -928,8 +931,7 @@ pub(crate) fn fast_minimize_with_bounds_and_metric(
     // First-order profile tangent warm-start when fixing parameters from an unconstrained point.
     if let (Some(start_pt), Some(m)) = (start, metric) {
         if !fixed_updates.is_empty() {
-            if let Some(pred_full) =
-                m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
+            if let Some(pred_full) = m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
             {
                 let nll_raw = model.nll(&full);
                 let nll_pred = model.nll(&pred_full);

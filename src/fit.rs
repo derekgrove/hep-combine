@@ -312,11 +312,7 @@ impl Metric {
     ///
     /// Falls back gracefully to finite-difference [`hessian_fg`] if any exact HVP entry is
     /// non-finite, and returns `None` if there are no free parameters or the Hessian is non-finite.
-    pub fn from_model(
-        model: &Model,
-        point: &[f64],
-        fixed: &[(String, f64)],
-    ) -> Option<Self> {
+    pub fn from_model(model: &Model, point: &[f64], fixed: &[(String, f64)]) -> Option<Self> {
         use rayon::prelude::*;
 
         if point.len() != model.names.len() {
@@ -499,7 +495,11 @@ impl Metric {
             if !delta.is_finite() {
                 return None;
             }
-            let (lo, hi) = if bounds_by_full { bounds[idx] } else { bounds[r] };
+            let (lo, hi) = if bounds_by_full {
+                bounds[idx]
+            } else {
+                bounds[r]
+            };
             let val = (base_point[idx] - delta).clamp(lo, hi);
             if !val.is_finite() {
                 return None;
@@ -635,7 +635,8 @@ pub fn random_starts(model: &Model, starts: usize, seed: u64, spread: f64) -> Ve
                         if s % 2 == 1 {
                             span_lo + rng.uniform() * (span_hi - span_lo)
                         } else {
-                            let center = if s % 4 == 2 && lo < 0.0 && hi > 0.0 && init.abs() > 1e-6 {
+                            let center = if s % 4 == 2 && lo < 0.0 && hi > 0.0 && init.abs() > 1e-6
+                            {
                                 -init
                             } else {
                                 init
@@ -832,7 +833,9 @@ where
                                     if let (Some(gu_h), Some(gd_h)) =
                                         (eval_ok(state, &up), eval_ok(state, &down))
                                     {
-                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
+                                        return (0..n)
+                                            .map(|k| (gu_h[k] - gd_h[k]) / d_safe)
+                                            .collect();
                                     }
                                 }
                                 up[i] = x[i] + h;
@@ -874,7 +877,9 @@ where
                                     if let (Some(gu_h), Some(gd_h)) =
                                         (eval_ok(state, &up), eval_ok(state, &down))
                                     {
-                                        return (0..n).map(|k| (gu_h[k] - gd_h[k]) / d_safe).collect();
+                                        return (0..n)
+                                            .map(|k| (gu_h[k] - gd_h[k]) / d_safe)
+                                            .collect();
                                     }
                                 }
                                 up[i] = x[i] + h;
@@ -1269,10 +1274,7 @@ fn check_spd_and_invert_free(
             let hv = crate::krylov::hvp(model, point, &e_i);
             let exact_diag = hv[model_k];
             let scale = point[model_k].abs().max(1.0);
-            if !exact_diag.is_finite()
-                || exact_diag <= 0.0
-                || exact_diag * scale * scale <= 1e-14
-            {
+            if !exact_diag.is_finite() || exact_diag <= 0.0 || exact_diag * scale * scale <= 1e-14 {
                 return (false, None);
             }
         }
@@ -1389,10 +1391,7 @@ struct ResolvedFixed {
 /// Resolve `fixed` (including optional BB-lite bin overrides `prop_bin...`) and `model.constant`
 /// into an optional cloned model with `bb_frozen` applied, unique `(model_idx, value)` held pairs,
 /// and ascending `free` model parameter indices.
-fn resolve_fixed_and_bb(
-    model: &Model,
-    fixed: &[(String, f64)],
-) -> EngineResult<ResolvedFixed> {
+fn resolve_fixed_and_bb(model: &Model, fixed: &[(String, f64)]) -> EngineResult<ResolvedFixed> {
     let mut bb_overrides: Vec<(usize, f64)> = Vec::new();
     let mut held: Vec<(usize, f64)> = Vec::with_capacity(fixed.len() + model.constant.len());
     for (name, val) in fixed {
@@ -1809,11 +1808,7 @@ fn compute_covariance_from_hessian(
 /// Evaluate the Hessian and inverse-Hessian covariance of `model` at `point` with `fixed` held
 /// (using the same finite-difference Hessian, bound active-set masking, and `EXT-16`/`EXT-26`
 /// SPD verification as [`fit`]).
-pub fn hesse(
-    model: &Model,
-    point: &[f64],
-    fixed: &[(String, f64)],
-) -> Result<Covariance, String> {
+pub fn hesse(model: &Model, point: &[f64], fixed: &[(String, f64)]) -> Result<Covariance, String> {
     hesse_typed(model, point, fixed).map_err(String::from)
 }
 
@@ -2047,7 +2042,11 @@ fn run_lbfgs_with_rev19_retry(
                     let d = diag[idx];
                     if d.is_finite() && d > 0.0 {
                         let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
-                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                        if (0.05..=20.0).contains(&s) {
+                            1.0
+                        } else {
+                            s
+                        }
                     } else {
                         scales[k]
                     }
@@ -2059,8 +2058,7 @@ fn run_lbfgs_with_rev19_retry(
                 .map(|(&a, &b)| (a / b).max(b / a))
                 .fold(1.0_f64, f64::max);
             if max_ratio > 10.0 {
-                let (x2, res2) =
-                    run_lbfgs_scaled(eval, &x, bounds, &curv_scales, opts, f_shift);
+                let (x2, res2) = run_lbfgs_scaled(eval, &x, bounds, &curv_scales, opts, f_shift);
                 if res2.f.is_finite() && res2.f <= res.f {
                     x = x2;
                     res = res2;
@@ -2104,12 +2102,7 @@ fn solve_newton_system(
 }
 
 /// Recompute EDM `0.5 * g_move^T H_move^-1 g_move` consistent with `h` (`PROP-01`).
-fn compute_newton_edm(
-    h: &DMatrix<f64>,
-    x: &[f64],
-    grad: &[f64],
-    bounds: &[(f64, f64)],
-) -> f64 {
+fn compute_newton_edm(h: &DMatrix<f64>, x: &[f64], grad: &[f64], bounds: &[(f64, f64)]) -> f64 {
     let n = x.len();
     if h.nrows() != n
         || h.ncols() != n
@@ -2193,10 +2186,7 @@ fn run_newton_loop(
                 let max_diag = (0..n)
                     .map(|i| ex.matrix[(i, i)].abs())
                     .fold(1.0_f64, f64::max);
-                if ex.is_finite()
-                    && max_diag.is_finite()
-                    && ex.max_asymmetry <= 1e-8 * max_diag
-                {
+                if ex.is_finite() && max_diag.is_finite() && ex.max_asymmetry <= 1e-8 * max_diag {
                     h = ex.matrix;
                     h_is_fd = false;
                 } else {
@@ -2428,7 +2418,10 @@ pub fn minimize_typed(
             if s.len() != n_params {
                 return Err(EngineError::invalid_argument(
                     "minimize",
-                    format!("start length ({}) does not match model ({n_params})", s.len()),
+                    format!(
+                        "start length ({}) does not match model ({n_params})",
+                        s.len()
+                    ),
                 ));
             }
             s.to_vec()
@@ -2470,8 +2463,7 @@ pub fn minimize_typed(
     // First-order profile tangent warm-start (accepted only when strictly improving value-only NLL).
     if let (Some(start_pt), Some(m)) = (start, metric) {
         if !fixed_updates.is_empty() {
-            if let Some(pred_full) =
-                m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
+            if let Some(pred_full) = m.predict_warm_start(start_pt, &fixed_updates, &free, &bounds)
             {
                 let mut warm_scratch = active_model.new_scratch();
                 let nll_raw = active_model.nll_with_scratch(&full, &mut warm_scratch);
@@ -2632,7 +2624,11 @@ pub fn minimize_typed(
                     let d = diag.get(idx).copied().unwrap_or(f64::NAN);
                     if d.is_finite() && d > 0.0 {
                         let s = (1.0 / d.sqrt()).clamp(1e-15, 1e15);
-                        if (0.05..=20.0).contains(&s) { 1.0 } else { s }
+                        if (0.05..=20.0).contains(&s) {
+                            1.0
+                        } else {
+                            s
+                        }
                     } else {
                         active_scales[k]
                     }
@@ -2882,14 +2878,8 @@ pub fn fit_with(
             .is_finite()
             .then_some(f_sat)
             .or_else(|| f0_raw.is_finite().then_some(f0_raw));
-        let (x_p1, res_p1) = run_lbfgs_with_rev19_retry(
-            &bounds,
-            &mut eval,
-            &x0,
-            &lbfgs_scales,
-            &phase1_opts,
-            f_ref,
-        );
+        let (x_p1, res_p1) =
+            run_lbfgs_with_rev19_retry(&bounds, &mut eval, &x0, &lbfgs_scales, &phase1_opts, f_ref);
         let raw_p1 = match f_ref {
             Some(s) if res_p1.f.is_finite() => res_p1.f + s,
             _ => res_p1.f,
@@ -2942,12 +2932,12 @@ pub fn fit_with(
             (p2.x, p2.h, p2.h_stale, p2.h_is_fd, p2.edm, p2.steps)
         } else {
             // Clean fallback to full-budget raw L-BFGS-B + FD Newton from the best point found so far.
-            let (fb_start, fb_best_f) = if f_cur.is_finite() && (!f0_raw.is_finite() || f_cur <= f0_raw)
-            {
-                (p2.x, f_cur)
-            } else {
-                (x0.clone(), f0_raw)
-            };
+            let (fb_start, fb_best_f) =
+                if f_cur.is_finite() && (!f0_raw.is_finite() || f_cur <= f0_raw) {
+                    (p2.x, f_cur)
+                } else {
+                    (x0.clone(), f0_raw)
+                };
             let fb_scales = compute_lbfgs_scales(model, &free, &fb_start, &bounds);
             let default_opts = lbfgs::Options::default();
             let (x_fb_lbfgs, res_fb) = run_lbfgs_with_rev19_retry(
@@ -2962,13 +2952,12 @@ pub fn fit_with(
                 "  L-BFGS-B (fallback): {} iterations, NLL {:.6}, {}",
                 res_fb.iterations, res_fb.f, res_fb.message
             ));
-            let newton_start = if res_fb.f.is_finite()
-                && (!fb_best_f.is_finite() || res_fb.f <= fb_best_f)
-            {
-                x_fb_lbfgs
-            } else {
-                fb_start
-            };
+            let newton_start =
+                if res_fb.f.is_finite() && (!fb_best_f.is_finite() || res_fb.f <= fb_best_f) {
+                    x_fb_lbfgs
+                } else {
+                    fb_start
+                };
             let fb_n = run_newton_loop(
                 model,
                 &full,
@@ -2994,14 +2983,8 @@ pub fn fit_with(
         }
     } else {
         let default_opts = lbfgs::Options::default();
-        let (x_lbfgs, res) = run_lbfgs_with_rev19_retry(
-            &bounds,
-            &mut eval,
-            &x0,
-            &lbfgs_scales,
-            &default_opts,
-            None,
-        );
+        let (x_lbfgs, res) =
+            run_lbfgs_with_rev19_retry(&bounds, &mut eval, &x0, &lbfgs_scales, &default_opts, None);
         log(&format!(
             "  L-BFGS-B: {} iterations, NLL {:.6}, {}",
             res.iterations, res.f, res.message
@@ -3060,8 +3043,7 @@ pub fn fit_with(
         );
 
     let eff_tol = tolerance.max(4.0 * f64::EPSILON * nll.abs().max(1.0));
-    let converged =
-        nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < eff_tol && free_is_pd;
+    let converged = nll.is_finite() && edm.is_finite() && edm >= 0.0 && edm < eff_tol && free_is_pd;
     let mut message = if converged {
         "converged".to_string()
     } else if !nll.is_finite() {

@@ -330,14 +330,8 @@ pub fn limit_map_with_options(
             v.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
         )
     };
-    let xr = opts
-        .x_range
-        .or(spec.x_range)
-        .unwrap_or_else(|| span(&mp));
-    let yr = opts
-        .y_range
-        .or(spec.y_range)
-        .unwrap_or_else(|| span(&dm));
+    let xr = opts.x_range.or(spec.x_range).unwrap_or_else(|| span(&mp));
+    let yr = opts.y_range.or(spec.y_range).unwrap_or_else(|| span(&dm));
     // `VAL-17`: fixed resolution linspace (400 x 400) so `[0, 1]` does not collapse to 2 points
     // and `[500, 3000]` does not wastefully rasterize 2501 x 2501 points.
     const MAP_GRID_RES: usize = 400;
@@ -739,26 +733,25 @@ fn resolve_band_points<'a>(
 
     let mut pts = Vec::with_capacity(limits.len());
     for (name, values) in limits {
-        let (x, mp, is_two_mass) = if let Some(xv) =
-            values.get("x").copied().filter(|v| v.is_finite())
-        {
-            let mp = values
-                .get("mass")
-                .copied()
-                .filter(|v| v.is_finite())
-                .unwrap_or(xv);
-            (xv, mp, false)
-        } else if let Some(mv) = values.get("mass").copied().filter(|v| v.is_finite()) {
-            (mv, mv, false)
-        } else if !susy && use_second_generic_token {
-            if let Some((a, b)) = two_tok(name) {
-                (b, a, false)
+        let (x, mp, is_two_mass) =
+            if let Some(xv) = values.get("x").copied().filter(|v| v.is_finite()) {
+                let mp = values
+                    .get("mass")
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(xv);
+                (xv, mp, false)
+            } else if let Some(mv) = values.get("mass").copied().filter(|v| v.is_finite()) {
+                (mv, mv, false)
+            } else if !susy && use_second_generic_token {
+                if let Some((a, b)) = two_tok(name) {
+                    (b, a, false)
+                } else {
+                    parse_band_point_with_mode(name, false)?
+                }
             } else {
-                parse_band_point_with_mode(name, false)?
-            }
-        } else {
-            parse_band_point_with_mode(name, susy)?
-        };
+                parse_band_point_with_mode(name, susy)?
+            };
         pts.push((name.as_str(), x, mp, is_two_mass, values));
     }
     Ok(pts)
@@ -865,12 +858,7 @@ pub fn limit_bands_with_options(
 
     // `VAL-12`: segment bands into contiguous finite positive runs so one missing or non-positive
     // mass point does not drop the entire band polygon while leaving it in the legend.
-    let draw_band = |c: &mut Canvas,
-                     band_name: &str,
-                     a: &[f64],
-                     b: &[f64],
-                     color: &str|
-     -> bool {
+    let draw_band = |c: &mut Canvas, band_name: &str, a: &[f64], b: &[f64], color: &str| -> bool {
         let mut skipped: Vec<&str> = Vec::new();
         let mut runs: Vec<Vec<usize>> = Vec::new();
         let mut cur: Vec<usize> = Vec::new();
@@ -1072,7 +1060,15 @@ pub fn stack(
     merge: &[Group],
     ext: &str,
 ) -> Result<Vec<PathBuf>, String> {
-    stack_with_options(diag, out, which, groups, merge, ext, &StackPlotOptions::default())
+    stack_with_options(
+        diag,
+        out,
+        which,
+        groups,
+        merge,
+        ext,
+        &StackPlotOptions::default(),
+    )
 }
 
 /// Like [`stack`], with configurable [`StackPlotOptions`] (`VAL-13`).
@@ -1091,9 +1087,8 @@ pub fn stack_with_options(
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let all = [Group::new("all", vec!["*".into()])];
     let groups = if groups.is_empty() { &all[..] } else { groups };
-    let is_signal_proc = |process: &str| -> bool {
-        diag.signal_processes.iter().any(|s| s == process)
-    };
+    let is_signal_proc =
+        |process: &str| -> bool { diag.signal_processes.iter().any(|s| s == process) };
     let mut written = Vec::new();
     for group in groups {
         let bins: Vec<usize> = (0..diag.bins.len())
@@ -1339,12 +1334,7 @@ pub fn stack_with_options(
 
         let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
         if !cms.is_empty() {
-            c.text(
-                0.08 * c.width,
-                0.06 * c.height,
-                cms,
-                &TextStyle::new(14.0),
-            );
+            c.text(0.08 * c.width, 0.06 * c.height, cms, &TextStyle::new(14.0));
         }
         let title = format!(
             "{}: {}",
@@ -1662,22 +1652,49 @@ mod tests {
     #[test]
     fn band_point_parsing_and_xlabels_support_single_and_two_mass_keys() {
         // Generic mode: single-mass and non-SUSY two-number keys do NOT subtract Δm or unpack >= 100000 (`VAL-14`).
-        assert_eq!(parse_band_point_with_mode("125", false).unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point_with_mode("ggH_125", false).unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point_with_mode("mH125", false).unwrap(), (125.0, 125.0, false));
-        assert_eq!(parse_band_point_with_mode("Zprime_1500p5", false).unwrap(), (1500.5, 1500.5, false));
-        assert_eq!(parse_band_point_with_mode("X_260_125", false).unwrap(), (260.0, 260.0, false));
-        assert_eq!(parse_band_point_with_mode("2000190", false).unwrap(), (2000190.0, 2000190.0, false));
+        assert_eq!(
+            parse_band_point_with_mode("125", false).unwrap(),
+            (125.0, 125.0, false)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("ggH_125", false).unwrap(),
+            (125.0, 125.0, false)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("mH125", false).unwrap(),
+            (125.0, 125.0, false)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("Zprime_1500p5", false).unwrap(),
+            (1500.5, 1500.5, false)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("X_260_125", false).unwrap(),
+            (260.0, 260.0, false)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("2000190", false).unwrap(),
+            (2000190.0, 2000190.0, false)
+        );
 
         // SUSY preset mode: Δm = mP - mLSP and packed mP*10000 + mLSP unpacking enabled.
-        assert_eq!(parse_band_point_with_mode("TChiWZ_200_190", true).unwrap(), (10.0, 200.0, true));
-        assert_eq!(parse_band_point_with_mode("2000190", true).unwrap(), (10.0, 200.0, true));
+        assert_eq!(
+            parse_band_point_with_mode("TChiWZ_200_190", true).unwrap(),
+            (10.0, 200.0, true)
+        );
+        assert_eq!(
+            parse_band_point_with_mode("2000190", true).unwrap(),
+            (10.0, 200.0, true)
+        );
 
         assert_eq!(limit_bands_xlabel(false, None), "Mass [GeV]");
         assert_eq!(limit_bands_xlabel(false, Some("generic")), "Mass [GeV]");
         assert_eq!(limit_bands_xlabel(false, Some("ggH")), "ggH mass [GeV]");
         assert_eq!(limit_bands_xlabel(true, None), r"$\Delta m$ [GeV]");
         assert_eq!(limit_bands_xlabel(true, Some("TChiWZ")), spec("TChiWZ").y);
-        assert_eq!(limit_bands_xlabel(true, Some("TSlepSlep")), spec("TSlepSlep").y);
+        assert_eq!(
+            limit_bands_xlabel(true, Some("TSlepSlep")),
+            spec("TSlepSlep").y
+        );
     }
 }

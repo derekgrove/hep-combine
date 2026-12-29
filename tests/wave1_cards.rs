@@ -84,7 +84,10 @@ pdf_index  discrete
     assert!(close(card.constrs[1].delta, 0.005, 1e-12));
 
     assert_eq!(card.constrs[2].name, "c_factory");
-    assert_eq!(card.constrs[2].args, vec!["r_0", "r_1", "r_2", "regularize[0.]"]);
+    assert_eq!(
+        card.constrs[2].args,
+        vec!["r_0", "r_1", "r_2", "regularize[0.]"]
+    );
     assert!(close(card.constrs[2].delta, 10.0, 1e-12));
 
     assert_eq!(card.constrs[3].name, "c_auto");
@@ -126,8 +129,18 @@ g1 group = lumi_2018 extra
     let p_valid = write_card(&dir, "valid.txt", valid_text);
     let rep = validate::validate(p_valid.to_str().unwrap(), &ValidateOptions::default());
     assert_eq!(rep.of("unknownDirective").count(), 0, "{:#?}", rep.findings);
-    assert_eq!(rep.of("notSupportedByHepCombine").count(), 0, "{:#?}", rep.findings);
-    assert_eq!(rep.of("officialToolStops").count(), 0, "{:#?}", rep.findings);
+    assert_eq!(
+        rep.of("notSupportedByHepCombine").count(),
+        0,
+        "{:#?}",
+        rep.findings
+    );
+    assert_eq!(
+        rep.of("officialToolStops").count(),
+        0,
+        "{:#?}",
+        rep.findings
+    );
     assert_eq!(rep.of("unknownName").count(), 0, "{:#?}", rep.findings);
     assert!(!rep.has_errors(), "{:#?}", rep.findings);
 
@@ -153,9 +166,23 @@ nuisance edit bogus_cmd * * lumi
 ";
     let p_bad = write_card(&dir, "bad.txt", bad_text);
     let rep_bad = validate::validate(p_bad.to_str().unwrap(), &ValidateOptions::default());
-    assert_eq!(rep_bad.of("unknownDirective").count(), 0, "{:#?}", rep_bad.findings);
-    assert!(rep_bad.of("badSyntax").count() >= 3, "{:#?}", rep_bad.findings);
-    assert_eq!(rep_bad.of("badNumber").count(), 1, "{:#?}", rep_bad.findings);
+    assert_eq!(
+        rep_bad.of("unknownDirective").count(),
+        0,
+        "{:#?}",
+        rep_bad.findings
+    );
+    assert!(
+        rep_bad.of("badSyntax").count() >= 3,
+        "{:#?}",
+        rep_bad.findings
+    );
+    assert_eq!(
+        rep_bad.of("badNumber").count(),
+        1,
+        "{:#?}",
+        rep_bad.findings
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -194,13 +221,21 @@ nuisance edit add procAB ch[0-9]+ regex_ch lnN 1.07
     assert!(lumi.effect(2).is_some());
     assert!(lumi.effect(3).is_some());
 
-    let special = card.lognormals.iter().find(|l| l.name == "special").unwrap();
+    let special = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "special")
+        .unwrap();
     // Only cell 4 (e+mu, procA) matched
     assert_eq!(special.effects.len(), 1);
     assert_eq!(special.effects[0].cell, 4);
     assert!(close(special.effects[0].kappa_up, 1.12, 1e-12));
 
-    let regex_ch = card.lognormals.iter().find(|l| l.name == "regex_ch").unwrap();
+    let regex_ch = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "regex_ch")
+        .unwrap();
     // Cells 1 (ch1, procAB) and 3 (ch10, procAB) matched `ch[0-9]+`
     let cells: Vec<usize> = regex_ch.effects.iter().map(|e| e.cell).collect();
     assert_eq!(cells, vec![1, 3]);
@@ -259,11 +294,27 @@ nuisance edit add bkg sr cr_new gmN 5 2.0
     assert!(close(s_ovw.effect(0).unwrap().1, 1.25, 1e-12));
 
     // unif option makes flat = true, lnU sets flat = true
-    assert!(card.lognormals.iter().find(|l| l.name == "s_flat").unwrap().flat);
-    assert!(card.lognormals.iter().find(|l| l.name == "s_lnu").unwrap().flat);
+    assert!(
+        card.lognormals
+            .iter()
+            .find(|l| l.name == "s_flat")
+            .unwrap()
+            .flat
+    );
+    assert!(
+        card.lognormals
+            .iter()
+            .find(|l| l.name == "s_lnu")
+            .unwrap()
+            .flat
+    );
 
     // shape & gmN
-    let s_shape = card.shape_systs.iter().find(|s| s.name == "s_shape").unwrap();
+    let s_shape = card
+        .shape_systs
+        .iter()
+        .find(|s| s.name == "s_shape")
+        .unwrap();
     assert_eq!(s_shape.kind, "shape");
     assert_eq!(s_shape.scales, vec![(0, 1.0)]);
 
@@ -311,7 +362,10 @@ nuisance edit drop sig ch1 nonexistent ifexists
     assert!(lumi.effect(0).is_none());
     // `only1` completely dropped and removed from `g1`
     assert!(!card.lognormals.iter().any(|l| l.name == "only1"));
-    assert_eq!(card.groups, vec![("g1".to_string(), vec!["lumi".to_string()])]);
+    assert_eq!(
+        card.groups,
+        vec![("g1".to_string(), vec!["lumi".to_string()])]
+    );
 
     // Missing drop without `ifexists` must error
     let bad = text.replace("ifexists", "");
@@ -351,14 +405,31 @@ nuisance edit rename alpha alpha_2018
 
     // `jec` was split: ch1 stays `jec`, ch2 moved to `jec_ch2`
     let jec = card.lognormals.iter().find(|l| l.name == "jec").unwrap();
-    let jec_ch2 = card.lognormals.iter().find(|l| l.name == "jec_ch2").unwrap();
-    assert_eq!(jec.effects.iter().map(|e| e.cell).collect::<Vec<_>>(), vec![0, 1]);
-    assert_eq!(jec_ch2.effects.iter().map(|e| e.cell).collect::<Vec<_>>(), vec![2, 3]);
+    let jec_ch2 = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "jec_ch2")
+        .unwrap();
+    assert_eq!(
+        jec.effects.iter().map(|e| e.cell).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    assert_eq!(
+        jec_ch2.effects.iter().map(|e| e.cell).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
 
     // `merge_b` merged into existing `merge_a` (and `merge_b` removed)
     assert!(!card.lognormals.iter().any(|l| l.name == "merge_b"));
-    let merge_a = card.lognormals.iter().find(|l| l.name == "merge_a").unwrap();
-    assert_eq!(merge_a.effects.iter().map(|e| e.cell).collect::<Vec<_>>(), vec![0, 2]);
+    let merge_a = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "merge_a")
+        .unwrap();
+    assert_eq!(
+        merge_a.effects.iter().map(|e| e.cell).collect::<Vec<_>>(),
+        vec![0, 2]
+    );
 
     // Chained shape rename records original template name `"sh_sys"` in `shape_rename_map`
     assert_eq!(
@@ -369,7 +440,10 @@ nuisance edit rename alpha alpha_2018
     );
 
     // Global `alpha -> alpha_2018` updated param, rateParam, formula args, param_rename_map, and group!
-    assert_eq!(card.param_rename_map.get("alpha").map(String::as_str), Some("alpha_2018"));
+    assert_eq!(
+        card.param_rename_map.get("alpha").map(String::as_str),
+        Some("alpha_2018")
+    );
     assert!(card.params.iter().any(|p| p.name == "alpha_2018"));
     assert!(card.rate_params.iter().any(|r| r.name == "alpha_2018"));
     assert_eq!(card.formulas[0].args, vec!["alpha_2018"]);
@@ -421,10 +495,18 @@ nuisance edit flip bkg ch1 fl_shape
     let card = datacard::parse("ops.txt", text).unwrap();
 
     // 1. changepdf
-    let to_flat = card.lognormals.iter().find(|l| l.name == "to_flat").unwrap();
+    let to_flat = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "to_flat")
+        .unwrap();
     assert!(to_flat.flat);
     assert!(!card.shape_systs.iter().any(|s| s.name == "sh_to_lnn"));
-    let sh_lnn = card.lognormals.iter().find(|l| l.name == "sh_to_lnn").unwrap();
+    let sh_lnn = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "sh_to_lnn")
+        .unwrap();
     assert!(!sh_lnn.flat);
     assert!(close(sh_lnn.effect(0).unwrap().1, 1.10, 1e-12));
 
@@ -470,7 +552,11 @@ nuisance edit flip bkg ch1 fl_shape
     assert!(card.constants.contains(&"bkg_lnn".to_string()));
 
     // 6. flip: inverts kappa_down & kappa_up (matching Combine NuisanceModifier.py::doFlipNuisance) and flags shape flip
-    let fl = card.lognormals.iter().find(|l| l.name == "fl_asym").unwrap();
+    let fl = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "fl_asym")
+        .unwrap();
     let (d0, u0) = fl.effect(0).unwrap();
     assert!(close(d0, 1.0 / 0.90, 1e-12) && close(u0, 1.0 / 1.15, 1e-12));
     let (d1, u1) = fl.effect(1).unwrap();
@@ -558,10 +644,7 @@ pdf_b discrete
         ic: Vec::new(),
     };
     let combined = combine_cards(
-        &[
-            (Some("y2017".into()), p1),
-            (Some("y2018".into()), p2),
-        ],
+        &[(Some("y2017".into()), p1), (Some("y2018".into()), p2)],
         &opts,
     )
     .expect("combine_cards succeeds");
@@ -586,7 +669,10 @@ pdf_b discrete
         .unwrap();
     assert_eq!(sr_shape.file, "../era1/hists_a.root");
     assert_eq!(sr_shape.histogram, "sr/$PROCESS");
-    assert_eq!(sr_shape.systematic.as_deref(), Some("sr/$PROCESS_$SYSTEMATIC"));
+    assert_eq!(
+        sr_shape.systematic.as_deref(),
+        Some("sr/$PROCESS_$SYSTEMATIC")
+    );
 
     let ws_shape = combined
         .shapes
@@ -616,7 +702,11 @@ pdf_b discrete
     assert!(sig_a_ids.windows(2).all(|w| w[0] == w[1]));
 
     // `jes` promoted from shape (card1) + lnN (card2) to `shape?`!
-    let jes = combined.shape_systs.iter().find(|s| s.name == "jes").unwrap();
+    let jes = combined
+        .shape_systs
+        .iter()
+        .find(|s| s.name == "jes")
+        .unwrap();
     assert_eq!(jes.kind, "shape?");
     assert_eq!(jes.scales.len(), 4);
 
@@ -625,7 +715,11 @@ pdf_b discrete
     assert_eq!(combined.auto_mc_stats[0].channel, "y2017_sr");
 
     // `rateParam` targets expanded & rewritten cleanly
-    let sf = combined.rate_params.iter().find(|r| r.name == "sf_bkg").unwrap();
+    let sf = combined
+        .rate_params
+        .iter()
+        .find(|r| r.name == "sf_bkg")
+        .unwrap();
     assert_eq!(
         sf.targets,
         vec![
@@ -634,7 +728,10 @@ pdf_b discrete
             ("y2018".into(), "bkg1".into()),
         ]
     );
-    assert_eq!(combined.formulas[0].targets, vec![("y2017_sr".into(), "bkg2".into())]);
+    assert_eq!(
+        combined.formulas[0].targets,
+        vec![("y2017_sr".into(), "bkg2".into())]
+    );
 
     // Deduplicated `param`, `extArg`, `constr`, merged `group`, both `discrete`s kept
     assert_eq!(combined.params.len(), 1);
@@ -647,7 +744,8 @@ pdf_b discrete
 
     // Round-trip: format_datacard -> datacard::parse produces identical AST!
     let formatted = format_datacard(&combined);
-    let reparsed = datacard::parse(&combined.path, &formatted).expect("formatted card parses cleanly");
+    let reparsed =
+        datacard::parse(&combined.path, &formatted).expect("formatted card parses cleanly");
     assert_eq!(reparsed.bins, combined.bins);
     assert_eq!(reparsed.observation, combined.observation);
     assert_eq!(reparsed.cells, combined.cells);
@@ -799,21 +897,25 @@ p1 param 1.0 0.2
     let lumi_parsed = parsed.lognormals.iter().find(|l| l.name == "lumi").unwrap();
     // Cells: 0=(ch1,sig), 1=(ch1,bkg), 2=(ch2,sig), 3=(ch2,bkg); only cell 1 dropped!
     assert_eq!(
-        lumi_parsed.effects.iter().map(|e| e.cell).collect::<Vec<_>>(),
+        lumi_parsed
+            .effects
+            .iter()
+            .map(|e| e.cell)
+            .collect::<Vec<_>>(),
         vec![0, 2, 3]
     );
     // In-memory `apply_edits` gives exact same result
     apply_edits(&mut combined).unwrap();
-    assert_eq!(
-        combined.lognormals[0].effects,
-        parsed.lognormals[0].effects
-    );
+    assert_eq!(combined.lognormals[0].effects, parsed.lognormals[0].effects);
 
     // Conflicting symmetric `param` sigma MUST error (fixes combineCards.py's a[1] != a[1] bug!)
     let c2_bad_param = c2_same.replace("p1 param 1.0 0.2", "p1 param 1.0 0.5");
     let p2_bad = write_card(&dir, "c2_bad_param.txt", &c2_bad_param);
-    let err = combine_cards(&[(None, p1.clone()), (None, p2_bad)], &CombineCardsOptions::default())
-        .unwrap_err();
+    let err = combine_cards(
+        &[(None, p1.clone()), (None, p2_bad)],
+        &CombineCardsOptions::default(),
+    )
+    .unwrap_err();
     assert!(err.contains("conflicting param"), "{err}");
 
     // Conflicting `extArg` MUST error
@@ -821,8 +923,8 @@ p1 param 1.0 0.2
     let c2_ext = format!("{c2_same}k extArg 2.0 [0,5]\n");
     let d1 = datacard::parse_raw("c1_ext.txt", &c1_ext).unwrap();
     let d2 = datacard::parse_raw("c2_ext.txt", &c2_ext).unwrap();
-    let err_ext = combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default())
-        .unwrap_err();
+    let err_ext =
+        combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default()).unwrap_err();
     assert!(err_ext.contains("conflicting extArg"), "{err_ext}");
 
     // Duplicate `discrete` across cards MUST error
@@ -830,17 +932,20 @@ p1 param 1.0 0.2
     let c2_disc = format!("{c2_same}cat_idx discrete\n");
     let d1 = datacard::parse_raw("c1_d.txt", &c1_disc).unwrap();
     let d2 = datacard::parse_raw("c2_d.txt", &c2_disc).unwrap();
-    let err_disc = combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default())
-        .unwrap_err();
+    let err_disc =
+        combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default()).unwrap_err();
     assert!(err_disc.contains("discrete"), "{err_disc}");
 
     // Signal/background process conflict MUST error
     let c2_sb = c2_same.replace("process  0    1", "process  1    0");
     let d1 = datacard::parse_raw("c1_sb.txt", c1).unwrap();
     let d2 = datacard::parse_raw("c2_sb.txt", &c2_sb).unwrap();
-    let err_sb = combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default())
-        .unwrap_err();
-    assert!(err_sb.contains("signal") && err_sb.contains("background"), "{err_sb}");
+    let err_sb =
+        combine_datacards(&[(None, d1), (None, d2)], &CombineCardsOptions::default()).unwrap_err();
+    assert!(
+        err_sb.contains("signal") && err_sb.contains("background"),
+        "{err_sb}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -941,7 +1046,11 @@ jec   lnN 1.05 1.05
     let parsed = datacard::parse("comb.txt", &text).unwrap();
     // Global rename renamed jec -> jec_global across ALL channels (e1_sr, e1_cr, e2)
     assert!(!parsed.lognormals.iter().any(|l| l.name == "jec"));
-    let jec_g = parsed.lognormals.iter().find(|l| l.name == "jec_global").unwrap();
+    let jec_g = parsed
+        .lognormals
+        .iter()
+        .find(|l| l.name == "jec_global")
+        .unwrap();
     assert_eq!(jec_g.effects.len(), 6);
     // `drop * cr lumi` applied ONLY to `e1_cr`, NOT `e1_sr` or `e2`
     // `rename bkg * lumi lumi_bkg` applied ONLY to `e1`'s bkg (`e1_sr` since `e1_cr` was dropped)
@@ -949,14 +1058,31 @@ jec   lnN 1.05 1.05
     let lumi_cells: Vec<(&str, &str)> = lumi
         .effects
         .iter()
-        .map(|e| (parsed.cells[e.cell].0.as_str(), parsed.cells[e.cell].1.as_str()))
+        .map(|e| {
+            (
+                parsed.cells[e.cell].0.as_str(),
+                parsed.cells[e.cell].1.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(lumi_cells, vec![("e1_sr", "sig"), ("e2", "sig"), ("e2", "bkg")]);
-    let lumi_bkg = parsed.lognormals.iter().find(|l| l.name == "lumi_bkg").unwrap();
+    assert_eq!(
+        lumi_cells,
+        vec![("e1_sr", "sig"), ("e2", "sig"), ("e2", "bkg")]
+    );
+    let lumi_bkg = parsed
+        .lognormals
+        .iter()
+        .find(|l| l.name == "lumi_bkg")
+        .unwrap();
     let bkg_cells: Vec<(&str, &str)> = lumi_bkg
         .effects
         .iter()
-        .map(|e| (parsed.cells[e.cell].0.as_str(), parsed.cells[e.cell].1.as_str()))
+        .map(|e| {
+            (
+                parsed.cells[e.cell].0.as_str(),
+                parsed.cells[e.cell].1.as_str(),
+            )
+        })
         .collect();
     assert_eq!(bkg_cells, vec![("e1_sr", "bkg")]);
 }
@@ -987,21 +1113,36 @@ nuisance edit drop bkg ch1 sf_bkg
 ";
     let card = datacard::parse("rp_ops.txt", text).unwrap();
     // Unconditional flip swapped both positive and negative on ch1, left ch2 intact
-    let sym = card.lognormals.iter().find(|l| l.name == "sym_lnn").unwrap();
+    let sym = card
+        .lognormals
+        .iter()
+        .find(|l| l.name == "sym_lnn")
+        .unwrap();
     assert!(close(sym.effect(0).unwrap().1, 1.0 / 1.10, 1e-12));
     assert!(close(sym.effect(1).unwrap().1, 1.0 / 0.90, 1e-12));
     assert!(close(sym.effect(2).unwrap().1, 1.20, 1e-12));
     assert!(close(sym.effect(3).unwrap().1, 0.80, 1e-12));
 
     // shape -> shapeN
-    let sh = card.shape_systs.iter().find(|s| s.name == "sh_sys").unwrap();
+    let sh = card
+        .shape_systs
+        .iter()
+        .find(|s| s.name == "sh_sys")
+        .unwrap();
     assert_eq!(sh.kind, "shapeN");
     let idx = card.systematics.iter().position(|s| s == "sh_sys").unwrap();
     assert_eq!(card.first_kinds[idx], "shapeN");
 
     // sf_bkg moved ch2 to sf_bkg_ch2, then ch1 dropped -> only sf_bkg_ch2 remains, group updated!
     assert!(!card.rate_params.iter().any(|r| r.name == "sf_bkg"));
-    let sf2 = card.rate_params.iter().find(|r| r.name == "sf_bkg_ch2").unwrap();
+    let sf2 = card
+        .rate_params
+        .iter()
+        .find(|r| r.name == "sf_bkg_ch2")
+        .unwrap();
     assert_eq!(sf2.targets, vec![("ch2".into(), "bkg".into())]);
-    assert_eq!(card.groups, vec![("g_rp".into(), vec!["sf_bkg_ch2".into()])]);
+    assert_eq!(
+        card.groups,
+        vec![("g_rp".into(), vec!["sf_bkg_ch2".into()])]
+    );
 }

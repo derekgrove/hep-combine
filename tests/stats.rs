@@ -18,7 +18,11 @@ fn one_bin(n: f64, s: f64, b: f64, lnn: Option<f64>) -> Model {
     let text = format!(
         "bin a\nobservation {n}\nbin a a\nprocess sig bkg\nprocess 0 1\nrate {s} {b}{syst}\n"
     );
-    Model::new(&hep_combine::datacard::parse("one.txt", &text).unwrap(), None).unwrap()
+    Model::new(
+        &hep_combine::datacard::parse("one.txt", &text).unwrap(),
+        None,
+    )
+    .unwrap()
 }
 
 /// Equal to `rel` relative (both NaN counts as equal).
@@ -61,21 +65,37 @@ fn a_confidence_level_is_above_0_and_below_1() {
     let m = one_bin(30.0, 5.0, 8.0, None);
     for cl in [1.0, 1.5, 0.0, -0.5, f64::NAN] {
         let e = limits(&m, cl, false, true, &quiet).unwrap_err();
-        assert!(e.contains("a limit has one above 0 and below 1"), "{cl}: {e}");
+        assert!(
+            e.contains("a limit has one above 0 and below 1"),
+            "{cl}: {e}"
+        );
     }
     let e = limits(&m, 0.3, false, true, &quiet).unwrap_err();
     assert!(e.starts_with("no observed limit at a confidence level of 0.3: every r above the best fit, 4.4, has a CLs below 0.7"), "{e}");
     assert!(limits(&m, 0.3, false, false, &quiet).is_ok());
     let e = limits(&m, 1e-10, false, true, &quiet).unwrap_err();
-    assert!(e.ends_with("every r above the best fit, 4.4, has a CLs below 1 - 1e-10"), "{e}");
+    assert!(
+        e.ends_with("every r above the best fit, 4.4, has a CLs below 1 - 1e-10"),
+        "{e}"
+    );
     // one minus the level is 1 in a double: no quantile tells it from 0
     let e = limits(&m, 1e-30, false, true, &quiet).unwrap_err();
     assert!(e.contains("too near 0 for a limit"), "{e}");
     // 2000 events on a background of 5000: 42 standard deviations below it, where both of the tail probabilities
     // that CLs is the ratio of are 0 in a double just above the best fit. Said, where the root finder's words
     // came out, and no limit is made up (Combine 10.3.1 prints 0.0003 on such a card)
-    let e = limits(&one_bin(2000.0, 500.0, 5000.0, None), 0.95, false, true, &quiet).unwrap_err();
-    assert!(e.starts_with("no observed limit: the data are so far below the expectation"), "{e}");
+    let e = limits(
+        &one_bin(2000.0, 500.0, 5000.0, None),
+        0.95,
+        false,
+        true,
+        &quiet,
+    )
+    .unwrap_err();
+    assert!(
+        e.starts_with("no observed limit: the data are so far below the expectation"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -328,7 +348,12 @@ fn same_limits(name: &str, got: &hep_combine::stats::Limits, want: &Value) {
 /// Independent closed-form linear post-fit bin-total uncertainty including exact profiled
 /// Barlow–Beeston-lite Schur cross-covariance (`J_eff^T cov J_eff + (T_b * s_x)^2`), used to
 /// cross-check `diagnostics` without relying on the pre-REV-STAT-02 Python oracle (`EXT-42`).
-fn exact_profiled_bin_total_err(m: &Model, point: &[f64], cov: &DMatrix<f64>, bin_idx: usize) -> f64 {
+fn exact_profiled_bin_total_err(
+    m: &Model,
+    point: &[f64],
+    cov: &DMatrix<f64>,
+    bin_idx: usize,
+) -> f64 {
     let n = m.names.len();
     let mut grad = vec![0.0; n];
     let mut work = point.to_vec();
@@ -495,7 +520,9 @@ fn diagnostics_equal_python() {
         // A fit that ends with the signal strength on its bound, 0 (mcstats): the yields' errors are those with r held
         // there, which is the background-only fit, as Minuit's covariance gives Combine. The Python reference takes
         // the inverse of the whole Hessian there, which on this card is not a covariance (correlations of 1e149).
-        let s_on_bound = d.fit_s.as_ref().is_some_and(|f| f.result.at_bound == ["r"] && f.result.point[m.index("r").unwrap()] == 0.0);
+        let s_on_bound = d.fit_s.as_ref().is_some_and(|f| {
+            f.result.at_bound == ["r"] && f.result.point[m.index("r").unwrap()] == 0.0
+        });
         assert_eq!(s_on_bound, name.contains("mcstats"), "{name}");
         // the fits converge to their tolerance (EDM < 1e-6): yields and parameters agree to about 1e-6
         for which in ["prefit", "fit_b", "fit_s"] {
@@ -505,7 +532,10 @@ fn diagnostics_equal_python() {
                         continue; // see same_yields
                     }
                     let (g, w) = (floats(&got[which]["bins"][bin][sum]), floats(&w[sum]));
-                    assert!(close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?}");
+                    assert!(
+                        close(g[0], w[0], 1e-6) || (g[0] - w[0]).abs() < 1e-9,
+                        "{name} {which} {bin} {sum}: {g:?} vs {w:?}"
+                    );
                     if name.contains("mcstats") && which != "prefit" {
                         // REV-STAT-02 + EXT-42: post-fit linear errors include the exact profiled
                         // BB-lite cross-covariance (the legacy Python oracle dropped it and over-estimated).
@@ -560,8 +590,15 @@ fn diagnostics_equal_python() {
                             );
                         }
                     } else {
-                        let error = if which == "fit_s" && s_on_bound { floats(&want["fit_b"]["bins"][bin][sum])[1] } else { w[1] };
-                        assert!(close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9, "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})");
+                        let error = if which == "fit_s" && s_on_bound {
+                            floats(&want["fit_b"]["bins"][bin][sum])[1]
+                        } else {
+                            w[1]
+                        };
+                        assert!(
+                            close(g[1], error, 1e-6) || (g[1] - error).abs() < 1e-9,
+                            "{name} {which} {bin} {sum}: {g:?} vs {w:?} (error {error})"
+                        );
                     }
                 }
             }
@@ -735,13 +772,18 @@ fn zscores_and_garwood_equal_python() {
                 let exact_pd = (-b + 0.5 * s * s).exp()
                     * hep_combine::stats::norm_cdf((b - s * s) / s)
                     / hep_combine::stats::norm_cdf(b / s);
-                assert!((pd - exact_pd).abs() < 1e-12, "{v:?}: pd={pd} vs exact={exact_pd}");
+                assert!(
+                    (pd - exact_pd).abs() < 1e-12,
+                    "{v:?}: pd={pd} vs exact={exact_pd}"
+                );
             } else if n == 1.0 {
                 let exact_pe = 1.0
-                    - (-b + 0.5 * s * s).exp()
-                        * hep_combine::stats::norm_cdf((b - s * s) / s)
+                    - (-b + 0.5 * s * s).exp() * hep_combine::stats::norm_cdf((b - s * s) / s)
                         / hep_combine::stats::norm_cdf(b / s);
-                assert!((pe - exact_pe).abs() < 1e-12, "{v:?}: pe={pe} vs exact={exact_pe}");
+                assert!(
+                    (pe - exact_pe).abs() < 1e-12,
+                    "{v:?}: pe={pe} vs exact={exact_pe}"
+                );
             }
             assert!(
                 (z - v[3]).abs() <= 0.06 * v[3].abs().max(1.0),
@@ -796,7 +838,8 @@ fn mcstats_postfit_linear_vs_closed_form_and_toy_parity() {
     let cov_b = hep_combine::diagnostics::full_covariance(&m, &d_lin.fit_b.result);
     for bin_idx in 0..m.bins.len() {
         let lin_err = d_lin.fit_b.yields.bins[bin_idx].total[1];
-        let exact_err = exact_profiled_bin_total_err(&m, &d_lin.fit_b.result.point, &cov_b, bin_idx);
+        let exact_err =
+            exact_profiled_bin_total_err(&m, &d_lin.fit_b.result.point, &cov_b, bin_idx);
         assert!(
             close(lin_err, exact_err, 1e-5),
             "bin {}: linear {lin_err} vs exact Schur-profiled {exact_err}",

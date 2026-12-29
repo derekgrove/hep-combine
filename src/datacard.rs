@@ -124,7 +124,10 @@ impl Param {
     /// The parameter's range, as Combine makes it (`ModelTools.py`, `doNuisances`): the line's own, or 4 sigma either
     /// side of the mean.
     pub fn bounds(&self) -> (f64, f64) {
-        self.range.unwrap_or((self.mean - 4.0 * self.sigma_down, self.mean + 4.0 * self.sigma_up))
+        self.range.unwrap_or((
+            self.mean - 4.0 * self.sigma_down,
+            self.mean + 4.0 * self.sigma_up,
+        ))
     }
 }
 
@@ -216,7 +219,8 @@ pub fn parse_exotic_kind(raw: &str) -> Option<ExoticSystKind> {
         }
         "dFD2" => {
             let k = payload.parse::<f64>().ok()?;
-            (k > 0.0 && k.is_finite()).then_some(ExoticSystKind::DoubleFermiDirac { steepness_k: k })
+            (k > 0.0 && k.is_finite())
+                .then_some(ExoticSystKind::DoubleFermiDirac { steepness_k: k })
         }
         _ => None,
     }
@@ -568,7 +572,10 @@ fn number_ctx(
 /// The two ends of a range written `min,max`: numbers, or an infinity for an open end, with something between them.
 fn ends(inner: &str) -> Option<(f64, f64)> {
     let (lo, hi) = inner.split_once(',')?;
-    let (lo, hi) = (lo.trim().parse::<f64>().ok()?, hi.trim().parse::<f64>().ok()?);
+    let (lo, hi) = (
+        lo.trim().parse::<f64>().ok()?,
+        hi.trim().parse::<f64>().ok()?,
+    );
     (lo <= hi && lo < f64::INFINITY && hi > f64::NEG_INFINITY).then_some((lo, hi))
 }
 
@@ -673,7 +680,12 @@ fn misplaced(words: &[&str]) -> bool {
         "gmN" | "dFD" | "dFD2" => number(2) && columns(3),
         "unif" => number(2) && number(3) && columns(4),
         "param" | "autoMCStats" => number(2),
-        "rateParam" => number(4) || words.get(4).is_some_and(|w| w.contains(['@', '(']) || w.contains(".root:")),
+        "rateParam" => {
+            number(4)
+                || words
+                    .get(4)
+                    .is_some_and(|w| w.contains(['@', '(']) || w.contains(".root:"))
+        }
         "group" => matches!(words.get(2), Some(&"=") | Some(&"+=")),
         "extArg" => number(2) || words.get(2).is_some_and(|w| w.contains(".root:")),
         "flatParam" | "discrete" => words.len() == 2,
@@ -696,7 +708,9 @@ fn extract_formula_args(formula: &str) -> Vec<String> {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-        } else if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        } else if c.is_ascii_digit()
+            || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1;
             }
@@ -956,7 +970,11 @@ pub fn parse_with_options_typed(
                     return Err(EngineError::parse_at(path, Some(el), msg));
                 }
                 let (Some(b_vec), Some(obs_vec)) = (bins.take(), observation.take()) else {
-                    return Err(EngineError::parse_at(path, None, "no bin/observation lines"));
+                    return Err(EngineError::parse_at(
+                        path,
+                        None,
+                        "no bin/observation lines",
+                    ));
                 };
                 let (Some(cb_vec), Some(cp_vec), Some(cid_vec)) =
                     (cell_bins.take(), cell_procs.take(), cell_ids.take())
@@ -1921,7 +1939,11 @@ pub fn parse_with_options_typed(
 
     let Some(mut card) = card else {
         if bins.is_none() || observation.is_none() {
-            return Err(EngineError::parse_at(path, None, "no bin/observation lines"));
+            return Err(EngineError::parse_at(
+                path,
+                None,
+                "no bin/observation lines",
+            ));
         }
         return Err(EngineError::parse_at(
             path,

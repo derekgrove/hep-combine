@@ -76,7 +76,12 @@ impl<'a> Scan<'a> {
             }
         }
         let fixed = [(self.name.clone(), value)];
-        let mut res = minimize(self.model, &fixed, Some(&self.solutions[near].2), self.metric)?;
+        let mut res = minimize(
+            self.model,
+            &fixed,
+            Some(&self.solutions[near].2),
+            self.metric,
+        )?;
         if self.solutions[near].0 != self.best.point[self.k] {
             let cached: Vec<(f64, f64)> = self.solutions.iter().map(|&(x, f, _)| (x, f)).collect();
             if should_retry_from_best(
@@ -107,7 +112,14 @@ impl<'a> Scan<'a> {
 
     /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = `level`, or the bound (`lo`, `hi`) if it is
     /// reached first: steps of `step`, quadratic-guided tight bracketing, then Brent's method inside the bracket.
-    fn crossing(&mut self, direction: f64, step: f64, lo: f64, hi: f64, level: f64) -> Result<f64, String> {
+    fn crossing(
+        &mut self,
+        direction: f64,
+        step: f64,
+        lo: f64,
+        hi: f64,
+        level: f64,
+    ) -> Result<f64, String> {
         let x0 = self.best.point[self.k];
         let min_nll = self.best.nll;
         let (mut a, mut b) = (x0, x0 + direction * step);
@@ -195,7 +207,9 @@ pub fn profile_interval(
     delta_nll: f64,
 ) -> Result<[f64; 3], String> {
     if !(delta_nll > 0.0 && delta_nll.is_finite()) {
-        return Err(format!("profile_interval: delta_nll must be finite and > 0, got {delta_nll}"));
+        return Err(format!(
+            "profile_interval: delta_nll must be finite and > 0, got {delta_nll}"
+        ));
     }
     let k = model
         .names
@@ -569,11 +583,9 @@ fn impacts_from_covariance(
 ) -> Result<Vec<Impacts>, String> {
     let mut poi_fit_idx = Vec::with_capacity(poi_names.len());
     for poi in poi_names {
-        let idx = best
-            .names
-            .iter()
-            .position(|n| n == poi)
-            .ok_or_else(|| format!("impacts: POI '{poi}' is not a floating parameter of the fit"))?;
+        let idx = best.names.iter().position(|n| n == poi).ok_or_else(|| {
+            format!("impacts: POI '{poi}' is not a floating parameter of the fit")
+        })?;
         poi_fit_idx.push(idx);
     }
 
@@ -597,7 +609,9 @@ fn impacts_from_covariance(
         let t_hi = (theta_hat + sigma_k).min(hi_b);
         let (prior, prefit) = prefit_interval(m, model_k);
         let groups = groups_of(m, name);
-        nuis_info.push((name, model_k, fit_i, var_k, theta_hat, t_lo, t_hi, prior, prefit, groups));
+        nuis_info.push((
+            name, model_k, fit_i, var_k, theta_hat, t_lo, t_hi, prior, prefit, groups,
+        ));
     }
 
     let mut all_pois = Vec::with_capacity(poi_names.len());
@@ -676,11 +690,10 @@ fn impacts_profile_multi(
     log: &dyn Fn(&str),
 ) -> Result<Vec<Impacts>, String> {
     let error_of = |name: &str| -> Result<f64, String> {
-        let i = best
-            .names
-            .iter()
-            .position(|n| n == name)
-            .ok_or_else(|| format!("impacts: '{name}' is not a floating parameter of the fit"))?;
+        let i =
+            best.names.iter().position(|n| n == name).ok_or_else(|| {
+                format!("impacts: '{name}' is not a floating parameter of the fit")
+            })?;
         let e = best.errors[i];
         Ok(if e.is_finite() && e > 0.0 { e } else { 1.0 })
     };
@@ -701,7 +714,10 @@ fn impacts_profile_multi(
         poi_fits.push([r_lo, r_hat, r_hi]);
     }
 
-    if let Some(name) = nuisance_names.iter().find(|name| !best.names.contains(name)) {
+    if let Some(name) = nuisance_names
+        .iter()
+        .find(|name| !best.names.contains(name))
+    {
         return Err(format!("{name} is not a floating parameter of the fit"));
     }
 
@@ -821,7 +837,9 @@ impl ExactBestCurvature {
         }
         let eh = exact_hessian(m, &best.point, &fixed);
         if !eh.is_finite() {
-            return Err("impacts: exact Hessian contains non-finite entries at global best fit".into());
+            return Err(
+                "impacts: exact Hessian contains non-finite entries at global best fit".into(),
+            );
         }
         let factored: FactoredHessian = eh.factor()?;
         let cov = factored.covariance();
@@ -858,13 +876,7 @@ impl ExactBestCurvature {
     /// Linearized full parameter shift when moving parameter `model_k` from `base[model_k]` to `new_val`:
     /// $\theta_{\text{lin}} = \theta_{\text{base}} + \frac{\Delta \theta_k}{\mathrm{Var}(\theta_k)} \mathrm{Cov}(\cdot, \theta_k)$,
     /// clamped to `m.bounds`.
-    fn linear_shift_from(
-        &self,
-        m: &Model,
-        base: &[f64],
-        model_k: usize,
-        new_val: f64,
-    ) -> Vec<f64> {
+    fn linear_shift_from(&self, m: &Model, base: &[f64], model_k: usize, new_val: f64) -> Vec<f64> {
         let mut out = base.to_vec();
         let dt = new_val - base[model_k];
         out[model_k] = new_val;
@@ -1012,7 +1024,8 @@ fn solve_conditional_newton(
                                     continue;
                                 }
                                 let (lo, hi) = m.bounds[idx_j];
-                                trial[idx_j] = (pt[idx_j] + step_scale * delta[pos_j]).clamp(lo, hi);
+                                trial[idx_j] =
+                                    (pt[idx_j] + step_scale * delta[pos_j]).clamp(lo, hi);
                             }
                             let (f_try, g_try) = m.nll_and_grad(&trial);
                             *newton_evals += 1;
@@ -1021,9 +1034,7 @@ fn solve_conditional_newton(
                                 && f_try <= f_cur + 1e-12 * f_cur.abs().max(1.0)
                             {
                                 let pg_try = conditional_proj_grad_inf(m, &trial, &g_try, fixed_k);
-                                let improved = f_try < f_cur
-                                    || pg_try < pg_cur
-                                    || pg_try <= 1e-9;
+                                let improved = f_try < f_cur || pg_try < pg_cur || pg_try <= 1e-9;
                                 if improved {
                                     let prev_pg = pg_cur;
                                     pt = trial;
@@ -1290,7 +1301,9 @@ fn impacts_linear_exact_multi(
         let t_hi = (theta_hat + sigma_k).min(hi_b);
         let (prior, prefit) = prefit_interval(m, model_k);
         let groups = groups_of(m, name);
-        nuis_info.push((name, model_k, var_k, theta_hat, t_lo, t_hi, prior, prefit, groups));
+        nuis_info.push((
+            name, model_k, var_k, theta_hat, t_lo, t_hi, prior, prefit, groups,
+        ));
     }
 
     let mut all_pois = Vec::with_capacity(poi_names.len());
@@ -1373,7 +1386,10 @@ fn impacts_linear_newton_multi(
         ..LinearImpactStats::default()
     };
 
-    if let Some(name) = nuisance_names.iter().find(|name| !best.names.contains(name)) {
+    if let Some(name) = nuisance_names
+        .iter()
+        .find(|name| !best.names.contains(name))
+    {
         return Err(format!("{name} is not a floating parameter of the fit"));
     }
 
@@ -1598,15 +1614,8 @@ pub fn impacts_linear_newton(
     } else {
         nuisances.to_vec()
     };
-    let (mut results, stats) = impacts_linear_newton_multi(
-        &m,
-        &best,
-        metric.as_ref(),
-        &poi_vec,
-        &poi_idx,
-        &names,
-        log,
-    )?;
+    let (mut results, stats) =
+        impacts_linear_newton_multi(&m, &best, metric.as_ref(), &poi_vec, &poi_idx, &names, log)?;
     let impacts = results
         .pop()
         .ok_or_else(|| format!("impacts: internal error missing result for POI '{poi_name}'"))?;
@@ -1675,7 +1684,16 @@ pub fn impacts_for_poi(
             impacts_linear_exact_multi(&m, &best, &poi_vec, &poi_idx, &names, log)?
         }
         ImpactApprox::LinearNewton => {
-            impacts_linear_newton_multi(&m, &best, metric.as_ref(), &poi_vec, &poi_idx, &names, log)?.0
+            impacts_linear_newton_multi(
+                &m,
+                &best,
+                metric.as_ref(),
+                &poi_vec,
+                &poi_idx,
+                &names,
+                log,
+            )?
+            .0
         }
     };
     results
@@ -1752,9 +1770,15 @@ pub fn impacts_multi_poi(
     };
 
     let pois = match approx {
-        ImpactApprox::Profile => {
-            impacts_profile_multi(&m, &best, metric.as_ref(), &resolved_pois, &poi_idx, &names, log)?
-        }
+        ImpactApprox::Profile => impacts_profile_multi(
+            &m,
+            &best,
+            metric.as_ref(),
+            &resolved_pois,
+            &poi_idx,
+            &names,
+            log,
+        )?,
         ImpactApprox::Hesse | ImpactApprox::Robust => {
             impacts_from_covariance(&m, &best, &resolved_pois, &poi_idx, &names, log)?
         }
@@ -1762,7 +1786,16 @@ pub fn impacts_multi_poi(
             impacts_linear_exact_multi(&m, &best, &resolved_pois, &poi_idx, &names, log)?
         }
         ImpactApprox::LinearNewton => {
-            impacts_linear_newton_multi(&m, &best, metric.as_ref(), &resolved_pois, &poi_idx, &names, log)?.0
+            impacts_linear_newton_multi(
+                &m,
+                &best,
+                metric.as_ref(),
+                &resolved_pois,
+                &poi_idx,
+                &names,
+                log,
+            )?
+            .0
         }
     };
 

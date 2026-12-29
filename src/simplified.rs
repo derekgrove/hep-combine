@@ -115,7 +115,9 @@ impl SimplifiedLikelihood {
             || self.signal_nominal.iter().any(|v| !v.is_finite())
             || self.covariance.iter().any(|v| !v.is_finite())
         {
-            return Err("SimplifiedLikelihood: non-finite value in background/signal/covariance".into());
+            return Err(
+                "SimplifiedLikelihood: non-finite value in background/signal/covariance".into(),
+            );
         }
         Ok(())
     }
@@ -194,7 +196,9 @@ impl SimplifiedLikelihood {
         let obs_val = obj
             .get("observed")
             .or_else(|| obj.get("data"))
-            .ok_or_else(|| "SimplifiedLikelihood::from_json: missing 'observed' / 'data'".to_string())?;
+            .ok_or_else(|| {
+                "SimplifiedLikelihood::from_json: missing 'observed' / 'data'".to_string()
+            })?;
         let observed = json_f64_vec(obs_val, "observed")?;
         let p = observed.len();
 
@@ -641,7 +645,11 @@ fn extract_simplified_internal(
         } else {
             let eig = sub.symmetric_eigen();
             let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            let min_ev = eig
+                .eigenvalues
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
             if min_ev < -1e-6 * max_ev.max(1.0) {
                 return Err(
                     "extract_simplified_likelihood: parameter covariance is not positive semi-definite"
@@ -671,10 +679,7 @@ fn extract_simplified_internal(
         Vec::new()
     };
     let flat_drawn: Vec<usize> = if prefit {
-        free.iter()
-            .copied()
-            .filter(|&k| model.is_flat(k))
-            .collect()
+        free.iter().copied().filter(|&k| model.is_flat(k)).collect()
     } else {
         Vec::new()
     };
@@ -973,9 +978,7 @@ fn solve_damped_spd_step(h_move: &DMatrix<f64>, g_move: &DVector<f64>) -> Option
         return Some(DVector::zeros(0));
     }
     let h_sym = (h_move + h_move.transpose()) * 0.5;
-    let scale = (0..m)
-        .map(|i| h_sym[(i, i)].abs())
-        .fold(1.0_f64, f64::max);
+    let scale = (0..m).map(|i| h_sym[(i, i)].abs()).fold(1.0_f64, f64::max);
     let mut lambda = 1e-6 * scale;
     for _ in 0..16 {
         let mut h_reg = h_sym.clone();
@@ -1067,8 +1070,8 @@ where
         .collect();
     let names: Vec<String> = free.iter().map(|&i| all_names[i].clone()).collect();
     let bounds: Vec<(f64, f64)> = free.iter().map(|&i| all_bounds[i]).collect();
-    let free_is_identity = free.len() == all_names.len()
-        && free.iter().enumerate().all(|(k, &i)| k == i);
+    let free_is_identity =
+        free.len() == all_names.len() && free.iter().enumerate().all(|(k, &i)| k == i);
 
     let expand = |x: &[f64]| {
         if free_is_identity {
@@ -1550,7 +1553,11 @@ where
 
     fn q(&mut self, r: f64) -> f64 {
         let q = 2.0 * (self.nll(r) - self.min_nll);
-        if q.is_nan() { q } else { q.max(0.0) }
+        if q.is_nan() {
+            q
+        } else {
+            q.max(0.0)
+        }
     }
 }
 
@@ -1780,7 +1787,11 @@ fn project_nearest_psd_correlation(rho: &DMatrix<f64>) -> DMatrix<f64> {
     let inv_sqrt: Vec<f64> = (0..n)
         .map(|i| {
             let d = x[(i, i)];
-            if d > 0.0 { 1.0 / d.sqrt() } else { 1.0 }
+            if d > 0.0 {
+                1.0 / d.sqrt()
+            } else {
+                1.0
+            }
         })
         .collect();
     let mut corr = DMatrix::from_fn(n, n, |i, j| {
@@ -1804,7 +1815,11 @@ impl GaussianPrior {
         let sym = (mat + mat.transpose()) * 0.5;
         let eig = sym.symmetric_eigen();
         let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_ev = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         if max_ev <= 0.0 {
             if min_ev < -1e-10 {
                 return Err(format!(
@@ -2486,12 +2501,7 @@ impl Slv1Likelihood {
     }
 
     /// Asymptotic CLs upper limits (observed and 5 expected quantiles) for `SLv1`.
-    pub fn limits(
-        &self,
-        cl: f64,
-        prefit_asimov: bool,
-        observed: bool,
-    ) -> Result<Limits, String> {
+    pub fn limits(&self, cl: f64, prefit_asimov: bool, observed: bool) -> Result<Limits, String> {
         let k = self.n_nuisances();
         let asimov = if prefit_asimov {
             let obs_a: Vec<f64> = self.background.iter().map(|&b| b.max(0.0)).collect();
@@ -2609,10 +2619,7 @@ impl Slv2Likelihood {
     ) -> Result<(Self, Vec<String>), String> {
         sl.validate()?;
         let p = sl.n_bins();
-        let m3_slice: Vec<f64> = sl
-            .third_moments
-            .clone()
-            .unwrap_or_else(|| vec![0.0; p]);
+        let m3_slice: Vec<f64> = sl.third_moments.clone().unwrap_or_else(|| vec![0.0; p]);
 
         let sym_cov = (&sl.covariance + sl.covariance.transpose()) * 0.5;
 
@@ -2620,7 +2627,11 @@ impl Slv2Likelihood {
         {
             let eig = sym_cov.clone().symmetric_eigen();
             let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            let min_ev = eig
+                .eigenvalues
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
             if min_ev < -1e-10 * max_ev.max(1.0) {
                 return Err(format!(
                     "Slv2Likelihood: input covariance is not positive semi-definite (min eigenvalue {min_ev:.3e}, max {max_ev:.3e})"
@@ -2784,7 +2795,11 @@ impl Slv2Likelihood {
             let sym_rho = (&rho_active + rho_active.transpose()) * 0.5;
             let eig = sym_rho.symmetric_eigen();
             let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+            let min_ev = eig
+                .eigenvalues
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
             if min_ev < -1e-10 * max_ev.max(1.0) {
                 if !allow_clamp {
                     return Err(format!(
@@ -3248,9 +3263,8 @@ impl Slv2Likelihood {
                         let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
                         u_bounds[idx].0 = u_bounds[idx].0.max((-self.a[i] + eps) / self.b[i]);
                     }
-                    let inactive_bins: Vec<usize> = (0..self.n_bins())
-                        .filter(|&i| !is_active[i])
-                        .collect();
+                    let inactive_bins: Vec<usize> =
+                        (0..self.n_bins()).filter(|&i| !is_active[i]).collect();
                     let mut q_gamma = vec![0.0; k];
                     let mut gamma_q_gamma = 0.0;
                     for a in 0..k {
@@ -3426,12 +3440,7 @@ impl Slv2Likelihood {
     }
 
     /// Asymptotic CLs upper limits (observed and 5 expected quantiles) for `SLv2`.
-    pub fn limits(
-        &self,
-        cl: f64,
-        prefit_asimov: bool,
-        observed: bool,
-    ) -> Result<Limits, String> {
+    pub fn limits(&self, cl: f64, prefit_asimov: bool, observed: bool) -> Result<Limits, String> {
         let k = self.n_nuisances();
         let is_convex = self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15);
         let asimov = if prefit_asimov {
@@ -3585,7 +3594,11 @@ impl CompositeSlLikelihood {
             .collect()
     }
 
-    fn resolve_params(&self, block_name: &str, param_names: &[String]) -> Result<Vec<usize>, String> {
+    fn resolve_params(
+        &self,
+        block_name: &str,
+        param_names: &[String],
+    ) -> Result<Vec<usize>, String> {
         if param_names.is_empty() {
             return Err(format!(
                 "CompositeSlLikelihood block '{block_name}': at least one shared parameter is required"
@@ -3636,7 +3649,11 @@ impl CompositeSlLikelihood {
         let sym = (&covariance + covariance.transpose()) * 0.5;
         let eig = sym.symmetric_eigen();
         let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+        let min_ev = eig
+            .eigenvalues
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         if !(max_ev > 0.0 && min_ev > 1e-12 * max_ev) {
             return Err(format!(
                 "CompositeSlLikelihood Gaussian block '{name}': covariance must be strictly positive definite (min eigenvalue {min_ev})"
@@ -3833,8 +3850,10 @@ impl CompositeSlLikelihood {
                             sig_eff[i] += pv * signal_templates[a][i];
                         }
                     }
-                    let (bnll, pull, g_nuis) = likelihood
-                        .nll_and_grad_with_signal(&sig_eff, &params[*nuis_offset..*nuis_offset + k]);
+                    let (bnll, pull, g_nuis) = likelihood.nll_and_grad_with_signal(
+                        &sig_eff,
+                        &params[*nuis_offset..*nuis_offset + k],
+                    );
                     if !bnll.is_finite() {
                         return (f64::INFINITY, vec![0.0; total_n]);
                     }
@@ -3866,8 +3885,10 @@ impl CompositeSlLikelihood {
                             sig_eff[i] += pv * signal_templates[a][i];
                         }
                     }
-                    let (bnll, pull, g_nuis) = likelihood
-                        .nll_and_grad_with_signal(&sig_eff, &params[*nuis_offset..*nuis_offset + k]);
+                    let (bnll, pull, g_nuis) = likelihood.nll_and_grad_with_signal(
+                        &sig_eff,
+                        &params[*nuis_offset..*nuis_offset + k],
+                    );
                     if !bnll.is_finite() {
                         return (f64::INFINITY, vec![0.0; total_n]);
                     }
@@ -3894,11 +3915,7 @@ impl CompositeSlLikelihood {
 
     /// Joint L-BFGS-B + Newton maximum-likelihood fit across the full `Model` and all attached
     /// external simplified-likelihood blocks.
-    pub fn fit(
-        &self,
-        fixed: &[(String, f64)],
-        start: Option<&[f64]>,
-    ) -> Result<FitResult, String> {
+    pub fn fit(&self, fixed: &[(String, f64)], start: Option<&[f64]>) -> Result<FitResult, String> {
         minimize_objective(
             &self.names,
             &self.initial,

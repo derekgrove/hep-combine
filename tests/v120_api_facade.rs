@@ -22,9 +22,7 @@ use hep_combine::api::{
 };
 use hep_combine::datacard::{self, DatacardError};
 use hep_combine::diagnostics::{fit_diagnostics_options, FitDiagnosticsOptions};
-use hep_combine::discrete::{
-    fit_discrete, profile_envelope_1d, DiscreteModel, EnvelopeStrategy,
-};
+use hep_combine::discrete::{fit_discrete, profile_envelope_1d, DiscreteModel, EnvelopeStrategy};
 use hep_combine::error::CombineError;
 use hep_combine::fit::fit as engine_fit;
 use hep_combine::gof_extra::{run_gof_extra, GofAlgorithm, GofExtraOptions};
@@ -332,7 +330,10 @@ fn combine_error_variants_serialize_and_conversions() {
             CombineError::from(DatacardError("card.txt:12: bad rate".into())),
             "datacard",
         ),
-        (CombineError::RootData("invalid TH1 stream".into()), "root_data"),
+        (
+            CombineError::RootData("invalid TH1 stream".into()),
+            "root_data",
+        ),
         (
             CombineError::Unsupported("3D histogram not supported".into()),
             "unsupported",
@@ -342,7 +343,10 @@ fn combine_error_variants_serialize_and_conversions() {
             CombineError::Numerical("singular covariance matrix".into()),
             "numerical",
         ),
-        (CombineError::Schema("cl must be in (0, 1)".into()), "schema"),
+        (
+            CombineError::Schema("cl must be in (0, 1)".into()),
+            "schema",
+        ),
         (CombineError::Cli("unknown option --bad".into()), "cli"),
         (CombineError::Other("unclassified".into()), "other"),
     ];
@@ -600,8 +604,12 @@ fn all_12_api_facade_functions_end_to_end() {
     // 4. `asymptotic_limits` (binned + workspace: exact parity vs stats::limits_with / parametric)
     let lim_res =
         asymptotic_limits(&binned, &LimitsConfig::default()).expect("binned limits succeed");
-    let eng_lim = limits_with(binned.inner(), &LimitsOptions::default(), &hep_combine::quiet)
-        .expect("engine limits");
+    let eng_lim = limits_with(
+        binned.inner(),
+        &LimitsOptions::default(),
+        &hep_combine::quiet,
+    )
+    .expect("engine limits");
     assert_close(
         "limits.observed",
         lim_res.observed.expect("observed limit"),
@@ -619,11 +627,7 @@ fn all_12_api_facade_functions_end_to_end() {
     for (i, (&got, &want)) in exp_arr.iter().zip(&eng_lim.expected).enumerate() {
         assert_close(&format!("limits.expected[{i}]"), got, want, 1e-10, 1e-10);
     }
-    assert_serde_roundtrip_and_provenance(
-        &lim_res,
-        "asymptotic_limits",
-        Some(&expected_card_sha),
-    );
+    assert_serde_roundtrip_and_provenance(&lim_res, "asymptotic_limits", Some(&expected_card_sha));
 
     let ws_lim_res = asymptotic_limits(&ws_simple, &LimitsConfig::default().with_blind(true))
         .expect("workspace blind limits succeed");
@@ -656,7 +660,13 @@ fn all_12_api_facade_functions_end_to_end() {
         &hep_combine::quiet,
     )
     .expect("engine significance");
-    assert_close("sig.Z", sig_res.significance, eng_sig.significance, 1e-11, 1e-11);
+    assert_close(
+        "sig.Z",
+        sig_res.significance,
+        eng_sig.significance,
+        1e-11,
+        1e-11,
+    );
     assert_close("sig.q0", sig_res.q0, eng_sig.q0, 1e-11, 1e-11);
     assert_close("sig.best_r", sig_res.best_r, eng_sig.best_r, 1e-11, 1e-11);
     assert_close("sig.pvalue", sig_res.pvalue, eng_sig.pvalue, 1e-11, 1e-11);
@@ -671,7 +681,9 @@ fn all_12_api_facade_functions_end_to_end() {
     .expect("expected significance succeeds");
     let eng_sig_exp = significance_with(
         binned.inner(),
-        &SignificanceOptions::default().with_expected(true).with_expect_signal(1.0),
+        &SignificanceOptions::default()
+            .with_expected(true)
+            .with_expect_signal(1.0),
         &hep_combine::quiet,
     )
     .expect("engine expected significance");
@@ -693,7 +705,13 @@ fn all_12_api_facade_functions_end_to_end() {
         &hep_combine::quiet,
     )
     .expect("engine ws significance");
-    assert_close("ws.sig.Z", ws_sig.significance, eng_ws_sig.significance, 1e-11, 1e-11);
+    assert_close(
+        "ws.sig.Z",
+        ws_sig.significance,
+        eng_ws_sig.significance,
+        1e-11,
+        1e-11,
+    );
     assert_close("ws.sig.q0", ws_sig.q0, eng_ws_sig.q0, 1e-11, 1e-11);
     assert_serde_roundtrip_and_provenance(&ws_sig, "significance", None);
 
@@ -712,11 +730,23 @@ fn all_12_api_facade_functions_end_to_end() {
     let eng_z = zscore::zscores(&eng_diag, "fit_b").expect("engine zscores");
     let eng_sat: f64 = eng_z.rows.iter().map(|r| r.sat_chi2).sum();
     assert!(diag_res.fit_b.converged);
-    assert_close("diag.fit_b.nll", diag_res.fit_b.nll, eng_diag.fit_b.result.nll, 1e-12, 1e-12);
+    assert_close(
+        "diag.fit_b.nll",
+        diag_res.fit_b.nll,
+        eng_diag.fit_b.result.nll,
+        1e-12,
+        1e-12,
+    );
     let diag_fs = diag_res.fit_s.as_ref().expect("fit_s present");
     let eng_fs = eng_diag.fit_s.as_ref().expect("engine fit_s present");
     assert!(diag_fs.converged);
-    assert_close("diag.fit_s.nll", diag_fs.nll, eng_fs.result.nll, 1e-12, 1e-12);
+    assert_close(
+        "diag.fit_s.nll",
+        diag_fs.nll,
+        eng_fs.result.nll,
+        1e-12,
+        1e-12,
+    );
     assert_eq!(diag_res.n_unmasked_bins, 2);
     assert_eq!(diag_res.n_masked_bins, 0);
     assert_close(
@@ -727,11 +757,35 @@ fn all_12_api_facade_functions_end_to_end() {
         1e-12,
     );
     let r68 = diag_res.r_err_68.expect("r_err_68");
-    assert_close("diag.r_err_68[0]", r68[0], eng_diag.r_err_68_lo.unwrap(), 1e-10, 1e-10);
-    assert_close("diag.r_err_68[1]", r68[1], eng_diag.r_err_68_hi.unwrap(), 1e-10, 1e-10);
+    assert_close(
+        "diag.r_err_68[0]",
+        r68[0],
+        eng_diag.r_err_68_lo.unwrap(),
+        1e-10,
+        1e-10,
+    );
+    assert_close(
+        "diag.r_err_68[1]",
+        r68[1],
+        eng_diag.r_err_68_hi.unwrap(),
+        1e-10,
+        1e-10,
+    );
     let r95 = diag_res.r_err_95.expect("r_err_95");
-    assert_close("diag.r_err_95[0]", r95[0], eng_diag.r_err_95_lo.unwrap(), 1e-10, 1e-10);
-    assert_close("diag.r_err_95[1]", r95[1], eng_diag.r_err_95_hi.unwrap(), 1e-10, 1e-10);
+    assert_close(
+        "diag.r_err_95[0]",
+        r95[0],
+        eng_diag.r_err_95_lo.unwrap(),
+        1e-10,
+        1e-10,
+    );
+    assert_close(
+        "diag.r_err_95[1]",
+        r95[1],
+        eng_diag.r_err_95_hi.unwrap(),
+        1e-10,
+        1e-10,
+    );
     for (i, b) in diag_res.fit_b.bins.iter().enumerate() {
         assert_close(
             "diag.fit_b.total_yield",
@@ -814,12 +868,22 @@ fn all_12_api_facade_functions_end_to_end() {
     m_scan.bounds[poi_idx] = (0.0, 3.0);
     let eng_md = multi_dim_fit(
         &m_scan,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(9).with_align_edges(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_parameters(vec!["r".into()])
+            .with_points(9)
+            .with_align_edges(true),
         &hep_combine::quiet,
     )
     .expect("engine multi_dim_fit");
     assert_eq!(scan_res.points.len(), 9);
-    assert_close("scan.best_nll", scan_res.best_nll, eng_md.best_nll, 1e-11, 1e-11);
+    assert_close(
+        "scan.best_nll",
+        scan_res.best_nll,
+        eng_md.best_nll,
+        1e-11,
+        1e-11,
+    );
     let mut eng_pts: Vec<(f64, f64)> = eng_md
         .points
         .iter()
@@ -828,7 +892,13 @@ fn all_12_api_facade_functions_end_to_end() {
         .collect();
     eng_pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (i, (got, (want_x, want_td))) in scan_res.points.iter().zip(&eng_pts).enumerate() {
-        assert_close(&format!("scan.pt[{i}].x"), got.poi_val, *want_x, 1e-12, 1e-12);
+        assert_close(
+            &format!("scan.pt[{i}].x"),
+            got.poi_val,
+            *want_x,
+            1e-12,
+            1e-12,
+        );
         assert_close(
             &format!("scan.pt[{i}].2dnll"),
             got.two_delta_nll.expect("finite 2dnll"),
@@ -858,7 +928,13 @@ fn all_12_api_facade_functions_end_to_end() {
     .expect("engine ws profile scan");
     assert_eq!(ws_scan.points.len(), 7);
     for (i, (got, &(want_x, want_td, _))) in ws_scan.points.iter().zip(&eng_ws_scan).enumerate() {
-        assert_close(&format!("ws.scan.pt[{i}].x"), got.poi_val, want_x, 1e-12, 1e-12);
+        assert_close(
+            &format!("ws.scan.pt[{i}].x"),
+            got.poi_val,
+            want_x,
+            1e-12,
+            1e-12,
+        );
         assert_close(
             &format!("ws.scan.pt[{i}].2dnll"),
             got.two_delta_nll.expect("finite 2dnll"),
@@ -917,7 +993,11 @@ fn all_12_api_facade_functions_end_to_end() {
     assert_eq!(err_env.kind(), "unsupported");
 
     // 10. `goodness_of_fit` (saturated, KS, and AD: exact deterministic parity vs engine)
-    for algo in [ApiGofAlgorithm::Saturated, ApiGofAlgorithm::Ks, ApiGofAlgorithm::Ad] {
+    for algo in [
+        ApiGofAlgorithm::Saturated,
+        ApiGofAlgorithm::Ks,
+        ApiGofAlgorithm::Ad,
+    ] {
         let gof_res = goodness_of_fit(
             &binned,
             &GofConfig::default()
@@ -994,7 +1074,20 @@ fn all_12_api_facade_functions_end_to_end() {
     .expect("hybrid_limits succeeds");
     let eng_hyb = hybrid_new_limit(
         binned.inner(),
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::Frequentist).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(30).with_seed(42).with_r_abs_acc(0.0).with_r_rel_acc(0.15).with_cls_acc(0.05).with_expected_quantiles(vec![0.5]).with_r_min(0.0).with_r_max(10.0).with_max_iters(12),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::Frequentist)
+            .with_rule(HybridRule::Cls)
+            .with_cl(0.95)
+            .with_toys_per_point(30)
+            .with_seed(42)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.15)
+            .with_cls_acc(0.05)
+            .with_expected_quantiles(vec![0.5])
+            .with_r_min(0.0)
+            .with_r_max(10.0)
+            .with_max_iters(12),
         &hep_combine::quiet,
     )
     .expect("engine hybrid_new_limit");
@@ -1021,11 +1114,7 @@ fn all_12_api_facade_functions_end_to_end() {
         1e-12,
     );
     assert_eq!(hyb_res.grid_points.len(), eng_hyb.grid.points.len());
-    assert_serde_roundtrip_and_provenance(
-        &hyb_res,
-        "hybrid_limits",
-        Some(&expected_card_sha),
-    );
+    assert_serde_roundtrip_and_provenance(&hyb_res, "hybrid_limits", Some(&expected_card_sha));
 
     // 12. `export_pyhf`
     let pyhf_json = export_pyhf(&binned).expect("export_pyhf succeeds");
@@ -1088,7 +1177,9 @@ fn ci_verified_readme_recipes_cli_smoke() {
     let (mig_json, _) = run_cli(&["migrate", "--json"]);
     let mig_val: Value = serde_json::from_str(&mig_json).expect("valid migrate JSON");
     assert_eq!(mig_val["version"], env!("CARGO_PKG_VERSION"));
-    assert!(mig_val["commands"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(mig_val["commands"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
 
     // 4. `summary`
     let (out, _) = run_cli(&["summary", card_str]);

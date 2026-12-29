@@ -99,8 +99,7 @@ fn rev41_same_error_yields_identical_schema_kind_regardless_of_identifier() {
 
     // AsymptoticValidity NaN CL -> CombineError::Schema (Python ValueError)
     let av_opts = AsymptoticValidityOptions::default().with_cl(f64::NAN);
-    let e_av = api::assess_asymptotic_validity(&m, &av_opts)
-        .expect_err("cl=NaN must fail");
+    let e_av = api::assess_asymptotic_validity(&m, &av_opts).expect_err("cl=NaN must fail");
     assert!(
         matches!(e_av, CombineError::Schema(_)),
         "cl=NaN must be Schema, got {e_av:?}"
@@ -115,8 +114,7 @@ fn rev41_same_error_yields_identical_schema_kind_regardless_of_identifier() {
 
     // fit_poi_gradient with adversarial unknown POI name -> CombineError::UnknownName (Python ValueError)
     for bad_poi in ["unsupported", "nan", "rooworkspace"] {
-        let e_grad = api::fit_poi_gradient(&m, Some(bad_poi))
-            .expect_err("unknown POI must fail");
+        let e_grad = api::fit_poi_gradient(&m, Some(bad_poi)).expect_err("unknown POI must fail");
         assert!(
             matches!(e_grad, CombineError::UnknownName { .. }),
             "unknown POI '{bad_poi}' must be UnknownName, got {e_grad:?}"
@@ -200,17 +198,39 @@ fn assert_no_panic_on_card(tag: &str, text: &str) {
 fn rev55_adversarial_cards_never_panic_in_stats_or_model_apis() {
     let cases = [
         ("baseline", adversarial_card("10 20", "3 9 2 18", "")),
-        ("signal-only bin with data", adversarial_card("10 20", "3 0 2 18", "")),
-        ("all background zero", adversarial_card("10 20", "3 0 2 0", "")),
+        (
+            "signal-only bin with data",
+            adversarial_card("10 20", "3 0 2 18", ""),
+        ),
+        (
+            "all background zero",
+            adversarial_card("10 20", "3 0 2 0", ""),
+        ),
         ("all rates zero", adversarial_card("10 20", "0 0 0 0", "")),
-        ("negative background", adversarial_card("10 20", "3 -9 2 18", "")),
-        ("huge rate", adversarial_card("10 20", "3 1e308 2 1e308", "")),
+        (
+            "negative background",
+            adversarial_card("10 20", "3 -9 2 18", ""),
+        ),
+        (
+            "huge rate",
+            adversarial_card("10 20", "3 1e308 2 1e308", ""),
+        ),
         ("huge data", adversarial_card("1e300 20", "3 9 2 18", "")),
-        ("lnN kappa 0", adversarial_card("10 20", "3 9 2 18", "k lnN - 0 - 0\n")),
-        ("lnN kappa 1e300", adversarial_card("10 20", "3 9 2 18", "k lnN - 1e300 - 1e300\n")),
+        (
+            "lnN kappa 0",
+            adversarial_card("10 20", "3 9 2 18", "k lnN - 0 - 0\n"),
+        ),
+        (
+            "lnN kappa 1e300",
+            adversarial_card("10 20", "3 9 2 18", "k lnN - 1e300 - 1e300\n"),
+        ),
         (
             "rateParam fixed 0 on bkg",
-            adversarial_card("10 20", "3 9 2 18", "z rateParam * bk 0\nnuisance edit freeze z\n"),
+            adversarial_card(
+                "10 20",
+                "3 9 2 18",
+                "z rateParam * bk 0\nnuisance edit freeze z\n",
+            ),
         ),
         (
             "rateParam [0,0] on bkg",
@@ -331,12 +351,8 @@ fn rev10_api_signal_grid_refuses_include_signal_with_positive_threshold() {
     let bm = BinnedModel::from_parts(card, model, Some("mcstats_incsig.txt".into()), None, "120");
     let n_sig = bm.inner().is_signal.iter().filter(|&&b| b).count();
     let pt = SignalPointSpec::from_rates("m300", vec![2.0; n_sig]);
-    let err = api::signal_grid(
-        &bm,
-        &[pt],
-        &SignalGridOptions::default().with_blind(true),
-    )
-    .expect_err("autoMCStats with include_signal=true and threshold>0 must be refused");
+    let err = api::signal_grid(&bm, &[pt], &SignalGridOptions::default().with_blind(true))
+        .expect_err("autoMCStats with include_signal=true and threshold>0 must be refused");
     assert!(
         matches!(err, CombineError::Unsupported(_)),
         "expected CombineError::Unsupported for autoMCStats include-signal=1 + threshold>0, got {err:?}"
@@ -432,8 +448,16 @@ fn rev07_semver_public_surface_and_non_exhaustive_guard() {
 
     // `src/error.rs`: no `From<String>` / `From<&str>` for CombineError, classify is not `pub fn`.
     let error_rs = read_repo_file("src/error.rs");
-    assert!(has_attr_before_decl(&error_rs, "#[non_exhaustive]", "pub enum EngineError"));
-    assert!(has_attr_before_decl(&error_rs, "#[non_exhaustive]", "pub enum CombineError"));
+    assert!(has_attr_before_decl(
+        &error_rs,
+        "#[non_exhaustive]",
+        "pub enum EngineError"
+    ));
+    assert!(has_attr_before_decl(
+        &error_rs,
+        "#[non_exhaustive]",
+        "pub enum CombineError"
+    ));
     assert!(
         !error_rs.contains("impl From<String> for CombineError"),
         "impl From<String> for CombineError must remain deleted"
@@ -500,13 +524,19 @@ fn rev07_semver_public_surface_and_non_exhaustive_guard() {
         ("src/likelihood.rs", "pub struct AsymptoticValidityOptions"),
         ("src/likelihood.rs", "pub struct AsymptoticValidityScore"),
         ("src/likelihood.rs", "pub struct ToyCalibrationCheck"),
-        ("src/differentiable.rs", "pub struct ExpectedSignificanceSensitivity"),
+        (
+            "src/differentiable.rs",
+            "pub struct ExpectedSignificanceSensitivity",
+        ),
         ("src/differentiable.rs", "pub struct FitSensitivity"),
         ("src/fit.rs", "pub struct FitResult"),
         ("src/fit.rs", "pub struct Minimum"),
         ("src/toys/hybrid_new.rs", "pub struct HypoTestPoint"),
         ("src/toys/hybrid_new.rs", "pub struct HybridNewOptions"),
-        ("src/toys/hybrid_new.rs", "pub struct ImportanceSamplingConfig"),
+        (
+            "src/toys/hybrid_new.rs",
+            "pub struct ImportanceSamplingConfig",
+        ),
         ("src/multidim.rs", "pub struct MultiDimOptions"),
         ("src/multidim.rs", "pub struct TangentScanStats"),
         ("src/stats.rs", "pub struct LimitsOptions"),
@@ -544,7 +574,10 @@ fn rev07_semver_public_surface_and_non_exhaustive_guard() {
         }
     }
     let mut rs_files = Vec::new();
-    visit_rs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut rs_files);
+    visit_rs(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut rs_files,
+    );
     for path in rs_files {
         let src = std::fs::read_to_string(&path).expect("read src file");
         let non_test = src.split("#[cfg(test)]").next().unwrap_or(&src);

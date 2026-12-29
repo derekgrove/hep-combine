@@ -156,7 +156,11 @@ fn engine_error_to_combine_error_round_trip_all_12_variants() {
         ),
     ];
 
-    assert_eq!(cases.len(), 12, "all 12 EngineError variants must be covered");
+    assert_eq!(
+        cases.len(),
+        12,
+        "all 12 EngineError variants must be covered"
+    );
 
     for (err, expected_engine_kind, expected_combine_kind) in cases {
         assert_eq!(err.kind(), expected_engine_kind);
@@ -183,7 +187,9 @@ fn engine_error_to_combine_error_round_trip_all_12_variants() {
         } = err
         {
             match &ce {
-                CombineError::Io { path: Some(got), .. } => assert_eq!(got, want_path),
+                CombineError::Io {
+                    path: Some(got), ..
+                } => assert_eq!(got, want_path),
                 other => panic!("expected CombineError::Io with path, got {other:?}"),
             }
         }
@@ -212,7 +218,9 @@ fn engine_error_to_combine_error_round_trip_all_12_variants() {
         rtol: 1e-10,
     };
     let e_sub: EngineError = q_sub.into();
-    assert!(matches!(e_sub, EngineError::SubintervalLimit { rtol, .. } if (rtol - 1e-10).abs() == 0.0));
+    assert!(
+        matches!(e_sub, EngineError::SubintervalLimit { rtol, .. } if (rtol - 1e-10).abs() == 0.0)
+    );
     assert_eq!(CombineError::from(e_sub).kind(), "numerical");
 }
 
@@ -333,7 +341,11 @@ rate         -1   -1
     ));
 
     // 5. Present but CORRUPT shape file `../json_missing/resonance_nan.root` -> RootData / ShapeError
-    std::fs::write(&adv_shape_path, b"NOT_A_ROOT_FILE_CORRUPT_HEADER_BYTES_12345").unwrap();
+    std::fs::write(
+        &adv_shape_path,
+        b"NOT_A_ROOT_FILE_CORRUPT_HEADER_BYTES_12345",
+    )
+    .unwrap();
     let err_shape_corrupt_api = BinnedModel::from_datacard(&adv_card_path, "125")
         .expect_err("corrupt ROOT shape file must return RootData");
     assert_eq!(
@@ -452,8 +464,9 @@ x = "x"
         .expect_err("unsupported PDF kind in TOML must return Unsupported");
     assert_eq!(err_toml_unsup.kind(), "unsupported");
     assert!(matches!(err_toml_unsup, CombineError::Unsupported(_)));
-    let err_toml_unsup_typed = workspace::read_workspace_typed(&unsup_toml, None)
-        .expect_err("read_workspace_typed on unsupported PDF kind must return EngineError::Unsupported");
+    let err_toml_unsup_typed = workspace::read_workspace_typed(&unsup_toml, None).expect_err(
+        "read_workspace_typed on unsupported PDF kind must return EngineError::Unsupported",
+    );
     assert!(matches!(
         err_toml_unsup_typed,
         EngineError::Unsupported { .. }
@@ -527,11 +540,8 @@ nan_schema_unsupported lnN 1.05 1.10
     assert_eq!(err_nan_fix.kind(), "schema");
 
     // `fit`: inverted POI bounds -> Schema
-    let err_bad_bounds = fit(
-        &bm,
-        &FitOptions::default().with_r_min(5.0).with_r_max(1.0),
-    )
-    .expect_err("inverted POI bounds must return Schema");
+    let err_bad_bounds = fit(&bm, &FitOptions::default().with_r_min(5.0).with_r_max(1.0))
+        .expect_err("inverted POI bounds must return Schema");
     assert_eq!(err_bad_bounds.kind(), "schema");
 
     // `fit_checked_typed` on collinear singular model with adversarial parameter names -> SingularHessian
@@ -589,7 +599,10 @@ unsupported_io_b rateParam toml_channel bkg 1.0 [0.1,10.0]
     let lim_ok = asymptotic_limits(&bm, &LimitsConfig::default())
         .expect("asymptotic_limits succeeds on adversarial-named card");
     assert!(lim_ok.observed.is_some_and(|v| v.is_finite() && v > 0.0));
-    assert!(lim_ok.expected.median.is_some_and(|v| v.is_finite() && v > 0.0));
+    assert!(lim_ok
+        .expected
+        .median
+        .is_some_and(|v| v.is_finite() && v > 0.0));
 
     let err_bad_cl_api = asymptotic_limits(&bm, &LimitsConfig::default().with_cl(1.25))
         .expect_err("CL > 1 must return Schema");
@@ -599,7 +612,10 @@ unsupported_io_b rateParam toml_channel bkg 1.0 [0.1,10.0]
     let err_bad_cl_typed =
         asymptotic_limits_generic_typed(bm.inner(), &bad_cl_opts, &hep_combine::quiet)
             .expect_err("asymptotic_limits_generic_typed must return InvalidArgument on bad CL");
-    assert!(matches!(err_bad_cl_typed, EngineError::InvalidArgument { .. }));
+    assert!(matches!(
+        err_bad_cl_typed,
+        EngineError::InvalidArgument { .. }
+    ));
 
     // Zero-signal model under adversarial path/param names has no exclusion sensitivity -> OutOfDomain -> Numerical
     let zero_sig_card = valid_adv_card.replace("rate         6.0", "rate         0.0");
@@ -617,11 +633,16 @@ unsupported_io_b rateParam toml_channel bkg 1.0 [0.1,10.0]
         ),
         "expected OutOfDomain or NonConvergence, got {err_unbracketed_typed:?}"
     );
-    assert_eq!(CombineError::from(err_unbracketed_typed).kind(), "numerical");
+    assert_eq!(
+        CombineError::from(err_unbracketed_typed).kind(),
+        "numerical"
+    );
 
-    let err_unbracketed_api =
-        asymptotic_limits(&zero_sig_bm, &LimitsConfig::default().with_observed_only(true))
-            .expect_err("api::asymptotic_limits must propagate OutOfDomain as Numerical");
+    let err_unbracketed_api = asymptotic_limits(
+        &zero_sig_bm,
+        &LimitsConfig::default().with_observed_only(true),
+    )
+    .expect_err("api::asymptotic_limits must propagate OutOfDomain as Numerical");
     assert_eq!(err_unbracketed_api.kind(), "numerical");
 
     // 4c. `significance`: valid run succeeds; non-finite expect_signal -> Schema; null_signal outside bounds -> OutOfDomain -> Numerical
@@ -685,7 +706,10 @@ fn pdf16_quadrature_subinterval_limit_propagates_as_typed_engine_error() {
     });
     let quad_err = res.expect_err("oscillatory integrand must hit subinterval limit");
     assert!(
-        matches!(quad_err, QuadError::SubintervalLimitExceeded { limit: 8192, .. }),
+        matches!(
+            quad_err,
+            QuadError::SubintervalLimitExceeded { limit: 8192, .. }
+        ),
         "expected QuadError::SubintervalLimitExceeded, got {quad_err:?}"
     );
 
@@ -1000,10 +1024,12 @@ fn find_nan_to_zero_sanitizers(code: &str) -> Vec<String> {
             if let Some(body_end_rel) = compact[body_start..].find('}') {
                 let body = &compact[body_start..body_start + body_end_rel];
                 let after_body = &compact[body_start + body_end_rel + 1..];
-                let is_else_zero = after_body.starts_with("else{0.0}")
-                    || after_body.starts_with("else{0.0_f64}");
+                let is_else_zero =
+                    after_body.starts_with("else{0.0}") || after_body.starts_with("else{0.0_f64}");
                 if is_else_zero && !cond_var.is_empty() && body == cond_var {
-                    hits.push(format!("if {cond_var}.is_finite() {{ {body} }} else {{ 0.0 }}"));
+                    hits.push(format!(
+                        "if {cond_var}.is_finite() {{ {body} }} else {{ 0.0 }}"
+                    ));
                 }
             }
         }
@@ -1212,13 +1238,16 @@ fn arch05_static_hygiene_audit_enforced_across_src() {
             .expect("relative to manifest")
             .to_string_lossy()
             .replace('\\', "/");
-        let raw = std::fs::read_to_string(path)
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let raw =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let code = strip_non_test_rust_code(&raw);
 
         // 1. `.unwrap(` / `.expect(` guard
         let u_count = count_unwrap_expect(&code);
-        let u_limit = legacy_unwrap_ceilings.get(rel.as_str()).copied().unwrap_or(0);
+        let u_limit = legacy_unwrap_ceilings
+            .get(rel.as_str())
+            .copied()
+            .unwrap_or(0);
         if u_count > u_limit {
             unwrap_violations.push(format!("{rel}: found {u_count} > allowed {u_limit}"));
         }
@@ -1264,8 +1293,8 @@ fn arch05_static_hygiene_audit_enforced_across_src() {
     // Explicitly check `bindings/python/src/lib.rs` and all required-zero files.
     for rel in zero_unwrap_required {
         let p = manifest_dir.join(rel);
-        let raw = std::fs::read_to_string(&p)
-            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        let raw =
+            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         let code = strip_non_test_rust_code(&raw);
         let u_count = count_unwrap_expect(&code);
         assert_eq!(

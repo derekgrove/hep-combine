@@ -175,7 +175,10 @@ fn build_sg_fuzz_case(
     card += &format!("bin {}\n", bins.join(" "));
     card += &format!(
         "observation {}\n---\n",
-        obs.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(" ")
+        obs.iter()
+            .map(|v| format!("{v}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
     let (mut l_bin, mut l_proc, mut l_pid, mut l_rate) = (vec![], vec![], vec![], vec![]);
     for (b, bin_name) in bins.iter().enumerate() {
@@ -489,9 +492,9 @@ k2 rateParam * bkg 1.0 [0.1,10]
     let deg_res = run_signal_grid_typed(&deg_bg_model, &deg_pts, &opts).expect("deg bg grid");
     for pt in &deg_res.points {
         assert!(
-            pt.diagnostic
-                .as_deref()
-                .is_some_and(|d| d.contains("background-only fit") && d.contains("did not converge")),
+            pt.diagnostic.as_deref().is_some_and(
+                |d| d.contains("background-only fit") && d.contains("did not converge")
+            ),
             "point '{}' must inherit shared B-only non-convergence diagnostic, got: {:?}",
             pt.label,
             pt.diagnostic
@@ -573,14 +576,17 @@ fn rev10_signal_grid_refuses_incompatible_mc_stats_and_signal_morphs_and_matches
         "1.20",
         &["* autoMCStats 0 0 1"],
     );
-    let (_, base_mcs0) =
-        hep_combine::load(c_mcs0_a.to_str().unwrap(), "125", &hep_combine::quiet).expect("load mcs0");
+    let (_, base_mcs0) = hep_combine::load(c_mcs0_a.to_str().unwrap(), "125", &hep_combine::quiet)
+        .expect("load mcs0");
     let specs_mcs0 = load_signal_grid_from_cards(&base_mcs0, &[&c_mcs0_a, &c_mcs0_b], "125")
         .expect("mcs0 cards must succeed");
     let res_mcs0 =
         run_signal_grid_typed(&base_mcs0, &specs_mcs0, &opts).expect("mcs0 grid must succeed");
     assert_eq!(res_mcs0.shared_bg_fits, 1);
-    for (card_path, got) in [(&c_mcs0_a, &res_mcs0.points[0]), (&c_mcs0_b, &res_mcs0.points[1])] {
+    for (card_path, got) in [
+        (&c_mcs0_a, &res_mcs0.points[0]),
+        (&c_mcs0_b, &res_mcs0.points[1]),
+    ] {
         let (_, cold_m) =
             hep_combine::load(card_path.to_str().unwrap(), "125", &hep_combine::quiet)
                 .expect("load cold mcs0");
@@ -611,9 +617,8 @@ fn rev10_signal_grid_refuses_incompatible_mc_stats_and_signal_morphs_and_matches
         "1.20",
         &["* autoMCStats 1e9 0 1"],
     );
-    let (_, m_perproc) =
-        hep_combine::load(c_perproc.to_str().unwrap(), "125", &hep_combine::quiet)
-            .expect("load perproc");
+    let (_, m_perproc) = hep_combine::load(c_perproc.to_str().unwrap(), "125", &hep_combine::quiet)
+        .expect("load perproc");
     assert!(!m_perproc.cell_stats.is_empty());
     let err_cache = SharedBackgroundCache::build(&m_perproc, &opts)
         .expect_err("per-process autoMCStats must fail closed");
@@ -655,9 +660,8 @@ fn rev10_signal_grid_refuses_incompatible_mc_stats_and_signal_morphs_and_matches
         "1.20",
         &["* autoMCStats 10 1 1"],
     );
-    let (_, m_incsig) =
-        hep_combine::load(c_incsig.to_str().unwrap(), "125", &hep_combine::quiet)
-            .expect("load incsig");
+    let (_, m_incsig) = hep_combine::load(c_incsig.to_str().unwrap(), "125", &hep_combine::quiet)
+        .expect("load incsig");
     let err_incsig = load_signal_grid_from_cards(&m_incsig, &[&c_incsig], "125")
         .expect_err("include-signal=1 with threshold>0 must fail closed");
     assert!(
@@ -784,12 +788,17 @@ lumi lnN 1.03 1.03 1.03 1.03
 sigscale rateParam * sig 0.5 [0.5,0.5]
 ";
     let count_rp_model = parse_model(count_rp_card);
-    let self_spec = signal_point_from_model("self", &count_rp_model, &count_rp_model, BTreeMap::new())
-        .expect("counting signal_point_from_model");
-    let count_res = run_signal_grid_typed(&count_rp_model, &[self_spec], &opts).expect("count rp grid");
-    let count_cold =
-        stats::limits_with(&count_rp_model, &LimitsOptions::default(), &hep_combine::quiet)
-            .expect("cold count rp limits");
+    let self_spec =
+        signal_point_from_model("self", &count_rp_model, &count_rp_model, BTreeMap::new())
+            .expect("counting signal_point_from_model");
+    let count_res =
+        run_signal_grid_typed(&count_rp_model, &[self_spec], &opts).expect("count rp grid");
+    let count_cold = stats::limits_with(
+        &count_rp_model,
+        &LimitsOptions::default(),
+        &hep_combine::quiet,
+    )
+    .expect("cold count rp limits");
     let obs_c_got = count_res.points[0].observed_limit.expect("obs");
     let obs_c_ref = count_cold.observed.expect("ref obs");
     assert!(
@@ -934,7 +943,12 @@ fn brute_profile_1d_theta(m: &Model, r: f64) -> (f64, f64) {
 fn rev14_tangent_continuation_double_well_all_three_tilts_and_anchor_invariance() {
     for tilt in [0.03_f64, -0.03, 0.0] {
         let m = double_well_model(tilt);
-        let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(51).with_align_edges(true).with_track_parameters(vec!["theta".into()]);
+        let opts = MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Grid)
+            .with_parameters(vec!["r".into()])
+            .with_points(51)
+            .with_align_edges(true)
+            .with_track_parameters(vec!["theta".into()]);
         let tan = multi_dim_fit_tangent(&m, &opts, &hep_combine::quiet).expect("tangent scan");
         assert!(tan.stats.envelope_checked, "envelope_checked must be true");
         assert!(tan.stats.cold_probes >= 2, "must run cold probes");
@@ -946,7 +960,11 @@ fn rev14_tangent_continuation_double_well_all_three_tilts_and_anchor_invariance(
 
         let mut max_err = 0.0_f64;
         for tp in tan.result.points.iter().skip(1) {
-            assert!(tp.converged, "tilt {tilt} r={:?} did not converge", tp.poi_values);
+            assert!(
+                tp.converged,
+                "tilt {tilt} r={:?} did not converge",
+                tp.poi_values
+            );
             let (bn, _) = brute_profile_1d_theta(&m, tp.poi_values[0]);
             let err = (tp.nll - bn).abs();
             max_err = max_err.max(err);
@@ -979,7 +997,11 @@ fn rev14_tangent_continuation_double_well_all_three_tilts_and_anchor_invariance(
     m_b.initial[k_r] = 3.7;
     m_b.initial[k_t] = -1.0;
 
-    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(51).with_align_edges(true);
+    let opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_parameters(vec!["r".into()])
+        .with_points(51)
+        .with_align_edges(true);
     let tan_a = multi_dim_fit_tangent(&m_a, &opts, &hep_combine::quiet).expect("anchor A");
     let tan_b = multi_dim_fit_tangent(&m_b, &opts, &hep_combine::quiet).expect("anchor B");
     let mut worst_ab = 0.0_f64;
@@ -1048,7 +1070,11 @@ alpha  param 1.0 0.25
     let k_r = m_def.primary_poi();
     m_def.bounds[k_r] = (0.0, 6.0);
 
-    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["r".into()]).with_points(61).with_align_edges(true);
+    let opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_parameters(vec!["r".into()])
+        .with_points(61)
+        .with_align_edges(true);
     let std_res = multi_dim_fit(&m_def, &opts, &hep_combine::quiet).expect("std deficit");
     let tan_res = multi_dim_fit_tangent(&m_def, &opts, &hep_combine::quiet).expect("tan deficit");
     assert!(tan_res.stats.envelope_checked);
@@ -1187,7 +1213,12 @@ fn rev19_scale_invariance_minimize_impacts_and_scan_across_s0_sweep() {
     let k_b = m_scan.index("bnorm").unwrap();
     m_scan.bounds[k_b] = (-2.0, 2.0);
     m_scan.redefine_pois(vec![k_b]).expect("redefine poi");
-    let scan_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_parameters(vec!["bnorm".into()]).with_points(9).with_align_edges(true).with_track_parameters(vec!["r".into()]);
+    let scan_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_parameters(vec!["bnorm".into()])
+        .with_points(9)
+        .with_align_edges(true)
+        .with_track_parameters(vec!["r".into()]);
     let scan = multi_dim_fit(&m_scan, &scan_opts, &hep_combine::quiet).expect("scan s0=1e-7");
     for p in scan.points.iter().skip(1) {
         assert!(p.converged);

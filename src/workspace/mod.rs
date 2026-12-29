@@ -32,11 +32,11 @@ pub use graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
+use streamer::{on_deep_stack, BoundedFile, Infos, Reader};
 pub use streamer::{
     root_header_alloc_cap_bytes, validate_root_file_header, MAX_DECODED_GRAPH_BUDGET,
     MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
 };
-use streamer::{on_deep_stack, BoundedFile, Infos, Reader};
 
 /// List the names (or `dir/name` paths) of all `RooWorkspace` keys in a ROOT file.
 pub fn list_rooworkspaces(path: &Path) -> Result<Vec<String>, String> {
@@ -92,10 +92,7 @@ pub(crate) fn list_rooworkspaces_in_file_typed<S: ByteSource>(
 /// When `ws_name` is `None`, automatically selects the single `RooWorkspace` key in the file
 /// (returning an error if the file contains zero or multiple workspaces).
 /// When `ws_name` is `Some(name)`, reads the key at `name` (supporting `"dir/w"` paths).
-pub fn read_rooworkspace(
-    path: &Path,
-    ws_name: Option<&str>,
-) -> Result<RooWorkspaceGraph, String> {
+pub fn read_rooworkspace(path: &Path, ws_name: Option<&str>) -> Result<RooWorkspaceGraph, String> {
     read_rooworkspace_typed(path, ws_name).map_err(String::from)
 }
 
@@ -123,10 +120,7 @@ pub fn read_rooworkspace_typed(
 /// [`EngineError::WorkspaceError`], [`EngineError::InvalidArgument`], or
 /// [`EngineError::Unsupported`] directly without substring classification on file paths
 /// (`ARCH-04`, `CLI-16`).
-pub fn read_workspace_typed(
-    path: &Path,
-    ws_name: Option<&str>,
-) -> EngineResult<RooWorkspaceGraph> {
+pub fn read_workspace_typed(path: &Path, ws_name: Option<&str>) -> EngineResult<RooWorkspaceGraph> {
     let path_str = path.display().to_string();
     let ext = path
         .extension()
@@ -170,8 +164,7 @@ pub fn parse_declarative_toml_typed(
     text: &str,
     base_dir: Option<&Path>,
 ) -> EngineResult<RooWorkspaceGraph> {
-    parse_declarative_toml(text, base_dir)
-        .map_err(|msg| map_declarative_error("toml", msg))
+    parse_declarative_toml(text, base_dir).map_err(|msg| map_declarative_error("toml", msg))
 }
 
 fn parse_json_workspace_typed(
@@ -356,7 +349,10 @@ pub(crate) fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
         .rsplit_once('/')
         .map_or("", |(parent, _)| parent);
     let infos = file.streamer_infos().map_err(|e| {
-        EngineError::workspace("rooworkspace", format!("failed to read TStreamerInfo list: {e}"))
+        EngineError::workspace(
+            "rooworkspace",
+            format!("failed to read TStreamerInfo list: {e}"),
+        )
     })?;
     let (bytes, origin) = file.read_object(&key).map_err(|e| {
         EngineError::workspace(

@@ -7,7 +7,9 @@ use hep_combine::fit::fit;
 use hep_combine::krylov::{fit_krylov, hessian_diag, hvp, nll_grad_hvp, KrylovOptions};
 use hep_combine::likelihood::{check_asymptotic_validity, AsymptoticValidityReport};
 use hep_combine::model::{McStatModel, Model, Morph, Template, TemplateMode};
-use hep_combine::multidim::{multi_dim_fit, multi_dim_fit_continuation, MultiDimAlgo, MultiDimOptions};
+use hep_combine::multidim::{
+    multi_dim_fit, multi_dim_fit_continuation, MultiDimAlgo, MultiDimOptions,
+};
 use hep_combine::parametric::{
     BinnedParametricData, ParamComponent, ParametricChannel, ParametricModel,
 };
@@ -132,7 +134,10 @@ fn gamma_bb_lite_analytic_grad_matches_central_diff_across_counts_and_mc_errors(
             for &(syst, r) in &[(0.0, 1.0), (0.35, 0.7), (-0.4, 2.2), (0.8, 0.15)] {
                 let p = vec![syst, r];
                 let (nll, grad) = model.nll_and_grad(&p);
-                assert!(nll.is_finite(), "non-finite NLL at n={n}, rel={rel}, p={p:?}");
+                assert!(
+                    nll.is_finite(),
+                    "non-finite NLL at n={n}, rel={rel}, p={p:?}"
+                );
                 let fd = central_diff_grad(&model, &p, 1e-4);
                 for k in 0..p.len() {
                     let err = (grad[k] - fd[k]).abs();
@@ -188,7 +193,10 @@ fn gamma_bb_lite_has_zero_kink_where_gaussian_bb_lite_pins_and_smooth_fit() {
         "strictly positive Gamma expected count: got {}, expected {expected_mu0}",
         counts[0]
     );
-    assert!(counts[0] > 0.3, "expected count must stay strictly positive");
+    assert!(
+        counts[0] > 0.3,
+        "expected count must stay strictly positive"
+    );
     assert!((x[0] - expected_x0).abs() < 1e-13);
 
     // Verify gradient and Hessian continuity right across the Gaussian kink threshold V_b = T_b^2
@@ -649,9 +657,14 @@ well constr (a*a-4.0) a 1.5
 fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card() {
     let model = build_bimodal_1d_model();
 
-    let opts_cold = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true).with_continuation(false);
+    let opts_cold = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_points(31)
+        .with_align_edges(true)
+        .with_continuation(false);
     let res_cold = multi_dim_fit(&model, &opts_cold, &quiet).expect("cold-start grid");
-    let res_cont = multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("continuation grid");
+    let res_cont =
+        multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("continuation grid");
 
     assert_eq!(res_cold.points.len(), 32); // 1 best-fit + 31 grid points
     assert_eq!(res_cont.points.len(), 32);
@@ -662,7 +675,12 @@ fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card()
     let mut strict_improvements = 0usize;
     let mut max_improvement = 0.0_f64;
 
-    for (pt_cold, pt_cont) in res_cold.points.iter().skip(1).zip(res_cont.points.iter().skip(1)) {
+    for (pt_cold, pt_cont) in res_cold
+        .points
+        .iter()
+        .skip(1)
+        .zip(res_cont.points.iter().skip(1))
+    {
         let r = pt_cont.poi_values[0];
         assert!((pt_cold.poi_values[0] - r).abs() < 1e-12);
 
@@ -709,9 +727,14 @@ fn bidirectional_continuation_1d_recovers_exact_lower_envelope_on_bimodal_card()
 fn bidirectional_continuation_2d_serpentine_recovers_exact_lower_envelope() {
     let model = build_bimodal_2d_model();
 
-    let opts_cold = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![9, 9]).with_align_edges(true).with_continuation(false);
+    let opts_cold = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_grid_points(vec![9, 9])
+        .with_align_edges(true)
+        .with_continuation(false);
     let res_cold = multi_dim_fit(&model, &opts_cold, &quiet).expect("2D cold grid");
-    let res_cont = multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("2D continuation grid");
+    let res_cont =
+        multi_dim_fit_continuation(&model, &opts_cold, &quiet).expect("2D continuation grid");
 
     assert_eq!(res_cold.points.len(), 82); // 1 best + 81 grid
     assert_eq!(res_cont.points.len(), 82);
@@ -720,7 +743,12 @@ fn bidirectional_continuation_2d_serpentine_recovers_exact_lower_envelope() {
     let mut strict_improvements = 0usize;
     let mut max_improvement = 0.0_f64;
 
-    for (pt_cold, pt_cont) in res_cold.points.iter().skip(1).zip(res_cont.points.iter().skip(1)) {
+    for (pt_cold, pt_cont) in res_cold
+        .points
+        .iter()
+        .skip(1)
+        .zip(res_cont.points.iter().skip(1))
+    {
         let r1 = pt_cont.poi_values[0];
         let r2 = pt_cont.poi_values[1];
         assert!((pt_cold.poi_values[0] - r1).abs() < 1e-12);
@@ -791,8 +819,7 @@ fn asymptotics_validity_ok_on_high_stats_gaussian_regime_card() {
     assert!(
         report.reliable,
         "expected high-stats card to be reliable, got severity={}, warnings={:?}",
-        report.severity,
-        report.warnings
+        report.severity, report.warnings
     );
     assert_eq!(report.severity, "ok");
     assert!(report.warnings.is_empty());
@@ -845,7 +872,8 @@ fn asymptotics_validity_flags_breakdown_on_ultra_low_count_skewed_and_boundary_c
 
     // 3. Boundary-pinned high-stats card: n = 450, b = 500, s = 50 (r_hat pinned at r_lo = 0.0!)
     let boundary_pinned = one_bin_card(450.0, 50.0, 500.0, None);
-    let rep_bnd = check_asymptotic_validity(&boundary_pinned, 0.95, &quiet).expect("boundary report");
+    let rep_bnd =
+        check_asymptotic_validity(&boundary_pinned, 0.95, &quiet).expect("boundary report");
     assert!(!rep_bnd.reliable);
     assert!(
         rep_bnd.severity == "caution" || rep_bnd.severity == "breakdown",
@@ -881,9 +909,7 @@ fn asymptotics_validity_works_polymorphically_on_parametric_model() {
     });
     let (pe, _) = bkg_const.bin_integrals_and_grad(&edges, &[]).unwrap();
     let (pg, _) = sig_pdf.bin_integrals_and_grad(&edges, &[]).unwrap();
-    let counts: Vec<f64> = (0..30)
-        .map(|b| 10000.0 * pe[b] + 200.0 * pg[b])
-        .collect();
+    let counts: Vec<f64> = (0..30).map(|b| 10000.0 * pe[b] + 200.0 * pg[b]).collect();
     let data = BinnedParametricData::new("mgg", edges.clone(), counts).unwrap();
 
     pm.add_channel(ParametricChannel::BinnedParametric {

@@ -379,7 +379,8 @@ pub(super) fn bayesian_toy_mc_method(
         } else {
             ToyMode::PriorPredictive
         };
-        let generated = toys::generate_toys(model, o.toys as usize, r_gen, toy_mode, o.seed as u64)?;
+        let generated =
+            toys::generate_toys(model, o.toys as usize, r_gen, toy_mode, o.seed as u64)?;
         let mut rows = Vec::with_capacity(generated.len());
         let mut sum_upper = 0.0;
         let mut n_failed = 0usize;
@@ -389,8 +390,12 @@ pub(super) fn bayesian_toy_mc_method(
             toy_opts.seed = (o.seed as u64)
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                 .wrapping_add(((idx as u64) + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-            match run_bayesian_toy_mc_with_doubling(&toy_model, &mut toy_opts, r_max_explicit, false)
-            {
+            match run_bayesian_toy_mc_with_doubling(
+                &toy_model,
+                &mut toy_opts,
+                r_max_explicit,
+                false,
+            ) {
                 Ok(res) if res.upper.is_finite() => {
                     sum_upper += res.upper;
                     rows.push((res.upper, res.limit_err, (idx as i32) + 1, -1.0f32));
@@ -651,7 +656,12 @@ pub(super) fn channel_compatibility_check_method(
         ..CccOptions::default()
     };
     let res = ccc::channel_compatibility_check(model, &opts, &combine_warn_log)?;
-    check_fit_quality("ChannelCompatibilityCheck", &res.nominal_fit, Some(model), false)?;
+    check_fit_quality(
+        "ChannelCompatibilityCheck",
+        &res.nominal_fit,
+        Some(model),
+        false,
+    )?;
     check_fit_quality(
         "ChannelCompatibilityCheck (alternate fit)",
         &res.alternate_fit,
@@ -720,13 +730,19 @@ pub fn detect_binned_json(path: &Path) -> Option<BinnedJsonKind> {
     {
         return Some(BinnedJsonKind::Pyhf);
     }
-    if let Some(dists) = obj.get("distributions").and_then(serde_json::Value::as_array) {
+    if let Some(dists) = obj
+        .get("distributions")
+        .and_then(serde_json::Value::as_array)
+    {
         let has_histfactory = dists
             .iter()
             .any(|d| d.get("type").and_then(serde_json::Value::as_str) == Some("histfactory_dist"));
         if has_histfactory {
             let has_parametric = dists.iter().any(|d| {
-                let t = d.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+                let t = d
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
                 !matches!(
                     t,
                     "histfactory_dist"
@@ -971,7 +987,10 @@ fn prepare_wave3_dataset(dm: &DiscreteModel, o: &Options) -> Result<DiscreteMode
         let def = dm.default_combo();
         return dm.with_asimov_from(&def, &nom);
     }
-    Err(format!("{} with -t {}: not supported yet", o.method, o.toys))
+    Err(format!(
+        "{} with -t {}: not supported yet",
+        o.method, o.toys
+    ))
 }
 
 fn compile_wave3_input(

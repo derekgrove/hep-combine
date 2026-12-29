@@ -136,11 +136,7 @@ pub fn quiet(_line: &str) {}
 
 /// Read a card and build its model, reading the shapes files only if the model needs them (autoMCStats).
 /// `mass` is the value of `$MASS` in shapes lines (Combine's default is 120).
-pub fn load(
-    path: &str,
-    mass: &str,
-    log: &dyn Fn(&str),
-) -> error::EngineResult<(Datacard, Model)> {
+pub fn load(path: &str, mass: &str, log: &dyn Fn(&str)) -> error::EngineResult<(Datacard, Model)> {
     let card = datacard::read_typed(path)?;
     if let Some((expanded, mc, extra)) = shapes::expand_typed(&card, mass, log)? {
         let model = Model::build(&expanded, Some(&mc), Some(extra))?;

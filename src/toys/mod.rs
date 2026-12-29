@@ -30,7 +30,9 @@ use std::sync::OnceLock;
 
 use hep_root::columns::Kind as RootKind;
 use hep_root::file::{latest_cycles, Key as RootKey};
-use hep_root::roofit::{DataColumn, DataHist, DataHistAxis, DataSetData, Variable as RoofitVariable};
+use hep_root::roofit::{
+    DataColumn, DataHist, DataHistAxis, DataSetData, Variable as RoofitVariable,
+};
 use hep_root::{LocalFile, RootFile};
 use rayon::prelude::*;
 use serde::Serialize;
@@ -396,8 +398,7 @@ impl CrnShiftTable {
         const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
         if self.sequence == CrnSequence::Sobol && dim < self.sobol_masks.len() {
             let hi = (sobol_u32(toy_index, dim) ^ self.sobol_masks[dim]) as u64;
-            let jitter_tag =
-                SOBOL_JITTER_TAG ^ (dim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let jitter_tag = SOBOL_JITTER_TAG ^ (dim as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let lo = derive_toy_seed(self.seed, jitter_tag, toy_index) & ((1u64 << 21) - 1);
             let bits53 = (hi << 21) | lo;
             ((bits53 as f64) + 0.5) * SCALE
@@ -1014,7 +1015,9 @@ impl ToyGeneratorState {
             Vec::with_capacity(poi_vals.len().max(model.pois.len()));
         for (name, val) in poi_vals {
             if !val.is_finite() {
-                return Err(format!("generate_toys: POI '{name}' value {val} is not finite"));
+                return Err(format!(
+                    "generate_toys: POI '{name}' value {val} is not finite"
+                ));
             }
             let idx = model
                 .names
@@ -1327,8 +1330,10 @@ impl ToyGeneratorState {
                             *val = gamma_icdf_truncated(model.gobs[k] + 1.0, lo, hi, u);
                             continue;
                         }
-                        if let Some(ex) =
-                            model.exotic_constraints.iter().find(|ex| ex.param_idx() == k)
+                        if let Some(ex) = model
+                            .exotic_constraints
+                            .iter()
+                            .find(|ex| ex.param_idx() == k)
                         {
                             let mut ex_rng = Rng::new(derive_toy_seed(toy_seed, 0xE071_C9A7, k));
                             *val = crate::model::sample_within(lo, hi, || {
@@ -1925,16 +1930,14 @@ fn extract_dataset_counts(ds: &DataSetData, model: &Model) -> Result<Vec<f64>, S
     }
 
     // Case 2: Binned/shape RooDataSet (`CMS_th1x` / `CMS_fakeObs` + optional `CMS_channel` + weights).
-    let cat_col = ds
-        .category_column("CMS_channel")
-        .or_else(|| {
-            ds.columns.iter().find_map(|c| match c {
-                DataColumn::Category { states, indices, .. } => {
-                    Some((states.as_slice(), indices.as_slice()))
-                }
-                _ => None,
-            })
-        });
+    let cat_col = ds.category_column("CMS_channel").or_else(|| {
+        ds.columns.iter().find_map(|c| match c {
+            DataColumn::Category {
+                states, indices, ..
+            } => Some((states.as_slice(), indices.as_slice())),
+            _ => None,
+        })
+    });
     let real_col = ds
         .columns
         .iter()
@@ -1950,7 +1953,9 @@ fn extract_dataset_counts(ds: &DataSetData, model: &Model) -> Result<Vec<f64>, S
                 .find(|c| matches!(c, DataColumn::Real { .. }))
         });
     let (real_name, real_vals) = match real_col {
-        Some(DataColumn::Real { name, values, .. }) => (Some(name.as_str()), Some(values.as_slice())),
+        Some(DataColumn::Real { name, values, .. }) => {
+            (Some(name.as_str()), Some(values.as_slice()))
+        }
         _ => (None, None),
     };
 
@@ -2023,7 +2028,10 @@ fn extract_datahist_counts(dh: &DataHist, model: &Model) -> Result<Vec<f64>, Str
     }
     let dims: Vec<usize> = dh.axes.iter().map(DataHistAxis::len).collect();
     if dims.is_empty() || dims.contains(&0) {
-        return Err(format!("RooDataHist '{}' has empty axis definitions", dh.name));
+        return Err(format!(
+            "RooDataHist '{}' has empty axis definitions",
+            dh.name
+        ));
     }
     let mut strides = vec![1usize; dims.len()];
     for a in (0..dims.len().saturating_sub(1)).rev() {
@@ -2089,12 +2097,19 @@ fn extract_datahist_counts(dh: &DataHist, model: &Model) -> Result<Vec<f64>, Str
 pub fn load_toys_from_root(path: &Path, model: &Model) -> Result<Vec<ToyDataset>, String> {
     let local = LocalFile::open(path)
         .map_err(|e| format!("load_toys_from_root: cannot open {}: {e}", path.display()))?;
-    let file = RootFile::open(local)
-        .map_err(|e| format!("load_toys_from_root: cannot read ROOT {}: {e}", path.display()))?;
+    let file = RootFile::open(local).map_err(|e| {
+        format!(
+            "load_toys_from_root: cannot read ROOT {}: {e}",
+            path.display()
+        )
+    })?;
 
     let (dir_prefix, keys): (&str, Vec<RootKey>) = match file.directory_keys_at("toys") {
         Ok(k) if !k.is_empty() => ("toys/", latest_cycles(&k).into_iter().cloned().collect()),
-        _ => ("", latest_cycles(file.keys()).into_iter().cloned().collect()),
+        _ => (
+            "",
+            latest_cycles(file.keys()).into_iter().cloned().collect(),
+        ),
     };
 
     let mut snap_keys: HashMap<String, String> = HashMap::new();
@@ -2107,7 +2122,10 @@ pub fn load_toys_from_root(path: &Path, model: &Model) -> Result<Vec<ToyDataset>
     let mut numbered: Vec<(usize, &RootKey)> = Vec::new();
     let mut asimov_key: Option<&RootKey> = None;
     for k in &keys {
-        if !matches!(k.class_name.as_str(), "RooDataSet" | "RooDataHist" | "TTree") {
+        if !matches!(
+            k.class_name.as_str(),
+            "RooDataSet" | "RooDataHist" | "TTree"
+        ) {
             continue;
         }
         if k.name == "toy_asimov" {
@@ -2143,9 +2161,9 @@ pub fn load_toys_from_root(path: &Path, model: &Model) -> Result<Vec<ToyDataset>
 
         let n_obs = match key.class_name.as_str() {
             "TTree" => {
-                let tree = file
-                    .tree_at(&key_path)
-                    .map_err(|e| format!("{}: cannot read tree '{key_path}': {e}", path.display()))?;
+                let tree = file.tree_at(&key_path).map_err(|e| {
+                    format!("{}: cannot read tree '{key_path}': {e}", path.display())
+                })?;
                 let counts = read_root_f64_col(&file, &tree, "n_obs")?;
                 let bin_names = tree
                     .branch("bin")
@@ -2185,15 +2203,21 @@ pub fn load_toys_from_root(path: &Path, model: &Model) -> Result<Vec<ToyDataset>
                 mapped
             }
             "RooDataSet" => {
-                let ds = file
-                    .data_set_at(&key_path)
-                    .map_err(|e| format!("{}: cannot read RooDataSet '{key_path}': {e}", path.display()))?;
+                let ds = file.data_set_at(&key_path).map_err(|e| {
+                    format!(
+                        "{}: cannot read RooDataSet '{key_path}': {e}",
+                        path.display()
+                    )
+                })?;
                 extract_dataset_counts(&ds, model)?
             }
             "RooDataHist" => {
-                let dh = file
-                    .data_hist_at(&key_path)
-                    .map_err(|e| format!("{}: cannot read RooDataHist '{key_path}': {e}", path.display()))?;
+                let dh = file.data_hist_at(&key_path).map_err(|e| {
+                    format!(
+                        "{}: cannot read RooDataHist '{key_path}': {e}",
+                        path.display()
+                    )
+                })?;
                 extract_datahist_counts(&dh, model)?
             }
             other => {
@@ -2378,12 +2402,9 @@ xtrap lnN    -      1.10   -      1.02
 ";
         let dc = parse("rev03_metric.txt", card).expect("valid card");
         let model = Model::new(&dc, None).expect("valid model");
-        let base_state = ToyGeneratorState::prepare(
-            &model,
-            &[(model.poi.clone(), 0.0)],
-            ToyMode::Frequentist,
-        )
-        .expect("prepare");
+        let base_state =
+            ToyGeneratorState::prepare(&model, &[(model.poi.clone(), 0.0)], ToyMode::Frequentist)
+                .expect("prepare");
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(2)

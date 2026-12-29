@@ -7,8 +7,8 @@ use hep_combine::fit::fit;
 use hep_combine::hs3::{
     apply_pyhf_patch, apply_pyhf_patch_with_options, apply_pyhf_patchset,
     apply_pyhf_patchset_with_options, export_model_to_hs3_json, export_pyhf_json,
-    import_model_from_hs3_json, import_pyhf_json, import_pyhf_json_with_warnings,
-    pyhf_to_datacard, pyhf_workspace_sha256,
+    import_model_from_hs3_json, import_pyhf_json, import_pyhf_json_with_warnings, pyhf_to_datacard,
+    pyhf_workspace_sha256,
 };
 use hep_combine::model::Model;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
@@ -159,8 +159,11 @@ rate     5       100
     assert!(err.contains("scales 0 cells"), "got: {err}");
 
     let mut m_sing_err = model_from_card(no_bsm_card);
-    let err_s = apply_physics_model(&mut m_sing_err, &PhysicsModelSpec::new("singletMixing", vec![]))
-        .expect_err("zero BSM cells in singletMixing must error");
+    let err_s = apply_physics_model(
+        &mut m_sing_err,
+        &PhysicsModelSpec::new("singletMixing", vec![]),
+    )
+    .expect_err("zero BSM cells in singletMixing must error");
     assert!(err_s.contains("scales 0 cells"), "got: {err_s}");
 }
 
@@ -251,13 +254,16 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
 
     // 1. HistFactory-style explicit gaussian_dist (`x = alpha_syst2, mean = nom_alpha_syst2`)
     let mut x9 = base_val.clone();
-    x9["distributions"].as_array_mut().unwrap().push(serde_json::json!({
-        "name": "alpha_syst2Constraint",
-        "type": "gaussian_dist",
-        "x": "alpha_syst2",
-        "mean": "nom_alpha_syst2",
-        "sigma": 1.0
-    }));
+    x9["distributions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "alpha_syst2Constraint",
+            "type": "gaussian_dist",
+            "x": "alpha_syst2",
+            "mean": "nom_alpha_syst2",
+            "sigma": 1.0
+        }));
     x9["likelihoods"][0]["aux_distributions"] = serde_json::json!(["alpha_syst2Constraint"]);
     x9["parameter_points"][0]["parameters"]
         .as_array_mut()
@@ -269,20 +275,33 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
         "auxiliary observable nom_alpha_syst2 must not become a model parameter"
     );
     let f_x9 = fit(&m_x9, &[], None, &hep_combine::quiet).unwrap();
-    assert_close(f_x9.point[m_x9.index("mu").unwrap()], mu_base, 1e-10, "x9 mu matches x1");
-    assert_close(f_x9.point[m_x9.index("alpha_syst2").unwrap()], a_base, 1e-10, "x9 alpha matches x1");
+    assert_close(
+        f_x9.point[m_x9.index("mu").unwrap()],
+        mu_base,
+        1e-10,
+        "x9 mu matches x1",
+    );
+    assert_close(
+        f_x9.point[m_x9.index("alpha_syst2").unwrap()],
+        a_base,
+        1e-10,
+        "x9 alpha matches x1",
+    );
 
     // 2. Unrelated Gaussian constraint on `Lumi` (`x = nominalLumi [const=1.0], mean = Lumi, sigma = 0.02`):
     //    - `alpha_syst2` MUST keep its default N(0,1) constraint!
     //    - `Lumi` MUST be centered at `1.0` (from `nominalLumi`), NOT `0.0`!
     let mut x11 = base_val.clone();
-    x11["distributions"].as_array_mut().unwrap().push(serde_json::json!({
-        "name": "lumiConstraint",
-        "type": "gaussian_dist",
-        "x": "nominalLumi",
-        "mean": "Lumi",
-        "sigma": 0.02
-    }));
+    x11["distributions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "lumiConstraint",
+            "type": "gaussian_dist",
+            "x": "nominalLumi",
+            "mean": "Lumi",
+            "sigma": 0.02
+        }));
     x11["parameter_points"][0]["parameters"]
         .as_array_mut()
         .unwrap()
@@ -293,21 +312,39 @@ fn phys02_hs3_per_parameter_constraints_aux_center_and_export_obs_defs() {
     let m_x11 = import_model_from_hs3_json(&x11.to_string()).expect("import x11");
     let f_x11 = fit(&m_x11, &[], None, &hep_combine::quiet).unwrap();
     assert!(f_x11.converged);
-    assert_close(f_x11.point[m_x11.index("mu").unwrap()], mu_base, 1e-10, "x11 mu preserves alpha_syst2 constraint");
-    assert_close(f_x11.point[m_x11.index("alpha_syst2").unwrap()], a_base, 1e-10, "x11 alpha_syst2 matches x1");
-    assert_close(f_x11.point[m_x11.index("Lumi").unwrap()], 1.0, 1e-10, "x11 Lumi centered at nominalLumi=1.0");
+    assert_close(
+        f_x11.point[m_x11.index("mu").unwrap()],
+        mu_base,
+        1e-10,
+        "x11 mu preserves alpha_syst2 constraint",
+    );
+    assert_close(
+        f_x11.point[m_x11.index("alpha_syst2").unwrap()],
+        a_base,
+        1e-10,
+        "x11 alpha_syst2 matches x1",
+    );
+    assert_close(
+        f_x11.point[m_x11.index("Lumi").unwrap()],
+        1.0,
+        1e-10,
+        "x11 Lumi centered at nominalLumi=1.0",
+    );
     let lumi_err = f_x11.errors[f_x11.names.iter().position(|n| n == "Lumi").unwrap()];
     assert_close(lumi_err, 0.02, 1e-6, "x11 Lumi sigma = 0.02");
 
     // 3. Unknown auxiliary distribution type (`lognormal_dist`) MUST return hard Err!
     let mut x10 = base_val.clone();
-    x10["distributions"].as_array_mut().unwrap().push(serde_json::json!({
-        "name": "other",
-        "type": "lognormal_dist",
-        "x": "some_obs",
-        "mu": 0.0,
-        "sigma": 1.0
-    }));
+    x10["distributions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "name": "other",
+            "type": "lognormal_dist",
+            "x": "some_obs",
+            "mu": 0.0,
+            "sigma": 1.0
+        }));
     let err_x10 = import_model_from_hs3_json(&x10.to_string())
         .expect_err("unknown auxiliary distribution must error");
     assert!(err_x10.contains("lognormal_dist"), "got: {err_x10}");
@@ -331,13 +368,17 @@ bkgnorm param 1.0 0.1
     let m_rp = model_from_card(rp_card);
     let hs3_str = export_model_to_hs3_json(&m_rp, "rp").expect("export HS3");
     let hs3_doc: Value = serde_json::from_str(&hs3_str).unwrap();
-    let dvals = hs3_doc["parameter_points"][0]["parameters"].as_array().unwrap();
+    let dvals = hs3_doc["parameter_points"][0]["parameters"]
+        .as_array()
+        .unwrap();
     let dom_axes = hs3_doc["domains"][0]["axes"].as_array().unwrap();
     for dist in hs3_doc["distributions"].as_array().unwrap() {
         if dist["type"] != "histfactory_dist" {
             if let Some(x_name) = dist.get("x").and_then(Value::as_str) {
                 assert!(
-                    dvals.iter().any(|p| p["name"] == x_name && p["const"] == true),
+                    dvals
+                        .iter()
+                        .any(|p| p["name"] == x_name && p["const"] == true),
                     "exported aux observable '{x_name}' missing from default_values"
                 );
                 assert!(
@@ -350,7 +391,12 @@ bkgnorm param 1.0 0.1
     // Round-trip preserves parameter list & NLL identically
     let m_rp_rt = import_model_from_hs3_json(&hs3_str).expect("round-trip HS3");
     assert_eq!(m_rp_rt.names, m_rp.names);
-    assert_close(m_rp_rt.nll(&m_rp.initial), m_rp.nll(&m_rp.initial), 1e-12, "HS3 roundtrip NLL");
+    assert_close(
+        m_rp_rt.nll(&m_rp.initial),
+        m_rp.nll(&m_rp.initial),
+        1e-12,
+        "HS3 roundtrip NLL",
+    );
 }
 
 #[test]
@@ -374,8 +420,8 @@ fn phys03_phys07_phys24_hs3_likelihood_lookup_missing_data_staterror_and_strict_
     // PHYS-03: missing dataset MUST return hard Err (never silently zero-fill!)
     let mut x4 = base.clone();
     x4["likelihoods"][0]["data"] = serde_json::json!(["obsData_TYPO"]);
-    let err_x4 = import_model_from_hs3_json(&x4.to_string())
-        .expect_err("missing dataset must error");
+    let err_x4 =
+        import_model_from_hs3_json(&x4.to_string()).expect_err("missing dataset must error");
     assert!(err_x4.contains("obsData_TYPO"), "got: {err_x4}");
 
     // PHYS-07: staterror falls back to `sample.data.errors` so raising errors populates `rel_err` and changes fit/profile NLL!
@@ -415,8 +461,8 @@ fn phys03_phys07_phys24_hs3_likelihood_lookup_missing_data_staterror_and_strict_
             "type": "interp_custom_xyz",
             "parameter": "alpha_w"
         }));
-    let err_x6 = import_model_from_hs3_json(&x6.to_string())
-        .expect_err("unknown modifier must error");
+    let err_x6 =
+        import_model_from_hs3_json(&x6.to_string()).expect_err("unknown modifier must error");
     assert!(err_x6.contains("interp_custom_xyz"), "got: {err_x6}");
 
     // PHYS-24: missing `parameters_of_interest` MUST error instead of grabbing `extra_names.last()`
@@ -448,9 +494,15 @@ fn phys03_phys07_phys24_hs3_likelihood_lookup_missing_data_staterror_and_strict_
 fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
     // PHYS-04: STXStoSMEFTModel without `paramFile=` or explicit `preset=` fails closed
     let mut m_eft = model_from_card(HIGGS_CARD);
-    let err_eft = apply_physics_model(&mut m_eft, &PhysicsModelSpec::new("STXStoSMEFTModel", vec![]))
-        .expect_err("STXStoSMEFTModel without paramFile or preset must fail closed");
-    assert!(err_eft.contains("paramFile=") && err_eft.contains("preset=illustrative"), "got: {err_eft}");
+    let err_eft = apply_physics_model(
+        &mut m_eft,
+        &PhysicsModelSpec::new("STXStoSMEFTModel", vec![]),
+    )
+    .expect_err("STXStoSMEFTModel without paramFile or preset must fail closed");
+    assert!(
+        err_eft.contains("paramFile=") && err_eft.contains("preset=illustrative"),
+        "got: {err_eft}"
+    );
 
     let mut m_eft_ok = model_from_card(HIGGS_CARD);
     let s_eft = apply_physics_model(
@@ -459,7 +511,10 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
     )
     .expect("explicit preset=illustrative succeeds with warning");
     assert!(
-        s_eft.notes.iter().any(|n| n.contains("WARNING") && n.contains("illustrative")),
+        s_eft
+            .notes
+            .iter()
+            .any(|n| n.contains("WARNING") && n.contains("illustrative")),
         "expected illustrative preset warning in notes: {:?}",
         s_eft.notes
     );
@@ -469,7 +524,10 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
     for (model_name, extra) in [
         ("cVcF", vec!["BRU=1".to_string()]),
         ("K2", vec!["BRU=1".to_string()]),
-        ("STXStoSMEFTModel", vec!["preset=illustrative".into(), "BRU=1".into()]),
+        (
+            "STXStoSMEFTModel",
+            vec!["preset=illustrative".into(), "BRU=1".into()],
+        ),
     ] {
         let mut m = model_from_card(HIGGS_CARD);
         apply_physics_model(&mut m, &PhysicsModelSpec::new(model_name, extra))
@@ -504,7 +562,11 @@ fn phys04_phys05_phys06_phys11_phys14_phys15_physics_model_correctness() {
         );
     }
 
-    for alias in ["HiggsCouplings:c5", "HiggsCouplings:c7", "HiggsCouplings:c7inv"] {
+    for alias in [
+        "HiggsCouplings:c5",
+        "HiggsCouplings:c7",
+        "HiggsCouplings:c7inv",
+    ] {
         let mut m = model_from_card(HIGGS_CARD);
         apply_physics_model(&mut m, &PhysicsModelSpec::new(alias, vec!["BRU=0".into()]))
             .unwrap_or_else(|e| panic!("{alias} must remain valid: {e}"));
@@ -603,13 +665,28 @@ rate 20 100
     .expect("UseVisibleMu without BSMDecays is a Combine no-op and must remain accepted");
 
     for (model_name, opts) in [
-        ("STXStoSMEFTModel", vec!["preset=illustrative".into(), "stage0=1".into()]),
-        ("STXStoSMEFTModel", vec!["preset=illustrative".into(), "STXSU=1".into()]),
-        ("STXStoSMEFTModel", vec!["preset=illustrative".into(), "freezeOtherParameters=1".into()]),
+        (
+            "STXStoSMEFTModel",
+            vec!["preset=illustrative".into(), "stage0=1".into()],
+        ),
+        (
+            "STXStoSMEFTModel",
+            vec!["preset=illustrative".into(), "STXSU=1".into()],
+        ),
+        (
+            "STXStoSMEFTModel",
+            vec![
+                "preset=illustrative".into(),
+                "freezeOtherParameters=1".into(),
+            ],
+        ),
         ("cVcF", vec!["dohmm=1".into()]),
         ("cVcF", vec!["dohzg=1".into()]),
         ("twoHiggsUnconstrained", vec!["mHAsPOI".into()]),
-        ("twoHiggsUnconstrained", vec!["higgsMassRange=120,130".into()]),
+        (
+            "twoHiggsUnconstrained",
+            vec!["higgsMassRange=120,130".into()],
+        ),
         ("singletMixing", vec!["mHSMAsPOI".into()]),
     ] {
         let mut m = model_from_card(HIGGS_CARD);
@@ -621,7 +698,11 @@ rate 20 100
 
     // PHYS-15: K2 without `dohzg` sets `Scaling_hzg = kappa_gam^2` (LHCHCGModels.py:512-515)
     let mut m_k2 = model_from_card(HIGGS_CARD);
-    apply_physics_model(&mut m_k2, &PhysicsModelSpec::new("K2", vec!["BRU=0".into()])).unwrap();
+    apply_physics_model(
+        &mut m_k2,
+        &PhysicsModelSpec::new("K2", vec!["BRU=0".into()]),
+    )
+    .unwrap();
     let mut p = m_k2.initial.clone();
     p[m_k2.index("kappa_gam").unwrap()] = 1.4;
     p[m_k2.index("kappa_W").unwrap()] = 0.8;
@@ -693,7 +774,11 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
 
     // PHYS-18: K2Undet denominator guard (`1 - BRinv - BRundet <= 0` -> NLL = +inf)
     let mut m_ku = model_from_card(HIGGS_CARD);
-    let s_ku = apply_physics_model(&mut m_ku, &PhysicsModelSpec::new("K2Undet", vec!["BRU=0".into()])).unwrap();
+    let s_ku = apply_physics_model(
+        &mut m_ku,
+        &PhysicsModelSpec::new("K2Undet", vec!["BRU=0".into()]),
+    )
+    .unwrap();
     assert!(s_ku.pois.iter().any(|x| x == "BRundet"));
     let mut p_bad = m_ku.initial.clone();
     p_bad[m_ku.index("BRinv").unwrap()] = 0.5;
@@ -705,7 +790,10 @@ fn phys08_phys18_phys20_phys22_phys24_mass_guards_provenance_and_parsing() {
     );
     p_bad[m_ku.index("BRinv").unwrap()] = 0.6;
     p_bad[m_ku.index("BRundet").unwrap()] = 0.6;
-    assert!(m_ku.nll(&p_bad).is_infinite(), "BRinv + BRundet > 1 must produce infinite NLL");
+    assert!(
+        m_ku.nll(&p_bad).is_infinite(),
+        "BRinv + BRundet > 1 must produce infinite NLL"
+    );
 
     // PHYS-18: SMEFT total-width pole guard (`linear_only=1`, `cdH = 0.5` where S_tot = 1 - 2.8*0.5 < 0)
     let mut m_pole = model_from_card(HIGGS_CARD);
@@ -738,8 +826,11 @@ process 0 1
 rate 10 100
 ";
     let mut m_amb = model_from_card(ambig_card);
-    let err_amb = apply_physics_model(&mut m_amb, &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()]))
-        .expect_err("ambiguous channel decay ch_hgg_hzz must error");
+    let err_amb = apply_physics_model(
+        &mut m_amb,
+        &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()]),
+    )
+    .expect_err("ambiguous channel decay ch_hgg_hzz must error");
     assert!(err_amb.contains("ambiguous"), "got: {err_amb}");
 
     let bad_postfix_card = "\
@@ -755,7 +846,11 @@ rate 10 100
 ";
     let mut m_pf = model_from_card(bad_postfix_card);
     assert!(
-        apply_physics_model(&mut m_pf, &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()])).is_err(),
+        apply_physics_model(
+            &mut m_pf,
+            &PhysicsModelSpec::new("cVcF", vec!["BRU=0".into()])
+        )
+        .is_err(),
         "non-decay process suffix ggH_typo must not silently fall back to channel ch_hgg"
     );
 
@@ -788,8 +883,18 @@ rate 20 100
     .expect("scientific notation parameter spec a[1e+2,0,2e+2] must parse");
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(s_sci.pois, vec!["a"]);
-    assert_close(m_sci.initial[m_sci.index("a").unwrap()], 100.0, 1e-12, "a init = 1e+2");
-    assert_close(m_sci.bounds[m_sci.index("a").unwrap()].1, 200.0, 1e-12, "a hi = 2e+2");
+    assert_close(
+        m_sci.initial[m_sci.index("a").unwrap()],
+        100.0,
+        1e-12,
+        "a init = 1e+2",
+    );
+    assert_close(
+        m_sci.bounds[m_sci.index("a").unwrap()].1,
+        200.0,
+        1e-12,
+        "a hi = 2e+2",
+    );
 }
 
 // ============================================================================
@@ -823,13 +928,20 @@ fn phys09_phys10_phys12_phys13_phys23_phys24_pyhf_interop_and_patchsets() {
     let (m_sig, warns_sig) = import_pyhf_json_with_warnings(ws_sigmas).expect("import ws_sigmas");
     let sys_idx = m_sig.index("sys").unwrap();
     let mu_idx = m_sig.index("mu").unwrap();
-    assert_close(m_sig.gobs[sys_idx], 0.0, 1e-12, "normsys default auxdata center == 0.0");
+    assert_close(
+        m_sig.gobs[sys_idx],
+        0.0,
+        1e-12,
+        "normsys default auxdata center == 0.0",
+    );
     assert!(
         !m_sig.constraints.iter().any(|c| c.index == mu_idx),
         "unconstrained normfactor 'mu' must NEVER receive a Gaussian constraint"
     );
     assert!(
-        warns_sig.iter().any(|w| w.contains("unconstrained") && w.contains("mu")),
+        warns_sig
+            .iter()
+            .any(|w| w.contains("unconstrained") && w.contains("mu")),
         "expected warning for ignored sigmas/auxdata on normfactor 'mu': {warns_sig:?}"
     );
     let f_sig = fit(&m_sig, &[], None, &hep_combine::quiet).unwrap();
@@ -853,8 +965,12 @@ bkgnorm rateParam ch1 bkg 1.0
 bkgnorm param 1.0 0.1
 ";
     let m_rp = model_from_card(rp_card);
-    let err_rp = export_pyhf_json(&m_rp).expect_err("constrained non-lumi rateParam must be refused");
-    assert!(err_rp.contains("bkgnorm") && err_rp.contains("normfactor"), "got: {err_rp}");
+    let err_rp =
+        export_pyhf_json(&m_rp).expect_err("constrained non-lumi rateParam must be refused");
+    assert!(
+        err_rp.contains("bkgnorm") && err_rp.contains("normfactor"),
+        "got: {err_rp}"
+    );
 
     // PHYS-13: `import_pyhf_json_with_warnings` reports asymmetric normsys & staterror approximations
     let ws_asym_stat = r#"{
@@ -877,17 +993,21 @@ bkgnorm param 1.0 0.1
     }"#;
     let (_m_as, warns_as) = import_pyhf_json_with_warnings(ws_asym_stat).unwrap();
     assert!(
-        warns_as.iter().any(|w| w.contains("asymmetric normsys") && w.contains("asym")),
+        warns_as
+            .iter()
+            .any(|w| w.contains("asymmetric normsys") && w.contains("asym")),
         "expected asymmetric normsys import warning: {warns_as:?}"
     );
     assert!(
-        warns_as.iter().any(|w| w.contains("staterror") && w.contains("SR")),
+        warns_as
+            .iter()
+            .any(|w| w.contains("staterror") && w.contains("SR")),
         "expected staterror import warning: {warns_as:?}"
     );
 
     // PHYS-23: `pyhf_to_datacard` errors on workspaces with `staterror` or `histosys`
-    let err_stat_dc = pyhf_to_datacard(ws_asym_stat)
-        .expect_err("pyhf_to_datacard must refuse staterror");
+    let err_stat_dc =
+        pyhf_to_datacard(ws_asym_stat).expect_err("pyhf_to_datacard must refuse staterror");
     assert!(err_stat_dc.contains("staterror"), "got: {err_stat_dc}");
 
     let ws_histosys = r#"{
@@ -904,8 +1024,8 @@ bkgnorm param 1.0 0.1
         "measurements": [{ "name": "m", "config": { "poi": "mu", "parameters": [] } }],
         "version": "1.0.0"
     }"#;
-    let err_hs_dc = pyhf_to_datacard(ws_histosys)
-        .expect_err("pyhf_to_datacard must refuse histosys");
+    let err_hs_dc =
+        pyhf_to_datacard(ws_histosys).expect_err("pyhf_to_datacard must refuse histosys");
     assert!(err_hs_dc.contains("histosys"), "got: {err_hs_dc}");
 
     // PHYS-12: Patchset `metadata.digests.sha256` verification + explicit opt-out
@@ -963,8 +1083,8 @@ bkgnorm param 1.0 0.1
 fn phys16_slv2_psd_correlation_projection_and_error_message() {
     // 1. Construct a PSD covariance + representable skewness whose element-wise SLv2 rho transform
     //    produces a non-PSD correlation matrix (mimicking 40-bin 30-toy `quick_demo` repro).
-    let card_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("examples/quick_demo/card.txt");
+    let card_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/quick_demo/card.txt");
     let (_, model) = hep_combine::load(card_path.to_str().unwrap(), "125", &hep_combine::quiet)
         .expect("load quick_demo");
     let sl = extract_simplified_likelihood_prefit(&model, 30, 42).expect("extract 30 toys");
@@ -987,23 +1107,21 @@ fn phys16_slv2_psd_correlation_projection_and_error_message() {
         "expected projection/clamping warning on 30-toy 40-bin SLv2"
     );
     let fit_res = slv2.fit(None).expect("fit projected SLv2");
-    assert!(fit_res.converged, "projected SLv2 fit failed: {}", fit_res.message);
-    let lim = slv2.limits(0.95, false, true).expect("projected SLv2 limits");
+    assert!(
+        fit_res.converged,
+        "projected SLv2 fit failed: {}",
+        fit_res.message
+    );
+    let lim = slv2
+        .limits(0.95, false, true)
+        .expect("projected SLv2 limits");
     assert!(lim.observed.unwrap().is_finite() && lim.observed.unwrap() > 0.0);
 
     // 2. Also test a deterministic 3-bin matrix whose input covariance is PSD, skewness is within
     //    bounds, but transformed rho is strictly non-PSD!
     //    Choose small b_i (large c_i) with correlations near boundary.
     //    Direct check: verify strict `new` rejects with "correlation matrix" and `new_clamped` projects!
-    let cov3 = DMatrix::from_row_slice(
-        3,
-        3,
-        &[
-            1.0, 0.7, -0.7,
-            0.7, 1.0, 0.0,
-            -0.7, 0.0, 1.0,
-        ],
-    );
+    let cov3 = DMatrix::from_row_slice(3, 3, &[1.0, 0.7, -0.7, 0.7, 1.0, 0.0, -0.7, 0.0, 1.0]);
     // Eigenvalues of cov3: 1 + sqrt(0.98) ≈ 1.99, 1.0, 1 - sqrt(0.98) ≈ 0.010 > 0 (strictly PD!)
     // With large positive skewness on bin 0 and 1, and negative on bin 2, elementwise rho_ij shifts
     // off the PD cone!
@@ -1023,15 +1141,26 @@ fn phys16_slv2_psd_correlation_projection_and_error_message() {
     let (slv2_3, warns3) = Slv2Likelihood::new_clamped(&sl3)
         .expect("new_clamped must project non-PSD transformed correlation matrix");
     assert!(
-        warns3.iter().any(|w| w.contains("projected to nearest PSD correlation matrix")),
+        warns3
+            .iter()
+            .any(|w| w.contains("projected to nearest PSD correlation matrix")),
         "expected PSD projection warning, got: {warns3:?}"
     );
     // Projected rho must be PSD with unit diagonal
     let eig_proj = slv2_3.rho.clone().symmetric_eigen();
-    let min_ev = eig_proj.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+    let min_ev = eig_proj
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     assert!(min_ev >= -1e-10, "projected rho min eigenvalue = {min_ev}");
     for i in 0..3 {
-        assert_close(slv2_3.rho[(i, i)], 1.0, 1e-12, "projected rho unit diagonal");
+        assert_close(
+            slv2_3.rho[(i, i)],
+            1.0,
+            1e-12,
+            "projected rho unit diagonal",
+        );
     }
 }
 
@@ -1044,9 +1173,18 @@ fn phys17_simplified_mu_zero_boundary_converges_and_nonconverged_refuses_limits(
     // 1. SLv1 fit AND limits MUST now converge cleanly on `s_n0.json`!
     let slv1 = Slv1Likelihood::new(&sl).unwrap();
     let f1 = slv1.fit(None).unwrap();
-    assert!(f1.converged, "SLv1 fit on s_n0 must converge: {}", f1.message);
+    assert!(
+        f1.converged,
+        "SLv1 fit on s_n0 must converge: {}",
+        f1.message
+    );
     assert_close(f1.point[2], 0.0, 1e-8, "s_n0 SLv1 r_hat == 0");
-    assert_close(f1.point[0], -1.0, 1e-6, "s_n0 SLv1 theta_0 pinned at -b_0 = -1.0");
+    assert_close(
+        f1.point[0],
+        -1.0,
+        1e-6,
+        "s_n0 SLv1 theta_0 pinned at -b_0 = -1.0",
+    );
     let lim1 = slv1.limits(0.95, false, true).expect("s_n0 SLv1 limits");
     assert!(lim1.observed.unwrap().is_finite() && lim1.observed.unwrap() > 0.0);
     assert!(lim1.expected.iter().all(|v| v.is_finite() && *v > 0.0));
@@ -1054,7 +1192,11 @@ fn phys17_simplified_mu_zero_boundary_converges_and_nonconverged_refuses_limits(
     // 2. SLv2 (symmetric, m3 = None) MUST match SLv1 on `s_n0.json`!
     let slv2 = Slv2Likelihood::new(&sl).unwrap();
     let f2 = slv2.fit(None).unwrap();
-    assert!(f2.converged, "SLv2 fit on s_n0 must converge: {}", f2.message);
+    assert!(
+        f2.converged,
+        "SLv2 fit on s_n0 must converge: {}",
+        f2.message
+    );
     let lim2 = slv2.limits(0.95, false, true).expect("s_n0 SLv2 limits");
     assert_close(
         lim2.observed.unwrap(),
@@ -1075,7 +1217,10 @@ fn phys17_simplified_mu_zero_boundary_converges_and_nonconverged_refuses_limits(
     };
     let sl_bad = Slv1Likelihood::new(&impossible).unwrap();
     let f_bad = sl_bad.fit(None).unwrap();
-    assert!(!f_bad.converged, "impossible SL must report converged=false");
+    assert!(
+        !f_bad.converged,
+        "impossible SL must report converged=false"
+    );
     assert!(
         sl_bad.limits(0.95, false, true).is_err(),
         "limits() must return Err when profile fit does not converge"
@@ -1115,5 +1260,8 @@ a param 1.0 0.5 [0.5,2.0]
     );
     // Determinism check
     let sl2 = extract_simplified_likelihood_prefit(&model, 20_000, 12345).unwrap();
-    assert_eq!(sl, sl2, "rejection-sampled toy extraction must remain bit-deterministic");
+    assert_eq!(
+        sl, sl2,
+        "rejection-sampled toy extraction must remain bit-deterministic"
+    );
 }

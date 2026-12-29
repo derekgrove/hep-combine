@@ -118,12 +118,7 @@ pub trait Likelihood {
     }
 
     /// Return a copy of `params` with parameter `name` set to `value`.
-    fn with_param_value(
-        &self,
-        params: &[f64],
-        name: &str,
-        value: f64,
-    ) -> Result<Vec<f64>, String> {
+    fn with_param_value(&self, params: &[f64], name: &str, value: f64) -> Result<Vec<f64>, String> {
         self.with_param_value_typed(params, name, value)
             .map_err(String::from)
     }
@@ -191,10 +186,7 @@ pub fn map_likelihood_error(context: &str, err: String) -> EngineError {
     let diag = sanitize_diagnostic_text(&err);
     if has_diagnostic_phrase(&diag, &["not supported", "unsupported"]) {
         EngineError::unsupported(context, err)
-    } else if has_diagnostic_phrase(
-        &diag,
-        &["nan", "non-finite", "not finite"],
-    ) {
+    } else if has_diagnostic_phrase(&diag, &["nan", "non-finite", "not finite"]) {
         EngineError::non_finite(context, err)
     } else if has_diagnostic_phrase(
         &diag,
@@ -563,7 +555,12 @@ impl ProfileableLikelihood for Model {
         extra_fixed: &[(String, f64)],
         start: Option<&[f64]>,
     ) -> Result<ProfileFit, String> {
-        Ok(ProfileFit::from_fit(fit(self, extra_fixed, start, &crate::quiet)?))
+        Ok(ProfileFit::from_fit(fit(
+            self,
+            extra_fixed,
+            start,
+            &crate::quiet,
+        )?))
     }
 
     fn fit_free_fast(
@@ -1052,14 +1049,7 @@ fn generate_discrete_asimov(
         compute_covariance: false,
         ..ParametricFitOptions::default()
     };
-    let cond = fit_discrete_with(
-        model,
-        &[(poi_name, mu0)],
-        None,
-        &fast_opts,
-        strategy,
-        log,
-    )?;
+    let cond = fit_discrete_with(model, &[(poi_name, mu0)], None, &fast_opts, strategy, log)?;
     if !cond.penalized_nll.is_finite() {
         return Err(format!(
             "discrete Asimov conditional fit at r = {} failed ({})",
@@ -1380,11 +1370,7 @@ pub fn pmu_at_r<D: ProfileableLikelihood, A: ProfileableLikelihood>(
 /// or negative-yield wall), bisects back toward the last finite point to check whether a genuine
 /// finite crossing exists before the boundary; returns `Err` rather than ever treating a non-finite
 /// value as `< 0` (`INF-07`).
-pub fn bracket_above(
-    f: &mut dyn FnMut(f64) -> f64,
-    origin: f64,
-    step: f64,
-) -> Result<f64, String> {
+pub fn bracket_above(f: &mut dyn FnMut(f64) -> f64, origin: f64, step: f64) -> Result<f64, String> {
     bracket_above_typed(f, origin, step).map_err(String::from)
 }
 
@@ -1694,24 +1680,21 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
 
         let mut metric = backend.build_metric(&best, &extra_fixed);
 
-        let check_alt_start =
-            |start: Option<&[f64]>,
-             best: &mut ProfileFit,
-             metric: &mut Option<Arc<Metric>>|
-             -> EngineResult<()> {
-                let alt = backend.fit_free_fast_typed(&extra_fixed, start, metric.as_deref())?;
-                if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-7) {
-                    // Promote deeper minimum with full `fit_free` so `best.result.errors` stays valid.
-                    let promoted = backend.fit_free_typed(&extra_fixed, Some(&alt.point))?;
-                    if promoted.nll.is_finite()
-                        && (!best.nll.is_finite() || promoted.nll < best.nll)
-                    {
-                        *best = promoted;
-                        *metric = backend.build_metric(best, &extra_fixed);
-                    }
+        let check_alt_start = |start: Option<&[f64]>,
+                               best: &mut ProfileFit,
+                               metric: &mut Option<Arc<Metric>>|
+         -> EngineResult<()> {
+            let alt = backend.fit_free_fast_typed(&extra_fixed, start, metric.as_deref())?;
+            if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-7) {
+                // Promote deeper minimum with full `fit_free` so `best.result.errors` stays valid.
+                let promoted = backend.fit_free_typed(&extra_fixed, Some(&alt.point))?;
+                if promoted.nll.is_finite() && (!best.nll.is_finite() || promoted.nll < best.nll) {
+                    *best = promoted;
+                    *metric = backend.build_metric(best, &extra_fixed);
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
 
         if nom_first {
             check_alt_start(None, &mut best, &mut metric)?;
@@ -1721,8 +1704,11 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
         if let Some(hr) = hint_r {
             let hr_clamped = hr.clamp(lo, hi);
             if hr_clamped != zero_clamped {
-                let start_h =
-                    backend.with_param_value_typed(backend.param_initial(), poi_name, hr_clamped)?;
+                let start_h = backend.with_param_value_typed(
+                    backend.param_initial(),
+                    poi_name,
+                    hr_clamped,
+                )?;
                 check_alt_start(Some(&start_h), &mut best, &mut metric)?;
             }
         }
@@ -1894,7 +1880,10 @@ pub fn validate_cl_typed(cl: f64) -> EngineResult<f64> {
     if !(cl > 0.0 && cl < 1.0) {
         return Err(EngineError::invalid_argument(
             "",
-            format!("a confidence level of {}: a limit has one above 0 and below 1", g(cl, 6)),
+            format!(
+                "a confidence level of {}: a limit has one above 0 and below 1",
+                g(cl, 6)
+            ),
         ));
     }
     let alpha = 1.0 - cl;
@@ -2513,7 +2502,11 @@ pub fn asymptotic_limits_with_flags_typed<L: ProfileableLikelihood>(
                 lbl
             ));
         } else {
-            log(&format!("  data best fit {} = {}", poi_name, g(pd.best_r(), 4)));
+            log(&format!(
+                "  data best fit {} = {}",
+                poi_name,
+                g(pd.best_r(), 4)
+            ));
         }
         let pa = pa_bkg.as_mut().ok_or_else(|| {
             EngineError::internal("internal error: background Asimov profile missing")
@@ -2872,7 +2865,9 @@ pub fn limit_from_grid_typed(
     let observed = if obs_pairs.is_empty() {
         None
     } else {
-        Some(interpolate_grid_crossing_typed(obs_pairs, alpha, "observed")?)
+        Some(interpolate_grid_crossing_typed(
+            obs_pairs, alpha, "observed",
+        )?)
     };
 
     if !has_any_expected && observed.is_none() {
@@ -2999,8 +2994,7 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
             for ex in &model.exotic_constraints {
                 let k = ex.param_idx();
                 if !model.is_constraint_ignored(k) {
-                    if let Some(g_val) =
-                        ex.asimov_gobs_for_param(b_point[k], model.gobs_bounds[k])
+                    if let Some(g_val) = ex.asimov_gobs_for_param(b_point[k], model.gobs_bounds[k])
                     {
                         gobs[k] = g_val;
                     }
@@ -3015,7 +3009,11 @@ pub fn expected_significance_postfit_asimov_with_mode_typed(
             let counts: Vec<f64> = (0..model.bins.len())
                 .map(|j| {
                     let mu = nu_b[j] + t_b[j] * x_bb[j];
-                    if mu.is_nan() { f64::NAN } else { mu.max(0.0) }
+                    if mu.is_nan() {
+                        f64::NAN
+                    } else {
+                        mu.max(0.0)
+                    }
                 })
                 .collect();
             let asimov = model.with_data(Some(counts), Some(gobs), Some(x_bb));
@@ -3382,8 +3380,7 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
         .position(|n| n == &poi_name)
         .map(|pos| obs.best_fit().result.errors[pos])
         .unwrap_or(f64::NAN);
-    let wald_hesse_valid =
-        hesse_sigma.is_finite() && hesse_sigma > 1e-12 && hesse_sigma < 1e12;
+    let wald_hesse_valid = hesse_sigma.is_finite() && hesse_sigma > 1e-12 && hesse_sigma < 1e12;
 
     let sigma_obs = if wald_hesse_valid {
         hesse_sigma
@@ -3525,13 +3522,11 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
     let mut asim = ProfileCache::new(&asimov_work)?;
     let asim_r = asim.best_r();
     let (_, asim_hi) = asimov_work.param_bounds()[poi_idx];
-    let asim_probe_step = (0.25 * sigma_obs)
-        .max(1e-5)
-        .min(if asim_hi.is_finite() {
-            0.5 * (asim_hi - asim_r).max(1e-5)
-        } else {
-            f64::INFINITY
-        });
+    let asim_probe_step = (0.25 * sigma_obs).max(1e-5).min(if asim_hi.is_finite() {
+        0.5 * (asim_hi - asim_r).max(1e-5)
+    } else {
+        f64::INFINITY
+    });
     let qa_probe = asim.q(asim_r + asim_probe_step);
     let sigma_asimov = if qa_probe.is_finite() && qa_probe > 1e-12 {
         asim_probe_step / qa_probe.sqrt()
@@ -3575,31 +3570,32 @@ pub fn check_asymptotic_validity_typed<L: ProfileableLikelihood>(
     }
 
     // (d) Low-count Poisson regime indicator (binned Models)
-    let (min_expected_signal_bin, total_expected_signal_bins, low_count_signal_bins) =
-        if let Some((min_exp, n_low, total_exp, weighted_exp)) =
-            like.low_count_regime_summary(&obs.best_fit().point)
-        {
-            if total_exp < 5.0 || weighted_exp < 5.0 {
-                escalate(
+    let (min_expected_signal_bin, total_expected_signal_bins, low_count_signal_bins) = if let Some(
+        (min_exp, n_low, total_exp, weighted_exp),
+    ) =
+        like.low_count_regime_summary(&obs.best_fit().point)
+    {
+        if total_exp < 5.0 || weighted_exp < 5.0 {
+            escalate(
                     2,
                     format!(
                         "low-count Poisson regime: signal-sensitive bins have total expected yield {:.2} (min bin {:.2}, {n_low} bin(s) < 5); discrete Poisson fluctuations invalidate Wilks/Wald asymptotics — run HybridNew frequentist toys",
                         total_exp, min_exp
                     ),
                 );
-            } else if min_exp < 5.0 && total_exp < 25.0 {
-                escalate(
+        } else if min_exp < 5.0 && total_exp < 25.0 {
+            escalate(
                     1,
                     format!(
                         "sparse signal-sensitive bin(s): minimum expected yield {:.2} < 5 ({n_low} low-count bin(s), total {:.2}); verify asymptotic limits with HybridNew toys",
                         min_exp, total_exp
                     ),
                 );
-            }
-            (Some(min_exp), Some(total_exp), Some(n_low))
-        } else {
-            (None, None, None)
-        };
+        }
+        (Some(min_exp), Some(total_exp), Some(n_low))
+    } else {
+        (None, None, None)
+    };
 
     let severity = match sev_level {
         0 => "ok",

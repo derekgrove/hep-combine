@@ -11,8 +11,12 @@ pub fn parse_mass_token(s: &str) -> Option<f64> {
     }
     let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
     if let Some((int, frac)) = s.split_once('p') {
-        return (digits(int) && digits(frac))
-            .then(|| format!("{int}.{frac}").parse::<f64>().ok().filter(|v| v.is_finite()))?;
+        return (digits(int) && digits(frac)).then(|| {
+            format!("{int}.{frac}")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+        })?;
     }
     if let Some((int, frac)) = s.split_once('.') {
         return (digits(int) && digits(frac))

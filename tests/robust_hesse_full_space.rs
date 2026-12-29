@@ -12,7 +12,9 @@ use hep_combine::datacard::parse;
 use hep_combine::fit::fit;
 use hep_combine::model::Model;
 use hep_combine::quiet;
-use hep_combine::robust_hesse::{self, robust_hesse, robust_hesse_with_protected, robust_hesse_with_separate_pairs};
+use hep_combine::robust_hesse::{
+    self, robust_hesse, robust_hesse_with_protected, robust_hesse_with_separate_pairs,
+};
 
 const BINS: usize = 4;
 const FAKE: [f64; BINS] = [14.0, 21.0, 30.0, 6.0];
@@ -24,7 +26,9 @@ const OBSERVED: [f64; BINS] = [40.0, 60.0, 80.0, 25.0];
 const FITTED: [&str; 3] = ["id_eff", "xs_top", "sf_fake"];
 
 fn card_text(scale: f64, observed: [f64; BINS]) -> String {
-    let rates: Vec<String> = (0..BINS).map(|b| format!("1 {} {}", FAKE[b] * scale, TOP[b] * scale)).collect();
+    let rates: Vec<String> = (0..BINS)
+        .map(|b| format!("1 {} {}", FAKE[b] * scale, TOP[b] * scale))
+        .collect();
     let obs: Vec<String> = observed.iter().map(|n| n.to_string()).collect();
     format!(
         "imax 4\njmax 2\nkmax *\nshapes * * hists.root $CHANNEL/$PROCESS\nbin a b c d\nobservation {}\n\
@@ -47,13 +51,22 @@ fn model(scale: f64, observed: [f64; BINS], rel_fake: f64, rel_top: f64) -> Mode
         .map(|(i, &rate)| (rate, rate * [0.1, rel_fake, rel_top][i % 3]))
         .collect();
     let m = Model::new(&card, Some(&mc)).expect("valid model");
-    assert!(m.bb.iter().all(|&b| b), "every bin has its Barlow-Beeston-lite parameter: {:?}", m.bb);
+    assert!(
+        m.bb.iter().all(|&b| b),
+        "every bin has its Barlow-Beeston-lite parameter: {:?}",
+        m.bb
+    );
     m
 }
 
 /// The background-only likelihood of the card written out, as a function of `[id_eff, xs_top, sf_fake, x_a .. x_d]`:
 /// Combine's once its analytic Barlow-Beeston is off.
-fn explicit_nll(scale: f64, observed: [f64; BINS], rel_fake: f64, rel_top: f64) -> impl Fn(&[f64]) -> f64 + Sync {
+fn explicit_nll(
+    scale: f64,
+    observed: [f64; BINS],
+    rel_fake: f64,
+    rel_top: f64,
+) -> impl Fn(&[f64]) -> f64 + Sync {
     move |p: &[f64]| {
         let (id_eff, xs_top, sf_fake) = (p[0], p[1], p[2]);
         let mut nll = 0.5 * (id_eff * id_eff + xs_top * xs_top);
@@ -89,18 +102,29 @@ fn compare(scale: f64, observed: [f64; BINS], rel_fake: f64, rel_top: f64) -> Co
     let fixed = [("r".to_string(), 0.0)];
     let fitted = fit(&m, &fixed, None, &quiet).expect("fit");
     assert!(fitted.converged, "{}", fitted.message);
-    let at = |name: &str| fitted.names.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name} is fitted"));
+    let at = |name: &str| {
+        fitted
+            .names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("{name} is fitted"))
+    };
     let order: Vec<usize> = FITTED.iter().map(|n| at(n)).collect();
 
     let mut res = fitted.clone();
     let lines = std::sync::Mutex::new(Vec::new());
-    robust_hesse::apply(&m, &mut res, &|s: &str| lines.lock().unwrap().push(s.to_string()));
+    robust_hesse::apply(&m, &mut res, &|s: &str| {
+        lines.lock().unwrap().push(s.to_string())
+    });
 
     // the reference: every parameter, the bins' at their best values, first step 1 and effective bounds (-inf, +inf)
     let x_best = m.expected(&fitted.point).1;
     let mut values: Vec<f64> = order.iter().map(|&k| fitted.values[k]).collect();
     let mut steps: Vec<f64> = order.iter().map(|&k| fitted.errors[k]).collect();
-    let mut bounds: Vec<(f64, f64)> = FITTED.iter().map(|n| m.bounds[m.index(n).unwrap()]).collect();
+    let mut bounds: Vec<(f64, f64)> = FITTED
+        .iter()
+        .map(|n| m.bounds[m.index(n).unwrap()])
+        .collect();
     let profiled_nll = |x: &[f64]| {
         let mut p = fitted.point.clone();
         for (n, v) in FITTED.iter().zip(x) {
@@ -121,19 +145,27 @@ fn compare(scale: f64, observed: [f64; BINS], rel_fake: f64, rel_top: f64) -> Co
     }
     let d_model = frozen.nll(&fitted.point) - m.nll(&fitted.point);
     let d_explicit = explicit(&shifted) - explicit(&values);
-    assert!((d_model - d_explicit).abs() < 1e-9 * d_explicit.abs().max(1.0), "{d_model} against {d_explicit}");
+    assert!(
+        (d_model - d_explicit).abs() < 1e-9 * d_explicit.abs().max(1.0),
+        "{d_model} against {d_explicit}"
+    );
     let full = robust_hesse(&explicit, &values, &steps, &bounds);
     assert!(full.removed.is_empty() && profiled.removed.is_empty());
 
     let mut covariance_diff = 0.0_f64;
     for (i, &a) in order.iter().enumerate() {
         for (j, &b) in order.iter().enumerate() {
-            let d = (res.covariance[(a, b)] - full.covariance[(i, j)]).abs() / (full.errors[i] * full.errors[j]);
+            let d = (res.covariance[(a, b)] - full.covariance[(i, j)]).abs()
+                / (full.errors[i] * full.errors[j]);
             covariance_diff = covariance_diff.max(d);
         }
     }
     Compared {
-        applied: [res.errors[order[0]], res.errors[order[1]], res.errors[order[2]]],
+        applied: [
+            res.errors[order[0]],
+            res.errors[order[1]],
+            res.errors[order[2]],
+        ],
         full: [full.errors[0], full.errors[1], full.errors[2]],
         profiled: [profiled.errors[0], profiled.errors[1], profiled.errors[2]],
         covariance_diff,
@@ -143,7 +175,10 @@ fn compare(scale: f64, observed: [f64; BINS], rel_fake: f64, rel_top: f64) -> Co
 
 fn assert_same(what: &str, got: [f64; 3], want: [f64; 3], tolerance: f64) {
     for ((name, g), w) in FITTED.iter().zip(got).zip(want) {
-        assert!((g / w - 1.0).abs() < tolerance, "{what}, {name}: {g} against {w}");
+        assert!(
+            (g / w - 1.0).abs() < tolerance,
+            "{what}, {name}: {g} against {w}"
+        );
     }
 }
 
@@ -152,16 +187,31 @@ fn assert_same(what: &str, got: [f64; 3], want: [f64; 3], tolerance: f64) {
 #[test]
 fn the_hessian_is_over_the_bins_parameters_too() {
     let c = compare(1.0, OBSERVED, REL_FAKE, REL_TOP);
-    println!("applied {:?}\nfull    {:?}\nprofiled {:?}", c.applied, c.full, c.profiled);
+    println!(
+        "applied {:?}\nfull    {:?}\nprofiled {:?}",
+        c.applied, c.full, c.profiled
+    );
     assert_same("apply", c.applied, c.full, 1e-6);
-    assert!(c.covariance_diff < 1e-6, "covariance: {}", c.covariance_diff);
+    assert!(
+        c.covariance_diff < 1e-6,
+        "covariance: {}",
+        c.covariance_diff
+    );
     // what stepping the fitted parameters alone gives: larger errors for the degenerate pair, none for the third
     for (k, low, high) in [(0, 0.02, 0.06), (1, -0.002, 0.002), (2, 0.04, 0.09)] {
         let off = c.profiled[k] / c.full[k] - 1.0;
-        assert!(low < off && off < high, "{}: profiled {} against {} ({off:+.4})", FITTED[k], c.profiled[k], c.full[k]);
+        assert!(
+            low < off && off < high,
+            "{}: profiled {} against {} ({off:+.4})",
+            FITTED[k],
+            c.profiled[k],
+            c.full[k]
+        );
     }
     assert!(
-        c.log.iter().any(|l| l.contains("over 3 fitted parameters and the 4 bins' MC-statistics parameters")),
+        c.log.iter().any(
+            |l| l.contains("over 3 fitted parameters and the 4 bins' MC-statistics parameters")
+        ),
         "{:?}",
         c.log
     );
@@ -172,7 +222,10 @@ fn the_hessian_is_over_the_bins_parameters_too() {
 #[test]
 fn with_negligible_mc_errors_the_two_are_one() {
     let c = compare(1.0, OBSERVED, 1e-4, 1e-4);
-    println!("applied {:?}\nfull    {:?}\nprofiled {:?}", c.applied, c.full, c.profiled);
+    println!(
+        "applied {:?}\nfull    {:?}\nprofiled {:?}",
+        c.applied, c.full, c.profiled
+    );
     assert_same("apply", c.applied, c.full, 1e-6);
     assert_same("the fitted parameters alone", c.profiled, c.full, 1e-6);
 }
@@ -181,13 +234,19 @@ fn with_negligible_mc_errors_the_two_are_one() {
 #[test]
 fn a_card_without_mc_statistics_is_unchanged() {
     let text = card_text(1.0, OBSERVED).replace("* autoMCStats 0 1 1\n", "");
-    let card = parse("plain.txt", &text.replace("shapes * * hists.root $CHANNEL/$PROCESS\n", "")).expect("valid card");
+    let card = parse(
+        "plain.txt",
+        &text.replace("shapes * * hists.root $CHANNEL/$PROCESS\n", ""),
+    )
+    .expect("valid card");
     let m = Model::new(&card, None).expect("valid model");
     assert!(m.bb.iter().all(|&b| !b));
     let fitted = fit(&m, &[("r".to_string(), 0.0)], None, &quiet).expect("fit");
     let mut res = fitted.clone();
     let lines = std::sync::Mutex::new(Vec::new());
-    robust_hesse::apply(&m, &mut res, &|s: &str| lines.lock().unwrap().push(s.to_string()));
+    robust_hesse::apply(&m, &mut res, &|s: &str| {
+        lines.lock().unwrap().push(s.to_string())
+    });
     let idx: Vec<usize> = fitted.names.iter().map(|n| m.index(n).unwrap()).collect();
     let bounds: Vec<(f64, f64)> = idx.iter().map(|&i| m.bounds[i]).collect();
     let nll = |x: &[f64]| {
@@ -200,7 +259,11 @@ fn a_card_without_mc_statistics_is_unchanged() {
     let plain = robust_hesse(&nll, &fitted.values, &fitted.errors, &bounds);
     assert_eq!(res.errors, plain.errors);
     assert_eq!(res.covariance, plain.covariance);
-    assert!(!lines.into_inner().unwrap().iter().any(|l| l.contains("MC-statistics")));
+    assert!(!lines
+        .into_inner()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("MC-statistics")));
 }
 
 /// Pairs that share no term are not evaluated, and nothing else changes.
@@ -208,24 +271,34 @@ fn a_card_without_mc_statistics_is_unchanged() {
 fn separate_pairs_cost_nothing_and_change_nothing() {
     // 0 is tied to 1 and to 2; 1 and 2 meet in no term
     let f = |x: &[f64]| {
-        0.5 * (x[0] * x[0] + 2.0 * x[1] * x[1] + 3.0 * x[2] * x[2]) + 0.4 * x[0] * x[1] - 0.7 * x[0] * x[2]
+        0.5 * (x[0] * x[0] + 2.0 * x[1] * x[1] + 3.0 * x[2] * x[2]) + 0.4 * x[0] * x[1]
+            - 0.7 * x[0] * x[2]
             + 0.05 * x[1].powi(4)
             + 0.02 * x[0].powi(3)
     };
     let (x, start, bounds) = ([0.0; 3], [0.5; 3], [(-5.0, 5.0); 3]);
     let all = robust_hesse_with_protected(&f, &x, &start, &bounds, &[]);
-    let sparse = robust_hesse_with_separate_pairs(&f, &x, &start, &bounds, &[], &|a, b| (a, b) == (1, 2));
+    let sparse =
+        robust_hesse_with_separate_pairs(&f, &x, &start, &bounds, &[], &|a, b| (a, b) == (1, 2));
     assert_eq!(all.evaluations - sparse.evaluations, 4);
     for i in 0..3 {
         for j in 0..3 {
             let d = (all.covariance[(i, j)] - sparse.covariance[(i, j)]).abs();
-            assert!(d < 1e-12, "({i}, {j}): {} against {}", all.covariance[(i, j)], sparse.covariance[(i, j)]);
+            assert!(
+                d < 1e-12,
+                "({i}, {j}): {} against {}",
+                all.covariance[(i, j)],
+                sparse.covariance[(i, j)]
+            );
         }
     }
 }
 
 /// Helper: brute-force full-space reference over `(active fitted + active BB-lite)` via `robust_hesse_with_separate_pairs`.
-fn brute_force_full_space(m: &Model, fitted: &hep_combine::fit::FitResult) -> (nalgebra::DMatrix<f64>, Vec<f64>, Vec<usize>) {
+fn brute_force_full_space(
+    m: &Model,
+    fitted: &hep_combine::fit::FitResult,
+) -> (nalgebra::DMatrix<f64>, Vec<f64>, Vec<usize>) {
     let free: Vec<usize> = fitted.names.iter().map(|n| m.index(n).unwrap()).collect();
     let active_idx: Vec<usize> = (0..fitted.names.len())
         .filter(|&k| {
@@ -252,7 +325,11 @@ fn brute_force_full_space(m: &Model, fitted: &hep_combine::fit::FitResult) -> (n
                 e
             } else if let Some(ref d) = diag_fallback {
                 let dk = d[free[k]];
-                if dk > 0.0 && dk.is_finite() { 1.0 / dk.sqrt() } else { 1e-3 }
+                if dk > 0.0 && dk.is_finite() {
+                    1.0 / dk.sqrt()
+                } else {
+                    1e-3
+                }
             } else {
                 1e-3
             }
@@ -262,7 +339,9 @@ fn brute_force_full_space(m: &Model, fitted: &hep_combine::fit::FitResult) -> (n
     let protected: Vec<usize> = active_idx
         .iter()
         .enumerate()
-        .filter_map(|(pos, &k)| (m.pois.contains(&free[k]) || fitted.names[k] == m.poi).then_some(pos))
+        .filter_map(|(pos, &k)| {
+            (m.pois.contains(&free[k]) || fitted.names[k] == m.poi).then_some(pos)
+        })
         .collect();
     for &j in &bb_bins {
         let v = bb_best[j];
@@ -291,9 +370,10 @@ fn brute_force_full_space(m: &Model, fitted: &hep_combine::fit::FitResult) -> (n
         }
         moved.as_ref().unwrap_or(&held).nll(&p)
     };
-    let r = robust_hesse_with_separate_pairs(&nll, &values, &steps, &bounds, &protected, &|a, b| {
-        a >= n_fitted && b >= n_fitted
-    });
+    let r =
+        robust_hesse_with_separate_pairs(&nll, &values, &steps, &bounds, &protected, &|a, b| {
+            a >= n_fitted && b >= n_fitted
+        });
     let mut full_cov = nalgebra::DMatrix::zeros(fitted.names.len(), fitted.names.len());
     for (ra, &ia) in active_idx.iter().enumerate() {
         for (rb, &ib) in active_idx.iter().enumerate() {
@@ -301,24 +381,52 @@ fn brute_force_full_space(m: &Model, fitted: &hep_combine::fit::FitResult) -> (n
         }
     }
     let full_err: Vec<f64> = (0..fitted.names.len())
-        .map(|i| if full_cov[(i, i)] >= 0.0 { full_cov[(i, i)].sqrt() } else { f64::NAN })
+        .map(|i| {
+            if full_cov[(i, i)] >= 0.0 {
+                full_cov[(i, i)].sqrt()
+            } else {
+                f64::NAN
+            }
+        })
         .collect();
     (full_cov, full_err, r.removed)
 }
 
-fn assert_cov_close(what: &str, got: &hep_combine::fit::FitResult, want_cov: &nalgebra::DMatrix<f64>, want_err: &[f64], tol: f64) {
+fn assert_cov_close(
+    what: &str,
+    got: &hep_combine::fit::FitResult,
+    want_cov: &nalgebra::DMatrix<f64>,
+    want_err: &[f64],
+    tol: f64,
+) {
     assert_eq!(got.errors.len(), want_err.len());
     for (i, name) in got.names.iter().enumerate() {
         if want_err[i] == 0.0 {
-            assert_eq!(got.errors[i], 0.0, "{what}: {name} expected 0 error, got {}", got.errors[i]);
+            assert_eq!(
+                got.errors[i], 0.0,
+                "{what}: {name} expected 0 error, got {}",
+                got.errors[i]
+            );
         } else {
             let rel = (got.errors[i] / want_err[i] - 1.0).abs();
-            assert!(rel < tol, "{what}: {name} err {} vs {} (rel {rel:.3e})", got.errors[i], want_err[i]);
+            assert!(
+                rel < tol,
+                "{what}: {name} err {} vs {} (rel {rel:.3e})",
+                got.errors[i],
+                want_err[i]
+            );
         }
         for j in 0..got.names.len() {
             let denom = (want_err[i] * want_err[j]).max(1e-12);
             let d = (got.covariance[(i, j)] - want_cov[(i, j)]).abs() / denom;
-            assert!(d < tol, "{what}: cov({},{}) {} vs {} (rel {d:.3e})", got.names[i], got.names[j], got.covariance[(i, j)], want_cov[(i, j)]);
+            assert!(
+                d < tol,
+                "{what}: cov({},{}) {} vs {} (rel {d:.3e})",
+                got.names[i],
+                got.names[j],
+                got.covariance[(i, j)],
+                want_cov[(i, j)]
+            );
         }
     }
 }
@@ -334,7 +442,11 @@ fn high_pull_bb_parameter_respects_optimize_bounds() {
     assert_eq!(m_unbounded.bb_range, None);
     let fitted_u = fit(&m_unbounded, &[("r".to_string(), 0.0)], None, &quiet).expect("fit");
     let x_u = m_unbounded.expected(&fitted_u.point).1;
-    assert!(x_u[3] > 7.5, "expected high BB pull > 7.5 in bin d, got {}", x_u[3]);
+    assert!(
+        x_u[3] > 7.5,
+        "expected high BB pull > 7.5 in bin d, got {}",
+        x_u[3]
+    );
 
     let mut res_u = fitted_u.clone();
     robust_hesse::apply(&m_unbounded, &mut res_u, &quiet);
@@ -346,7 +458,11 @@ fn high_pull_bb_parameter_respects_optimize_bounds() {
     m_bounded.bb_range = Some(7.0);
     let fitted_b = fit(&m_bounded, &[("r".to_string(), 0.0)], None, &quiet).expect("fit bounded");
     let x_b = m_bounded.expected(&fitted_b.point).1;
-    assert!((x_b[3] - 7.0).abs() < 1e-9, "expected bounded BB pull clamped at 7, got {}", x_b[3]);
+    assert!(
+        (x_b[3] - 7.0).abs() < 1e-9,
+        "expected bounded BB pull clamped at 7, got {}",
+        x_b[3]
+    );
 
     let mut res_b = fitted_b.clone();
     robust_hesse::apply(&m_bounded, &mut res_b, &quiet);
@@ -360,7 +476,10 @@ fn high_pull_bb_parameter_respects_optimize_bounds() {
         .zip(&res_b.errors)
         .map(|(a, b)| (a / b - 1.0).abs())
         .fold(0.0_f64, f64::max);
-    assert!(max_diff > 1e-3, "expected unbounded vs [-7,7] high-pull errors to differ, max_diff={max_diff:.3e}");
+    assert!(
+        max_diff > 1e-3,
+        "expected unbounded vs [-7,7] high-pull errors to differ, max_diff={max_diff:.3e}"
+    );
 }
 
 /// A bin whose only MC error comes from signal under `autoMCStats 0 1 1` has `t_b == 0` when `r = 0`
@@ -387,13 +506,21 @@ sf_fake rateParam a fake 1 [0.01,10]
     // Background in `sigdom` has zero MC error; only signal has MC error -> `t_b[1] == 0` at `r = 0`!
     let mc = vec![(1.0, 0.1), (14.0, 14.0 * 0.6), (5.0, 1.5), (0.01, 0.0)];
     let mut m = Model::new(&card, Some(&mc)).expect("valid model");
-    assert!(m.bb[0] && m.bb[1], "both bins should have BB-lite params: {:?}", m.bb);
+    assert!(
+        m.bb[0] && m.bb[1],
+        "both bins should have BB-lite params: {:?}",
+        m.bb
+    );
     m.bb_gobs[1] = 1.8;
 
     // B-only fit (`r = 0`): bin 1 has `t_b == 0`, so `bb_best[1]` must be `1.8`.
     let fitted_b = fit(&m, &[("r".to_string(), 0.0)], None, &quiet).expect("b-only fit");
     let x_b = m.expected(&fitted_b.point).1;
-    assert!((x_b[1] - 1.8).abs() < 1e-12, "expected bb_best[1] == 1.8, got {}", x_b[1]);
+    assert!(
+        (x_b[1] - 1.8).abs() < 1e-12,
+        "expected bb_best[1] == 1.8, got {}",
+        x_b[1]
+    );
     let mut res_b = fitted_b.clone();
     robust_hesse::apply(&m, &mut res_b, &quiet);
     let (cov_b, err_b, _) = brute_force_full_space(&m, &fitted_b);
@@ -402,7 +529,11 @@ sf_fake rateParam a fake 1 [0.01,10]
     // S+B fit (`n_obs[1] = 0` pushes `r` to lower bound `0.0`): stepping `r > 0` activates `t_b[1] > 0`!
     let fitted_s = fit(&m, &[], None, &quiet).expect("s+b fit");
     let r_idx = fitted_s.names.iter().position(|n| n == "r").unwrap();
-    assert!(fitted_s.values[r_idx] < 1e-6, "expected r at bound 0, got {}", fitted_s.values[r_idx]);
+    assert!(
+        fitted_s.values[r_idx] < 1e-6,
+        "expected r at bound 0, got {}",
+        fitted_s.values[r_idx]
+    );
     let mut res_s = fitted_s.clone();
     robust_hesse::apply(&m, &mut res_s, &quiet);
     let (cov_s, err_s, _) = brute_force_full_space(&m, &fitted_s);
@@ -440,7 +571,11 @@ sf_fake rateParam * fake 1 [0.01,10]
     let m_int = Model::new(&card, Some(&mc)).expect("valid model");
     let fitted_int = fit(&m_int, &[], None, &quiet).expect("s+b interior fit");
     let r_pos = fitted_int.names.iter().position(|n| n == "r").unwrap();
-    assert!(fitted_int.values[r_pos] > 0.5, "expected interior r_hat > 0.5, got {}", fitted_int.values[r_pos]);
+    assert!(
+        fitted_int.values[r_pos] > 0.5,
+        "expected interior r_hat > 0.5, got {}",
+        fitted_int.values[r_pos]
+    );
     let mut res_int = fitted_int.clone();
     robust_hesse::apply(&m_int, &mut res_int, &quiet);
     let (cov_int, err_int, _) = brute_force_full_space(&m_int, &fitted_int);
@@ -452,7 +587,11 @@ sf_fake rateParam * fake 1 [0.01,10]
     let m_r0 = Model::new(&card0, Some(&mc)).expect("valid model");
     let fitted_r0 = fit(&m_r0, &[], None, &quiet).expect("s+b r=0 fit");
     let r_pos0 = fitted_r0.names.iter().position(|n| n == "r").unwrap();
-    assert!(fitted_r0.values[r_pos0] < 1e-6, "expected r_hat at bound 0, got {}", fitted_r0.values[r_pos0]);
+    assert!(
+        fitted_r0.values[r_pos0] < 1e-6,
+        "expected r_hat at bound 0, got {}",
+        fitted_r0.values[r_pos0]
+    );
     let mut res_r0 = fitted_r0.clone();
     robust_hesse::apply(&m_r0, &mut res_r0, &quiet);
     let (cov_r0, err_r0, _) = brute_force_full_space(&m_r0, &fitted_r0);
@@ -473,13 +612,24 @@ fn mixed_threshold_auto_mc_stats_matches_brute_force() {
         .enumerate()
         .map(|(i, &rate)| {
             let b = i / 3;
-            let rel = if b < 2 { [0.1, 0.25, 0.20][i % 3] } else { [0.1, 0.60, 0.50][i % 3] };
+            let rel = if b < 2 {
+                [0.1, 0.25, 0.20][i % 3]
+            } else {
+                [0.1, 0.60, 0.50][i % 3]
+            };
             (rate, rate * rel)
         })
         .collect();
     let m = Model::new(&card, Some(&mc)).expect("valid model");
-    assert!(m.bb[0] && m.bb[1] && !m.bb[2] && !m.bb[3], "expected mixed bb bins: {:?}", m.bb);
-    assert!(m.names.iter().any(|n| n.starts_with("prop_bin")), "expected per-process MC-stat params in model.names");
+    assert!(
+        m.bb[0] && m.bb[1] && !m.bb[2] && !m.bb[3],
+        "expected mixed bb bins: {:?}",
+        m.bb
+    );
+    assert!(
+        m.names.iter().any(|n| n.starts_with("prop_bin")),
+        "expected per-process MC-stat params in model.names"
+    );
 
     let fitted = fit(&m, &[("r".to_string(), 0.0)], None, &quiet).expect("fit");
     let mut res = fitted.clone();
@@ -496,7 +646,11 @@ fn pinned_zero_bin_and_negative_eigenvalue_fallback_match_brute_force() {
     let m_pin = model(1.0, [40.0, 60.0, 80.0, 0.0], 0.85, 0.40);
     let fitted_pin = fit(&m_pin, &[("r".to_string(), 0.0)], None, &quiet).expect("fit pinned");
     let (counts, _) = m_pin.expected(&fitted_pin.point);
-    assert!(counts[3] < 1e-9, "expected bin d pinned at mu=0, got {}", counts[3]);
+    assert!(
+        counts[3] < 1e-9,
+        "expected bin d pinned at mu=0, got {}",
+        counts[3]
+    );
     let mut res_pin = fitted_pin.clone();
     robust_hesse::apply(&m_pin, &mut res_pin, &quiet);
     let (cov_pin, err_pin, _) = brute_force_full_space(&m_pin, &fitted_pin);
@@ -526,7 +680,10 @@ u2 lnU - 2.0 - 2.0
     let mut res_col = fitted_col.clone();
     robust_hesse::apply(&m_col, &mut res_col, &quiet);
     let (cov_col, err_col, removed_col) = brute_force_full_space(&m_col, &fitted_col);
-    assert!(!removed_col.is_empty(), "expected collinearity to drop a parameter");
+    assert!(
+        !removed_col.is_empty(),
+        "expected collinearity to drop a parameter"
+    );
     assert_cov_close("collinear fallback", &res_col, &cov_col, &err_col, 1e-10);
 }
 
@@ -574,7 +731,10 @@ fn exact_decomposition_scales_with_fitted_params_only() {
     let mut res = fitted.clone();
     let evals = robust_hesse::apply(&m, &mut res, &quiet);
     // 3 fitted params -> O(3^2) full NLL evals (~30-80), NOT 4 * 3 * 40 = 480+ extra full NLL evals!
-    assert!(evals < 150, "expected O(n_fitted^2) full NLL evals (< 150), got {evals}");
+    assert!(
+        evals < 150,
+        "expected O(n_fitted^2) full NLL evals (< 150), got {evals}"
+    );
     let (cov, err, _) = brute_force_full_space(&m, &fitted);
     assert_cov_close("40-bin exact decomposition", &res, &cov, &err, 1e-10);
 }
@@ -592,7 +752,10 @@ fn stored_combine_v10_3_1_reference_regression() {
     let cms_bonly = [1.006_115_475, 1.000_318_269, 1.081_125_328];
     for ((name, got), want) in FITTED.iter().zip(c.applied).zip(cms_bonly) {
         let rel = (got / want - 1.0).abs();
-        assert!(rel < 0.01, "Combine v10.3.1 B-only {name}: got {got}, Combine {want} ({rel:.4})");
+        assert!(
+            rel < 0.01,
+            "Combine v10.3.1 B-only {name}: got {got}, Combine {want} ({rel:.4})"
+        );
     }
 
     // 2. S+B fit at r = 0 (`sig` rate 10 in bin a, 1 in b-d): Combine v10.3.1 drops `prop_bina_bin0`
@@ -622,7 +785,8 @@ sf_fake rateParam * fake 1 [0.01,10]
         .collect();
     let m_sb = Model::new(&sb_card, Some(&sb_mc)).expect("valid model");
     let mut res_sb = fit(&m_sb, &[], None, &quiet).expect("fit sb");
-    let captured_sb = robust_hesse::apply_and_capture(&m_sb, &mut res_sb, &quiet).expect("capture sb");
+    let captured_sb =
+        robust_hesse::apply_and_capture(&m_sb, &mut res_sb, &quiet).expect("capture sb");
     println!("syn4_sb removed: {:?}", captured_sb.removed);
     assert!(
         captured_sb.removed.iter().any(|n| n == "prop_bina_bin0"),
@@ -640,11 +804,15 @@ sf_fake rateParam * fake 1 [0.01,10]
         let got = res_sb.errors[pos];
         let rel = (got / want - 1.0).abs();
         println!("syn4_sb {name}: got {got:.6}, Combine {want:.6} (rel {rel:+.4})");
-        assert!(rel < 0.02, "Combine v10.3.1 S+B {name}: got {got}, Combine {want} ({rel:.4})");
+        assert!(
+            rel < 0.02,
+            "Combine v10.3.1 S+B {name}: got {got}, Combine {want} ({rel:.4})"
+        );
     }
 
     // 3. `autoMCStats 10 0 1` on `syn4_orig` (all 4 bins fall below threshold 10 -> per-process Poisson/Gaussian)
-    let t10_text = card_text(1.0, OBSERVED).replace("* autoMCStats 0 1 1\n", "* autoMCStats 10 0 1\n");
+    let t10_text =
+        card_text(1.0, OBSERVED).replace("* autoMCStats 0 1 1\n", "* autoMCStats 10 0 1\n");
     let t10_card = parse("syn4_t10.txt", &t10_text).expect("valid card");
     let t10_mc: Vec<(f64, f64)> = t10_card
         .rates
@@ -665,6 +833,9 @@ sf_fake rateParam * fake 1 [0.01,10]
         let got = res_t10.errors[pos];
         let rel = (got / want - 1.0).abs();
         println!("syn4_t10 {name}: got {got:.6}, Combine {want:.6} (rel {rel:+.4})");
-        assert!(rel < 0.01, "Combine v10.3.1 thresh=10 {name}: got {got}, Combine {want} ({rel:.4})");
+        assert!(
+            rel < 0.01,
+            "Combine v10.3.1 thresh=10 {name}: got {got}, Combine {want} ({rel:.4})"
+        );
     }
 }

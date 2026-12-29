@@ -476,14 +476,22 @@ impl McmcResult {
         root.insert("warnings".into(), json!(self.warnings));
         root.insert("acceptance_rate".into(), json_num(self.acceptance_rate));
         root.insert("n_chains".into(), json!(self.n_chains));
-        root.insert("n_samples_per_chain".into(), json!(self.n_samples_per_chain));
+        root.insert(
+            "n_samples_per_chain".into(),
+            json!(self.n_samples_per_chain),
+        );
         root.insert("burn_in".into(), json!(self.burn_in));
         root.insert("total_samples".into(), json!(self.total_samples));
         root.insert("n_divergences".into(), json!(self.n_divergences));
         root.insert("adapted_step_size".into(), json_num(self.adapted_step_size));
         root.insert(
             "parameters".into(),
-            Value::Array(self.param_summaries.iter().map(ParamMcmcSummary::to_json).collect()),
+            Value::Array(
+                self.param_summaries
+                    .iter()
+                    .map(ParamMcmcSummary::to_json)
+                    .collect(),
+            ),
         );
         root.insert("chains".into(), Value::Array(chains_meta));
         Value::Object(root)
@@ -1226,7 +1234,10 @@ fn nuisance_quad_bounds_local(
 
     // Prefer local profile curvature width so sharply constrained CR nuisances (`c3cr.txt`) and
     // unconstrained `rateParam`s of arbitrary scale (`1000` or `0.001`, `TOY-23`) get exact windows!
-    let width = match (local_sigma.filter(|s| s.is_finite() && *s > 1e-12), prior_width) {
+    let width = match (
+        local_sigma.filter(|s| s.is_finite() && *s > 1e-12),
+        prior_width,
+    ) {
         (Some(ls), Some(pw)) => ls.min(pw).max(1e-8),
         (Some(ls), None) => ls,
         (None, Some(pw)) => pw,
@@ -1259,7 +1270,11 @@ fn nuisance_quad_bounds_local(
         .iter()
         .find(|c| c.index == idx && (c.sigma_down - c.sigma_up).abs() > 1e-12)
         .map(|_| model.gobs[idx])
-        .filter(|&g| g > lo + 1e-9 * (hi - lo) && g < hi - 1e-9 * (hi - lo) && (g - split).abs() > 1e-9 * (hi - lo));
+        .filter(|&g| {
+            g > lo + 1e-9 * (hi - lo)
+                && g < hi - 1e-9 * (hi - lo)
+                && (g - split).abs() > 1e-9 * (hi - lo)
+        });
 
     (lo, hi, split, kink)
 }
@@ -1373,14 +1388,21 @@ fn try_cholesky_gh11_marginalize(
     if d == 0 || d > 3 {
         return None;
     }
-    if !nuis_indices.iter().all(|&idx| nuisance_is_smooth_for_gh(model, idx)) {
+    if !nuis_indices
+        .iter()
+        .all(|&idx| nuisance_is_smooth_for_gh(model, idx))
+    {
         return None;
     }
 
     // Require strictly positive-definite conditional Hessian so `cov = H^{-1}` and Cholesky `L` exist.
     let eig = h_sym.clone().symmetric_eigen();
     let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-    let min_ev = eig.eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+    let min_ev = eig
+        .eigenvalues
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     if !(max_ev > 0.0 && max_ev.is_finite() && min_ev > 1e-10 * max_ev) {
         return None;
     }
@@ -1493,7 +1515,11 @@ fn marginalize_nuisances_gk15_log(
 ) -> f64 {
     if dim >= nuis_indices.len() {
         let nll = model.nll(base_params);
-        return if nll.is_finite() { -nll } else { f64::NEG_INFINITY };
+        return if nll.is_finite() {
+            -nll
+        } else {
+            f64::NEG_INFINITY
+        };
     }
     let idx = nuis_indices[dim];
     let (lo, hi, split, kink) = nuis_boxes[dim];
@@ -1544,10 +1570,15 @@ fn marginalize_nuisances_at_mu(
 ) -> f64 {
     if nuis_indices.is_empty() {
         let nll = model.nll(base_params);
-        return if nll.is_finite() { -nll } else { f64::NEG_INFINITY };
+        return if nll.is_finite() {
+            -nll
+        } else {
+            f64::NEG_INFINITY
+        };
     }
     let (mode, h_sym) = conditional_mode_and_hessian(model, base_params, nuis_indices);
-    if let Some(lv) = try_cholesky_gh11_marginalize(model, base_params, nuis_indices, &mode, &h_sym) {
+    if let Some(lv) = try_cholesky_gh11_marginalize(model, base_params, nuis_indices, &mode, &h_sym)
+    {
         return lv;
     }
 
@@ -1857,10 +1888,7 @@ fn shortest_hpd_from_quantile(cl: f64, quantile: &dyn Fn(f64) -> f64) -> (f64, f
         }
     }
 
-    (
-        quantile(best_alpha),
-        quantile((best_alpha + cl).min(1.0)),
-    )
+    (quantile(best_alpha), quantile((best_alpha + cl).min(1.0)))
 }
 
 /// Compute credible interval `(lower, upper)` from a quantile function according to `kind`.
@@ -2379,7 +2407,8 @@ pub fn bayesian_simple(
         }
     };
 
-    let (lower, upper) = interval_from_quantile(opts.interval, opts.cl, opts.r_min, &exact_quantile);
+    let (lower, upper) =
+        interval_from_quantile(opts.interval, opts.cl, opts.r_min, &exact_quantile);
     let posterior_median = exact_quantile(0.5);
 
     // Exact moments on the normalized density using subinterval G7–K15.
@@ -2586,7 +2615,10 @@ pub fn bayesian_toy_mc(
                 .unwrap_or((opts.r_max - opts.r_min) * 0.1);
             (pr, ps)
         }
-        _ => (0.5 * (opts.r_min + opts.r_max), (opts.r_max - opts.r_min) * 0.15),
+        _ => (
+            0.5 * (opts.r_min + opts.r_max),
+            (opts.r_max - opts.r_min) * 0.15,
+        ),
     };
 
     let cluster_left = matches!(opts.prior, PriorKind::Jeffreys | PriorKind::LogUniform);
@@ -2941,11 +2973,7 @@ impl MassMatrix {
             return Self::identity(d);
         }
         let eig = sym.symmetric_eigen();
-        let max_ev = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(0.0_f64, f64::max);
+        let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
         if !(max_ev > 1e-8 && max_ev.is_finite()) {
             return Self::identity(d);
         }
@@ -3275,7 +3303,11 @@ fn run_single_chain(
             for m in 1..=opts.burn_in {
                 let scale = log_scale.exp();
                 let delta = mass.sample_cov_step(&mut rng);
-                let cand: Vec<f64> = u.iter().zip(&delta).map(|(&x, &dx)| x + scale * dx).collect();
+                let cand: Vec<f64> = u
+                    .iter()
+                    .zip(&delta)
+                    .map(|(&x, &dx)| x + scale * dx)
+                    .collect();
                 let (cand_pot, _) = target.potential_and_grad(&cand);
                 let acc_prob = if cand_pot.is_finite() {
                     (-(cand_pot - pot)).min(0.0).exp()
@@ -3361,7 +3393,12 @@ fn raw_split_rhat_and_ess(split_chains: &[Vec<f64>]) -> (f64, f64) {
 
     let grand_mean = means.iter().sum::<f64>() / mf;
     let w = vars.iter().sum::<f64>() / mf;
-    let b = nf * means.iter().map(|&mu| (mu - grand_mean).powi(2)).sum::<f64>() / (mf - 1.0);
+    let b = nf
+        * means
+            .iter()
+            .map(|&mu| (mu - grand_mean).powi(2))
+            .sum::<f64>()
+        / (mf - 1.0);
 
     // Constant / zero-variance chains have undefined split-Rhat and zero effective sample size
     // (ArviZ / Stan convention, `EXT-29`; never report Rhat = 1.0 or sqrt((N-1)/N), ESS = m * n!).
@@ -3661,11 +3698,10 @@ pub fn markov_chain_mc(
         .collect();
 
     let chain_acceptance_rates: Vec<f64> = outcomes.iter().map(|o| o.acceptance_rate).collect();
-    let acceptance_rate =
-        chain_acceptance_rates.iter().sum::<f64>() / (opts.n_chains as f64);
+    let acceptance_rate = chain_acceptance_rates.iter().sum::<f64>() / (opts.n_chains as f64);
     let n_divergences: usize = outcomes.iter().map(|o| o.n_divergences).sum();
-    let adapted_step_size = outcomes.iter().map(|o| o.adapted_step_size).sum::<f64>()
-        / (opts.n_chains as f64);
+    let adapted_step_size =
+        outcomes.iter().map(|o| o.adapted_step_size).sum::<f64>() / (opts.n_chains as f64);
 
     // Compute per-parameter summaries, rank-normalized split-Rhat, bulk ESS, and tail ESS (`TOY-22`).
     let mut param_summaries = Vec::with_capacity(d);

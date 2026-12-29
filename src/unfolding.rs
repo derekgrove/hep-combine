@@ -466,7 +466,9 @@ pub fn build_unfolding_model_with_reference(
         }
         for (i, &w) in widths.iter().enumerate() {
             if !(w > 0.0 && w.is_finite()) {
-                return Err(format!("unfolding: bin_widths[{i}] must be finite and > 0, got {w}"));
+                return Err(format!(
+                    "unfolding: bin_widths[{i}] must be finite and > 0, got {w}"
+                ));
             }
         }
     }
@@ -646,7 +648,10 @@ fn build_regularization_rows(
                     Box::new(Expr::Binary('+', Box::new(t0), Box::new(t1))),
                     Box::new(t2),
                 );
-                rows.push((expr, vec![poi_indices[i - 1], poi_indices[i], poi_indices[i + 1]]));
+                rows.push((
+                    expr,
+                    vec![poi_indices[i - 1], poi_indices[i], poi_indices[i + 1]],
+                ));
             }
         }
     }
@@ -786,7 +791,10 @@ fn compute_sandwich_covariance(
     };
     let base_point = fit_res.point.clone();
     let free_x: Vec<f64> = free_indices.iter().map(|&idx| base_point[idx]).collect();
-    let free_bounds: Vec<(f64, f64)> = free_indices.iter().map(|&idx| data_model.bounds[idx]).collect();
+    let free_bounds: Vec<(f64, f64)> = free_indices
+        .iter()
+        .map(|&idx| data_model.bounds[idx])
+        .collect();
 
     let fg = |xf: &[f64]| -> (f64, Vec<f64>) {
         let mut full = base_point.clone();
@@ -840,7 +848,9 @@ pub fn unfold_with_reference(
 
     let values: Vec<f64> = poi_fit_pos.iter().map(|&p| fit_res.values[p]).collect();
     let errors: Vec<f64> = poi_fit_pos.iter().map(|&p| fit_res.errors[p]).collect();
-    let covariance = DMatrix::from_fn(k, k, |r, c| fit_res.covariance[(poi_fit_pos[r], poi_fit_pos[c])]);
+    let covariance = DMatrix::from_fn(k, k, |r, c| {
+        fit_res.covariance[(poi_fit_pos[r], poi_fit_pos[c])]
+    });
     if covariance.iter().any(|v| !v.is_finite()) || errors.iter().any(|e| !e.is_finite()) {
         return Err(format!(
             "unfolding: POI covariance is non-finite (singular or ill-conditioned Hessian; fit status: {})",
@@ -1013,9 +1023,8 @@ pub fn scan_regularization(
     }
     let optimal_delta = points[optimal_index].delta;
     let min_mean_global_corr = points[optimal_index].mean_global_corr;
-    let optimal_is_interior = points.len() >= 3
-        && optimal_index > 0
-        && optimal_index + 1 < points.len();
+    let optimal_is_interior =
+        points.len() >= 3 && optimal_index > 0 && optimal_index + 1 < points.len();
 
     let mut warnings = Vec::new();
     if points.len() >= 3 && !optimal_is_interior {
@@ -1092,7 +1101,8 @@ fn find_l_curve_corner(points: &[RegularizationPoint]) -> (Option<usize>, Option
         let dy2 = p3.l_curve_y - p2.l_curve_y;
         let dx3 = p3.l_curve_x - p1.l_curve_x;
         let dy3 = p3.l_curve_y - p1.l_curve_y;
-        let denom = ((dx1 * dx1 + dy1 * dy1) * (dx2 * dx2 + dy2 * dy2) * (dx3 * dx3 + dy3 * dy3)).sqrt();
+        let denom =
+            ((dx1 * dx1 + dy1 * dy1) * (dx2 * dx2 + dy2 * dy2) * (dx3 * dx3 + dy3 * dy3)).sqrt();
         if denom > 1e-24 {
             let signed_curv = 2.0 * (dx1 * dy2 - dy1 * dx2) / denom;
             if signed_curv > best_curv {
@@ -1182,7 +1192,9 @@ pub fn bias_test(
     };
 
     let k = injected_truth.len();
-    let bias: Vec<f64> = (0..k).map(|i| result.values[i] - injected_truth[i]).collect();
+    let bias: Vec<f64> = (0..k)
+        .map(|i| result.values[i] - injected_truth[i])
+        .collect();
     let pull: Vec<f64> = (0..k)
         .map(|i| {
             if ref_errors[i] > 0.0 && ref_errors[i].is_finite() {
@@ -1256,7 +1268,8 @@ pub fn toy_bias_test(
     // Generate deterministic per-toy seeds so parallel execution is reproducible.
     let toy_datasets: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..n_toys)
         .map(|t| {
-            let mut rng = Rng::new(seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+            let mut rng =
+                Rng::new(seed.wrapping_add((t as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
             let obs: Vec<f64> = asimov_obs
                 .iter()
                 .map(|&mu| if mu > 0.0 { rng.poisson(mu) } else { 0.0 })

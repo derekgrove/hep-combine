@@ -182,9 +182,17 @@ fn batch_script_creates_logs_dir_and_executable_worker() {
             ],
         );
         let logs = out_dir.join("logs");
-        assert!(logs.is_dir(), "{backend}: expected logs directory at {}", logs.display());
+        assert!(
+            logs.is_dir(),
+            "{backend}: expected logs directory at {}",
+            logs.display()
+        );
         let worker = out_dir.join("run_camp.sh");
-        assert!(worker.is_file(), "{backend}: missing worker {}", worker.display());
+        assert!(
+            worker.is_file(),
+            "{backend}: missing worker {}",
+            worker.display()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -251,8 +259,7 @@ rate         10   15   10   20
     args.extend_from_slice(&model_args);
     args.extend_from_slice(&["--json", j_noneg.to_str().unwrap()]);
     run_ok(&dir, &args);
-    let v_noneg: Value =
-        serde_json::from_str(&std::fs::read_to_string(&j_noneg).unwrap()).unwrap();
+    let v_noneg: Value = serde_json::from_str(&std::fs::read_to_string(&j_noneg).unwrap()).unwrap();
     let mu0_noneg = v_noneg["values"][0].as_f64().unwrap();
     assert!(
         mu0_noneg >= -1e-6,
@@ -265,8 +272,7 @@ rate         10   15   10   20
     args.extend_from_slice(&model_args);
     args.extend_from_slice(&["--json", j_allow.to_str().unwrap()]);
     run_ok(&dir, &args);
-    let v_allow: Value =
-        serde_json::from_str(&std::fs::read_to_string(&j_allow).unwrap()).unwrap();
+    let v_allow: Value = serde_json::from_str(&std::fs::read_to_string(&j_allow).unwrap()).unwrap();
     let mu0_allow = v_allow["values"][0].as_f64().unwrap();
     assert!((mu0_allow - mu0_def).abs() < 1e-6);
 }
@@ -313,7 +319,10 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
     assert!(stdout.contains("Expected 50.0%:"), "{stdout}");
     let hv: Value = serde_json::from_str(&std::fs::read_to_string(&hjson).unwrap()).unwrap();
     assert!(hv["observed"].is_null(), "JSON observed must be null: {hv}");
-    assert!(hv["observed_err"].is_null(), "JSON observed_err must be null: {hv}");
+    assert!(
+        hv["observed_err"].is_null(),
+        "JSON observed_err must be null: {hv}"
+    );
     assert_eq!(hv["expected"].as_array().unwrap().len(), 5);
 
     // (b) Native `hybrid-limits --from-grid ... --expected`
@@ -334,7 +343,10 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         "hybrid-limits --from-grid --expected leaked observed:\n{stdout2}"
     );
     let hv2: Value = serde_json::from_str(&std::fs::read_to_string(&hjson2).unwrap()).unwrap();
-    assert!(hv2["observed"].is_null(), "reload observed must be null: {hv2}");
+    assert!(
+        hv2["observed"].is_null(),
+        "reload observed must be null: {hv2}"
+    );
 
     // (c) `combine -M HybridNew --expectedFromGrid 0.5` (adaptive search)
     let (hn_out, _) = run_ok(
@@ -364,7 +376,11 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
     assert!(hn_out.contains("Expected 50.0%:"), "{hn_out}");
     let f_hn = dir.open("hepCombineBlindSearch.HybridNew.mH120.11.quant0.500.root");
     let q_hn = column_f64(&f_hn, "limit", "quantileExpected");
-    assert_eq!(q_hn.len(), 1, "must write ONLY expected row, got quantiles {q_hn:?}");
+    assert_eq!(
+        q_hn.len(),
+        1,
+        "must write ONLY expected row, got quantiles {q_hn:?}"
+    );
     assert!((q_hn[0] - 0.5).abs() < 1e-5, "quantiles={q_hn:?}");
 
     // (d) `combine -M HybridNew --singlePoint 2.0 --expectedFromGrid 0.5`
@@ -391,7 +407,11 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
     assert!(sp_out.contains("Expected 50.0%"), "{sp_out}");
     let f_sp = dir.open("hepCombineBlindSingle.HybridNew.mH120.12.quant0.500.root");
     let q_sp = column_f64(&f_sp, "limit", "quantileExpected");
-    assert_eq!(q_sp.len(), 1, "singlePoint --expectedFromGrid must have 1 row: {q_sp:?}");
+    assert_eq!(
+        q_sp.len(),
+        1,
+        "singlePoint --expectedFromGrid must have 1 row: {q_sp:?}"
+    );
     assert!((q_sp[0] - 0.5).abs() < 1e-5);
 
     // (e) `combine -M AsymptoticLimits --run expected` and `--run blind`
@@ -416,8 +436,15 @@ fn expected_blinding_never_prints_or_writes_observed_in_any_mode() {
         );
         let f_a = dir.open(&format!("hepCombine{tag}.AsymptoticLimits.mH120.root"));
         let q_a = column_f64(&f_a, "limit", "quantileExpected");
-        assert_eq!(q_a.len(), 5, "--run {run_mode} must emit 5 expected rows only: {q_a:?}");
-        assert!(q_a.iter().all(|&q| q > 0.0), "found observed row (-1) in {q_a:?}");
+        assert_eq!(
+            q_a.len(),
+            5,
+            "--run {run_mode} must emit 5 expected rows only: {q_a:?}"
+        );
+        assert!(
+            q_a.iter().all(|&q| q > 0.0),
+            "found observed row (-1) in {q_a:?}"
+        );
     }
 }
 
@@ -472,7 +499,10 @@ bnorm lnN    -    1.10  -    1.10
             out_hi.to_str().unwrap(),
         ],
     );
-    assert!(s_lo.contains("SR [MASKED]"), "stdout missing [MASKED] tag:\n{s_lo}");
+    assert!(
+        s_lo.contains("SR [MASKED]"),
+        "stdout missing [MASKED] tag:\n{s_lo}"
+    );
     assert!(
         s_lo.contains("over 1 unmasked bins (1 masked bin(s) excluded)"),
         "stdout missing masked exclusion footer:\n{s_lo}"
@@ -484,7 +514,10 @@ bnorm lnN    -    1.10  -    1.10
     let z_lo = std::fs::read_to_string(out_lo.join("zscores.txt")).unwrap();
     let z_hi = std::fs::read_to_string(out_hi.join("zscores.txt")).unwrap();
     // Changing hidden SR data from 20 to 500 must leave the entire masked zscores table identical!
-    assert_eq!(z_lo, z_hi, "masked zscores.txt changed when hidden SR data changed");
+    assert_eq!(
+        z_lo, z_hi,
+        "masked zscores.txt changed when hidden SR data changed"
+    );
 
     // Combine front-end `FitDiagnostics` also tags masked bins clearly.
     let (fd_out, _) = run_ok(
@@ -565,7 +598,10 @@ fn rev_ux_10_all_five_plotting_fixes() {
         ],
     );
     let stacks_dir = out61.join("stacks");
-    assert!(stacks_dir.is_dir(), "stacks/ directory was not created for 61-bin card");
+    assert!(
+        stacks_dir.is_dir(),
+        "stacks/ directory was not created for 61-bin card"
+    );
     let svg_files: Vec<String> = std::fs::read_dir(&stacks_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -881,8 +917,14 @@ big_norm rateParam CR bkg 500 [10,1000]
     };
     let (xr0, xr1, yr0, yr1) = extract_bar_bbox("#e0464b");
     let (xb0, xb1, yb0, yb1) = extract_bar_bbox("#4b7be0");
-    assert!(xr1 - xr0 > 1.0 && xb1 - xb0 > 1.0, "both bars must have positive width");
-    assert!(yr1 - yr0 > 1.0 && yb1 - yb0 > 1.0, "both bars must have positive height");
+    assert!(
+        xr1 - xr0 > 1.0 && xb1 - xb0 > 1.0,
+        "both bars must have positive width"
+    );
+    assert!(
+        yr1 - yr0 > 1.0 && yb1 - yb0 > 1.0,
+        "both bars must have positive height"
+    );
     // Disjoint vertical intervals: red bar ends where blue bar starts (zero occlusion)!
     let disjoint = (yr1 <= yb0 + 1e-2) || (yb1 <= yr0 + 1e-2);
     assert!(
@@ -928,7 +970,14 @@ scale rateParam a bkg (-10.0-@0*@0) alpha
         &["combine", "-M", "FitDiagnostics", card_s][..],
         &["combine", "-M", "Significance", card_s][..],
         &["combine", "-M", "AsymptoticLimits", card_s][..],
-        &["combine", "-M", "GoodnessOfFit", "--algo", "saturated", card_s][..],
+        &[
+            "combine",
+            "-M",
+            "GoodnessOfFit",
+            "--algo",
+            "saturated",
+            card_s,
+        ][..],
     ] {
         let (code, _stdout, stderr) = run_err(&dir, method_args);
         assert_ne!(code, 0, "{method_args:?} exited 0 on unconverged fit!");
@@ -1173,7 +1222,8 @@ rate         5     10    5     10
     let c2_lo = dir.write("m2_lo.txt", &make_2poi(15));
     let c2_hi = dir.write("m2_hi.txt", &make_2poi(110));
     let load_2poi = |p: &Path| {
-        let (_, mut m) = hep_combine::load(p.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
+        let (_, mut m) =
+            hep_combine::load(p.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
         let spec = hep_combine::physics_model::PhysicsModelSpec::new(
             "multiSignalModel",
             vec![
@@ -1226,8 +1276,16 @@ rate         5     10    5     10
             ],
         );
     }
-    let t_lo = column_f64(&dir.open("hepCombineM2Lo.GoodnessOfFit.mH120.77.root"), "limit", "limit");
-    let t_hi = column_f64(&dir.open("hepCombineM2Hi.GoodnessOfFit.mH120.77.root"), "limit", "limit");
+    let t_lo = column_f64(
+        &dir.open("hepCombineM2Lo.GoodnessOfFit.mH120.77.root"),
+        "limit",
+        "limit",
+    );
+    let t_hi = column_f64(
+        &dir.open("hepCombineM2Hi.GoodnessOfFit.mH120.77.root"),
+        "limit",
+        "limit",
+    );
     assert_eq!(t_lo.len(), 15);
     assert_eq!(t_hi.len(), 15);
     for (i, (a, b)) in t_lo.iter().zip(&t_hi).enumerate() {

@@ -279,7 +279,8 @@ rate         0.0   10.0
 lumi         lnN   - 1.05
 ";
     let model_flat = Model::new(&datacard::parse("flat.txt", flat_card).unwrap(), None).unwrap();
-    let scan_flat = fast_scan(&model_flat, &model_flat.initial, &FastScanConfig::default()).unwrap();
+    let scan_flat =
+        fast_scan(&model_flat, &model_flat.initial, &FastScanConfig::default()).unwrap();
     let r_slice = scan_flat.slice("r").unwrap();
     assert!(
         r_slice.has_anomaly(AnomalyKind::FlatDirection),
@@ -309,9 +310,11 @@ same_sided   lnN   2.0/2.0
         allow_no_signal: true,
         ..Default::default()
     };
-    let model_nc =
-        Model::new(&datacard::parse_with_options("nc.txt", nonconvex_card, bkg_only).unwrap(), None)
-            .unwrap();
+    let model_nc = Model::new(
+        &datacard::parse_with_options("nc.txt", nonconvex_card, bkg_only).unwrap(),
+        None,
+    )
+    .unwrap();
     let scan_nc = fast_scan(&model_nc, &model_nc.initial, &FastScanConfig::default()).unwrap();
     let nc_slice = scan_nc.slice("same_sided").unwrap();
     assert!(
@@ -338,9 +341,11 @@ rate         15.0
 ---
 scale        rateParam A bkg 1.0 [0,5]
 ";
-    let model_cliff =
-        Model::new(&datacard::parse_with_options("cliff.txt", cliff_card, bkg_only).unwrap(), None)
-            .unwrap();
+    let model_cliff = Model::new(
+        &datacard::parse_with_options("cliff.txt", cliff_card, bkg_only).unwrap(),
+        None,
+    )
+    .unwrap();
     let scan_cliff = fast_scan(
         &model_cliff,
         &model_cliff.initial,
@@ -374,10 +379,13 @@ rate         100.0
 ---
 skew_syst    lnN   0.99/2.50
 ";
-    let model_asym =
-        Model::new(&datacard::parse_with_options("asym.txt", asym_card, bkg_only).unwrap(), None)
-            .unwrap();
-    let scan_asym = fast_scan(&model_asym, &model_asym.initial, &FastScanConfig::default()).unwrap();
+    let model_asym = Model::new(
+        &datacard::parse_with_options("asym.txt", asym_card, bkg_only).unwrap(),
+        None,
+    )
+    .unwrap();
+    let scan_asym =
+        fast_scan(&model_asym, &model_asym.initial, &FastScanConfig::default()).unwrap();
     let asym_slice = scan_asym.slice("skew_syst").unwrap();
     assert!(
         asym_slice.has_anomaly(AnomalyKind::Asymmetry),
@@ -471,7 +479,9 @@ fn pulls_all_four_definitions_and_fixed_compat_asym() {
     // 5. Edge case: when post-fit error >= pre-fit error (not constrained beyond prior),
     // DiffPullAsym and CompatAsym report NotConstrained cleanly while UnconstPullAsym stays Defined.
     let nc_diff = diff_pull_asym(0.4, 1.05, 1.05, 0.0, 1.0, 1.0);
-    assert!(matches!(nc_diff, PullValue::NotConstrained { sigma_ratio } if (sigma_ratio - 1.05).abs() < 1e-12));
+    assert!(
+        matches!(nc_diff, PullValue::NotConstrained { sigma_ratio } if (sigma_ratio - 1.05).abs() < 1e-12)
+    );
     let nc_compat = compat_asym(0.4, 1.05, 1.05, 0.0, 1.0, 1.0);
     assert!(matches!(nc_compat.pull, PullValue::NotConstrained { .. }));
     assert!(nc_compat.data_only_value.is_none());
@@ -571,13 +581,22 @@ sig_syst     lnN    1.10   -      -      -
     let md = table.format_markdown(None);
     assert!(md.contains("| Parameter |") && md.contains("`bkg_syst`"));
     let tex = table.format_latex(None);
-    assert!(tex.contains(r"\begin{tabular}") && tex.contains(r"bkg\_syst") && tex.contains(r"\end{tabular}"));
+    assert!(
+        tex.contains(r"\begin{tabular}")
+            && tex.contains(r"bkg\_syst")
+            && tex.contains(r"\end{tabular}")
+    );
     let js = table.to_json();
     assert_eq!(js["pull_def"].as_str(), Some("diffPullAsym"));
     assert_eq!(js["rows"].as_array().unwrap().len(), 2);
 
     // Also verify PullTable::from_fit and PullTable::from_impacts.
-    let single = PullTable::from_fit(&model, &diag.fit_s.as_ref().unwrap().result, PullDef::CompatAsym, None);
+    let single = PullTable::from_fit(
+        &model,
+        &diag.fit_s.as_ref().unwrap().result,
+        PullDef::CompatAsym,
+        None,
+    );
     assert_eq!(single.rows.len(), 2);
     let from_imp = PullTable::from_impacts(&imp, PullDef::RelDiffAsymErrs);
     assert_eq!(from_imp.rows.len(), 2);
@@ -596,7 +615,19 @@ fn gof_summary_json_round_trip_and_combine_compat() {
 
     // Include failed toys (< -0.5 and NaN) that must be filtered out like CollectGoodnessOfFit.
     let raw_toys = vec![
-        5.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 25.0, -1.0, -999.0, f64::NAN,
+        5.0,
+        8.0,
+        10.0,
+        12.0,
+        14.0,
+        16.0,
+        18.0,
+        20.0,
+        22.0,
+        25.0,
+        -1.0,
+        -999.0,
+        f64::NAN,
     ];
     let summary = GofSummary::new(125.0, "saturated", 15.0, &raw_toys);
     assert_eq!(summary.toys.len(), 10);
@@ -690,13 +721,21 @@ mod plot_tests {
 
     fn assert_valid_png(path: &PathBuf) {
         let bytes = std::fs::read(path).expect("read png");
-        assert!(bytes.len() > 1000, "png unexpectedly small: {}", bytes.len());
+        assert!(
+            bytes.len() > 1000,
+            "png unexpectedly small: {}",
+            bytes.len()
+        );
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "invalid PNG signature");
     }
 
     fn assert_valid_pdf(path: &PathBuf) {
         let bytes = std::fs::read(path).expect("read pdf");
-        assert!(bytes.len() > 1000, "pdf unexpectedly small: {}", bytes.len());
+        assert!(
+            bytes.len() > 1000,
+            "pdf unexpectedly small: {}",
+            bytes.len()
+        );
         assert_eq!(&bytes[..5], b"%PDF-", "invalid PDF header");
     }
 
@@ -802,8 +841,11 @@ mod plot_tests {
                 (r, ((r - 0.8) / 0.5).powi(2))
             })
             .collect();
-        let sum_hi = analyze_scan(&ScanCurve::from_points("One-sided upper", &pts_hi_unb), true)
-            .unwrap();
+        let sum_hi = analyze_scan(
+            &ScanCurve::from_points("One-sided upper", &pts_hi_unb),
+            true,
+        )
+        .unwrap();
         assert!(sum_hi.ci_1sigma.lo.is_crossed());
         assert!(matches!(
             sum_hi.ci_1sigma.hi,

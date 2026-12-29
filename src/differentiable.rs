@@ -182,7 +182,9 @@ fn eval_primal_rate_partials(model: &Model, params: &[f64]) -> Result<PrimalRate
             false,
             &mut bb_eval,
         )
-        .map_err(|()| "differentiable: non-finite or invalid bin expectation during forward pass".to_string())?;
+        .map_err(|()| {
+            "differentiable: non-finite or invalid bin expectation during forward pass".to_string()
+        })?;
 
     let mut mu_b = Vec::with_capacity(n_bins);
     for j in 0..n_bins {
@@ -300,7 +302,14 @@ pub fn expected_significance_gradient(
 
     // Conditional B-only fit (`poi = 0`) on the Asimov dataset
     let fixed_b = [(poi_name.clone(), 0.0)];
-    let mut fit_b = fit_with(&asimov, &fixed_b, Some(&fit_sb.point), 1e-14, 80, &crate::quiet)?;
+    let mut fit_b = fit_with(
+        &asimov,
+        &fixed_b,
+        Some(&fit_sb.point),
+        1e-14,
+        80,
+        &crate::quiet,
+    )?;
     if let Ok(alt) = fit_with(&asimov, &fixed_b, None, 1e-14, 80, &crate::quiet) {
         if alt.nll.is_finite() && (!fit_b.nll.is_finite() || alt.nll < fit_b.nll - 1e-12) {
             fit_b = alt;

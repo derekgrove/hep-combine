@@ -34,9 +34,7 @@ use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
 use hep_combine::postfit_shapes::{compute_postfit_shapes, PostFitShapesOptions};
 use hep_combine::root_math::poisson_errors;
 use hep_combine::roots::brentq;
-use hep_combine::stats::{
-    limits_with, significance, try_significance, LimitRule, LimitsOptions,
-};
+use hep_combine::stats::{limits_with, significance, try_significance, LimitRule, LimitsOptions};
 use hep_combine::toys::{
     evaluate_test_stat, evaluate_test_stat_multi_poi, feldman_cousins_1d, generate_batch_script,
     generate_toys, hybrid_new_significance, is_converged, BatchBackend, BatchConfig,
@@ -145,7 +143,10 @@ fn rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine() {
     );
     // Model::warnings must print sqrt(yield) (~0.894 for yield 0.8), NOT yield (0.8)!
     let warns = card_a.warnings(&p0);
-    assert!(!warns.is_empty(), "expected pinned-bin warning on Card A at r=0");
+    assert!(
+        !warns.is_empty(),
+        "expected pinned-bin warning on Card A at r=0"
+    );
     assert!(
         warns[0].contains("sqrt(yield) (0.894)"),
         "warning must print sqrt(0.8)=0.894, got: {}",
@@ -161,7 +162,11 @@ fn rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine() {
         fit_a.point[r_a]
     );
     let kfit_a = fit_krylov(&card_a, &[], None, &KrylovOptions::default(), &quiet).unwrap();
-    assert!(kfit_a.converged, "Card A krylov fit failed: {}", kfit_a.message);
+    assert!(
+        kfit_a.converged,
+        "Card A krylov fit failed: {}",
+        kfit_a.message
+    );
     assert!(
         (kfit_a.point[r_a] - fit_a.point[r_a]).abs() < 1e-3,
         "Card A krylov r_hat = {} vs fit = {}",
@@ -210,7 +215,11 @@ fn rev_stat01_pinned_bb_gradient_hvp_and_cards_abc_match_combine() {
         sig_c.significance
     );
     let kfit_c = fit_krylov(&card_c, &[], None, &KrylovOptions::default(), &quiet).unwrap();
-    assert!(kfit_c.converged, "Card C krylov fit failed: {}", kfit_c.message);
+    assert!(
+        kfit_c.converged,
+        "Card C krylov fit failed: {}",
+        kfit_c.message
+    );
     assert!(
         (kfit_c.point[r_c] - 0.651).abs() < 0.005,
         "Card C krylov r_hat = {}, expected ~0.651",
@@ -338,7 +347,10 @@ fn rev_num05_sqrt_at_fixed_zero_and_pow_fixed_exponent_converge() {
     let mut p0 = m.initial.clone();
     p0[r_idx] = 0.0;
     let nll0 = m.nll(&p0);
-    assert!(nll0.is_finite(), "sqrt(r) card must have finite NLL at r=0, got {nll0}");
+    assert!(
+        nll0.is_finite(),
+        "sqrt(r) card must have finite NLL at r=0, got {nll0}"
+    );
     let mut p_eps = p0.clone();
     p_eps[r_idx] = 1e-12;
     assert!(
@@ -534,8 +546,14 @@ fn ext13_masked_channel_invariance_and_chi2_exclusion() {
                 "EXT-13 leak in fit_s SR bin {b} (toys={toys})"
             );
         }
-        assert_eq!(d1.norm_fit_b, d2.norm_fit_b, "EXT-13 leak in norm_fit_b (toys={toys})");
-        assert_eq!(d1.norm_fit_s, d2.norm_fit_s, "EXT-13 leak in norm_fit_s (toys={toys})");
+        assert_eq!(
+            d1.norm_fit_b, d2.norm_fit_b,
+            "EXT-13 leak in norm_fit_b (toys={toys})"
+        );
+        assert_eq!(
+            d1.norm_fit_s, d2.norm_fit_s,
+            "EXT-13 leak in norm_fit_s (toys={toys})"
+        );
 
         if toys == 0 {
             // Exact masked-bin SR background errors match 8.038 / 5.533 (Combine 8.01 / 5.38)!
@@ -554,10 +572,19 @@ fn ext13_masked_channel_invariance_and_chi2_exclusion() {
         // Saturated chi2 / ndof / zscores must exclude masked SR bins and stay invariant!
         let z1 = zscores(&d1, "fit_b").unwrap();
         let z2 = zscores(&d2, "fit_b").unwrap();
-        assert_eq!(z1.ndof_bins, 2, "only the 2 unmasked CR bins belong in ndof_bins");
-        assert_eq!(z1.masked_bins, 2, "2 masked SR bins must be counted as excluded");
+        assert_eq!(
+            z1.ndof_bins, 2,
+            "only the 2 unmasked CR bins belong in ndof_bins"
+        );
+        assert_eq!(
+            z1.masked_bins, 2,
+            "2 masked SR bins must be counted as excluded"
+        );
         assert_eq!(z1.rows.len(), 2);
-        assert_eq!(z1, z2, "zscores and saturated_chi2 must be invariant to masked SR counts");
+        assert_eq!(
+            z1, z2,
+            "zscores and saturated_chi2 must be invariant to masked SR counts"
+        );
         let tbl = table(&z1, None);
         assert!(
             tbl.contains("2 masked bin(s) excluded"),
@@ -655,7 +682,10 @@ R2 rateParam e2 bkg 0.1 [0,10]
     );
     for name in ["R0", "R1", "R2"] {
         let p = res.names.iter().position(|n| n == name).unwrap();
-        assert_eq!(res.errors[p], 0.0, "bound-held zero-curvature {name} should have 0 error");
+        assert_eq!(
+            res.errors[p], 0.0,
+            "bound-held zero-curvature {name} should have 0 error"
+        );
     }
 }
 
@@ -708,7 +738,9 @@ fn rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative
 
     let res = multi_dim_fit(
         &m,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(vec!["r".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_parameters(vec!["r".into()]),
         &quiet,
     )
     .unwrap();
@@ -747,7 +779,11 @@ fn rev_stat04_and_ext15_multidim_refreshes_singles_and_preserves_signed_negative
     mc.redefine_pois(vec![rc_idx, m_idx]).unwrap();
     let res_c = multi_dim_fit(
         &mc,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_parameters(vec!["r".into(), "m".into()]).with_grid_points(vec![9, 9]).with_contour_cls(vec![0.68]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_parameters(vec!["r".into(), "m".into()])
+            .with_grid_points(vec![9, 9])
+            .with_contour_cls(vec![0.68]),
         &quiet,
     )
     .unwrap();
@@ -780,7 +816,10 @@ rate 5 20
     m_neg.initial[r_neg] = 1.0005;
     let res_neg = multi_dim_fit(
         &m_neg,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Fixed).with_fixed_point(vec![("r".into(), 1.0)]).with_skip_initial_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Fixed)
+            .with_fixed_point(vec![("r".into(), 1.0)])
+            .with_skip_initial_fit(true),
         &quiet,
     )
     .unwrap();
@@ -815,21 +854,33 @@ lumi lnN 1.1 1.1
     // Native mode (legacy_pmu_compat = false): at 95% CL, exp-2 has s_q = -0.315 < 0 -> exact 0.0!
     let lim95 = limits_with(
         &m,
-        &LimitsOptions::default().with_cl(0.95).with_rule(LimitRule::Pmu).with_blind(true),
+        &LimitsOptions::default()
+            .with_cl(0.95)
+            .with_rule(LimitRule::Pmu)
+            .with_blind(true),
         &quiet,
     )
     .unwrap();
-    assert_eq!(lim95.expected[0], 0.0, "native Pmu 95% CL exp-2 must be 0.0");
+    assert_eq!(
+        lim95.expected[0], 0.0,
+        "native Pmu 95% CL exp-2 must be 0.0"
+    );
     assert!(lim95.expected.windows(2).all(|w| w[0] <= w[1]));
 
     // At 90% CL (where legacy Combine/old code had exp-2 > exp-1 inversion: 0.567 > 0.228!):
     let lim90 = limits_with(
         &m,
-        &LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_blind(true),
+        &LimitsOptions::default()
+            .with_cl(0.90)
+            .with_rule(LimitRule::Pmu)
+            .with_blind(true),
         &quiet,
     )
     .unwrap();
-    assert_eq!(lim90.expected[0], 0.0, "native Pmu 90% CL exp-2 must be 0.0");
+    assert_eq!(
+        lim90.expected[0], 0.0,
+        "native Pmu 90% CL exp-2 must be 0.0"
+    );
     assert!(
         lim90.expected.windows(2).all(|w| w[0] <= w[1]),
         "native Pmu 90% CL bands must be monotonically non-decreasing: {:?}",
@@ -839,7 +890,11 @@ lumi lnN 1.1 1.1
     // Combine compat mode (legacy_pmu_compat = true) preserves the legacy positive squared branch
     let lim95_legacy = limits_with(
         &m,
-        &LimitsOptions::default().with_cl(0.95).with_rule(LimitRule::Pmu).with_blind(true).with_legacy_pmu_compat(true),
+        &LimitsOptions::default()
+            .with_cl(0.95)
+            .with_rule(LimitRule::Pmu)
+            .with_blind(true)
+            .with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -853,7 +908,11 @@ lumi lnN 1.1 1.1
     // must clamp at 0.0, NEVER fall through to the right side above mu0!
     let lim_mu0 = limits_with(
         &m,
-        &LimitsOptions::default().with_cl(0.90).with_rule(LimitRule::Pmu).with_blind(true).with_signal_for_expected(0.1),
+        &LimitsOptions::default()
+            .with_cl(0.90)
+            .with_rule(LimitRule::Pmu)
+            .with_blind(true)
+            .with_signal_for_expected(0.1),
         &quiet,
     )
     .unwrap();
@@ -865,7 +924,12 @@ lumi lnN 1.1 1.1
 
     // EXT-20: try_significance propagates errors instead of returning Z = 0
     assert!(try_significance(&m, true, f64::NAN, &quiet).is_err());
-    assert!(try_significance(&m, true, 1.0, &quiet).unwrap().significance > 0.5);
+    assert!(
+        try_significance(&m, true, 1.0, &quiet)
+            .unwrap()
+            .significance
+            > 0.5
+    );
 }
 
 // =========================================================================
@@ -901,7 +965,10 @@ fn rev_stat05_clopper_pearson_zero_surviving_toys_never_inf_pm_zero() {
     let m13 = load_model("research/review/06_external_repro/p0stat_inputs/sig13.txt");
     let sig = hybrid_new_significance(
         &m13,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Mlz).with_toys_per_point(100).with_seed(1),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Mlz)
+            .with_toys_per_point(100)
+            .with_seed(1),
     )
     .unwrap();
     assert!(
@@ -947,7 +1014,11 @@ fn rev_stat05_clopper_pearson_zero_surviving_toys_never_inf_pm_zero() {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o111, 0o111, "worker script must be executable (0o755)");
+        assert_eq!(
+            mode & 0o111,
+            0o111,
+            "worker script must be executable (0o755)"
+        );
     }
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1137,7 +1208,13 @@ fn rev_num05_brentq_nan_error_and_poisson_errors_nan_no_hang() {
     // Continuous vertical asymptote / negative-yield wall at x <= -2 with finite opposite side:
     // bisects smoothly into the finite domain and converges to the exact root x = -1.0
     let asymp = brentq(
-        &mut |x| if x <= -2.0 { f64::INFINITY } else { 1.0 / (x + 2.0) - 1.0 },
+        &mut |x| {
+            if x <= -2.0 {
+                f64::INFINITY
+            } else {
+                1.0 / (x + 2.0) - 1.0
+            }
+        },
         -5.0,
         0.0,
         1e-12,
@@ -1201,8 +1278,18 @@ bnorm lnN - - 1.2 - - 1.1
     // NOT hard-coded 1.0!
     let prefit = summary.stage("prefit").unwrap();
     let pre_a = prefit.channels.iter().find(|c| c.channel == "A").unwrap();
-    let sig_a_pre = pre_a.processes.iter().find(|p| p.name == "sigA").unwrap().values[0];
-    let sig_b_pre = pre_a.processes.iter().find(|p| p.name == "sigB").unwrap().values[0];
+    let sig_a_pre = pre_a
+        .processes
+        .iter()
+        .find(|p| p.name == "sigA")
+        .unwrap()
+        .values[0];
+    let sig_b_pre = pre_a
+        .processes
+        .iter()
+        .find(|p| p.name == "sigB")
+        .unwrap()
+        .values[0];
     assert!(
         sig_a_pre.abs() < 1e-12,
         "prefit sigA must respect initial rA=0.0 (got {sig_a_pre}, not 5.0!)"
@@ -1216,7 +1303,12 @@ bnorm lnN - - 1.2 - - 1.1
     let fit_b = summary.stage("fit_b").unwrap();
     for ch in &fit_b.channels {
         for proc_name in ["sigA", "sigB"] {
-            let val = ch.processes.iter().find(|p| p.name == proc_name).unwrap().values[0];
+            let val = ch
+                .processes
+                .iter()
+                .find(|p| p.name == proc_name)
+                .unwrap()
+                .values[0];
             assert!(
                 val.abs() < 1e-12,
                 "fit_b in {} must fix ALL POIs to 0: {} = {val}",

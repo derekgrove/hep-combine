@@ -39,7 +39,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hep_root::histogram::BinErrorOption;
-use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options as RootWriteOptions, WriteError};
+use hep_root::write::{
+    Axis, Directory, Histogram, HistogramClass, Options as RootWriteOptions, WriteError,
+};
 use nalgebra::{DMatrix, DVector};
 use serde_json::{json, Map, Value};
 
@@ -466,11 +468,7 @@ fn symmetric_pinv(m: &DMatrix<f64>) -> DMatrix<f64> {
     }
     let sym = (m + m.transpose()) * 0.5;
     let eig = sym.clone().symmetric_eigen();
-    let max_ev = eig
-        .eigenvalues
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max);
+    let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
     if max_ev <= 0.0 {
         return DMatrix::zeros(k, k);
     }
@@ -632,7 +630,9 @@ fn condition_point_and_cov_map(
 ) -> Result<(Vec<f64>, DMatrix<f64>), String> {
     let n = model.names.len();
     if point.iter().any(|v| !v.is_finite()) {
-        return Err("condition_covariance_and_point: parameter point contains non-finite entries".into());
+        return Err(
+            "condition_covariance_and_point: parameter point contains non-finite entries".into(),
+        );
     }
     if cov.iter().any(|v| !v.is_finite()) {
         return Err(
@@ -767,7 +767,9 @@ fn condition_model_point_and_cov(
 
         let s_x_sq: Vec<f64> = active_bb
             .iter()
-            .map(|&(b, _)| bb_conditional_variance(model, b, nu_b[b], x_hat[b], t_hat[b], false, 1.0))
+            .map(|&(b, _)| {
+                bb_conditional_variance(model, b, nu_b[b], x_hat[b], t_hat[b], false, 1.0)
+            })
             .collect();
 
         let dim = n + k_bb;
@@ -798,7 +800,9 @@ fn condition_model_point_and_cov(
         for r in 0..k_bb {
             b_idx.push(n + r);
         }
-        let a_idx: Vec<usize> = (0..n).filter(|i| !resolved.params.contains_key(i)).collect();
+        let a_idx: Vec<usize> = (0..n)
+            .filter(|i| !resolved.params.contains_key(i))
+            .collect();
 
         let mut new_point = point.to_vec();
         let mut delta_b = DVector::zeros(b_idx.len());
@@ -830,12 +834,15 @@ fn condition_model_point_and_cov(
         if a_idx.is_empty() {
             (new_point, DMatrix::zeros(n, n))
         } else {
-            let s_aa =
-                DMatrix::from_fn(a_idx.len(), a_idx.len(), |r, c| joint_cov[(a_idx[r], a_idx[c])]);
-            let s_ab =
-                DMatrix::from_fn(a_idx.len(), b_idx.len(), |r, c| joint_cov[(a_idx[r], b_idx[c])]);
-            let s_bb =
-                DMatrix::from_fn(b_idx.len(), b_idx.len(), |r, c| joint_cov[(b_idx[r], b_idx[c])]);
+            let s_aa = DMatrix::from_fn(a_idx.len(), a_idx.len(), |r, c| {
+                joint_cov[(a_idx[r], a_idx[c])]
+            });
+            let s_ab = DMatrix::from_fn(a_idx.len(), b_idx.len(), |r, c| {
+                joint_cov[(a_idx[r], b_idx[c])]
+            });
+            let s_bb = DMatrix::from_fn(b_idx.len(), b_idx.len(), |r, c| {
+                joint_cov[(b_idx[r], b_idx[c])]
+            });
             let s_bb_pinv = symmetric_pinv(&s_bb);
             if has_shift {
                 let shift_a = &s_ab * &s_bb_pinv * delta_b;
@@ -1011,8 +1018,14 @@ fn build_stage_shapes(
             .collect();
         let total_bkg = HistogramData {
             name: "TotalBkg".into(),
-            values: bins.iter().map(|&b| y.bins[b].total_background[0]).collect(),
-            errors: bins.iter().map(|&b| y.bins[b].total_background[1]).collect(),
+            values: bins
+                .iter()
+                .map(|&b| y.bins[b].total_background[0])
+                .collect(),
+            errors: bins
+                .iter()
+                .map(|&b| y.bins[b].total_background[1])
+                .collect(),
         };
         let total_sig = HistogramData {
             name: "TotalSig".into(),
@@ -1025,7 +1038,11 @@ fn build_stage_shapes(
             errors: bins.iter().map(|&b| y.bins[b].total[1]).collect(),
         };
         let total_covar = if options.covariance {
-            Some(bins.iter().map(|&b| y.total_covariance[b].clone()).collect())
+            Some(
+                bins.iter()
+                    .map(|&b| y.total_covariance[b].clone())
+                    .collect(),
+            )
         } else {
             None
         };
@@ -1086,10 +1103,14 @@ pub fn compute_postfit_shapes_from_fits(
         );
     }
     if options.include_fit_b && fit_b.is_none() {
-        return Err("postfit_shapes: include_fit_b is true, but no B-only FitResult was provided".into());
+        return Err(
+            "postfit_shapes: include_fit_b is true, but no B-only FitResult was provided".into(),
+        );
     }
     if options.include_fit_s && fit_s.is_none() {
-        return Err("postfit_shapes: include_fit_s is true, but no S+B FitResult was provided".into());
+        return Err(
+            "postfit_shapes: include_fit_s is true, but no S+B FitResult was provided".into(),
+        );
     }
     let channels = resolve_channel_edges(model, bin_edges)?;
     let mut stages = Vec::new();
@@ -1113,22 +1134,14 @@ pub fn compute_postfit_shapes_from_fits(
         })?;
         let cov_b = full_covariance(model, fb);
         Some(
-            build_stage_shapes(
-                model,
-                &channels,
-                "fit_b",
-                &fb.point,
-                &cov_b,
-                false,
-                options,
-            )
-            .map_err(|e| {
-                if !fb.converged {
-                    format!("{e} (fit_b status: {})", fb.message)
-                } else {
-                    e
-                }
-            })?,
+            build_stage_shapes(model, &channels, "fit_b", &fb.point, &cov_b, false, options)
+                .map_err(|e| {
+                    if !fb.converged {
+                        format!("{e} (fit_b status: {})", fb.message)
+                    } else {
+                        e
+                    }
+                })?,
         )
     } else {
         None
@@ -1139,22 +1152,14 @@ pub fn compute_postfit_shapes_from_fits(
         })?;
         let cov_s = full_covariance(model, fs);
         Some(
-            build_stage_shapes(
-                model,
-                &channels,
-                "fit_s",
-                &fs.point,
-                &cov_s,
-                false,
-                options,
-            )
-            .map_err(|e| {
-                if !fs.converged {
-                    format!("{e} (fit_s status: {})", fs.message)
-                } else {
-                    e
-                }
-            })?,
+            build_stage_shapes(model, &channels, "fit_s", &fs.point, &cov_s, false, options)
+                .map_err(|e| {
+                    if !fs.converged {
+                        format!("{e} (fit_s status: {})", fs.message)
+                    } else {
+                        e
+                    }
+                })?,
         )
     } else {
         None
@@ -1231,7 +1236,11 @@ pub fn compute_postfit_shapes(
         let first = fit(model, &[], None, log)?;
         let fs = if let Some(ref fb) = fit_b {
             let alt = fit(model, &[], Some(&fb.point), &crate::quiet)?;
-            if alt.nll < first.nll { alt } else { first }
+            if alt.nll < first.nll {
+                alt
+            } else {
+                first
+            }
         } else {
             first
         };
@@ -1242,7 +1251,11 @@ pub fn compute_postfit_shapes(
     compute_postfit_shapes_from_fits(
         model,
         bin_edges,
-        if options.include_fit_b { fit_b.as_ref() } else { None },
+        if options.include_fit_b {
+            fit_b.as_ref()
+        } else {
+            None
+        },
         fit_s.as_ref(),
         options,
     )
@@ -1330,14 +1343,11 @@ fn make_shape_hist(
 ) -> Histogram {
     let vars: Vec<f64> = errors.iter().map(|e| e * e).collect();
     match edges {
-        BinEdges::OneD(x) => Histogram::new(
-            HistogramClass::TH1D,
-            name,
-            title,
-            BinEdges::to_hep_axis(x),
-        )
-        .with_values(values)
-        .with_variances(&vars),
+        BinEdges::OneD(x) => {
+            Histogram::new(HistogramClass::TH1D, name, title, BinEdges::to_hep_axis(x))
+                .with_values(values)
+                .with_variances(&vars)
+        }
         BinEdges::TwoD { x, y } => {
             let nx = x.len() - 1;
             let ny = y.len() - 1;
@@ -1371,8 +1381,8 @@ fn make_bin_covar_hist(name: &str, title: &str, matrix: &[Vec<f64>]) -> Histogra
         min: 0.0,
         max: n as f64,
     };
-    let mut h = Histogram::new_2d(HistogramClass::TH2D, name, title, axis.clone(), axis)
-        .with_values(&vals);
+    let mut h =
+        Histogram::new_2d(HistogramClass::TH2D, name, title, axis.clone(), axis).with_values(&vals);
     h.x_title = "Bin number".into();
     h.y_title = "Bin number".into();
     h
@@ -1403,8 +1413,8 @@ fn make_process_matrix_hist(
         .enumerate()
         .map(|(i, p)| (i + 1, p.clone()))
         .collect();
-    let mut h = Histogram::new_2d(HistogramClass::TH2D, name, title, axis.clone(), axis)
-        .with_values(&vals);
+    let mut h =
+        Histogram::new_2d(HistogramClass::TH2D, name, title, axis.clone(), axis).with_values(&vals);
     h.labels = [labels.clone(), labels, Vec::new()];
     h
 }
@@ -1455,9 +1465,8 @@ mod tests {
 
     #[test]
     fn exact_bb_pull_jacobian_matches_central_fd_gaussian_and_gamma() {
-        let (_card, base_model) =
-            crate::load("examples/quick_demo/card.txt", "125", &crate::quiet)
-                .expect("load quick_demo");
+        let (_card, base_model) = crate::load("examples/quick_demo/card.txt", "125", &crate::quiet)
+            .expect("load quick_demo");
         for mc_mode in [McStatModel::GaussianBbLite, McStatModel::GammaBbLite] {
             let mut model = base_model.clone();
             model.mc_stat_model = mc_mode;
@@ -1497,33 +1506,32 @@ mod tests {
                 };
                 // Use 4th-order central FD when `±2*step` lies inside bounds (eliminates both
                 // O(h^2) truncation and O(eps/h) cancellation), falling back to 2-point central FD.
-                let fd_col: Vec<f64> = if res.point[k] + 2.0 * step <= hi
-                    && res.point[k] - 2.0 * step >= lo
-                {
-                    let xp1 = x_at(res.point[k] + step, &mut p_work);
-                    let xm1 = x_at(res.point[k] - step, &mut p_work);
-                    let xp2 = x_at(res.point[k] + 2.0 * step, &mut p_work);
-                    let xm2 = x_at(res.point[k] - 2.0 * step, &mut p_work);
-                    active_bb
-                        .iter()
-                        .map(|&(b, _)| {
-                            (8.0 * (xp1[b] - xm1[b]) - (xp2[b] - xm2[b])) / (12.0 * step)
-                        })
-                        .collect()
-                } else {
-                    let hi_pt = (res.point[k] + step).min(hi);
-                    let lo_pt = (res.point[k] - step).max(lo);
-                    let denom = hi_pt - lo_pt;
-                    if denom <= 0.0 {
-                        continue;
-                    }
-                    let x_hi = x_at(hi_pt, &mut p_work);
-                    let x_lo = x_at(lo_pt, &mut p_work);
-                    active_bb
-                        .iter()
-                        .map(|&(b, _)| (x_hi[b] - x_lo[b]) / denom)
-                        .collect()
-                };
+                let fd_col: Vec<f64> =
+                    if res.point[k] + 2.0 * step <= hi && res.point[k] - 2.0 * step >= lo {
+                        let xp1 = x_at(res.point[k] + step, &mut p_work);
+                        let xm1 = x_at(res.point[k] - step, &mut p_work);
+                        let xp2 = x_at(res.point[k] + 2.0 * step, &mut p_work);
+                        let xm2 = x_at(res.point[k] - 2.0 * step, &mut p_work);
+                        active_bb
+                            .iter()
+                            .map(|&(b, _)| {
+                                (8.0 * (xp1[b] - xm1[b]) - (xp2[b] - xm2[b])) / (12.0 * step)
+                            })
+                            .collect()
+                    } else {
+                        let hi_pt = (res.point[k] + step).min(hi);
+                        let lo_pt = (res.point[k] - step).max(lo);
+                        let denom = hi_pt - lo_pt;
+                        if denom <= 0.0 {
+                            continue;
+                        }
+                        let x_hi = x_at(hi_pt, &mut p_work);
+                        let x_lo = x_at(lo_pt, &mut p_work);
+                        active_bb
+                            .iter()
+                            .map(|&(b, _)| (x_hi[b] - x_lo[b]) / denom)
+                            .collect()
+                    };
                 for (r, &(b, _)) in active_bb.iter().enumerate() {
                     let fd = fd_col[r];
                     let diff = (exact[(r, k)] - fd).abs();
@@ -1531,7 +1539,11 @@ mod tests {
                         max_err = diff;
                         worst_info = format!(
                             "bin={} param={} exact={:.12e} fd={:.12e} diff={:.3e}",
-                            model.bins[b], model.names[k], exact[(r, k)], fd, diff
+                            model.bins[b],
+                            model.names[k],
+                            exact[(r, k)],
+                            fd,
+                            diff
                         );
                     }
                     max_nonzero = max_nonzero.max(exact[(r, k)].abs());

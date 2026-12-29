@@ -137,7 +137,10 @@ xtrap lnN    -      1.10   -      1.02
             let t0 = Instant::now();
             let res = hybrid_new_significance_importance(
                 &model,
-                &ImportanceSamplingConfig::default().with_n_toys(1000).with_toy_mode(ToyMode::Frequentist).with_seed(seed),
+                &ImportanceSamplingConfig::default()
+                    .with_n_toys(1000)
+                    .with_toy_mode(ToyMode::Frequentist)
+                    .with_seed(seed),
                 &hep_combine::quiet,
             )
             .expect("IS significance must succeed");
@@ -188,8 +191,15 @@ rate         5.0   20.0
     let cls_exact = clsb_exact / clb_exact;
 
     let opts = |seed: u64| {
-        HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(1000).with_full_b_toys(true).with_seed(seed).with_cls_acc(0.0)
-        .with_importance_sampling(true)
+        HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(1000)
+            .with_full_b_toys(true)
+            .with_seed(seed)
+            .with_cls_acc(0.0)
+            .with_importance_sampling(true)
     };
 
     let is_pt = eval_hypo_test_importance(&m, 1.0, &opts(71002)).unwrap();
@@ -278,7 +288,14 @@ rate         5.0   20.0
     let plain_pt = eval_hypo_test(
         &m,
         1.0,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(200).with_full_b_toys(true).with_seed(91002).with_cls_acc(0.0),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(200)
+            .with_full_b_toys(true)
+            .with_seed(91002)
+            .with_cls_acc(0.0),
     )
     .unwrap();
     assert!(!plain_pt.is_weighted());
@@ -292,8 +309,20 @@ rate         5.0   20.0
     assert!(mix_pt.cls.is_finite() && (mix_pt.cls - cls_exact).abs() < 0.05);
 
     // (d) full hybrid_new_limit live vs JSON-reloaded (--from-grid path) & expected median
-    let lim_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(600).with_full_b_toys(true).with_seed(71003).with_r_rel_acc(0.03).with_cls_acc(0.0).with_r_min(0.0).with_r_max(6.0).with_expected_quantiles(vec![0.5])
-    .with_importance_sampling(true);
+    let lim_opts = HybridNewOptions::default()
+        .with_test_stat(TestStatKind::Lhc)
+        .with_toy_mode(ToyMode::NoSystematics)
+        .with_rule(HybridRule::Cls)
+        .with_cl(0.95)
+        .with_toys_per_point(600)
+        .with_full_b_toys(true)
+        .with_seed(71003)
+        .with_r_rel_acc(0.03)
+        .with_cls_acc(0.0)
+        .with_r_min(0.0)
+        .with_r_max(6.0)
+        .with_expected_quantiles(vec![0.5])
+        .with_importance_sampling(true);
     let live_is = hybrid_new_limit(&m, &lim_opts, &hep_combine::quiet).unwrap();
     let r95_obs_exact = exact_r95_deficit(6);
     let r95_med_exact = exact_r95_deficit(20);
@@ -413,12 +442,30 @@ fn rev04_fit_diagnostics_non_finite_rmin_and_rmax_bounds() {
     // (a) Lower bound infeasible at rMin = -5 (q(-5) = NaN) must match safe rMin = -2!
     let (ok_safe, _, err_safe) = run_cli(
         &dir,
-        &["combine", "-M", "FitDiagnostics", card_s, "--rMin", "-2", "-n", ".safe"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "--rMin",
+            "-2",
+            "-n",
+            ".safe",
+        ],
     );
     assert!(ok_safe, "rMin -2 failed:\n{err_safe}");
     let (ok_deep, _, err_deep) = run_cli(
         &dir,
-        &["combine", "-M", "FitDiagnostics", card_s, "--rMin", "-5", "-n", ".deep"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "--rMin",
+            "-5",
+            "-n",
+            ".deep",
+        ],
     );
     assert!(ok_deep, "rMin -5 failed:\n{err_deep}");
 
@@ -444,21 +491,49 @@ fn rev04_fit_diagnostics_non_finite_rmin_and_rmax_bounds() {
     let (ok_asi_safe, _, err_as) = run_cli(
         &dir,
         &[
-            "combine", "-M", "FitDiagnostics", card_s, "--rMin", "-2", "-t", "-1",
-            "--expectSignal", "1", "-n", ".asi_safe",
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "--rMin",
+            "-2",
+            "-t",
+            "-1",
+            "--expectSignal",
+            "1",
+            "-n",
+            ".asi_safe",
         ],
     );
     assert!(ok_asi_safe, "Asimov rMin -2 failed:\n{err_as}");
     let (ok_asi_deep, _, err_ad) = run_cli(
         &dir,
         &[
-            "combine", "-M", "FitDiagnostics", card_s, "--rMin", "-5", "-t", "-1",
-            "--expectSignal", "1", "-n", ".asi_deep",
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            card_s,
+            "--rMin",
+            "-5",
+            "-t",
+            "-1",
+            "--expectSignal",
+            "1",
+            "-n",
+            ".asi_deep",
         ],
     );
     assert!(ok_asi_deep, "Asimov rMin -5 failed:\n{err_ad}");
-    let lo_asi_safe = read_root_f64(&dir.join("hepFitDiagnostics.asi_safe.root"), "tree_fit_sb", "rLoErr")[0];
-    let lo_asi_deep = read_root_f64(&dir.join("hepFitDiagnostics.asi_deep.root"), "tree_fit_sb", "rLoErr")[0];
+    let lo_asi_safe = read_root_f64(
+        &dir.join("hepFitDiagnostics.asi_safe.root"),
+        "tree_fit_sb",
+        "rLoErr",
+    )[0];
+    let lo_asi_deep = read_root_f64(
+        &dir.join("hepFitDiagnostics.asi_deep.root"),
+        "tree_fit_sb",
+        "rLoErr",
+    )[0];
     assert!(
         (lo_asi_deep - lo_asi_safe).abs() < 1e-4,
         "REV-04 Asimov: rLoErr at --rMin -5 ({lo_asi_deep}) must match --rMin -2 ({lo_asi_safe}), NOT 6.0"
@@ -481,16 +556,46 @@ rate         4.0    20.0   -2.0   20.0
     let up_s = upper_path.to_str().unwrap();
     let (ok_u1, _, e_u1) = run_cli(
         &dir,
-        &["combine", "-M", "FitDiagnostics", up_s, "--rMin", "-2", "--rMax", "5", "-n", ".u5"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            up_s,
+            "--rMin",
+            "-2",
+            "--rMax",
+            "5",
+            "-n",
+            ".u5",
+        ],
     );
     assert!(ok_u1, "upper wall rMax 5 failed:\n{e_u1}");
     let (ok_u2, _, e_u2) = run_cli(
         &dir,
-        &["combine", "-M", "FitDiagnostics", up_s, "--rMin", "-2", "--rMax", "30", "-n", ".u30"],
+        &[
+            "combine",
+            "-M",
+            "FitDiagnostics",
+            up_s,
+            "--rMin",
+            "-2",
+            "--rMax",
+            "30",
+            "-n",
+            ".u30",
+        ],
     );
     assert!(ok_u2, "upper wall rMax 30 failed:\n{e_u2}");
-    let hi_u5 = read_root_f64(&dir.join("hepFitDiagnostics.u5.root"), "tree_fit_sb", "rHiErr")[0];
-    let hi_u30 = read_root_f64(&dir.join("hepFitDiagnostics.u30.root"), "tree_fit_sb", "rHiErr")[0];
+    let hi_u5 = read_root_f64(
+        &dir.join("hepFitDiagnostics.u5.root"),
+        "tree_fit_sb",
+        "rHiErr",
+    )[0];
+    let hi_u30 = read_root_f64(
+        &dir.join("hepFitDiagnostics.u30.root"),
+        "tree_fit_sb",
+        "rHiErr",
+    )[0];
     assert!(
         (hi_u30 - hi_u5).abs() < 1e-4,
         "REV-04 upper bound: rHiErr at --rMax 30 ({hi_u30}) must match --rMax 5 ({hi_u5})"
@@ -530,7 +635,13 @@ rate            4.0    30.0
     let cases = [
         ("tg", "tg trG - 0.40", 6.5938_f64, 7.2979_f64, 0.899282_f64),
         ("gm", "gm gmM - 0.40", 5.7656_f64, 7.0359_f64, 0.912124_f64),
-        ("fd", "fd dFD 3 - 0.40", 5.8281_f64, 6.5528_f64, 0.924032_f64),
+        (
+            "fd",
+            "fd dFD 3 - 0.40",
+            5.8281_f64,
+            6.5528_f64,
+            0.924032_f64,
+        ),
     ];
 
     let dir = scratch_dir("rev05");
@@ -540,10 +651,8 @@ rate            4.0    30.0
         std::fs::write(&card_path, &text).unwrap();
 
         // (a) REV-44: validator must NOT emit `notSupportedByHepCombine` for gmM/trG/dFD!
-        let val_report = validate::validate(
-            card_path.to_str().unwrap(),
-            &validate::Options::default(),
-        );
+        let val_report =
+            validate::validate(card_path.to_str().unwrap(), &validate::Options::default());
         assert_eq!(
             val_report.of("notSupportedByHepCombine").count(),
             0,
@@ -552,7 +661,10 @@ rate            4.0    30.0
         );
 
         let dc = parse(&format!("one_{name}.txt"), &text).unwrap();
-        let model = Model::new(&dc, None).unwrap().try_with_poi_bounds(0.0, 40.0).unwrap();
+        let model = Model::new(&dc, None)
+            .unwrap()
+            .try_with_poi_bounds(0.0, 40.0)
+            .unwrap();
         let nuis_idx = model.names.iter().position(|n| n == name).unwrap();
 
         // (b) Combine-independent Asimov closure: fitting `asimov_fitted(model, r)` recovers theta_hat!
@@ -574,7 +686,8 @@ rate            4.0    30.0
         }
 
         // (c) Default AsymptoticLimits (post-fit Asimov) matches Combine v10.3.1!
-        let lim = stats::limits_with(&model, &LimitsOptions::default(), &hep_combine::quiet).unwrap();
+        let lim =
+            stats::limits_with(&model, &LimitsOptions::default(), &hep_combine::quiet).unwrap();
         let obs_lim = lim.observed.expect("observed limit");
         let exp50 = lim.expected[2];
         assert!(
@@ -640,10 +753,7 @@ rate            4.0    30.0
     }
 
     // Also verify `unif` and `dFD2` pass validator without `notSupportedByHepCombine` (REV-44).
-    for (tag, line) in [
-        ("unif", "u unif -1 1 - 0.30"),
-        ("dfd2", "f2 dFD2 3 - 0.30"),
-    ] {
+    for (tag, line) in [("unif", "u unif -1 1 - 0.30"), ("dfd2", "f2 dFD2 3 - 0.30")] {
         let p = dir.join(format!("one_{tag}.txt"));
         std::fs::write(&p, make_one_card(line)).unwrap();
         let vr = validate::validate(p.to_str().unwrap(), &validate::Options::default());
@@ -713,7 +823,9 @@ fn rev06_rev37_gof_toys_file_replay_and_toys_file_without_t() {
         );
         assert!(ok_obs, "obs GoF {algo_str} failed:\n{err_obs}");
         let obs_stat = read_root_f64(
-            &dir.join(format!("hepCombine.obs_{algo_str}.GoodnessOfFit.mH120.root")),
+            &dir.join(format!(
+                "hepCombine.obs_{algo_str}.GoodnessOfFit.mH120.root"
+            )),
             "limit",
             "limit",
         )[0];
@@ -762,7 +874,9 @@ fn rev06_rev37_gof_toys_file_replay_and_toys_file_without_t() {
         );
 
         // (b) Limit TTree rows MUST match each replayed toy's exact statistic in order iToy = 1..=5!
-        let rep_root = dir.join(format!("hepCombine.rep_{algo_str}.GoodnessOfFit.mH120.123456.root"));
+        let rep_root = dir.join(format!(
+            "hepCombine.rep_{algo_str}.GoodnessOfFit.mH120.123456.root"
+        ));
         let got_stats = read_root_f64(&rep_root, "limit", "limit");
         let got_itoys = read_root_f64(&rep_root, "limit", "iToy");
         assert_eq!(got_stats.len(), 5);
@@ -868,7 +982,10 @@ fn rev06_rev37_gof_toys_file_replay_and_toys_file_without_t() {
         (r_tf - r_data).abs() < 1e-6,
         "REV-37: --toysFile without -t returned r={r_tf}, must match observed data r={r_data}"
     );
-    assert_eq!(itoy_tf, 0.0, "REV-37: --toysFile without -t should record iToy=0");
+    assert_eq!(
+        itoy_tf, 0.0,
+        "REV-37: --toysFile without -t should record iToy=0"
+    );
 }
 
 // ============================================================================
@@ -910,7 +1027,14 @@ k2 rateParam * bkg 1.0 [0.1,10]
 
         let (ok_mdf, out_mdf, err_mdf) = run_cli(
             &dir,
-            &["combine", "-M", "MultiDimFit", ps, "-n", &format!(".mdf_{tag}")],
+            &[
+                "combine",
+                "-M",
+                "MultiDimFit",
+                ps,
+                "-n",
+                &format!(".mdf_{tag}"),
+            ],
         );
         assert!(
             ok_mdf,
@@ -928,7 +1052,14 @@ k2 rateParam * bkg 1.0 [0.1,10]
 
         let (ok_fd, out_fd, err_fd) = run_cli(
             &dir,
-            &["combine", "-M", "FitDiagnostics", ps, "-n", &format!(".fd_{tag}")],
+            &[
+                "combine",
+                "-M",
+                "FitDiagnostics",
+                ps,
+                "-n",
+                &format!(".fd_{tag}"),
+            ],
         );
         assert!(
             ok_fd,
@@ -937,7 +1068,14 @@ k2 rateParam * bkg 1.0 [0.1,10]
 
         let (ok_sig, out_sig, err_sig) = run_cli(
             &dir,
-            &["combine", "-M", "Significance", ps, "-n", &format!(".sig_{tag}")],
+            &[
+                "combine",
+                "-M",
+                "Significance",
+                ps,
+                "-n",
+                &format!(".sig_{tag}"),
+            ],
         );
         assert!(
             ok_sig,

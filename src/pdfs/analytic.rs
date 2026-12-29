@@ -10,7 +10,7 @@ use super::special::{
     gauss_legendre_32, graded_mesh_edges_params, landau_pdf_and_deriv, landau_pdf_deriv_cdf,
     QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
 };
-use super::{ParamRef, validate_batch_columns};
+use super::{validate_batch_columns, ParamRef};
 use crate::fit::Rng;
 
 /// Helper to read `domain[obs_idx]` and validate `lo < hi` with finite bounds.
@@ -110,7 +110,9 @@ impl Gaussian {
         let mu = self.mean.eval_at(cond_x, params);
         let sigma = self.sigma.eval_at(cond_x, params);
         if !sigma.is_finite() || sigma <= 0.0 || !mu.is_finite() {
-            return Err(format!("invalid Gaussian parameters mu={mu}, sigma={sigma}"));
+            return Err(format!(
+                "invalid Gaussian parameters mu={mu}, sigma={sigma}"
+            ));
         }
         let ta = (lo - mu) / sigma;
         let tb = (hi - mu) / sigma;
@@ -136,7 +138,9 @@ impl Gaussian {
                 while out.len() < n {
                     count += 1;
                     if count > n.saturating_mul(10_000).max(100_000) {
-                        return Err("Gaussian extreme-tail sampling exceeded iteration limit".into());
+                        return Err(
+                            "Gaussian extreme-tail sampling exceeded iteration limit".into()
+                        );
                     }
                     let u = rng.uniform();
                     let s = -(1.0 + u * (-lam * span).exp_m1()).ln() / lam;
@@ -152,7 +156,9 @@ impl Gaussian {
                 while out.len() < n {
                     count += 1;
                     if count > n.saturating_mul(10_000).max(100_000) {
-                        return Err("Gaussian extreme-tail sampling exceeded iteration limit".into());
+                        return Err(
+                            "Gaussian extreme-tail sampling exceeded iteration limit".into()
+                        );
                     }
                     let u = rng.uniform();
                     let s = -(1.0 + u * (-lam * span).exp_m1()).ln() / lam;
@@ -217,12 +223,7 @@ fn cb_tail_eval_and_derivs(s: f64, a: f64, n: f64) -> (f64, f64, f64, f64) {
 ///
 /// Smooth ($C^\infty$) at $n = 1$ via [`exp_integral_and_deriv`].
 /// Returns `(I, dI/ds_lo, dI/ds_hi, dI/da, dI/dn)` (holding $s_{\text{lo}}, s_{\text{hi}}$ independent of $a$).
-fn cb_tail_integral_and_derivs(
-    s_lo: f64,
-    s_hi: f64,
-    a: f64,
-    n: f64,
-) -> (f64, f64, f64, f64, f64) {
+fn cb_tail_integral_and_derivs(s_lo: f64, s_hi: f64, a: f64, n: f64) -> (f64, f64, f64, f64, f64) {
     if s_hi <= s_lo {
         return (0.0, 0.0, 0.0, 0.0, 0.0);
     }
@@ -864,14 +865,9 @@ impl Voigtian {
             mu + 12.0 * scale,
         ];
         let want_grad = !grad_out.is_empty();
-        let (z, _) = adaptive_integrate_vec(
-            lo,
-            hi,
-            0,
-            QuadConfig::default(),
-            &bps,
-            |xv, _| voigt_eval_partials(xv, mu, width, sigma).0,
-        )?;
+        let (z, _) = adaptive_integrate_vec(lo, hi, 0, QuadConfig::default(), &bps, |xv, _| {
+            voigt_eval_partials(xv, mu, width, sigma).0
+        })?;
         if want_grad {
             let s2 = sigma * std::f64::consts::SQRT_2;
             let inv_s2 = 1.0 / s2;
@@ -965,8 +961,7 @@ impl BreitWigner {
         let val = 1.0 / (d * d + h * h);
         if !grad_out.is_empty() {
             let v2 = val * val;
-            self.mean
-                .accum_grad_at(x, params, 2.0 * d * v2, grad_out);
+            self.mean.accum_grad_at(x, params, 2.0 * d * v2, grad_out);
             self.width.accum_grad_at(x, params, -h * v2, grad_out);
         }
         val
@@ -1278,8 +1273,13 @@ impl Argus {
                 let ln_ua = ua.ln();
                 let ua_alpha = ua.powf(alpha);
                 let n_extra = if want_grad { 2 } else { 0 };
-                let (bi, bext) =
-                    adaptive_integrate_vec(0.0, ymax, n_extra, QuadConfig::default(), &[], |y, out| {
+                let (bi, bext) = adaptive_integrate_vec(
+                    0.0,
+                    ymax,
+                    n_extra,
+                    QuadConfig::default(),
+                    &[],
+                    |y, out| {
                         let u = ua * (-y).exp();
                         let val = (-alpha * y + c * u).exp();
                         if want_grad {
@@ -1287,7 +1287,8 @@ impl Argus {
                             out[1] = val * (ln_ua - y);
                         }
                         val
-                    })?;
+                    },
+                )?;
                 if want_grad {
                     (ua_alpha * bi, ua_alpha * bext[0], ua_alpha * bext[1])
                 } else {
@@ -1313,8 +1314,8 @@ impl Argus {
             let exp_s = 2.0 * p + 1.0;
 
             // Smooth polynomial-in-s only when 2*p is an integer (e.g. standard p = 0.5) or bounded away from s = 0.
-            let smooth_gl32 = c.abs() <= 50.0
-                && (sb > 0.0 || (2.0 * p - (2.0 * p).round()).abs() < 1e-12);
+            let smooth_gl32 =
+                c.abs() <= 50.0 && (sb > 0.0 || (2.0 * p - (2.0 * p).round()).abs() < 1e-12);
             if smooth_gl32 {
                 // Smooth integrand on [sb, sa]: single 32-pt Gauss-Legendre achieves full double precision!
                 let mut sum_i = 0.0_f64;
@@ -1647,7 +1648,9 @@ impl PowerLaw {
         rng: &mut Rng,
     ) -> Result<Vec<f64>, String> {
         if lo <= 0.0 {
-            return Err(format!("PowerLaw sampling requires lo > 0, got [{lo}, {hi}]"));
+            return Err(format!(
+                "PowerLaw sampling requires lo > 0, got [{lo}, {hi}]"
+            ));
         }
         let alpha = self.alpha.eval_at(cond_x, params);
         if !alpha.is_finite() {
@@ -2270,7 +2273,8 @@ impl BifurGauss {
             let t = (xv - mu) * inv_s;
             let val = (-0.5 * t * t).exp();
             if !grad_out.is_empty() && val > 0.0 {
-                self.mean.accum_grad_at(x, params, val * t * inv_s, grad_out);
+                self.mean
+                    .accum_grad_at(x, params, val * t * inv_s, grad_out);
                 self.sigma_l
                     .accum_grad_at(x, params, val * t * t * inv_s, grad_out);
             }
@@ -2280,7 +2284,8 @@ impl BifurGauss {
             let t = (xv - mu) * inv_s;
             let val = (-0.5 * t * t).exp();
             if !grad_out.is_empty() && val > 0.0 {
-                self.mean.accum_grad_at(x, params, val * t * inv_s, grad_out);
+                self.mean
+                    .accum_grad_at(x, params, val * t * inv_s, grad_out);
                 self.sigma_r
                     .accum_grad_at(x, params, val * t * t * inv_s, grad_out);
             }
@@ -2587,8 +2592,7 @@ impl Gamma {
             if y == 0.0 && gamma == 1.0 {
                 let val = 1.0 / beta;
                 if !grad_out.is_empty() {
-                    self.beta
-                        .accum_grad_at(x, params, -val / beta, grad_out);
+                    self.beta.accum_grad_at(x, params, -val / beta, grad_out);
                 }
                 return val;
             }
@@ -2657,8 +2661,7 @@ impl Gamma {
             };
             let gb = gamma_density_raw(b, gamma, beta, mu);
             let d_mu = ga - gb;
-            let d_beta = (if lo > mu { (a - mu) * ga / beta } else { 0.0 })
-                - (b - mu) * gb / beta;
+            let d_beta = (if lo > mu { (a - mu) * ga / beta } else { 0.0 }) - (b - mu) * gb / beta;
             self.mu.accum_grad_at(cond_x, params, d_mu, grad_out);
             self.beta.accum_grad_at(cond_x, params, d_beta, grad_out);
 
@@ -2844,7 +2847,11 @@ impl Poisson {
                 return Ok(0.0);
             }
             let z = if mu == 0.0 {
-                if k_lo == 0.0 { 1.0 } else { 0.0 }
+                if k_lo == 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
             } else if k_lo == 0.0 {
                 gamma_ur(k_hi + 1.0, mu)
             } else if k_lo > mu {
@@ -2880,20 +2887,14 @@ impl Poisson {
             atol: 1e-14,
             max_depth: 16,
         };
-        let (z, ext) = adaptive_integrate_vec(
-            a,
-            b_eff,
-            usize::from(want_grad),
-            cfg,
-            &edges,
-            |xv, out| {
+        let (z, ext) =
+            adaptive_integrate_vec(a, b_eff, usize::from(want_grad), cfg, &edges, |xv, out| {
                 let (v, dv) = poisson_pmf_and_dmu(xv, mu);
                 if want_grad {
                     out[0] = dv;
                 }
                 v
-            },
-        )?;
+            })?;
         if want_grad {
             self.mean.accum_grad_at(cond_x, params, ext[0], grad_out);
         }
@@ -2912,7 +2913,13 @@ impl Poisson {
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let mu = self.mean.eval_at(cond_x, params).max(0.0);
         let s = mu.sqrt().max(1.0);
-        vec![(mu - 3.0 * s).max(0.0), (mu - s).max(0.0), mu, mu + s, mu + 3.0 * s]
+        vec![
+            (mu - 3.0 * s).max(0.0),
+            (mu - s).max(0.0),
+            mu,
+            mu + s,
+            mu + 3.0 * s,
+        ]
     }
 }
 
@@ -3313,8 +3320,8 @@ impl FastVerticalInterpHist2DPdf {
             if !grad_out.is_empty() && adjoint != 0.0 && val > 0.0 && val.is_finite() {
                 let adj_v = adjoint * val;
                 for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                    let dl_dth = 0.5
-                        * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
+                    let dl_dth =
+                        0.5 * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
                     if dl_dth != 0.0 && dl_dth.is_finite() {
                         self.morph_params[k].accum_grad_at(x, params, adj_v * dl_dth, grad_out);
                     }
@@ -3327,11 +3334,15 @@ impl FastVerticalInterpHist2DPdf {
                 raw += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
             }
             let floor = self.min_bin_density;
-            let val = if raw.is_finite() { raw.max(floor) } else { floor };
+            let val = if raw.is_finite() {
+                raw.max(floor)
+            } else {
+                floor
+            };
             if !grad_out.is_empty() && adjoint != 0.0 && raw.is_finite() && raw > floor {
                 for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                    let dv_dth = 0.5
-                        * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
+                    let dv_dth =
+                        0.5 * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
                     if dv_dth != 0.0 && dv_dth.is_finite() {
                         self.morph_params[k].accum_grad_at(x, params, adjoint * dv_dth, grad_out);
                     }
@@ -4035,13 +4046,7 @@ impl ModZPdf {
 
     /// Feature hints `(centre, scale)` on `[lo, hi]` capturing the Z resonance and/or steep
     /// lower-edge Breit–Wigner falloff.
-    pub fn features_on(
-        &self,
-        cond_x: &[f64],
-        lo: f64,
-        hi: f64,
-        params: &[f64],
-    ) -> Vec<(f64, f64)> {
+    pub fn features_on(&self, cond_x: &[f64], lo: f64, hi: f64, params: &[f64]) -> Vec<(f64, f64)> {
         let a = self.a.eval_at(cond_x, params);
         let b = self.b.eval_at(cond_x, params);
         let c = self.c.eval_at(cond_x, params);
@@ -4179,7 +4184,9 @@ impl ModZPdf {
         let val = self.eval_at_range(x, params, bern_range, gx);
         let z = self.integral_and_grad_at(x, domain, params, gz)?;
         if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ModZPdf has non-positive normalization integral {z}"));
+            return Err(format!(
+                "ModZPdf has non-positive normalization integral {z}"
+            ));
         }
         let prob = val / z;
         if want_grad {
@@ -4192,8 +4199,8 @@ impl ModZPdf {
     }
 
     pub fn has_constant_norm(&self) -> bool {
-        let range_known = self.bern_coeffs.is_empty()
-            || (self.xmin.is_some() && self.xmax.is_some());
+        let range_known =
+            self.bern_coeffs.is_empty() || (self.xmin.is_some() && self.xmax.is_some());
         range_known
             && !self.a.uses_obs()
             && !self.b.uses_obs()
@@ -4325,8 +4332,7 @@ impl SumTwoExpPdf {
         let val = fv * p1 + (1.0 - fv) * p2;
         if !grad_out.is_empty() {
             self.a1.accum_grad_at(x, params, fv * dp1, grad_out);
-            self.a2
-                .accum_grad_at(x, params, (1.0 - fv) * dp2, grad_out);
+            self.a2.accum_grad_at(x, params, (1.0 - fv) * dp2, grad_out);
             self.f.accum_grad_at(x, params, p1 - p2, grad_out);
         }
         Ok(val)
@@ -4777,7 +4783,9 @@ impl Lognormal {
         rng: &mut Rng,
     ) -> Result<Vec<f64>, String> {
         if hi <= 0.0 {
-            return Err(format!("Lognormal sampling requires hi > 0, got [{lo}, {hi}]"));
+            return Err(format!(
+                "Lognormal sampling requires hi > 0, got [{lo}, {hi}]"
+            ));
         }
         let m0 = self.m0.eval_at(cond_x, params);
         let k = self.k.eval_at(cond_x, params);
@@ -4846,13 +4854,11 @@ fn novo_sigma0_and_ratio(t: f64) -> (f64, f64, f64, f64) {
         (r, dr_dt, s0, ds0_dt)
     } else {
         let z2 = NOVO_LN4 * t * t;
-        let r = 1.0
-            - z2 * (1.0 / 6.0
-                - z2 * (3.0 / 40.0 - z2 * (5.0 / 112.0 - z2 * (35.0 / 1152.0))));
+        let r =
+            1.0 - z2 * (1.0 / 6.0 - z2 * (3.0 / 40.0 - z2 * (5.0 / 112.0 - z2 * (35.0 / 1152.0))));
         let dr_dt = NOVO_LN4
             * t
-            * (-1.0 / 3.0
-                + z2 * (3.0 / 10.0 - z2 * (15.0 / 56.0 - z2 * (35.0 / 144.0))));
+            * (-1.0 / 3.0 + z2 * (3.0 / 10.0 - z2 * (15.0 / 56.0 - z2 * (35.0 / 144.0))));
         (r, dr_dt, s0, ds0_dt)
     }
 }
@@ -4878,14 +4884,10 @@ fn novo_u_and_derivs(d: f64, t: f64) -> Option<(f64, f64, f64)> {
         let poly = 1.0
             + p * (0.5
                 + p * (1.0 / 3.0
-                    + p * (0.25
-                        + p * (0.2
-                            + p * (1.0 / 6.0 + p * (1.0 / 7.0 + p * 0.125))))));
+                    + p * (0.25 + p * (0.2 + p * (1.0 / 6.0 + p * (1.0 / 7.0 + p * 0.125))))));
         let dpoly = 0.5
             + p * (2.0 / 3.0
-                + p * (0.75
-                    + p * (0.8
-                        + p * (5.0 / 6.0 + p * (6.0 / 7.0 + p * 0.875)))));
+                + p * (0.75 + p * (0.8 + p * (5.0 / 6.0 + p * (6.0 / 7.0 + p * 0.875)))));
         let phi = -d * poly;
         let dphi_dt = -d * d * dpoly;
         let u = phi / r;
@@ -5202,8 +5204,7 @@ impl Johnson {
             // d(z_e)/dmu = -del / (lam * r_e), d(z_e)/dlam = -del * y_e / (lam * r_e)
             // d(z_e)/dgam = 1, d(z_e)/ddel = s_e
             let d_mu = (phi_b * (-del * inv_lam / rb)) - (phi_a * (-del * inv_lam / ra));
-            let d_lam =
-                (phi_b * (-del * yb * inv_lam / rb)) - (phi_a * (-del * ya * inv_lam / ra));
+            let d_lam = (phi_b * (-del * yb * inv_lam / rb)) - (phi_a * (-del * ya * inv_lam / ra));
             let d_gam = phi_b - phi_a;
             let d_del = phi_b * sb - phi_a * sa;
             self.mu.accum_grad_at(cond_x, params, d_mu, grad_out);
@@ -5424,8 +5425,7 @@ impl PowerLawPdf {
         let val = (p * ln_u).exp();
         if !grad_out.is_empty() && val.is_finite() {
             self.exponent.accum_grad_at(x, params, val * ln_u, grad_out);
-            self.offset
-                .accum_grad_at(x, params, -val * p / u, grad_out);
+            self.offset.accum_grad_at(x, params, -val * p / u, grad_out);
         }
         val
     }

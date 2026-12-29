@@ -20,7 +20,8 @@ use hep_combine::{load, quiet};
 
 fn load_quick_demo() -> Model {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/quick_demo/card.txt");
-    let (_, model) = load(path.to_str().expect("utf8 path"), "120", &quiet).expect("load quick_demo");
+    let (_, model) =
+        load(path.to_str().expect("utf8 path"), "120", &quiet).expect("load quick_demo");
     model
 }
 
@@ -162,12 +163,20 @@ fn oracle_test_stat(model: &Model, kind: TestStatKind, mu: f64) -> f64 {
         TestStatKind::Lhc => {
             let mut m = model.clone();
             let (lo, hi) = m.bounds[poi_idx];
-            m.bounds[poi_idx] = (lo.max(0.0), if hi < mu { (mu * 2.0).max(mu + 1.0) } else { hi });
+            m.bounds[poi_idx] = (
+                lo.max(0.0),
+                if hi < mu {
+                    (mu * 2.0).max(mu + 1.0)
+                } else {
+                    hi
+                },
+            );
             let f_best = fit(&m, &[], None, &quiet).expect("oracle LHC best");
             if f_best.point[poi_idx] > mu + 1e-12 {
                 return 0.0;
             }
-            let f_mu = fit(&m, &[(poi_name, mu)], Some(&f_best.point), &quiet).expect("oracle LHC mu");
+            let f_mu =
+                fit(&m, &[(poi_name, mu)], Some(&f_best.point), &quiet).expect("oracle LHC mu");
             (2.0 * (f_mu.nll - f_best.nll)).max(0.0)
         }
         TestStatKind::LhcFc => {
@@ -189,7 +198,11 @@ fn oracle_test_stat(model: &Model, kind: TestStatKind, mu: f64) -> f64 {
             let (lo, hi) = m.bounds[poi_idx];
             m.bounds[poi_idx] = (
                 lo.min(mu),
-                if hi < mu { (mu * 2.0).max(mu + 1.0) } else { hi },
+                if hi < mu {
+                    (mu * 2.0).max(mu + 1.0)
+                } else {
+                    hi
+                },
             );
             let f_best = fit(&m, &[], None, &quiet).expect("oracle Profile best");
             let f_mu =
@@ -201,7 +214,8 @@ fn oracle_test_stat(model: &Model, kind: TestStatKind, mu: f64) -> f64 {
             if f_best.point[poi_idx] <= 0.0 {
                 return 0.0;
             }
-            let f0 = fit(model, &[(poi_name, 0.0)], Some(&f_best.point), &quiet).expect("oracle MLZ 0");
+            let f0 =
+                fit(model, &[(poi_name, 0.0)], Some(&f_best.point), &quiet).expect("oracle MLZ 0");
             (2.0 * (f0.nll - f_best.nll)).max(0.0)
         }
     }
@@ -227,7 +241,11 @@ fn perf05_test_stats_match_oracle_on_quick_demo_and_multi_nuisance_cards() {
     for (label, model, mus) in [
         ("quick_demo", &quick, vec![0.0, 0.5, 1.0, 2.0]),
         ("multi_nuis_bb", &multi, vec![0.0, 0.4, 1.0, 2.5]),
-        ("multi_nuis_neg_bound", &neg_bound, vec![-0.2, 0.0, 0.8, 2.0]),
+        (
+            "multi_nuis_neg_bound",
+            &neg_bound,
+            vec![-0.2, 0.0, 0.8, 2.0],
+        ),
     ] {
         for &kind in &kinds {
             for &mu in &mus {
@@ -375,7 +393,9 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     let r_asym = asym.observed.expect("observed asymptotic limit");
 
     // 1. Single-point HybridNew determinism and sanity.
-    let single_opts = HybridNewOptions::lhc_limits().with_toys_per_point(120).with_seed(77711);
+    let single_opts = HybridNewOptions::lhc_limits()
+        .with_toys_per_point(120)
+        .with_seed(77711);
     let pt1 = eval_hypo_test(&quick, r_asym, &single_opts).expect("eval_hypo_test 1");
     let pt2 = eval_hypo_test(&quick, r_asym, &single_opts).expect("eval_hypo_test 2");
     assert_eq!(pt1, pt2, "eval_hypo_test must be bit-deterministic");
@@ -387,7 +407,12 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
 
     // 2. Full HybridNew limit search (reusing hoisted B-only state & nearest-r warm-start cache)
     //    with expected quantiles.
-    let lim_opts = HybridNewOptions::lhc_limits().with_toys_per_point(150).with_seed(77722).with_r_rel_acc(0.08).with_cls_acc(0.02).with_expected_quantiles(vec![0.16, 0.5, 0.84]);
+    let lim_opts = HybridNewOptions::lhc_limits()
+        .with_toys_per_point(150)
+        .with_seed(77722)
+        .with_r_rel_acc(0.08)
+        .with_cls_acc(0.02)
+        .with_expected_quantiles(vec![0.16, 0.5, 0.84]);
     let res = hybrid_new_limit(&quick, &lim_opts, &quiet).expect("hybrid_new_limit");
     assert!(
         res.observed.is_finite() && (res.observed - r_asym).abs() / r_asym < 0.25,
@@ -404,9 +429,15 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     );
 
     // 3. CRN HybridNew limit search matches standard within MC precision.
-    let crn_opts = lim_opts.clone().with_crn(true).with_expected_quantiles(Vec::new());
+    let crn_opts = lim_opts
+        .clone()
+        .with_crn(true)
+        .with_expected_quantiles(Vec::new());
     let res_crn = hybrid_new_limit_crn(&quick, &crn_opts, &quiet).expect("hybrid_new_limit_crn");
-    let comb_err = res.observed_err.hypot(res_crn.observed_err).max(0.05 * r_asym);
+    let comb_err = res
+        .observed_err
+        .hypot(res_crn.observed_err)
+        .max(0.05 * r_asym);
     assert!(
         (res.observed - res_crn.observed).abs() < 4.0 * comb_err,
         "HybridNew ({:.4} +/- {:.4}) vs CRN ({:.4} +/- {:.4})",
@@ -417,7 +448,9 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
     );
 
     // 4. HybridNew significance.
-    let sig_opts = HybridNewOptions::lhc_significance().with_toys_per_point(100).with_seed(77733);
+    let sig_opts = HybridNewOptions::lhc_significance()
+        .with_toys_per_point(100)
+        .with_seed(77733);
     let sig = hybrid_new_significance(&quick, &sig_opts).expect("hybrid_new_significance");
     assert!(sig.q0_obs.is_finite() && sig.q0_obs >= 0.0);
     assert!(sig.p_value.is_finite() && (0.0..=1.0).contains(&sig.p_value));
@@ -451,8 +484,13 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
         seed: 77755,
         ..FeldmanCousinsOptions::default()
     };
-    let fc2 = feldman_cousins_2d(&two_poi, ("r1", &[0.5, 1.2]), ("r2", &[0.5, 1.2]), &fc2_opts)
-        .expect("fc 2d");
+    let fc2 = feldman_cousins_2d(
+        &two_poi,
+        ("r1", &[0.5, 1.2]),
+        ("r2", &[0.5, 1.2]),
+        &fc2_opts,
+    )
+    .expect("fc 2d");
     assert_eq!(fc2.len(), 4);
     assert!(fc2.iter().all(|p| p.p_value.is_finite() && p.q_obs >= 0.0));
 }
@@ -463,21 +501,34 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_unimodal_matches_oracle() {
     let mut quick = load_quick_demo();
     let poi_idx = quick.primary_poi();
     quick.bounds[poi_idx] = (0.0, 3.0);
-    let base_opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(41).with_align_edges(true);
+    let base_opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_points(41)
+        .with_align_edges(true);
     let res_cont =
         multi_dim_fit(&quick, &base_opts.clone().with_continuation(true), &quiet).expect("1D cont");
-    let res_cold =
-        multi_dim_fit(&quick, &base_opts.clone().with_continuation(false), &quiet).expect("1D cold");
+    let res_cold = multi_dim_fit(&quick, &base_opts.clone().with_continuation(false), &quiet)
+        .expect("1D cold");
     assert_eq!(res_cont.points.len(), 42);
     assert_eq!(res_cold.points.len(), 42);
 
     let f_best = fit(&quick, &[], None, &quiet).expect("quick best");
     let poi_name = quick.names[quick.primary_poi()].clone();
-    for (p_cont, p_cold) in res_cont.points.iter().skip(1).zip(res_cold.points.iter().skip(1)) {
+    for (p_cont, p_cold) in res_cont
+        .points
+        .iter()
+        .skip(1)
+        .zip(res_cold.points.iter().skip(1))
+    {
         let r = p_cont.poi_values[0];
         assert!((p_cold.poi_values[0] - r).abs() < 1e-12);
-        let f_ref = fit(&quick, &[(poi_name.clone(), r)], Some(&f_best.point), &quiet)
-            .expect("oracle 1D point");
+        let f_ref = fit(
+            &quick,
+            &[(poi_name.clone(), r)],
+            Some(&f_best.point),
+            &quiet,
+        )
+        .expect("oracle 1D point");
         let dnll_ref = (f_ref.nll - f_best.nll).max(0.0);
         assert!(
             (p_cont.delta_nll - dnll_ref).abs() < 1e-6,
@@ -495,11 +546,14 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_unimodal_matches_oracle() {
 
     // 2D unimodal: two-POI model
     let two_poi = build_two_poi_unimodal_model();
-    let opts_2d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![7, 7]).with_align_edges(true);
+    let opts_2d = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_grid_points(vec![7, 7])
+        .with_align_edges(true);
     let res2_cont =
         multi_dim_fit(&two_poi, &opts_2d.clone().with_continuation(true), &quiet).expect("2D cont");
-    let res2_cold =
-        multi_dim_fit(&two_poi, &opts_2d.clone().with_continuation(false), &quiet).expect("2D cold");
+    let res2_cold = multi_dim_fit(&two_poi, &opts_2d.clone().with_continuation(false), &quiet)
+        .expect("2D cold");
     assert_eq!(res2_cont.points.len(), 50);
     assert_eq!(res2_cold.points.len(), 50);
 
@@ -539,7 +593,10 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
     // 1. 1D bimodal fold-bifurcation model (REV-STAT-14 style)
     let m1 = build_bimodal_1d_model();
     let a1_idx = m1.index("a").unwrap();
-    let opts_1d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true);
+    let opts_1d = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_points(31)
+        .with_align_edges(true);
     let res1_cold = multi_dim_fit(&m1, &opts_1d.clone().with_continuation(false), &quiet)
         .expect("1D bimodal cold");
     let res1_cont = multi_dim_fit(&m1, &opts_1d.clone().with_continuation(true), &quiet)
@@ -547,14 +604,23 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
 
     let mut gains_1d = 0usize;
     let mut max_gain_1d = 0.0_f64;
-    for (p_cold, p_cont) in res1_cold.points.iter().skip(1).zip(res1_cont.points.iter().skip(1)) {
+    for (p_cold, p_cont) in res1_cold
+        .points
+        .iter()
+        .skip(1)
+        .zip(res1_cont.points.iter().skip(1))
+    {
         let r = p_cont.poi_values[0];
         let mut s_pos = m1.initial.clone();
         s_pos[a1_idx] = 2.0;
         let mut s_neg = m1.initial.clone();
         s_neg[a1_idx] = -2.0;
-        let nll_pos = fit(&m1, &[("r".into(), r)], Some(&s_pos), &quiet).expect("pos").nll;
-        let nll_neg = fit(&m1, &[("r".into(), r)], Some(&s_neg), &quiet).expect("neg").nll;
+        let nll_pos = fit(&m1, &[("r".into(), r)], Some(&s_pos), &quiet)
+            .expect("pos")
+            .nll;
+        let nll_neg = fit(&m1, &[("r".into(), r)], Some(&s_neg), &quiet)
+            .expect("neg")
+            .nll;
         let exact = nll_pos.min(nll_neg);
         assert!(
             (p_cont.nll - exact).abs() < 1e-6,
@@ -585,9 +651,16 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
     m1_edge.bounds[r_idx] = (0.0, 3.0);
     m1_edge.initial[r_idx] = 3.0;
     m1_edge.initial[a1_idx] = 2.0;
-    let opts_edge = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_points(31).with_align_edges(true);
-    let res_edge_cold = multi_dim_fit(&m1_edge, &opts_edge.clone().with_continuation(false), &quiet)
-        .expect("1D edge-probe cold");
+    let opts_edge = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_points(31)
+        .with_align_edges(true);
+    let res_edge_cold = multi_dim_fit(
+        &m1_edge,
+        &opts_edge.clone().with_continuation(false),
+        &quiet,
+    )
+    .expect("1D edge-probe cold");
     let res_edge = multi_dim_fit(&m1_edge, &opts_edge.with_continuation(true), &quiet)
         .expect("1D edge-probe cont");
     let mut edge_gains = 0usize;
@@ -602,8 +675,12 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
         s_pos[a1_idx] = 2.0;
         let mut s_neg = m1_edge.initial.clone();
         s_neg[a1_idx] = -2.0;
-        let nll_pos = fit(&m1_edge, &[("r".into(), r)], Some(&s_pos), &quiet).expect("pos").nll;
-        let nll_neg = fit(&m1_edge, &[("r".into(), r)], Some(&s_neg), &quiet).expect("neg").nll;
+        let nll_pos = fit(&m1_edge, &[("r".into(), r)], Some(&s_pos), &quiet)
+            .expect("pos")
+            .nll;
+        let nll_neg = fit(&m1_edge, &[("r".into(), r)], Some(&s_neg), &quiet)
+            .expect("neg")
+            .nll;
         let exact = nll_pos.min(nll_neg);
         assert!(
             (p_cont.nll - exact).abs() < 1e-6,
@@ -624,7 +701,10 @@ fn toy11_multidim_parallel_continuation_1d_and_2d_bimodal_exact_lower_envelope()
     // 3. 2D bimodal fold-bifurcation model (9x9 grid)
     let m2 = build_bimodal_2d_model();
     let a2_idx = m2.index("a").unwrap();
-    let opts_2d = MultiDimOptions::default().with_algo(MultiDimAlgo::Grid).with_grid_points(vec![9, 9]).with_align_edges(true);
+    let opts_2d = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Grid)
+        .with_grid_points(vec![9, 9])
+        .with_align_edges(true);
     let res2_cold = multi_dim_fit(&m2, &opts_2d.clone().with_continuation(false), &quiet)
         .expect("2D bimodal cold");
     let res2_cont = multi_dim_fit(&m2, &opts_2d.clone().with_continuation(true), &quiet)

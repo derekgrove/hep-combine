@@ -106,9 +106,18 @@ fn datacard_viewer_html_structure_zero_cdn_and_payload() {
     let html = render_datacard_viewer_html(&card, Some(&model), "CMS Rich Datacard");
 
     assert_valid_zero_cdn_html5(&html);
-    assert!(html.contains("theme-toggle"), "missing dark/light theme toggle");
-    assert!(html.contains("download-json"), "missing JSON download action");
-    assert!(html.contains("Reveal Observed Data"), "missing blind toggle label");
+    assert!(
+        html.contains("theme-toggle"),
+        "missing dark/light theme toggle"
+    );
+    assert!(
+        html.contains("download-json"),
+        "missing JSON download action"
+    );
+    assert!(
+        html.contains("Reveal Observed Data"),
+        "missing blind toggle label"
+    );
 
     let payload = extract_const_json(&html, "DATACARD_DATA");
     assert_eq!(payload["title"], "CMS Rich Datacard");
@@ -124,11 +133,10 @@ fn datacard_viewer_html_structure_zero_cdn_and_payload() {
     assert!(payload["model"].is_object());
     assert_eq!(payload["model"]["pois"], serde_json::json!(["r"]));
 
-    let systs = payload["systematics"].as_array().expect("systematics array");
-    let kinds: Vec<&str> = systs
-        .iter()
-        .filter_map(|s| s["kind"].as_str())
-        .collect();
+    let systs = payload["systematics"]
+        .as_array()
+        .expect("systematics array");
+    let kinds: Vec<&str> = systs.iter().filter_map(|s| s["kind"].as_str()).collect();
     assert!(kinds.contains(&"lnN"));
     assert!(kinds.contains(&"lnU"));
     assert!(kinds.contains(&"gmN"));
@@ -150,11 +158,7 @@ fn datacard_viewer_html_structure_zero_cdn_and_payload() {
 
 #[test]
 fn covariance_viewer_html_canvas_correlations_and_slider() {
-    let names = vec![
-        "r".to_string(),
-        "lumi".to_string(),
-        "bkg_norm".to_string(),
-    ];
+    let names = vec!["r".to_string(), "lumi".to_string(), "bkg_norm".to_string()];
     // Variances: 4.0 (sigma=2), 1.0 (sigma=1), 9.0 (sigma=3)
     // Cov(0,1) = 1.6 => rho = 1.6 / (2*1) = 0.8
     // Cov(0,2) = -3.0 => rho = -3.0 / (2*3) = -0.5
@@ -176,7 +180,10 @@ fn covariance_viewer_html_canvas_correlations_and_slider() {
         html.contains("type=\"range\""),
         "missing correlation threshold slider"
     );
-    assert!(html.contains("cf-tooltip"), "missing hover tooltip container");
+    assert!(
+        html.contains("cf-tooltip"),
+        "missing hover tooltip container"
+    );
     assert!(html.contains("theme-toggle"), "missing theme toggle");
 
     let payload = extract_const_json(&html, "COV_DATA");
@@ -185,9 +192,15 @@ fn covariance_viewer_html_canvas_correlations_and_slider() {
     assert_eq!(payload["kpis"]["n_pairs_ge_05"], 2);
     assert_eq!(payload["kpis"]["n_pairs_ge_08"], 1);
 
-    let rho_01 = payload["correlation"][0][1].as_f64().expect("rho_01 finite");
-    let rho_02 = payload["correlation"][0][2].as_f64().expect("rho_02 finite");
-    let rho_12 = payload["correlation"][1][2].as_f64().expect("rho_12 finite");
+    let rho_01 = payload["correlation"][0][1]
+        .as_f64()
+        .expect("rho_01 finite");
+    let rho_02 = payload["correlation"][0][2]
+        .as_f64()
+        .expect("rho_02 finite");
+    let rho_12 = payload["correlation"][1][2]
+        .as_f64()
+        .expect("rho_12 finite");
     assert!((rho_01 - 0.8).abs() < 1e-12);
     assert!((rho_02 + 0.5).abs() < 1e-12);
     assert!(rho_12.abs() < 1e-12);
@@ -249,7 +262,9 @@ bkg_syst     lnN  -    1.15 -    1.08
     let r_idx = pm.add_poi("r", 0.5, (-2.0, 5.0)).expect("add poi");
     let nbkg_idx = pm.add_param("n_bkg", 35.0, (1.0, 500.0)).expect("add nbkg");
     let tau_idx = pm.add_param("tau", -0.02, (-0.5, -0.001)).expect("add tau");
-    let alpha_idx = pm.add_param("alpha", -2.0, (-10.0, -0.1)).expect("add alpha");
+    let alpha_idx = pm
+        .add_param("alpha", -2.0, (-10.0, -0.1))
+        .expect("add alpha");
 
     let sig_pdf = Pdf::Gaussian(Gaussian {
         obs_idx: 0,
@@ -368,11 +383,13 @@ bkg_syst     lnN  -    1.15 -    1.08
     );
     assert!(payload["limits"]["expected"]["exp0"]["value"].is_f64());
     assert!(payload["significance"]["significance"].is_f64());
-    assert!(payload["scans"]["envelope"]["points"]
-        .as_array()
-        .expect("envelope points")
-        .len()
-        == 5);
+    assert!(
+        payload["scans"]["envelope"]["points"]
+            .as_array()
+            .expect("envelope points")
+            .len()
+            == 5
+    );
     assert_eq!(payload["gof"]["n_toys"], 10);
     assert_eq!(payload["n_svg_plots"], 1);
 }
@@ -491,7 +508,9 @@ keep_me      lnN  1.001 -           -     -
 g_all group = tiny_all mixed_syst large_asym
 ";
     let card = datacard::parse("prune_test.txt", text).expect("card parses");
-    let opts = PruneOptions::default().with_min_lnn_effect(0.005).with_keep_systematics(vec!["keep_me".to_string()]);
+    let opts = PruneOptions::default()
+        .with_min_lnn_effect(0.005)
+        .with_keep_systematics(vec!["keep_me".to_string()]);
 
     let (pruned, report) = prune_uncertainties(&card, &opts);
 
@@ -528,7 +547,8 @@ g_all group = tiny_all mixed_syst large_asym
     // Direct Model::new AND format_datacard -> datacard::parse -> Model::new must match identically
     let formatted = format_datacard(&pruned);
     assert!(formatted.contains("kmax 4"));
-    let reparsed = datacard::parse("pruned_roundtrip.txt", &formatted).expect("pruned card reparses");
+    let reparsed =
+        datacard::parse("pruned_roundtrip.txt", &formatted).expect("pruned card reparses");
 
     let m_direct = Model::new(&pruned, None).expect("direct model builds");
     let m_reparsed = Model::new(&reparsed, None).expect("reparsed model builds");
@@ -571,7 +591,10 @@ zero_only lnN  -      -      1.20
         },
     )
     .expect("card parses");
-    let opts = PruneOptions::default().with_min_lnn_effect(0.005).with_drop_zero_rate_backgrounds(true).with_min_rate(0.0);
+    let opts = PruneOptions::default()
+        .with_min_lnn_effect(0.005)
+        .with_drop_zero_rate_backgrounds(true)
+        .with_min_rate(0.0);
 
     let (pruned, report) = prune_uncertainties(&card, &opts);
     assert_eq!(
@@ -640,7 +663,11 @@ fn auto_rebin_conserves_counts_sumw2_and_meets_rel_err_all_directions() {
         MergeDirection::LowToHigh,
         MergeDirection::LowestContentFirst,
     ] {
-        let opts = AutoRebinOptions::default().with_min_yield(5.0).with_max_rel_err(0.25).with_min_bins(1).with_direction(direction);
+        let opts = AutoRebinOptions::default()
+            .with_min_yield(5.0)
+            .with_max_rel_err(0.25)
+            .with_min_bins(1)
+            .with_direction(direction);
         let reb = auto_rebin_histogram(&edges, &bkg_counts, &bkg_sumw2, &opts)
             .expect("auto_rebin succeeds");
 
@@ -687,7 +714,11 @@ fn auto_rebin_respects_min_bins_and_rejects_invalid_inputs() {
     let edges = vec![0.0, 1.0, 2.0, 3.0, 4.0];
     let counts = vec![1.0, 1.0, 1.0, 1.0];
     let sumw2 = vec![1.0, 1.0, 1.0, 1.0];
-    let opts = AutoRebinOptions::default().with_min_yield(100.0).with_max_rel_err(0.05).with_min_bins(2).with_direction(MergeDirection::HighToLow);
+    let opts = AutoRebinOptions::default()
+        .with_min_yield(100.0)
+        .with_max_rel_err(0.05)
+        .with_min_bins(2)
+        .with_direction(MergeDirection::HighToLow);
     let reb = auto_rebin_histogram(&edges, &counts, &sumw2, &opts).expect("rebin with min_bins");
     assert_eq!(reb.n_bins(), 2);
     assert!((reb.total_count() - 4.0).abs() < 1e-12);

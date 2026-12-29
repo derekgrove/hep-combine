@@ -463,8 +463,8 @@ fn with_r_range(model: &mut Model, _o: &Options) {
 /// MC-statistics parameters are not the minimiser's, which Combine minimises analytically, unless that is switched
 /// off (`--X-rtd MINIMIZER_no_analytic`). `fitted` are the names of the fit's free parameters.
 fn only_r_floats(model: &Model, o: &Options, fitted: &[String]) -> Result<bool, String> {
-    let bins = o.no_analytic
-        && (0..model.bins.len()).any(|b| model.bb[b] && model.bb_frozen[b].is_none());
+    let bins =
+        o.no_analytic && (0..model.bins.len()).any(|b| model.bb[b] && model.bb_frozen[b].is_none());
     if bins {
         return Ok(false);
     }
@@ -827,8 +827,8 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                         .chain(model.poisson.iter().copied())
                     {
                         if !model.is_constraint_ignored(k) {
-                            gobs[k] =
-                                model.initial[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
+                            gobs[k] = model.initial[k]
+                                .clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
                         }
                     }
                     for ex in &model.exotic_constraints {
@@ -854,7 +854,10 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
             }
             Ok(asimov)
         }
-        _ => Err(format!("{} with -t {}: not supported yet", o.method, o.toys)),
+        _ => Err(format!(
+            "{} with -t {}: not supported yet",
+            o.method, o.toys
+        )),
     }
 }
 
@@ -867,7 +870,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     if o.help {
         let method_opt = o.method_given.then_some(o.method.as_str());
-        print!("{}", quirks::format_combine_help(method_opt, COMBINE_OPTIONS));
+        print!(
+            "{}",
+            quirks::format_combine_help(method_opt, COMBINE_OPTIONS)
+        );
         return Ok(0);
     }
     preamble(&o);
@@ -938,7 +944,10 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
 
     let input_kind = classify_input(&o);
-    if matches!(input_kind, InputKind::Workspace | InputKind::ParametricDatacard) {
+    if matches!(
+        input_kind,
+        InputKind::Workspace | InputKind::ParametricDatacard
+    ) {
         run_wave3_combine(&o, input_kind, &unique_redefined)?;
         return Ok(0);
     }

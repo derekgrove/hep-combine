@@ -29,7 +29,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("hep-combine-wave1-cli-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "hep-combine-wave1-cli-{}-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
@@ -156,8 +159,24 @@ fn combine_v11_selector_dsl_and_precedence() {
     let card_s = card.to_str().unwrap();
 
     // Baseline MultiDimFit singles
-    run_ok(&dir, &["combine", "-M", "MultiDimFit", "--algo", "singles", "-n", "Base", card_s]);
-    let base_r = column_f64(&dir.open("hepCombineBase.MultiDimFit.mH120.root"), "limit", "r");
+    run_ok(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "MultiDimFit",
+            "--algo",
+            "singles",
+            "-n",
+            "Base",
+            card_s,
+        ],
+    );
+    let base_r = column_f64(
+        &dir.open("hepCombineBase.MultiDimFit.mH120.root"),
+        "limit",
+        "r",
+    );
     let base_width = base_r[2] - base_r[1];
 
     // Freeze allConstrainedNuisances -> strictly narrower stat-only interval
@@ -176,9 +195,16 @@ fn combine_v11_selector_dsl_and_precedence() {
             card_s,
         ],
     );
-    let stat_r = column_f64(&dir.open("hepCombineStat.MultiDimFit.mH120.root"), "limit", "r");
+    let stat_r = column_f64(
+        &dir.open("hepCombineStat.MultiDimFit.mH120.root"),
+        "limit",
+        "r",
+    );
     let stat_width = stat_r[2] - stat_r[1];
-    assert!(stat_width < base_width - 1e-3, "stat={stat_width} base={base_width}");
+    assert!(
+        stat_width < base_width - 1e-3,
+        "stat={stat_width} base={base_width}"
+    );
 
     // --freezeParameters rgx{bkg_.*} matches bkg_norm and bkg_shape; compare with explicit list
     run_ok(
@@ -195,10 +221,22 @@ fn combine_v11_selector_dsl_and_precedence() {
         ],
     );
     let rgx_branches = branch_names(&dir.open("hepFitDiagnosticsRgx.root"), "tree_fit_sb");
-    assert!(rgx_branches.contains(&"lumi".to_string()), "{rgx_branches:?}");
-    assert!(rgx_branches.contains(&"sig_th".to_string()), "{rgx_branches:?}");
-    assert!(!rgx_branches.contains(&"bkg_norm".to_string()), "{rgx_branches:?}");
-    assert!(!rgx_branches.contains(&"bkg_shape".to_string()), "{rgx_branches:?}");
+    assert!(
+        rgx_branches.contains(&"lumi".to_string()),
+        "{rgx_branches:?}"
+    );
+    assert!(
+        rgx_branches.contains(&"sig_th".to_string()),
+        "{rgx_branches:?}"
+    );
+    assert!(
+        !rgx_branches.contains(&"bkg_norm".to_string()),
+        "{rgx_branches:?}"
+    );
+    assert!(
+        !rgx_branches.contains(&"bkg_shape".to_string()),
+        "{rgx_branches:?}"
+    );
 
     // --freezeNuisanceGroups ^theory freezes complement (lumi, bkg_norm) leaving theory (sig_th, bkg_shape) floating
     run_ok(
@@ -215,10 +253,22 @@ fn combine_v11_selector_dsl_and_precedence() {
         ],
     );
     let comp_branches = branch_names(&dir.open("hepFitDiagnosticsComp.root"), "tree_fit_sb");
-    assert!(comp_branches.contains(&"sig_th".to_string()), "{comp_branches:?}");
-    assert!(comp_branches.contains(&"bkg_shape".to_string()), "{comp_branches:?}");
-    assert!(!comp_branches.contains(&"lumi".to_string()), "{comp_branches:?}");
-    assert!(!comp_branches.contains(&"bkg_norm".to_string()), "{comp_branches:?}");
+    assert!(
+        comp_branches.contains(&"sig_th".to_string()),
+        "{comp_branches:?}"
+    );
+    assert!(
+        comp_branches.contains(&"bkg_shape".to_string()),
+        "{comp_branches:?}"
+    );
+    assert!(
+        !comp_branches.contains(&"lumi".to_string()),
+        "{comp_branches:?}"
+    );
+    assert!(
+        !comp_branches.contains(&"bkg_norm".to_string()),
+        "{comp_branches:?}"
+    );
 
     // --freezeWithAttributes group_theory freezes sig_th & bkg_shape; --floatAllNuisances 1 must NOT undo earlier freeze
     run_ok(
@@ -237,9 +287,18 @@ fn combine_v11_selector_dsl_and_precedence() {
         ],
     );
     let attr_branches = branch_names(&dir.open("hepFitDiagnosticsAttr.root"), "tree_fit_sb");
-    assert!(attr_branches.contains(&"lumi".to_string()), "{attr_branches:?}");
-    assert!(!attr_branches.contains(&"sig_th".to_string()), "{attr_branches:?}");
-    assert!(!attr_branches.contains(&"bkg_shape".to_string()), "{attr_branches:?}");
+    assert!(
+        attr_branches.contains(&"lumi".to_string()),
+        "{attr_branches:?}"
+    );
+    assert!(
+        !attr_branches.contains(&"sig_th".to_string()),
+        "{attr_branches:?}"
+    );
+    assert!(
+        !attr_branches.contains(&"bkg_shape".to_string()),
+        "{attr_branches:?}"
+    );
 
     // --setParameterRanges + --setParameters with rgx{...}, plus PR #1209 strict out-of-range refusal
     run_ok(
@@ -289,8 +348,14 @@ fn combine_v11_selector_dsl_and_precedence() {
         ],
     );
     let bb_branches = branch_names(&dir.open("hepFitDiagnosticsAutoBB.root"), "tree_fit_sb");
-    assert!(!bb_branches.contains(&"prop_binA_bin0".to_string()), "{bb_branches:?}");
-    assert!(bb_branches.contains(&"prop_binA_bin0_In".to_string()), "{bb_branches:?}");
+    assert!(
+        !bb_branches.contains(&"prop_binA_bin0".to_string()),
+        "{bb_branches:?}"
+    );
+    assert!(
+        bb_branches.contains(&"prop_binA_bin0_In".to_string()),
+        "{bb_branches:?}"
+    );
 }
 
 #[test]
@@ -373,9 +438,17 @@ SF rateParam a bkg 1 [0.2,3.0]
         ],
     );
     assert!(stdout.contains("lumi :"), "{stdout}");
-    let lumi_vals = column_f64(&dir.open("hepCombinePoiLumi.MultiDimFit.mH120.root"), "limit", "lumi");
+    let lumi_vals = column_f64(
+        &dir.open("hepCombinePoiLumi.MultiDimFit.mH120.root"),
+        "limit",
+        "lumi",
+    );
     // Without Gaussian penalty on lumi, 5*1.05^theta + 20*1.10^theta = 35 -> theta ~ 4.05 (well above constrained pull)
-    assert!(lumi_vals[0] > 3.5, "expected unconstrained lumi > 3.5, got {}", lumi_vals[0]);
+    assert!(
+        lumi_vals[0] > 3.5,
+        "expected unconstrained lumi > 3.5, got {}",
+        lumi_vals[0]
+    );
 
     // Wave 2: multi-POI `--redefineSignalPOIs r,SF` is now supported and emits both POI branches.
     let (_stdout, _) = run_ok(
@@ -420,7 +493,13 @@ alpha flatParam
     let bf_s = bf.to_str().unwrap();
     let err = run_err(
         &dir,
-        &["combine", "-M", "Significance", "--X-assign-flatParam-prior", bf_s],
+        &[
+            "combine",
+            "-M",
+            "Significance",
+            "--X-assign-flatParam-prior",
+            bf_s,
+        ],
     );
     assert!(err.contains("cannot assign flatParam prior"), "{err}");
     run_ok(
@@ -460,7 +539,10 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
             card_s,
         ],
     );
-    assert!(stdout.contains("Saved workspace snapshot 'MultiDimFit'"), "{stdout}");
+    assert!(
+        stdout.contains("Saved workspace snapshot 'MultiDimFit'"),
+        "{stdout}"
+    );
     let root_snap = dir.path("hepCombineFull.MultiDimFit.mH125.root");
     let json_snap = dir.path("hepCombineFull.MultiDimFit.mH125.root.snapshot.json");
     assert!(root_snap.is_file());
@@ -468,7 +550,11 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
     let loaded = hep_combine::snapshot::Snapshot::load(&json_snap).unwrap();
     assert_eq!(loaded.label, "MultiDimFit");
     assert_eq!(loaded.mass, Some(125.0));
-    let full_r = column_f64(&dir.open("hepCombineFull.MultiDimFit.mH125.root"), "limit", "r");
+    let full_r = column_f64(
+        &dir.open("hepCombineFull.MultiDimFit.mH125.root"),
+        "limit",
+        "r",
+    );
 
     // 2. Reload via Combine's `-d hepCombine...root --snapshotName MultiDimFit` + freeze allConstrainedNuisances
     run_ok(
@@ -493,7 +579,12 @@ fn combine_v11_snapshot_save_and_reload_roundtrip() {
     let stat_f = dir.open("hepCombineStatFromSnap.MultiDimFit.mH125.root");
     let stat_r = column_f64(&stat_f, "limit", "r");
     // Best-fit r at post-fit frozen nuisances must match the full-fit best-fit r closely, with narrower errors
-    assert!((stat_r[0] - full_r[0]).abs() < 1e-3, "full={} stat={}", full_r[0], stat_r[0]);
+    assert!(
+        (stat_r[0] - full_r[0]).abs() < 1e-3,
+        "full={} stat={}",
+        full_r[0],
+        stat_r[0]
+    );
     assert!((stat_r[2] - stat_r[1]) < (full_r[2] - full_r[1]) - 1e-3);
 
     // 3. Reload directly from `.snapshot.json` with `-m 130 --overrideSnapshotMass` -> writes mH130
@@ -577,27 +668,34 @@ fn combine_v11_fit_diagnostics_new_flags() {
     assert!((q[3] - 0.025).abs() < 1e-6);
     assert!((q[4] - 0.975).abs() < 1e-6);
     assert!((q[5] - (-1.0)).abs() < 1e-6);
-    assert!(lim[3] < lim[1] && lim[4] > lim[2], "95% must enclose 68%: {lim:?}");
+    assert!(
+        lim[3] < lim[1] && lim[4] > lim[2],
+        "95% must enclose 68%: {lim:?}"
+    );
     let bnames = branch_names(&lim_f, "limit");
     assert!(bnames.contains(&"nll".to_string()) && bnames.contains(&"nll0".to_string()));
 
     // Check norms JSON and predictions_per_toy JSON and workspace snapshot
-    let norms: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.norms.json")).unwrap())
-            .unwrap();
+    let norms: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.norms.json")).unwrap(),
+    )
+    .unwrap();
     assert!(norms["norm_prefit"]["ch1/bkg"]["value"].as_f64().unwrap() > 19.0);
     assert!(norms["norm_fit_b"]["ch1/bkg"]["value"].as_f64().is_some());
     assert!(norms["norm_fit_s"]["ch1/sig"]["value"].as_f64().is_some());
 
     let preds: Value = serde_json::from_str(
-        &std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.predictions_per_toy.json")).unwrap(),
+        &std::fs::read_to_string(dir.path("hepFitDiagnosticsFD95.predictions_per_toy.json"))
+            .unwrap(),
     )
     .unwrap();
     assert_eq!(preds["prefit"].as_array().unwrap().len(), 20);
     assert_eq!(preds["fit_b"].as_array().unwrap().len(), 20);
     assert_eq!(preds["fit_s"].as_array().unwrap().len(), 20);
 
-    assert!(dir.path("hepCombineFD95.FitDiagnostics.mH120.root.snapshot.json").is_file());
+    assert!(dir
+        .path("hepCombineFD95.FitDiagnostics.mH120.root.snapshot.json")
+        .is_file());
 }
 
 #[test]
@@ -646,13 +744,31 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
     assert!(bnames.contains(&"nll".to_string()), "{bnames:?}");
     assert!(bnames.contains(&"nll0".to_string()), "{bnames:?}");
     assert!(bnames.contains(&"OBS1".to_string()), "{bnames:?}");
-    assert!(!bnames.contains(&"ERA".to_string()), "non-numeric keyword should not crash or add broken col");
+    assert!(
+        !bnames.contains(&"ERA".to_string()),
+        "non-numeric keyword should not crash or add broken col"
+    );
     // Literal `lumi` & `bkg_shape` are tracked; `rgx{bkg_.*}` picks unfrozen `bkg_norm` and SKIPS frozen `bkg_shape`
-    assert!(bnames.contains(&"trackedParam_lumi".to_string()), "{bnames:?}");
-    assert!(bnames.contains(&"trackedParam_bkg_norm".to_string()), "{bnames:?}");
-    assert!(bnames.contains(&"trackedParam_bkg_shape".to_string()), "{bnames:?}");
-    assert!(bnames.contains(&"trackedError_lumi".to_string()), "{bnames:?}");
-    assert!(bnames.contains(&"trackedError_bkg_norm".to_string()), "{bnames:?}");
+    assert!(
+        bnames.contains(&"trackedParam_lumi".to_string()),
+        "{bnames:?}"
+    );
+    assert!(
+        bnames.contains(&"trackedParam_bkg_norm".to_string()),
+        "{bnames:?}"
+    );
+    assert!(
+        bnames.contains(&"trackedParam_bkg_shape".to_string()),
+        "{bnames:?}"
+    );
+    assert!(
+        bnames.contains(&"trackedError_lumi".to_string()),
+        "{bnames:?}"
+    );
+    assert!(
+        bnames.contains(&"trackedError_bkg_norm".to_string()),
+        "{bnames:?}"
+    );
     assert!(
         !bnames.contains(&"trackedError_bkg_shape".to_string()),
         "frozen bkg_shape must be skipped under --trackErrors rgx{{bkg_.*}}: {bnames:?}"
@@ -660,7 +776,10 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
     let r_full = column_f64(&f, "limit", "r");
     let dnll_full = column_f64(&f, "limit", "deltaNLL");
     assert_eq!(r_full.len(), 10);
-    assert!((r_full[1] - 0.0).abs() < 1e-6 && (r_full[9] - 4.0).abs() < 1e-6, "{r_full:?}");
+    assert!(
+        (r_full[1] - 0.0).abs() < 1e-6 && (r_full[9] - 4.0).abs() < 1e-6,
+        "{r_full:?}"
+    );
     assert_eq!(column_f64(&f, "limit", "OBS1")[0], 38.0);
     let tracked_bn = column_f64(&f, "limit", "trackedParam_bkg_norm");
     assert!(
@@ -732,17 +851,43 @@ fn combine_v11_multidimfit_grid_ergonomics_keywords_and_tracking() {
             card_s,
         ],
     );
-    let sq_r = column_f64(&dir.open("hepCombineGridSq.MultiDimFit.mH120.OBS138.root"), "limit", "r");
+    let sq_r = column_f64(
+        &dir.open("hepCombineGridSq.MultiDimFit.mH120.OBS138.root"),
+        "limit",
+        "r",
+    );
     assert_eq!(sq_r.len(), 12);
-    assert!((sq_r[1] - 0.0).abs() < 1e-6 && (sq_r[11] - 6.0).abs() < 1e-6, "{sq_r:?}");
+    assert!(
+        (sq_r[1] - 0.0).abs() < 1e-6 && (sq_r[11] - 6.0).abs() < 1e-6,
+        "{sq_r:?}"
+    );
     let grid_pts = &sq_r[1..];
-    assert!(grid_pts.windows(2).all(|w| w[1] > w[0]), "grid must be strictly increasing: {grid_pts:?}");
-    let min_step = grid_pts.windows(2).map(|w| w[1] - w[0]).fold(f64::INFINITY, f64::min);
+    assert!(
+        grid_pts.windows(2).all(|w| w[1] > w[0]),
+        "grid must be strictly increasing: {grid_pts:?}"
+    );
+    let min_step = grid_pts
+        .windows(2)
+        .map(|w| w[1] - w[0])
+        .fold(f64::INFINITY, f64::min);
     let far_step = grid_pts[grid_pts.len() - 1] - grid_pts[grid_pts.len() - 2];
-    assert!(min_step < 0.5 * far_step, "min_step={min_step} far_step={far_step} grid={grid_pts:?}");
+    assert!(
+        min_step < 0.5 * far_step,
+        "min_step={min_step} far_step={far_step} grid={grid_pts:?}"
+    );
 
     // 4. Protected --keyword-value MASS=... rejected cleanly
-    let err = run_err(&dir, &["combine", "-M", "Significance", "--keyword-value", "MASS=130", card_s]);
+    let err = run_err(
+        &dir,
+        &[
+            "combine",
+            "-M",
+            "Significance",
+            "--keyword-value",
+            "MASS=130",
+            card_s,
+        ],
+    );
     assert!(err.contains("protected keyword"), "{err}");
 }
 
@@ -797,7 +942,10 @@ lumi lnN 1.05 1.05
         ],
     );
     assert!(stdout.contains("ch1") && stdout.contains("ch2"), "{stdout}");
-    assert!(!stdout.contains("unused"), "default should prune unused systematic:\n{stdout}");
+    assert!(
+        !stdout.contains("unused"),
+        "default should prune unused systematic:\n{stdout}"
+    );
     let parsed = hep_combine::datacard::parse("stdout.txt", &stdout).unwrap();
     assert_eq!(parsed.bins, ["ch1", "ch2"]);
 
@@ -833,8 +981,12 @@ lumi lnN 1.05 1.05
     );
     assert!(out_card.is_file());
     let out_text = std::fs::read_to_string(&out_card).unwrap();
-    assert!(out_text.contains("../../shapes.root"), "expected rebased path:\n{out_text}");
-    let (_, model) = hep_combine::load(out_card.to_str().unwrap(), "120", &hep_combine::quiet).unwrap();
+    assert!(
+        out_text.contains("../../shapes.root"),
+        "expected rebased path:\n{out_text}"
+    );
+    let (_, model) =
+        hep_combine::load(out_card.to_str().unwrap(), "120", &hep_combine::quiet).unwrap();
     assert!(!model.bins.is_empty());
 }
 
@@ -859,7 +1011,10 @@ fn native_breakdown_fast_scan_and_pulls() {
             bd_json.to_str().unwrap(),
         ],
     );
-    assert!(stdout.contains("theory") && stdout.contains("exp") && stdout.contains("stat"), "{stdout}");
+    assert!(
+        stdout.contains("theory") && stdout.contains("exp") && stdout.contains("stat"),
+        "{stdout}"
+    );
     let bd: Value = serde_json::from_str(&std::fs::read_to_string(&bd_json).unwrap()).unwrap();
     let tot_hi = bd["total_err"][1].as_f64().unwrap();
     let stat_hi = bd["stat_err"][1].as_f64().unwrap();
@@ -893,7 +1048,12 @@ fn native_breakdown_fast_scan_and_pulls() {
     assert_eq!(slices[0]["points"].as_array().unwrap().len(), 21);
 
     // 3. pulls (all 4 definitions, sorts, and formats; json must be clean stdout)
-    for def in ["relDiffAsymErrs", "diffPullAsym", "unconstPullAsym", "compatAsym"] {
+    for def in [
+        "relDiffAsymErrs",
+        "diffPullAsym",
+        "unconstPullAsym",
+        "compatAsym",
+    ] {
         let (out_json, _) = run_ok(
             &dir,
             &[
@@ -914,8 +1074,14 @@ fn native_breakdown_fast_scan_and_pulls() {
         assert_eq!(parsed["pull_def"].as_str(), Some(def));
         assert_eq!(parsed["rows"].as_array().unwrap().len(), 2);
     }
-    let (out_md, _) = run_ok(&dir, &["pulls", card_s, "--format", "markdown", "--sort", "name"]);
-    assert!(out_md.contains("| Parameter |") || out_md.contains('|'), "{out_md}");
+    let (out_md, _) = run_ok(
+        &dir,
+        &["pulls", card_s, "--format", "markdown", "--sort", "name"],
+    );
+    assert!(
+        out_md.contains("| Parameter |") || out_md.contains('|'),
+        "{out_md}"
+    );
     let (out_tex, _) = run_ok(&dir, &["pulls", card_s, "--format", "latex"]);
     assert!(out_tex.contains("\\begin{tabular}"), "{out_tex}");
 }
@@ -960,11 +1126,15 @@ fn native_postfit_shapes_command() {
         .into_iter()
         .map(|k| k.name)
         .collect();
-    assert!(post_keys.contains(&"total_covar".to_string()), "{post_keys:?}");
+    assert!(
+        post_keys.contains(&"total_covar".to_string()),
+        "{post_keys:?}"
+    );
     assert!(post_keys.contains(&"covar".to_string()), "{post_keys:?}");
     assert!(post_keys.contains(&"correl".to_string()), "{post_keys:?}");
 
-    let summary: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    let summary: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
     assert!(summary["stages"].is_object());
 }
 
@@ -1001,7 +1171,11 @@ fn native_scan_plot_scan_gof_and_plot_gof() {
 
     // Also create a second single-curve scan JSON for plot-scan --breakdown overlay testing
     let stat_json = dir.path("stat.json");
-    std::fs::write(&stat_json, serde_json::to_string_pretty(&sv["curves"][2]).unwrap()).unwrap();
+    std::fs::write(
+        &stat_json,
+        serde_json::to_string_pretty(&sv["curves"][2]).unwrap(),
+    )
+    .unwrap();
 
     #[cfg(feature = "plots")]
     {
@@ -1042,7 +1216,11 @@ fn native_scan_plot_scan_gof_and_plot_gof() {
 
         // External --breakdown overlay syntax `label=file.json`
         let base_only = dir.path("base_only.json");
-        std::fs::write(&base_only, serde_json::to_string_pretty(&sv["curves"][0]).unwrap()).unwrap();
+        std::fs::write(
+            &base_only,
+            serde_json::to_string_pretty(&sv["curves"][0]).unwrap(),
+        )
+        .unwrap();
         let overlay_svg = dir.path("overlay.svg");
         run_ok(
             &dir,
@@ -1055,12 +1233,17 @@ fn native_scan_plot_scan_gof_and_plot_gof() {
                 &format!("stat={}", stat_json.display()),
             ],
         );
-        assert!(std::fs::read_to_string(&overlay_svg).unwrap().contains("<svg"));
+        assert!(std::fs::read_to_string(&overlay_svg)
+            .unwrap()
+            .contains("<svg"));
     }
 
     #[cfg(not(feature = "plots"))]
     {
-        let err = run_err(&dir, &["plot-scan", scan_json.to_str().unwrap(), "--out", "p.pdf"]);
+        let err = run_err(
+            &dir,
+            &["plot-scan", scan_json.to_str().unwrap(), "--out", "p.pdf"],
+        );
         assert!(err.contains("without the plots feature"), "{err}");
     }
 
@@ -1123,7 +1306,10 @@ fn native_scan_plot_scan_gof_and_plot_gof() {
 
     #[cfg(not(feature = "plots"))]
     {
-        let err = run_err(&dir, &["plot-gof", gof_json.to_str().unwrap(), "--out", "g.pdf"]);
+        let err = run_err(
+            &dir,
+            &["plot-gof", gof_json.to_str().unwrap(), "--out", "g.pdf"],
+        );
         assert!(err.contains("without the plots feature"), "{err}");
     }
 }
@@ -1151,9 +1337,15 @@ fn native_fit_and_diagnostics_enhancements() {
     );
     let fv: Value = serde_json::from_str(&std::fs::read_to_string(&fit_json).unwrap()).unwrap();
     let params = fv["parameters"].as_object().unwrap();
-    assert!(params.contains_key("r") && params.contains_key("bkg_norm"), "{params:?}");
+    assert!(
+        params.contains_key("r") && params.contains_key("bkg_norm"),
+        "{params:?}"
+    );
     assert!(!params.contains_key("lumi"), "{params:?}");
-    assert!(!params.contains_key("sig_th") && !params.contains_key("bkg_shape"), "{params:?}");
+    assert!(
+        !params.contains_key("sig_th") && !params.contains_key("bkg_shape"),
+        "{params:?}"
+    );
 
     // Enhanced `diagnostics` with --freeze, --do95, --init-from-bonly, --save-norms
     let out_dir = dir.path("diag_out");
@@ -1173,9 +1365,10 @@ fn native_fit_and_diagnostics_enhancements() {
         ],
     );
     assert!(stdout.contains("(95% CL)"), "{stdout}");
-    let dv: Value =
-        serde_json::from_str(&std::fs::read_to_string(Path::new(&out_dir).join("diagnostics.json")).unwrap())
-            .unwrap();
+    let dv: Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(&out_dir).join("diagnostics.json")).unwrap(),
+    )
+    .unwrap();
     assert!(dv["r_err_68_lo"].as_f64().is_some());
     assert!(dv["r_err_95_lo"].as_f64().is_some());
     assert!(dv["r_err_95_hi"].as_f64().unwrap() > dv["r_err_68_hi"].as_f64().unwrap());
@@ -1183,5 +1376,8 @@ fn native_fit_and_diagnostics_enhancements() {
     assert!(dv["norm_prefit"]["ch1/bkg"]["value"].as_f64().is_some());
     assert!(dv["norm_fit_b"]["ch1/bkg"]["value"].as_f64().is_some());
     assert!(dv["norm_fit_s"]["ch1/sig"]["value"].as_f64().is_some());
-    assert!(dv["fit_s"]["fixed"].as_object().unwrap().contains_key("lumi"));
+    assert!(dv["fit_s"]["fixed"]
+        .as_object()
+        .unwrap()
+        .contains_key("lumi"));
 }

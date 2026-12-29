@@ -31,8 +31,7 @@ use crate::stats::{self, norm_isf};
 
 use super::test_stats::{
     evaluate_best_fit_poi, evaluate_test_stat, evaluate_test_stat_with_hint_and_metric,
-    TailDirection,
-    TestStatKind,
+    TailDirection, TestStatKind,
 };
 use super::{
     bifur_gauss_log_pdf_ratio, derive_toy_seed, parse_f64_vec, poisson_log_pmf_ratio, CrnSequence,
@@ -454,14 +453,8 @@ impl HypoTestPoint {
                 ));
             }
         }
-        let (clsb, clsb_err, clb, clb_err, cls, cls_err) = compute_cls_stats_weighted(
-            q_obs,
-            &q_sb,
-            w_sb.as_deref(),
-            &q_b,
-            w_b.as_deref(),
-            tail,
-        );
+        let (clsb, clsb_err, clb, clb_err, cls, cls_err) =
+            compute_cls_stats_weighted(q_obs, &q_sb, w_sb.as_deref(), &q_b, w_b.as_deref(), tail);
         Ok(HypoTestPoint {
             r,
             q_obs,
@@ -1161,7 +1154,8 @@ fn eval_toy_batch(
     batch_idx: u64,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let r_bits = if r == 0.0 { 0u64 } else { r.to_bits() };
-    let stream_sb = r_bits ^ (batch_idx.wrapping_mul(0xD1B5_4A32_D192_ED03)) ^ 0x5B5B_5B5B_5B5B_5B5B;
+    let stream_sb =
+        r_bits ^ (batch_idx.wrapping_mul(0xD1B5_4A32_D192_ED03)) ^ 0x5B5B_5B5B_5B5B_5B5B;
     let stream_b = r_bits ^ (batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB)) ^ 0xB0B0_B0B0_B0B0_B0B0;
 
     let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
@@ -1178,7 +1172,13 @@ fn eval_toy_batch(
             let toy_seed = derive_toy_seed(opts.seed, stream_sb, i);
             let toy = state_sb.sample_one(model, i, toy_seed);
             let toy_model = toy.to_model(eval_base);
-            evaluate_test_stat_with_hint_and_metric(&toy_model, opts.test_stat, r, sb_hint, sb_metric)
+            evaluate_test_stat_with_hint_and_metric(
+                &toy_model,
+                opts.test_stat,
+                r,
+                sb_hint,
+                sb_metric,
+            )
         })
         .collect();
     let mut q_sb = Vec::with_capacity(n_sb);
@@ -1238,12 +1238,18 @@ fn eval_toy_batch(
     }
     if q_sb.is_empty() {
         return Err(first_sb_err.unwrap_or_else(|| {
-            format!("HybridNew: all {n_sb} S+B toy fits failed at r = {}", g(r, 6))
+            format!(
+                "HybridNew: all {n_sb} S+B toy fits failed at r = {}",
+                g(r, 6)
+            )
         }));
     }
     if q_b.is_empty() {
         return Err(first_b_err.unwrap_or_else(|| {
-            format!("HybridNew: all {n_b} B-only toy fits failed at r = {}", g(r, 6))
+            format!(
+                "HybridNew: all {n_b} B-only toy fits failed at r = {}",
+                g(r, 6)
+            )
         }));
     }
 
@@ -1264,9 +1270,8 @@ fn eval_b_only_batch(
         return Ok(Vec::new());
     }
     let r_bits = if r == 0.0 { 0u64 } else { r.to_bits() };
-    let stream_b = r_bits
-        ^ (b_batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB))
-        ^ 0xB0B0_CAFE_B0B0_1234;
+    let stream_b =
+        r_bits ^ (b_batch_idx.wrapping_mul(0x94D0_49BB_1331_11EB)) ^ 0xB0B0_CAFE_B0B0_1234;
     let frozen_opt = (!opts.fit_nuisances).then(|| freeze_nuisances_for_eval(model));
     let eval_base = frozen_opt.as_ref().unwrap_or(model);
     let b_hint = Some(state_b.base_params());
@@ -1440,7 +1445,11 @@ fn eval_point_adaptive(
 
 /// Guard bracketing and bisection against ever classifying an unresolved `CLs = NaN` (`CLb == 0`)
 /// point as excluded (`< alpha`) or accepted (`TOY-01`).
-fn ensure_finite_metric(r: f64, pt: &HypoTestPoint, opts: &HybridNewOptions) -> Result<(f64, f64), String> {
+fn ensure_finite_metric(
+    r: f64,
+    pt: &HypoTestPoint,
+    opts: &HybridNewOptions,
+) -> Result<(f64, f64), String> {
     let (v, e) = pt.metric(opts.rule);
     if !v.is_finite() {
         return Err(format!(
@@ -1495,12 +1504,8 @@ impl HybridNewGrid {
                 point.w_sb,
                 point_sb_len,
             );
-            existing.w_b = merge_optional_weights(
-                existing.w_b.take(),
-                existing_b_len,
-                point.w_b,
-                point_b_len,
-            );
+            existing.w_b =
+                merge_optional_weights(existing.w_b.take(), existing_b_len, point.w_b, point_b_len);
             existing.q_sb.extend(point.q_sb);
             existing.q_b.extend(point.q_b);
             let (clsb, clsb_err, clb, clb_err, cls, cls_err) = compute_cls_stats_weighted(
@@ -1525,10 +1530,7 @@ impl HybridNewGrid {
 
     /// Total number of S+B and B-only toys stored across all grid points.
     pub fn total_toys(&self) -> usize {
-        self.points
-            .iter()
-            .map(|p| p.q_sb.len() + p.q_b.len())
-            .sum()
+        self.points.iter().map(|p| p.q_sb.len() + p.q_b.len()).sum()
     }
 
     /// Serialize to a JSON value (`hep_combine_hybrid_grid_v1`).
@@ -1598,9 +1600,7 @@ pub fn save_grid(grid: &HybridNewGrid, path: &Path) -> Result<(), String> {
 /// Extract the tested signal-strength `r` from a CMS Combine `HybridNew` key name such as
 /// `HypoTestResult_mh120_r1.5_4170655849` or `HypoTestResult_mh125_mu0.25_12345`.
 fn parse_r_from_hypo_test_key(key_name: &str, poi_name: Option<&str>) -> Option<f64> {
-    let trimmed = key_name
-        .strip_prefix("HypoTestResult_")
-        .unwrap_or(key_name);
+    let trimmed = key_name.strip_prefix("HypoTestResult_").unwrap_or(key_name);
     let tokens: Vec<&str> = trimmed.split('_').collect();
     let parse_prefixed = |tok: &str, prefix: &str| -> Option<f64> {
         let rest = tok.strip_prefix(prefix)?;
@@ -1657,9 +1657,15 @@ fn hypo_test_point_from_root(r: f64, htr: &RootHypoTestResult) -> (TestStatKind,
     // CRITICAL RooStats / Combine convention: when `!background_is_alt` (Combine's default),
     // `null_distribution` is B-only (`q_b`) and `alt_distribution` is S+B (`q_sb`).
     let (sb_dist, b_dist) = if !htr.background_is_alt {
-        (htr.alt_distribution.as_ref(), htr.null_distribution.as_ref())
+        (
+            htr.alt_distribution.as_ref(),
+            htr.null_distribution.as_ref(),
+        )
     } else {
-        (htr.null_distribution.as_ref(), htr.alt_distribution.as_ref())
+        (
+            htr.null_distribution.as_ref(),
+            htr.alt_distribution.as_ref(),
+        )
     };
     let q_sb: Vec<f64> = sb_dist
         .map(|d| d.values.iter().map(|&v| 2.0 * v).collect())
@@ -1724,8 +1730,12 @@ fn hypo_test_point_from_root(r: f64, htr: &RootHypoTestResult) -> (TestStatKind,
 pub fn load_grid_from_root(path: &Path, poi_name: Option<&str>) -> Result<HybridNewGrid, String> {
     let local = LocalFile::open(path)
         .map_err(|e| format!("load_grid_from_root: cannot open {}: {e}", path.display()))?;
-    let file = RootFile::open(local)
-        .map_err(|e| format!("load_grid_from_root: cannot read ROOT {}: {e}", path.display()))?;
+    let file = RootFile::open(local).map_err(|e| {
+        format!(
+            "load_grid_from_root: cannot read ROOT {}: {e}",
+            path.display()
+        )
+    })?;
 
     let mut collected: Vec<(TestStatKind, HypoTestPoint)> = Vec::new();
     let mut collect_dir = |prefix: &str, keys: &[RootKey]| -> Result<(), String> {
@@ -1738,10 +1748,7 @@ pub fn load_grid_from_root(path: &Path, poi_name: Option<&str>) -> Result<Hybrid
             match key.class_name.as_str() {
                 "RooStats::HypoTestInverterResult" => {
                     let inv = file.hypo_test_inverter_result_at(&key_path).map_err(|e| {
-                        format!(
-                            "load_grid_from_root: {} '{key_path}': {e}",
-                            path.display()
-                        )
+                        format!("load_grid_from_root: {} '{key_path}': {e}", path.display())
                     })?;
                     for ipt in &inv.points {
                         if ipt.x.is_finite() {
@@ -1751,10 +1758,7 @@ pub fn load_grid_from_root(path: &Path, poi_name: Option<&str>) -> Result<Hybrid
                 }
                 "RooStats::HypoTestResult" => {
                     let htr = file.hypo_test_result_at(&key_path).map_err(|e| {
-                        format!(
-                            "load_grid_from_root: {} '{key_path}': {e}",
-                            path.display()
-                        )
+                        format!("load_grid_from_root: {} '{key_path}': {e}", path.display())
                     })?;
                     let r = parse_r_from_hypo_test_key(&key.name, poi_name)
                         .or_else(|| parse_r_from_hypo_test_key(&htr.name, poi_name))
@@ -1885,9 +1889,7 @@ pub fn limit_from_grid(
     curve.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     // Anchor r = 0 at CLs = 1.0 if CLs rule and grid starts above 0 with val < alpha.
-    if rule == HybridRule::Cls
-        && curve.first().is_some_and(|p| p.0 > 0.0 && p.1 < alpha)
-    {
+    if rule == HybridRule::Cls && curve.first().is_some_and(|p| p.0 > 0.0 && p.1 < alpha) {
         curve.insert(0, (0.0, 1.0, 0.0));
     }
 
@@ -1974,11 +1976,7 @@ fn weighted_slope(pts: &[(f64, f64, f64)]) -> Option<f64> {
 /// Estimate the local log-linear slope `|d(ln CLs)/dr|` (or linear `|dCLs/dr|` fallback) across
 /// grid points in `curve` bracketing crossing index `i`, and compute the true statistical limit
 /// uncertainty `sigma_r = sigma_CLs / |dCLs/dr|` without capping at the bisection bracket (`EXT-30`).
-fn interpolate_crossing_with_curve(
-    curve: &[(f64, f64, f64)],
-    i: usize,
-    alpha: f64,
-) -> (f64, f64) {
+fn interpolate_crossing_with_curve(curve: &[(f64, f64, f64)], i: usize, alpha: f64) -> (f64, f64) {
     let (r0, v0, e0) = curve[i];
     let (r1, v1, e1) = curve[i + 1];
     let dr = (r1 - r0).abs();
@@ -2035,7 +2033,9 @@ fn interpolate_crossing_with_curve(
             .iter()
             .copied()
             .filter(|&(r, v, e)| {
-                v >= lo_v && v <= hi_v && (e > 0.0 || (r - r0).abs() <= 1e-12 || (r - r1).abs() <= 1e-12)
+                v >= lo_v
+                    && v <= hi_v
+                    && (e > 0.0 || (r - r0).abs() <= 1e-12 || (r - r1).abs() <= 1e-12)
             })
             .collect();
         if !has_significant_drop(&win) {
@@ -2766,7 +2766,8 @@ pub fn hybrid_new_significance(
         };
         let is_lower_bound = is_res.k_tail == 0;
         let p_upper = (is_res.p_value + is_res.p_value_err).clamp(0.0, 1.0);
-        let p_upper_95 = (is_res.p_value + 1.959_963_984_540_054 * is_res.p_value_err).clamp(0.0, 1.0);
+        let p_upper_95 =
+            (is_res.p_value + 1.959_963_984_540_054 * is_res.p_value_err).clamp(0.0, 1.0);
         let z_lower = p_to_z(p_upper);
         let z_lower_95 = p_to_z(p_upper_95);
         let (significance, z_symmetric_err, significance_err) = if is_lower_bound {
@@ -3567,7 +3568,10 @@ pub fn hybrid_new_limit_crn_detailed(
     log: &dyn Fn(&str),
 ) -> Result<CrnHybridNewResult, String> {
     if !(opts.cl > 0.0 && opts.cl < 1.0) {
-        return Err(format!("HybridNew(CRN): cl must be in (0, 1), got {}", opts.cl));
+        return Err(format!(
+            "HybridNew(CRN): cl must be in (0, 1), got {}",
+            opts.cl
+        ));
     }
     if opts.toys_per_point == 0 {
         return Err("HybridNew(CRN): toys_per_point must be >= 1".into());
@@ -4265,15 +4269,8 @@ fn frequentist_or_stat_log_weight(
         for j in 0..model.bins.len() {
             if model.bb[j] && model.bb_frozen[j].is_none() {
                 let (lo, hi) = model.bb_effective_bounds(j);
-                delta += bifur_gauss_log_pdf_ratio(
-                    toy.bb_gobs[j],
-                    bb0[j],
-                    bbq[j],
-                    1.0,
-                    1.0,
-                    lo,
-                    hi,
-                );
+                delta +=
+                    bifur_gauss_log_pdf_ratio(toy.bb_gobs[j], bb0[j], bbq[j], 1.0, 1.0, lo, hi);
             }
         }
     }
@@ -4335,8 +4332,7 @@ fn sample_prior_predictive_is_toy(
         let n_j = rng.poisson(lam_draw);
         n_obs.push(n_j);
         if delta_ell.is_finite() {
-            delta_ell +=
-                poisson_log_pmf_ratio(n_j, mu0, muq, f64::NEG_INFINITY, f64::INFINITY);
+            delta_ell += poisson_log_pmf_ratio(n_j, mu0, muq, f64::NEG_INFINITY, f64::INFINITY);
         }
     }
 
@@ -4493,7 +4489,13 @@ pub fn hybrid_new_significance_importance(
                     let dl = if mu_is == 0.0 {
                         0.0
                     } else {
-                        frequentist_or_stat_log_weight(model, &toy, &state_0, &state_q, cfg.toy_mode)
+                        frequentist_or_stat_log_weight(
+                            model,
+                            &toy,
+                            &state_0,
+                            &state_q,
+                            cfg.toy_mode,
+                        )
                     };
                     (toy, dl)
                 }
@@ -4884,12 +4886,7 @@ fn neyman_pearson_tilt_direction(model: &Model, exp_b: &[f64], exp_sb: &[f64]) -
 /// observed data deficit (or upward excess for `TestStatKind::Mlz`).
 ///
 /// Returns `0.0` when observed data does not lie in the extreme tail of `target_exp`.
-fn solve_np_tilt_eta(
-    model: &Model,
-    target_exp: &[f64],
-    v: &[f64],
-    upward_tail: bool,
-) -> f64 {
+fn solve_np_tilt_eta(model: &Model, target_exp: &[f64], v: &[f64], upward_tail: bool) -> f64 {
     let mut t_obs = 0.0_f64;
     let mut t_0 = 0.0_f64;
     let mut var_t = 0.0_f64;
@@ -5024,8 +5021,7 @@ fn build_tilted_proposal_state(
                 continue;
             }
             let (lo, hi) = model.gobs_bounds[c.index];
-            let shifted =
-                (1.0 - tau_g) * params_tilt[c.index] + tau_g * model.gobs[c.index];
+            let shifted = (1.0 - tau_g) * params_tilt[c.index] + tau_g * model.gobs[c.index];
             params_tilt[c.index] = shifted.clamp(lo, hi);
         }
         for &k in &model.poisson {
@@ -5111,13 +5107,8 @@ fn sample_prior_predictive_tilted_toy(
         let n_j = rng.poisson(lam_draw);
         n_obs.push(n_j);
         if eta != 0.0 && delta_ell.is_finite() {
-            delta_ell += poisson_log_pmf_ratio(
-                n_j,
-                mu_target,
-                mu_tilt,
-                f64::NEG_INFINITY,
-                f64::INFINITY,
-            );
+            delta_ell +=
+                poisson_log_pmf_ratio(n_j, mu_target, mu_tilt, f64::NEG_INFINITY, f64::INFINITY);
         }
     }
 
@@ -5437,7 +5428,8 @@ fn eval_hypo_test_importance_with_states(
     let tilt_eta_sb = solve_np_tilt_eta(model, &exp_sb_ref, &v, upward_tail);
     let tilt_eta_b = solve_np_tilt_eta(model, &exp_b_ref, &v, upward_tail);
 
-    let state_sb_tilt = build_tilted_proposal_state(model, &state_sb, &v, tilt_eta_sb, opts.toy_mode);
+    let state_sb_tilt =
+        build_tilted_proposal_state(model, &state_sb, &v, tilt_eta_sb, opts.toy_mode);
     let state_b_tilt = build_tilted_proposal_state(model, state_b, &v, tilt_eta_b, opts.toy_mode);
 
     let n_sb = opts.toys_per_point;
@@ -5699,8 +5691,12 @@ impl BatchBundle {
     /// Write submit file, worker script (executable `0o755` on Unix), task manifest, and the
     /// scheduler's `logs/` directory into `dir` so jobs can be submitted immediately (`REV-UX-01`).
     pub fn write_to_dir(&self, dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("BatchBundle::write_to_dir: cannot create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "BatchBundle::write_to_dir: cannot create {}: {e}",
+                dir.display()
+            )
+        })?;
         let submit_path = dir.join(&self.submit_filename);
         let worker_path = dir.join(&self.worker_filename);
         let manifest_path = dir.join(&self.manifest_filename);
@@ -5716,13 +5712,18 @@ impl BatchBundle {
             let trimmed = line.trim();
             let log_target = trimmed
                 .strip_prefix("#SBATCH --output=")
-                .or_else(|| trimmed.strip_prefix("output").and_then(|s| s.trim_start().strip_prefix('=')))
+                .or_else(|| {
+                    trimmed
+                        .strip_prefix("output")
+                        .and_then(|s| s.trim_start().strip_prefix('='))
+                })
                 .map(str::trim);
             if let Some(target) = log_target {
                 if let Some(parent) = Path::new(target).parent() {
                     if !parent.as_os_str().is_empty() && parent.is_relative() {
-                        std::fs::create_dir_all(dir.join(parent))
-                            .map_err(|e| format!("cannot create log directory {}: {e}", parent.display()))?;
+                        std::fs::create_dir_all(dir.join(parent)).map_err(|e| {
+                            format!("cannot create log directory {}: {e}", parent.display())
+                        })?;
                         created_logs = true;
                     }
                 }

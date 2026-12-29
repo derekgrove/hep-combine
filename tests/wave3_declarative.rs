@@ -74,7 +74,13 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             .unwrap_or_else(|| panic!("{label}: missing variable '{k}'"));
         assert_eq!(av.name, ev.name, "{label}: var {k} name");
         assert_eq!(av.title, ev.title, "{label}: var {k} title");
-        assert_close(av.value, ev.value, 1e-12, 0.0, &format!("{label}: var {k} value"));
+        assert_close(
+            av.value,
+            ev.value,
+            1e-12,
+            0.0,
+            &format!("{label}: var {k} value"),
+        );
         if av.min.is_infinite() || ev.min.is_infinite() {
             assert_eq!(av.min, ev.min, "{label}: var {k} min");
         } else {
@@ -85,7 +91,13 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
         } else {
             assert_close(av.max, ev.max, 1e-12, 0.0, &format!("{label}: var {k} max"));
         }
-        assert_close(av.error, ev.error, 1e-12, 0.0, &format!("{label}: var {k} error"));
+        assert_close(
+            av.error,
+            ev.error,
+            1e-12,
+            0.0,
+            &format!("{label}: var {k} error"),
+        );
         assert_eq!(av.constant, ev.constant, "{label}: var {k} constant");
         match (&av.bins, &ev.bins) {
             (None, None) => {}
@@ -105,15 +117,30 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
                 if alo.is_infinite() || elo.is_infinite() {
                     assert_eq!(alo, elo, "{label}: var {k} uniform lo");
                 } else {
-                    assert_close(*alo, *elo, 1e-12, 0.0, &format!("{label}: var {k} uniform lo"));
+                    assert_close(
+                        *alo,
+                        *elo,
+                        1e-12,
+                        0.0,
+                        &format!("{label}: var {k} uniform lo"),
+                    );
                 }
                 if ahi.is_infinite() || ehi.is_infinite() {
                     assert_eq!(ahi, ehi, "{label}: var {k} uniform hi");
                 } else {
-                    assert_close(*ahi, *ehi, 1e-12, 0.0, &format!("{label}: var {k} uniform hi"));
+                    assert_close(
+                        *ahi,
+                        *ehi,
+                        1e-12,
+                        0.0,
+                        &format!("{label}: var {k} uniform hi"),
+                    );
                 }
             }
-            (Some(RooBinning::Variable { edges: ae }), Some(RooBinning::Variable { edges: ee })) => {
+            (
+                Some(RooBinning::Variable { edges: ae }),
+                Some(RooBinning::Variable { edges: ee }),
+            ) => {
                 assert_slice_close(ae, ee, 1e-12, &format!("{label}: var {k} variable edges"));
             }
             (Some(RooBinning::Unsupported(ac)), Some(RooBinning::Unsupported(ec))) => {
@@ -124,7 +151,10 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
     }
 
     // Categories, formulas, PDFs, functions, model_configs, named_sets, discrete_params
-    assert_eq!(actual.categories, expected.categories, "{label}: categories");
+    assert_eq!(
+        actual.categories, expected.categories,
+        "{label}: categories"
+    );
     assert_eq!(actual.formulas, expected.formulas, "{label}: formulas");
     assert_eq!(actual.pdfs, expected.pdfs, "{label}: pdfs");
     assert_eq!(
@@ -155,17 +185,41 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
                     other_factors: eo,
                 },
             ) => {
-                assert_close(*an, *en, 1e-12, 0.0, &format!("{label}: func {fname} nominal"));
+                assert_close(
+                    *an,
+                    *en,
+                    1e-12,
+                    0.0,
+                    &format!("{label}: func {fname} nominal"),
+                );
                 assert_eq!(asy.len(), esy.len(), "{label}: func {fname} sym len");
                 for ((ap, al), (ep, el)) in asy.iter().zip(esy.iter()) {
                     assert_eq!(ap, ep);
-                    assert_close(*al, *el, 1e-12, 0.0, &format!("{label}: func {fname} sym {ap}"));
+                    assert_close(
+                        *al,
+                        *el,
+                        1e-12,
+                        0.0,
+                        &format!("{label}: func {fname} sym {ap}"),
+                    );
                 }
                 assert_eq!(aas.len(), eas.len(), "{label}: func {fname} asym len");
                 for ((ap, alo, ahi), (ep, elo, ehi)) in aas.iter().zip(eas.iter()) {
                     assert_eq!(ap, ep);
-                    assert_close(*alo, *elo, 1e-12, 0.0, &format!("{label}: func {fname} asym lo {ap}"));
-                    assert_close(*ahi, *ehi, 1e-12, 0.0, &format!("{label}: func {fname} asym hi {ap}"));
+                    assert_close(
+                        *alo,
+                        *elo,
+                        1e-12,
+                        0.0,
+                        &format!("{label}: func {fname} asym lo {ap}"),
+                    );
+                    assert_close(
+                        *ahi,
+                        *ehi,
+                        1e-12,
+                        0.0,
+                        &format!("{label}: func {fname} asym hi {ap}"),
+                    );
                 }
                 assert_eq!(ao, eo, "{label}: func {fname} other_factors");
             }
@@ -176,7 +230,10 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
         actual.model_configs, expected.model_configs,
         "{label}: model_configs"
     );
-    assert_eq!(actual.named_sets, expected.named_sets, "{label}: named_sets");
+    assert_eq!(
+        actual.named_sets, expected.named_sets,
+        "{label}: named_sets"
+    );
     assert_eq!(
         actual.discrete_params, expected.discrete_params,
         "{label}: discrete_params"
@@ -223,7 +280,10 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
             .get(dname)
             .unwrap_or_else(|| panic!("{label}: missing dataset '{dname}'"));
         assert_eq!(ads.observables, eds.observables, "{label}: ds {dname} obs");
-        assert_eq!(ads.num_entries, eds.num_entries, "{label}: ds {dname} entries");
+        assert_eq!(
+            ads.num_entries, eds.num_entries,
+            "{label}: ds {dname} entries"
+        );
         assert_close(
             ads.sum_weights,
             eds.sum_weights,
@@ -261,8 +321,18 @@ fn assert_graphs_equivalent(actual: &RooWorkspaceGraph, expected: &RooWorkspaceG
         for (d, (ae, ee)) in adh.bin_edges.iter().zip(edh.bin_edges.iter()).enumerate() {
             assert_slice_close(ae, ee, 1e-12, &format!("{label}: dh {hname} edges[{d}]"));
         }
-        assert_slice_close(&adh.weights, &edh.weights, 1e-12, &format!("{label}: dh {hname} w"));
-        assert_slice_close(&adh.sumw2, &edh.sumw2, 1e-12, &format!("{label}: dh {hname} sw2"));
+        assert_slice_close(
+            &adh.weights,
+            &edh.weights,
+            1e-12,
+            &format!("{label}: dh {hname} w"),
+        );
+        assert_slice_close(
+            &adh.sumw2,
+            &edh.sumw2,
+            1e-12,
+            &format!("{label}: dh {hname} sw2"),
+        );
         assert_close(
             adh.sum_entries,
             edh.sum_entries,
@@ -608,7 +678,13 @@ data = "data_csv"
     assert_eq!(f.expression, "@0 + 0.1 * @1");
     assert_eq!(f.dependents, vec!["MH", "jes"]);
     let parsed_expr = formula::parse(&f.expression).expect("formula::parse shifted_mh");
-    assert_close(parsed_expr.eval(&[125.0, 2.0], None).0, 125.2, 1e-12, 0.0, "shifted_mh eval");
+    assert_close(
+        parsed_expr.eval(&[125.0, 2.0], None).0,
+        125.2,
+        1e-12,
+        0.0,
+        "shifted_mh eval",
+    );
 
     // Inline numeric literal shorthand on DCB created Const functions cleanly.
     match ws_toml.pdf("sig_dcb").expect("sig_dcb") {
@@ -632,7 +708,10 @@ data = "data_csv"
     assert_eq!(mc.pdf.as_deref(), Some("model_sr_constrained"));
     assert_eq!(mc.pois, vec!["r"]);
     assert_eq!(mc.nuisances, vec!["lumi", "jes", "mc_aux"]);
-    assert_eq!(mc.global_observables, vec!["lumi_In", "jes_In", "mc_aux_In"]);
+    assert_eq!(
+        mc.global_observables,
+        vec!["lumi_In", "jes_In", "mc_aux_In"]
+    );
     assert!(ws_toml.var("lumi_In").expect("lumi_In").constant);
     assert_eq!(ws_toml.discrete_params, vec!["pdf_index"]);
 
@@ -958,14 +1037,23 @@ data = "ds_col"
     let ws = parse_declarative_toml(toml_text, None).expect("parse all 23 PDF variants");
     assert_eq!(ws.pdfs.len(), 24); // 23 distinct variants + p_y helper
     assert!(matches!(ws.pdf("p_sumexp"), Some(RooPdfDef::SumExp { .. })));
-    assert!(matches!(ws.pdf("p_laurent"), Some(RooPdfDef::Laurent { .. })));
+    assert!(matches!(
+        ws.pdf("p_laurent"),
+        Some(RooPdfDef::Laurent { .. })
+    ));
     assert!(matches!(ws.pdf("p_dijet"), Some(RooPdfDef::Dijet { .. })));
     assert!(matches!(
         ws.pdf("p_psb"),
         Some(RooPdfDef::ParametricShapeBinPdf { bin_edges, .. }) if bin_edges.len() == 6
     ));
-    assert!(matches!(ws.func("f_asym"), Some(RooFuncDef::AsymPow { .. })));
-    assert!(matches!(ws.func("f_rf"), Some(RooFuncDef::RecursiveFraction(_))));
+    assert!(matches!(
+        ws.func("f_asym"),
+        Some(RooFuncDef::AsymPow { .. })
+    ));
+    assert!(matches!(
+        ws.func("f_rf"),
+        Some(RooFuncDef::RecursiveFraction(_))
+    ));
 
     // Round-trip ALL 23 PDF variants and ALL function variants losslessly through HS3 v0.2!
     let hs3 = export_hs3_json(&ws).expect("export all variants to HS3");
@@ -1010,7 +1098,13 @@ weight_branch = "wgt"
 
     assert_eq!(decl_ds.observables, ref_ds.observables);
     assert_eq!(decl_ds.num_entries, ref_ds.num_entries);
-    assert_close(decl_ds.sum_weights, ref_ds.sum_weights, 1e-12, 0.0, "ttree sum_weights");
+    assert_close(
+        decl_ds.sum_weights,
+        ref_ds.sum_weights,
+        1e-12,
+        0.0,
+        "ttree sum_weights",
+    );
     assert_slice_close(&decl_ds.columns[0], &ref_ds.columns[0], 1e-12, "ttree x");
     assert_eq!(decl_ds.cat_columns, ref_ds.cat_columns);
     assert_slice_close(
@@ -1060,9 +1154,16 @@ fn lossless_hs3_v02_roundtrip_on_all_three_binary_root_fixtures() {
         // Second round-trip remains equivalent to original and reaches a byte-exact fixed point!
         let hs3_json_2 = export_hs3_json(&roundtripped).expect("second HS3 export");
         let roundtripped_2 = parse_hs3_json(&hs3_json_2, None).expect("second HS3 parse");
-        assert_graphs_equivalent(&roundtripped_2, &original, &format!("{fname} 2nd round-trip"));
+        assert_graphs_equivalent(
+            &roundtripped_2,
+            &original,
+            &format!("{fname} 2nd round-trip"),
+        );
         let hs3_json_3 = export_hs3_json(&roundtripped_2).expect("third HS3 export");
-        assert_eq!(hs3_json_2, hs3_json_3, "{fname}: HS3 export fixed-point idempotence");
+        assert_eq!(
+            hs3_json_2, hs3_json_3,
+            "{fname}: HS3 export fixed-point idempotence"
+        );
     }
 }
 
@@ -1179,10 +1280,19 @@ fn parse_standalone_external_hs3_v02_json_without_misc() {
             negate: true,
         })
     );
-    assert!(ws.cat("pdf_idx").is_some(), "auto-created MultiPdf category");
+    assert!(
+        ws.cat("pdf_idx").is_some(),
+        "auto-created MultiPdf category"
+    );
     assert_eq!(ws.discrete_params, vec!["pdf_idx"]);
     // Point data updated lumi_obs value to 0.1 and created a 1-entry dataset.
-    assert_close(ws.var("lumi_obs").expect("lumi_obs").value, 0.1, 1e-12, 0.0, "point value");
+    assert_close(
+        ws.var("lumi_obs").expect("lumi_obs").value,
+        0.1,
+        1e-12,
+        0.0,
+        "point value",
+    );
     assert_eq!(ws.dataset("lumi_point").expect("lumi_point").num_entries, 1);
     // Binned data converted errors -> sumw2 = errors^2.
     assert_slice_close(
@@ -1285,7 +1395,10 @@ pdf = "g"
 fn summarize_workspace_reports_model_multipdf_datasets_and_unsupported_classes() {
     let hgg = read_rooworkspace(&fixture_path("hgg_multipdf_ws.root"), None).expect("hgg");
     let s_hgg = summarize_workspace(&hgg);
-    assert!(s_hgg.contains("RooWorkspace 'w'"), "missing header:\n{s_hgg}");
+    assert!(
+        s_hgg.contains("RooWorkspace 'w'"),
+        "missing header:\n{s_hgg}"
+    );
     assert!(
         s_hgg.contains("[RooMultiPdf Families]"),
         "missing MultiPdf section:\n{s_hgg}"
@@ -1323,8 +1436,14 @@ fn summarize_workspace_reports_model_multipdf_datasets_and_unsupported_classes()
     let t2w = read_rooworkspace(&fixture_path("t2w_parametric_ws.root"), None).expect("t2w");
     let s_t2w = summarize_workspace(&t2w);
     assert!(s_t2w.contains("ModelConfig (pdf: model_s)"), ":\n{s_t2w}");
-    assert!(s_t2w.contains("ModelConfig_bonly (pdf: model_b)"), ":\n{s_t2w}");
-    assert!(s_t2w.contains("Discrete parameters  : pdfindex_ch1"), ":\n{s_t2w}");
+    assert!(
+        s_t2w.contains("ModelConfig_bonly (pdf: model_b)"),
+        ":\n{s_t2w}"
+    );
+    assert!(
+        s_t2w.contains("Discrete parameters  : pdfindex_ch1"),
+        ":\n{s_t2w}"
+    );
     assert!(s_t2w.contains("ProcessNormalization"), ":\n{s_t2w}");
     assert!(
         !s_t2w.contains("WARNING: Unsupported Custom C++ Classes"),
@@ -1522,7 +1641,10 @@ args = ["a"]
         None,
     )
     .unwrap_err();
-    assert!(err.contains("@2"), "expected @2 out-of-range error, got: {err}");
+    assert!(
+        err.contains("@2"),
+        "expected @2 out-of-range error, got: {err}"
+    );
 
     // 8. Mismatched data_hist bin count
     let err = parse_declarative_toml(

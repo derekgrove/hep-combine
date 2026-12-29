@@ -46,18 +46,20 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
             prune_zero_rate_systematics: true,
         };
         let parsed = crate::datacard::read_with_options(path, opts).map_err(|e| e.to_string())?;
-        if let Some((expanded, mc, extra)) = crate::shapes::expand(&parsed, &o.mass, &crate::quiet)? {
+        if let Some((expanded, mc, extra)) = crate::shapes::expand(&parsed, &o.mass, &crate::quiet)?
+        {
             return Model::build(&expanded, Some(&mc), Some(extra)).map_err(String::from);
         }
         Model::new(&parsed, None).map_err(String::from)
     };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match load_for_validate() {
-        Ok(model) => {
-            model_checks(&model, card, o, &mut found);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match load_for_validate() {
+            Ok(model) => {
+                model_checks(&model, card, o, &mut found);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }));
     match result {
         Ok(Ok(())) => out.extend(found),
         Ok(Err(e)) => out.push(Finding::new("modelNotBuilt", Severity::Info, format!("hep-combine cannot build the model ({e}); the Hessian, background, autoMCStats and lint checks did not run"))),
@@ -68,7 +70,12 @@ pub fn run(path: &str, card: &Card, _files: &mut Files, o: &Options, out: &mut V
     }
 }
 
-fn label(process: &str, channel: &str, nuisance: &Option<String>, variation: Option<&str>) -> String {
+fn label(
+    process: &str,
+    channel: &str,
+    nuisance: &Option<String>,
+    variation: Option<&str>,
+) -> String {
     match (nuisance, variation) {
         (Some(n), Some(v)) => format!("{n} {v} of {process} in {channel}"),
         _ => format!("{process} in {channel}"),
@@ -102,18 +109,46 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
             }
         };
         let bins = l.h.bins();
-        let nonfinite: Vec<usize> = (1..=bins.len()).filter(|&i| !l.h.content(i).is_finite()).collect();
+        let nonfinite: Vec<usize> = (1..=bins.len())
+            .filter(|&i| !l.h.content(i).is_finite())
+            .collect();
         if let Some(&first) = nonfinite.first() {
-            out.push(at(Finding::new("nonFinite", Severity::Error, format!("{what} ({}): {} bins with a NaN or infinite content, e.g. bin {first}", l.object, nonfinite.len())).bin(first)).integer("bins", nonfinite.len() as i64));
+            out.push(
+                at(Finding::new(
+                    "nonFinite",
+                    Severity::Error,
+                    format!(
+                        "{what} ({}): {} bins with a NaN or infinite content, e.g. bin {first}",
+                        l.object,
+                        nonfinite.len()
+                    ),
+                )
+                .bin(first))
+                .integer("bins", nonfinite.len() as i64),
+            );
         }
         // a finite content with a NaN or infinite error (fSumw2): Combine reads errors only for autoMCStats, and never
         // those of data_obs (the input file of Combine's own shapes tutorial has such a data_obs bin)
-        let bad_errors: Vec<usize> = (1..=bins.len()).filter(|&i| l.h.content(i).is_finite() && l.h.sumw2.as_ref().is_some_and(|s| !s[i].is_finite())).collect();
+        let bad_errors: Vec<usize> = (1..=bins.len())
+            .filter(|&i| {
+                l.h.content(i).is_finite() && l.h.sumw2.as_ref().is_some_and(|s| !s[i].is_finite())
+            })
+            .collect();
         if let Some(&first) = bad_errors.first() {
             let (severity, why) = if l.process == "data_obs" {
-                (Severity::Info, "Combine reads only the contents of data_obs, so nothing uses it")
-            } else if card.auto.iter().any(|(pattern, _, _)| fnmatch(pattern, &l.channel)) {
-                (Severity::Error, "autoMCStats builds its parameters from these errors")
+                (
+                    Severity::Info,
+                    "Combine reads only the contents of data_obs, so nothing uses it",
+                )
+            } else if card
+                .auto
+                .iter()
+                .any(|(pattern, _, _)| fnmatch(pattern, &l.channel))
+            {
+                (
+                    Severity::Error,
+                    "autoMCStats builds its parameters from these errors",
+                )
             } else {
                 (Severity::Warning, "Combine uses template errors only with autoMCStats, which this channel does not have")
             };
@@ -121,7 +156,10 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
         }
         let negative: Vec<usize> = (1..=bins.len()).filter(|&i| l.h.content(i) < 0.0).collect();
         if let Some(&first) = negative.first() {
-            let lowest = negative.iter().map(|&i| l.h.content(i)).fold(f64::INFINITY, f64::min);
+            let lowest = negative
+                .iter()
+                .map(|&i| l.h.content(i))
+                .fold(f64::INFINITY, f64::min);
             let listed: Vec<String> = negative.iter().take(8).map(|i| i.to_string()).collect();
             out.push(
                 at(Finding::new(
@@ -138,11 +176,20 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
 
     // observations that are not integers
     for (j, b) in card.bins.iter().enumerate() {
-        let mut values: Vec<f64> = card.hists.iter().filter(|l| &l.channel == b && l.process == "data_obs" && l.nuisance.is_none()).flat_map(|l| l.h.bins().to_vec()).collect();
+        let mut values: Vec<f64> = card
+            .hists
+            .iter()
+            .filter(|l| &l.channel == b && l.process == "data_obs" && l.nuisance.is_none())
+            .flat_map(|l| l.h.bins().to_vec())
+            .collect();
         if values.is_empty() {
             values.extend(card.observation.get(j).copied());
         }
-        let odd: Vec<f64> = values.iter().copied().filter(|v| v.is_finite() && v.fract() != 0.0).collect();
+        let odd: Vec<f64> = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && v.fract() != 0.0)
+            .collect();
         if let Some(first) = odd.first() {
             let mut f = Finding::new("nonIntegerObservation", Severity::Info, format!("channel {b} observes {} (not an integer{}): an Asimov or blinded card? Real data are counts", g(*first, 6), if odd.len() > 1 { format!(", nor {} other bins", odd.len() - 1) } else { String::new() })).channel(b);
             if let Some((l, _)) = &card.observation_at {
@@ -160,7 +207,15 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
         if nu.short {
             continue; // a malformed line: nuisanceColumnCount
         }
-        let live: Vec<(usize, Entry)> = nu.entries.iter().enumerate().filter_map(|(i, e)| e.map(|e| (i, e))).filter(|&(i, e)| card.cells[i].rate != 0.0 && !(nu.pdf == "lnN" && e == Entry::Value(1.0))).collect();
+        let live: Vec<(usize, Entry)> = nu
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.map(|e| (i, e)))
+            .filter(|&(i, e)| {
+                card.cells[i].rate != 0.0 && !(nu.pdf == "lnN" && e == Entry::Value(1.0))
+            })
+            .collect();
         if live.is_empty() {
             out.push(
                 Finding::new("nuisanceNoEffect", Severity::Info, format!("{} ({}) affects nothing: every entry is '-' or 0{}, or on a process with rate 0; Combine drops it", nu.name, nu.pdf, if nu.pdf == "lnN" { " or 1" } else { "" }))
@@ -184,7 +239,10 @@ fn card_checks(card: &Card, out: &mut Vec<Finding>) {
     let mut groups: Vec<&Vec<usize>> = effects.values().filter(|v| v.len() > 1).collect();
     groups.sort();
     for group in groups {
-        let names: Vec<&str> = group.iter().map(|&k| card.nuisances[k].name.as_str()).collect();
+        let names: Vec<&str> = group
+            .iter()
+            .map(|&k| card.nuisances[k].name.as_str())
+            .collect();
         let first = &card.nuisances[group[0]];
         if names.windows(2).all(|w| w[0] == w[1]) {
             continue; // one name on several lines: duplicateNuisance
@@ -218,7 +276,10 @@ fn within(a: &[char], b: &[char], k: usize) -> bool {
         let hi = (i + k).min(b.len());
         for j in lo..=hi {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            row[j] = (prev[j - 1] + cost).min(prev[j] + 1).min(row[j - 1] + 1).min(far);
+            row[j] = (prev[j - 1] + cost)
+                .min(prev[j] + 1)
+                .min(row[j - 1] + 1)
+                .min(far);
         }
         if row.iter().all(|&v| v >= far) {
             return false;
@@ -259,7 +320,10 @@ fn one_token_family(a: &str, b: &str) -> bool {
     let diff: Vec<usize> = (0..ta.len()).filter(|&i| ta[i] != tb[i]).collect();
     diff.len() == 1 && {
         let (x, y) = (ta[diff[0]], tb[diff[0]]);
-        x.len() < 4 || y.len() < 4 || x.chars().all(|c| c.is_ascii_digit()) || y.chars().all(|c| c.is_ascii_digit())
+        x.len() < 4
+            || y.len() < 4
+            || x.chars().all(|c| c.is_ascii_digit())
+            || y.chars().all(|c| c.is_ascii_digit())
     }
 }
 
@@ -287,7 +351,10 @@ fn near_miss(card: &Card, out: &mut Vec<Finding>) {
             names.push((n.as_str(), *l));
         }
     }
-    let folded: Vec<String> = names.iter().map(|(n, _)| n.to_lowercase().replace(['_', '-'], "")).collect();
+    let folded: Vec<String> = names
+        .iter()
+        .map(|(n, _)| n.to_lowercase().replace(['_', '-'], ""))
+        .collect();
     let runs: Vec<(String, Vec<String>)> = names.iter().map(|(n, _)| digit_runs(n)).collect();
     let chars: Vec<Vec<char>> = names.iter().map(|(n, _)| n.chars().collect()).collect();
     for i in 0..names.len() {
@@ -295,9 +362,18 @@ fn near_miss(card: &Card, out: &mut Vec<Finding>) {
             let (a, b) = (names[i].0, names[j].0);
             let why = if folded[i] == folded[j] {
                 Some((Severity::Warning, "they differ only in case or underscores"))
-            } else if runs[i].1 == runs[j].1 && !runs[i].1.is_empty() && runs[i].0.replace(['#', '_'], "") == runs[j].0.replace(['#', '_'], "") {
-                Some((Severity::Warning, "they differ only in where the digits are"))
-            } else if edit_typo(&chars[i], &chars[j]) && !numbered_family(&runs[i], &runs[j]) && !one_token_family(a, b) {
+            } else if runs[i].1 == runs[j].1
+                && !runs[i].1.is_empty()
+                && runs[i].0.replace(['#', '_'], "") == runs[j].0.replace(['#', '_'], "")
+            {
+                Some((
+                    Severity::Warning,
+                    "they differ only in where the digits are",
+                ))
+            } else if edit_typo(&chars[i], &chars[j])
+                && !numbered_family(&runs[i], &runs[j])
+                && !one_token_family(a, b)
+            {
                 Some((Severity::Info, "they are within two edits of each other"))
             } else {
                 None
@@ -318,7 +394,14 @@ fn near_miss(card: &Card, out: &mut Vec<Finding>) {
 fn where_is(model: &Model, j: usize) -> (String, usize) {
     let channel = model.channel_of[j].clone();
     let b = &model.bins[j];
-    let k = if *b == channel { 1 } else { b.rsplit("__b").next().and_then(|s| s.parse().ok()).unwrap_or(1) };
+    let k = if *b == channel {
+        1
+    } else {
+        b.rsplit("__b")
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+    };
     (channel, k)
 }
 
@@ -335,9 +418,15 @@ fn model_checks(model: &Model, card: &Card, o: &Options, out: &mut Vec<Finding>)
         let (n, b, s) = (model.n_obs[j], bkg[j], all[j] - bkg[j]);
         if n > 0.0 && b < EMPTY {
             let (severity, tail) = if all[j] < EMPTY {
-                (Severity::Error, "and nothing else either: the likelihood is zero for every parameter value")
+                (
+                    Severity::Error,
+                    "and nothing else either: the likelihood is zero for every parameter value",
+                )
             } else {
-                (Severity::Warning, "so a background-only fit (r = 0) has zero likelihood there")
+                (
+                    Severity::Warning,
+                    "so a background-only fit (r = 0) has zero likelihood there",
+                )
             };
             out.push(
                 Finding::new("dataWithoutBackground", severity, format!("bin {k} of {channel} observes {} events but expects no background, {tail} (Combine only prints this)", g(n, 6)))
@@ -348,7 +437,19 @@ fn model_checks(model: &Model, card: &Card, o: &Options, out: &mut Vec<Finding>)
             );
         }
         if s >= EMPTY && b < EMPTY {
-            out.push(Finding::new("signalWithoutBackground", Severity::Warning, format!("bin {k} of {channel} has signal ({}) but no background", g(s, 4))).channel(&channel).bin(k).number("signal", s));
+            out.push(
+                Finding::new(
+                    "signalWithoutBackground",
+                    Severity::Warning,
+                    format!(
+                        "bin {k} of {channel} has signal ({}) but no background",
+                        g(s, 4)
+                    ),
+                )
+                .channel(&channel)
+                .bin(k)
+                .number("signal", s),
+            );
         }
     }
 
@@ -377,7 +478,14 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
     let mut per: BTreeMap<String, (usize, usize, usize, usize, f64)> = BTreeMap::new();
     for (j, bin_cells) in cells_by_bin.iter().enumerate() {
         let (channel, k) = where_is(model, j);
-        let Some((_, threshold, include_signal)) = card.auto.iter().rev().find(|(pat, _, _)| fnmatch(pat, &channel)) else { continue };
+        let Some((_, threshold, include_signal)) = card
+            .auto
+            .iter()
+            .rev()
+            .find(|(pat, _, _)| fnmatch(pat, &channel))
+        else {
+            continue;
+        };
         let (mut sum, mut err2) = (0.0, 0.0);
         for &i in bin_cells {
             if *include_signal || !model.is_signal[i] {
@@ -385,7 +493,9 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
                 err2 += (model.rel_err[i] * coeff[i]).powi(2);
             }
         }
-        let entry = per.entry(channel.clone()).or_insert((0, 0, 0, 0, *threshold));
+        let entry = per
+            .entry(channel.clone())
+            .or_insert((0, 0, 0, 0, *threshold));
         if err2.sqrt() <= 0.0 {
             entry.3 += 1;
             if sum < EMPTY {
@@ -400,7 +510,9 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
             // one parameter per process with an MC error, signal included (CMSHistErrorPropagator::setupBinPars)
             entry.1 += bin_cells
                 .iter()
-                .filter(|&&i| model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0)
+                .filter(|&&i| {
+                    model.rate[i] != 0.0 && nu[i] >= 0.0 && model.rel_err[i] * coeff[i] > 0.0
+                })
                 .count();
         } else {
             entry.2 += 1;
@@ -428,7 +540,14 @@ fn mc_stats(model: &Model, card: &Card, out: &mut Vec<Finding>) {
             .integer("parameters", params as i64),
         );
     }
-    out.push(Finding::new("mcStatsPreview", Severity::Info, format!("autoMCStats adds {total} parameters over {channels} channels")).integer("parameters", total as i64));
+    out.push(
+        Finding::new(
+            "mcStatsPreview",
+            Severity::Info,
+            format!("autoMCStats adds {total} parameters over {channels} channels"),
+        )
+        .integer("parameters", total as i64),
+    );
 }
 
 /// The Hessian of the NLL on the pre-fit Asimov data (r = 1, every nuisance at its nominal value), and its flat and
@@ -442,7 +561,9 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
     let grad = |x: &[f64]| asimov.nll_and_grad(x).1;
     let whole: DMatrix<f64> = crate::fit::hessian(&grad, &p, 1e-5, Some(&model.bounds));
     // what the card holds constant (an extArg with [const]) is not a direction of the fit
-    let free: Vec<usize> = (0..whole.nrows()).filter(|k| !model.constant.contains(k)).collect();
+    let free: Vec<usize> = (0..whole.nrows())
+        .filter(|k| !model.constant.contains(k))
+        .collect();
     if free.is_empty() {
         return;
     }
@@ -484,13 +605,31 @@ fn directions(model: &Model, out: &mut Vec<Finding>) {
         let mut by_size: Vec<usize> = (0..n).collect();
         by_size.sort_by(|&a, &b| v[b].abs().total_cmp(&v[a].abs()));
         let sign = if v[by_size[0]] < 0.0 { -1.0 } else { 1.0 };
-        let parts: Vec<String> = by_size.iter().take(4).filter(|&&i| v[i].abs() >= 0.01).map(|&i| format!("{:+.2} {}", sign * v[i], model.names[free[i]])).collect();
+        let parts: Vec<String> = by_size
+            .iter()
+            .take(4)
+            .filter(|&&i| v[i].abs() >= 0.01)
+            .map(|&i| format!("{:+.2} {}", sign * v[i], model.names[free[i]]))
+            .collect();
         let lead = &model.names[free[by_size[0]]];
         let f = if flat {
             Finding::new("flatDirection", Severity::Warning, format!("a flat direction (eigenvalue {}): {}. The data cannot fix this combination at all; Hesse will fail or report huge errors", g(lambda, 3), parts.join(", ")))
         } else {
-            let severity = if model.pois.contains(&free[by_size[0]]) { Severity::Info } else { Severity::Warning };
-            Finding::new("weakDirection", severity, format!("a weak direction (eigenvalue {}, so an uncertainty of about {} along it): {}", g(lambda, 3), g(1.0 / lambda.sqrt(), 3), parts.join(", ")))
+            let severity = if model.pois.contains(&free[by_size[0]]) {
+                Severity::Info
+            } else {
+                Severity::Warning
+            };
+            Finding::new(
+                "weakDirection",
+                severity,
+                format!(
+                    "a weak direction (eigenvalue {}, so an uncertainty of about {} along it): {}",
+                    g(lambda, 3),
+                    g(1.0 / lambda.sqrt(), 3),
+                    parts.join(", ")
+                ),
+            )
         };
         out.push(f.nuisance(lead).number("eigenvalue", lambda));
     }
@@ -510,10 +649,22 @@ mod tests {
         assert!(!within(&c("CMS_btag_heavy"), &c("CMS_btag_haevy"), 1));
         assert!(!edit_typo(&c("short"), &c("ghost")));
         assert!(!edit_typo(&c("jetres"), &c("jetrse")) && edit_typo(&c("jetres"), &c("jetre5")));
-        assert!(numbered_family(&digit_runs("CMS_Lumi_2016"), &digit_runs("CMS_lumi_2017")));
-        assert!(!numbered_family(&digit_runs("CMS_lumi_2016"), &digit_runs("CMS_lumi_2016")));
+        assert!(numbered_family(
+            &digit_runs("CMS_Lumi_2016"),
+            &digit_runs("CMS_lumi_2017")
+        ));
+        assert!(!numbered_family(
+            &digit_runs("CMS_lumi_2016"),
+            &digit_runs("CMS_lumi_2016")
+        ));
         assert!(one_token_family("CMS_eff_e", "CMS_eff_m"));
         assert!(!one_token_family("CMS_btag_heavy", "CMS_btag_haevy"));
-        assert_eq!(digit_runs("CMS_2016_eff3"), ("CMS_#_eff#".to_string(), vec!["2016".to_string(), "3".to_string()]));
+        assert_eq!(
+            digit_runs("CMS_2016_eff3"),
+            (
+                "CMS_#_eff#".to_string(),
+                vec!["2016".to_string(), "3".to_string()]
+            )
+        );
     }
 }

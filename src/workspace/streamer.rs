@@ -197,9 +197,13 @@ impl Object {
 
     /// Look up base class `class` at any inheritance depth.
     pub fn base(&self, class: &str) -> Option<&Object> {
-        self.bases
-            .iter()
-            .find_map(|b| if b.class == class { Some(b) } else { b.base(class) })
+        self.bases.iter().find_map(|b| {
+            if b.class == class {
+                Some(b)
+            } else {
+                b.base(class)
+            }
+        })
     }
 
     /// Whether this object is of `class` or inherits from `class`.
@@ -266,21 +270,24 @@ impl Info {
                     e.type_name.trim_end_matches('*')
                 };
                 let ty = if matches!(e.type_code, types::STL | types::STL_POINTER) {
-                    parse_type(e.type_name.trim_end_matches('*')).ok().map(|mut t| {
-                        // ROOT writes STL containers of C++ enums (e.g.
-                        // `vector<CMSHistFunc::VerticalSetting>`) with a scalar `fCtype`
-                        // (`types::INT = 3`), even though the C++ type string names the enum.
-                        if let (Some((_, ctype)), CppType::Stl { kind, args }) = (e.stl, &mut t) {
-                            if !is_map(*kind)
-                                && args.len() == 1
-                                && matches!(args[0], CppType::Class(_))
-                                && is_scalar_basic_type(ctype)
+                    parse_type(e.type_name.trim_end_matches('*'))
+                        .ok()
+                        .map(|mut t| {
+                            // ROOT writes STL containers of C++ enums (e.g.
+                            // `vector<CMSHistFunc::VerticalSetting>`) with a scalar `fCtype`
+                            // (`types::INT = 3`), even though the C++ type string names the enum.
+                            if let (Some((_, ctype)), CppType::Stl { kind, args }) = (e.stl, &mut t)
                             {
-                                args[0] = CppType::Basic(ctype);
+                                if !is_map(*kind)
+                                    && args.len() == 1
+                                    && matches!(args[0], CppType::Class(_))
+                                    && is_scalar_basic_type(ctype)
+                                {
+                                    args[0] = CppType::Basic(ctype);
+                                }
                             }
-                        }
-                        t
-                    })
+                            t
+                        })
                 } else {
                     None
                 };
@@ -862,8 +869,10 @@ impl<'i> Reader<'i> {
         match class {
             "TObject" => self.read_tobject(c),
             "TNamed" => self.read_tnamed(c),
-            "TString" => Ok(Object::new("TString", 0)
-                .with("fString", Value::Str(c.string().map_err(|e| e.to_string())?))),
+            "TString" => Ok(Object::new("TString", 0).with(
+                "fString",
+                Value::Str(c.string().map_err(|e| e.to_string())?),
+            )),
             "TList" | "THashList" => self.read_tlist(c, class),
             "TObjArray" => self.read_tobjarray(c),
             "TRefArray" => self.read_trefarray(c),
@@ -892,7 +901,11 @@ impl<'i> Reader<'i> {
         self.read_members(c, class, version, checksum, end)
     }
 
-    fn read_version(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<(i32, Option<u32>, usize)> {
+    fn read_version(
+        &mut self,
+        c: &mut Cursor,
+        class: &str,
+    ) -> DecodeResult<(i32, Option<u32>, usize)> {
         let (version_u16, end) = counted_version(c, class)?;
         let version = version_u16 as i16 as i32;
         let checksum = if version <= 0 && self.infos.nonzero.get(class).copied().unwrap_or(true) {
@@ -918,14 +931,15 @@ impl<'i> Reader<'i> {
                 ));
             }
         }
-        let info = match checksum {
-            Some(sum) => self.infos.at_checksum(class, sum).ok_or_else(|| {
-                format!("{class}: no TStreamerInfo matching checksum {sum:#x}")
-            })?,
-            None => self.infos.at_version(class, version).ok_or_else(|| {
-                format!("{class} version {version}: no TStreamerInfo in file")
-            })?,
-        };
+        let info =
+            match checksum {
+                Some(sum) => self.infos.at_checksum(class, sum).ok_or_else(|| {
+                    format!("{class}: no TStreamerInfo matching checksum {sum:#x}")
+                })?,
+                None => self.infos.at_version(class, version).ok_or_else(|| {
+                    format!("{class} version {version}: no TStreamerInfo in file")
+                })?,
+            };
         let mut object = Object::new(info.class.clone(), info.version);
         let mut counters = Counters::new();
         self.read_elements(c, info, &mut object, &mut counters)?;
@@ -1044,7 +1058,13 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn read_basic(&mut self, c: &mut Cursor, code: i32, name: &str, title: &str) -> DecodeResult<Value> {
+    fn read_basic(
+        &mut self,
+        c: &mut Cursor,
+        code: i32,
+        name: &str,
+        title: &str,
+    ) -> DecodeResult<Value> {
         use types::*;
         Ok(match code {
             CHAR => Value::Int(c.u8().map_err(|e| e.to_string())? as i8 as i64),
@@ -1109,7 +1129,9 @@ impl<'i> Reader<'i> {
                 title.trim()
             ));
         }
-        if n.checked_mul(width).is_none_or(|bytes| bytes > c.remaining()) {
+        if n.checked_mul(width)
+            .is_none_or(|bytes| bytes > c.remaining())
+        {
             return Err(format!(
                 "{name}: array of {n} x {width} bytes exceeds remaining {} bytes",
                 c.remaining()
@@ -1299,10 +1321,7 @@ impl<'i> Reader<'i> {
                             el.what
                         ));
                     }
-                    let is_str = el
-                        .e
-                        .stl
-                        .is_some_and(|(k, _)| k == types::STL_STRING);
+                    let is_str = el.e.stl.is_some_and(|(k, _)| k == types::STL_STRING);
                     for obj in &mut objs {
                         let v = match &el.ty {
                             _ if is_str => Value::Str(c.string().map_err(|e| e.to_string())?),
@@ -1329,7 +1348,11 @@ impl<'i> Reader<'i> {
                     obj.members.push((el.name.clone(), v));
                 }
             }
-            Value::Array(objs.into_iter().map(|o| Value::Object(Box::new(o))).collect())
+            Value::Array(
+                objs.into_iter()
+                    .map(|o| Value::Object(Box::new(o)))
+                    .collect(),
+            )
         } else {
             self.read_elements_of(c, kind, args, what)?
         };
@@ -1428,12 +1451,11 @@ impl<'i> Reader<'i> {
     ) -> DecodeResult<Value> {
         let what = &el.what;
         let (version, end) = counted_version(c, what)?;
-        let cname = el
-            .e
-            .counter
-            .as_ref()
-            .map(|k| k.name.as_str())
-            .unwrap_or_default();
+        let cname =
+            el.e.counter
+                .as_ref()
+                .map(|k| k.name.as_str())
+                .unwrap_or_default();
         let count_val = counters
             .iter()
             .rev()
@@ -1691,7 +1713,9 @@ impl<'i> Reader<'i> {
             return Err("TMatrixTSym<double> missing fNrows/fNcols".into());
         };
         if rows != cols || get_dim("fNelems") != rows.checked_mul(cols) {
-            return Err(format!("TMatrixTSym<double> invalid dimensions {rows}x{cols}"));
+            return Err(format!(
+                "TMatrixTSym<double> invalid dimensions {rows}x{cols}"
+            ));
         }
         let tri = rows
             .checked_mul(rows.saturating_add(1))
@@ -1728,18 +1752,24 @@ impl<'i> Reader<'i> {
         let mut obj = Object::new("RooRealVar", version as i32);
         obj.bases.push(self.class(c, "RooAbsRealLValue")?);
         if version == 1 {
-            obj.members
-                .push(("fitMin".into(), Value::Float(c.f64().map_err(|e| e.to_string())?)));
-            obj.members
-                .push(("fitMax".into(), Value::Float(c.f64().map_err(|e| e.to_string())?)));
+            obj.members.push((
+                "fitMin".into(),
+                Value::Float(c.f64().map_err(|e| e.to_string())?),
+            ));
+            obj.members.push((
+                "fitMax".into(),
+                Value::Float(c.f64().map_err(|e| e.to_string())?),
+            ));
             obj.members.push((
                 "fitBins".into(),
                 Value::Int(c.i32().map_err(|e| e.to_string())? as i64),
             ));
         }
         for field in ["_error", "_asymErrLo", "_asymErrHi"] {
-            obj.members
-                .push((field.into(), Value::Float(c.f64().map_err(|e| e.to_string())?)));
+            obj.members.push((
+                field.into(),
+                Value::Float(c.f64().map_err(|e| e.to_string())?),
+            ));
         }
         if version >= 2 {
             let binning = self.pointer(c)?;
@@ -1876,10 +1906,14 @@ impl<'i> Reader<'i> {
         }
         let mut obj = Object::new("RooBinning", 1);
         obj.bases.push(self.class(c, "RooAbsBinning")?);
-        obj.members
-            .push(("_xlo".into(), Value::Float(c.f64().map_err(|e| e.to_string())?)));
-        obj.members
-            .push(("_xhi".into(), Value::Float(c.f64().map_err(|e| e.to_string())?)));
+        obj.members.push((
+            "_xlo".into(),
+            Value::Float(c.f64().map_err(|e| e.to_string())?),
+        ));
+        obj.members.push((
+            "_xhi".into(),
+            Value::Float(c.f64().map_err(|e| e.to_string())?),
+        ));
         obj.members.push((
             "_ownBoundLo".into(),
             Value::Bool(c.u8().map_err(|e| e.to_string())? != 0),
@@ -1906,8 +1940,10 @@ impl<'i> Reader<'i> {
             return Err(format!("unsupported {class} version {version}"));
         }
         let mut obj = Object::new(class, 1);
-        obj.members
-            .push(("_expr".into(), Value::Str(c.string().map_err(|e| e.to_string())?)));
+        obj.members.push((
+            "_expr".into(),
+            Value::Str(c.string().map_err(|e| e.to_string())?),
+        ));
         obj.members.push((
             "_cat".into(),
             Value::Object(Box::new(self.class(c, "RooCatType")?)),
@@ -2091,7 +2127,9 @@ pub fn root_header_alloc_cap_bytes() -> u64 {
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|&v| v >= 1024 * 1024)
-        .map_or(MAX_ROOT_HEADER_ALLOC_BYTES, |v| v.min(ROOT_MAX_OBJECT_BYTES))
+        .map_or(MAX_ROOT_HEADER_ALLOC_BYTES, |v| {
+            v.min(ROOT_MAX_OBJECT_BYTES)
+        })
 }
 
 /// Bounded `hep_root::source::ByteSource` wrapper around [`hep_root::source::LocalFile`] that
@@ -2123,7 +2161,10 @@ impl hep_root::source::ByteSource for BoundedFile {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> hep_root::error::Result<()> {
         let len = buf.len() as u64;
         let end = offset.checked_add(len).ok_or_else(|| {
-            hep_root::error::Error::format(offset, "corrupted ROOT header: read offset + length overflow")
+            hep_root::error::Error::format(
+                offset,
+                "corrupted ROOT header: read offset + length overflow",
+            )
         })?;
         if end > self.inner.len() {
             return Err(hep_root::error::Error::format(
@@ -2234,30 +2275,32 @@ pub fn validate_root_file_header_with_cap(
         ));
     }
 
-    let read_exact_at =
-        |f: &mut std::fs::File, offset: u64, len: usize| -> Result<Vec<u8>, String> {
-            let len_u64 = len as u64;
-            let end = offset.checked_add(len_u64).ok_or_else(|| {
-                format!("corrupted ROOT header: offset {offset} + len {len_u64} overflows u64")
-            })?;
-            if end > file_len {
-                return Err(format!(
+    let read_exact_at = |f: &mut std::fs::File,
+                         offset: u64,
+                         len: usize|
+     -> Result<Vec<u8>, String> {
+        let len_u64 = len as u64;
+        let end = offset.checked_add(len_u64).ok_or_else(|| {
+            format!("corrupted ROOT header: offset {offset} + len {len_u64} overflows u64")
+        })?;
+        if end > file_len {
+            return Err(format!(
                     "corrupted ROOT header: span [{offset}..{end}) exceeds file size ({file_len} bytes)"
                 ));
-            }
-            if len_u64 > alloc_cap {
-                return Err(format!(
+        }
+        if len_u64 > alloc_cap {
+            return Err(format!(
                     "ROOT allocation cap exceeded: refusing to read {len_u64} bytes (> configured {alloc_cap}-byte limit; set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)"
                 ));
-            }
-            f.seek(SeekFrom::Start(offset))
-                .map_err(|e| format!("corrupted ROOT header: seek to {offset} failed: {e}"))?;
-            let mut buf = vec![0u8; len];
-            f.read_exact(&mut buf).map_err(|e| {
-                format!("corrupted ROOT header: failed to read {len} bytes at {offset}: {e}")
-            })?;
-            Ok(buf)
-        };
+        }
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("corrupted ROOT header: seek to {offset} failed: {e}"))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(|e| {
+            format!("corrupted ROOT header: failed to read {len} bytes at {offset}: {e}")
+        })?;
+        Ok(buf)
+    };
 
     let read_u8 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u8, String> {
         let v = *b
@@ -2312,7 +2355,10 @@ pub fn validate_root_file_header_with_cap(
         Ok(String::from_utf8_lossy(bytes).into_owned())
     };
 
-    let check_byte_count = |raw_u32: u32, field: &str, check_vs_file: bool| -> Result<u64, String> {
+    let check_byte_count = |raw_u32: u32,
+                            field: &str,
+                            check_vs_file: bool|
+     -> Result<u64, String> {
         let signed = raw_u32 as i32;
         if signed < 0 {
             return Err(format!(
@@ -2340,7 +2386,9 @@ pub fn validate_root_file_header_with_cap(
 
     let check_nonneg_offset = |val: i64, field: &str| -> Result<u64, String> {
         if val < 0 {
-            return Err(format!("corrupted ROOT header: {field} is negative ({val})"));
+            return Err(format!(
+                "corrupted ROOT header: {field} is negative ({val})"
+            ));
         }
         let u = val as u64;
         if u > file_len {
@@ -2351,9 +2399,15 @@ pub fn validate_root_file_header_with_cap(
         Ok(u)
     };
 
-    let check_span = |offset: u64, len: u64, off_name: &str, len_name: &str| -> Result<(), String> {
+    let check_span = |offset: u64,
+                      len: u64,
+                      off_name: &str,
+                      len_name: &str|
+     -> Result<(), String> {
         let end = offset.checked_add(len).ok_or_else(|| {
-            format!("corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) overflows u64")
+            format!(
+                "corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) overflows u64"
+            )
         })?;
         if end > file_len {
             return Err(format!(
@@ -2452,17 +2506,23 @@ pub fn validate_root_file_header_with_cap(
         ));
     }
     let seek_free = check_nonneg_offset(seek_free_raw, "fSeekFree")?;
-    let nbytes_free = check_byte_count(read_u32(&head, &mut pos, "fNbytesFree")?, "fNbytesFree", true)?;
+    let nbytes_free = check_byte_count(
+        read_u32(&head, &mut pos, "fNbytesFree")?,
+        "fNbytesFree",
+        true,
+    )?;
     if nbytes_free > 0 && seek_free > 0 {
         check_span(seek_free, nbytes_free, "fSeekFree", "fNbytesFree")?;
     }
     let nfree = read_i32(&head, &mut pos, "fNfree")?;
     if nfree < 0 {
-        return Err(format!(
-            "corrupted ROOT header: negative fNfree ({nfree})"
-        ));
+        return Err(format!("corrupted ROOT header: negative fNfree ({nfree})"));
     }
-    let nbytes_name = check_byte_count(read_u32(&head, &mut pos, "fNbytesName")?, "fNbytesName", true)?;
+    let nbytes_name = check_byte_count(
+        read_u32(&head, &mut pos, "fNbytesName")?,
+        "fNbytesName",
+        true,
+    )?;
     check_span(begin, nbytes_name, "fBEGIN", "fNbytesName")?;
     let _units = read_u8(&head, &mut pos, "fUnits")?;
     let compress = read_i32(&head, &mut pos, "fCompress")?;
@@ -2477,7 +2537,11 @@ pub fn validate_root_file_header_with_cap(
         read_i32(&head, &mut pos, "fSeekInfo")? as i64
     };
     let seek_info = check_nonneg_offset(seek_info_raw, "fSeekInfo")?;
-    let nbytes_info = check_byte_count(read_u32(&head, &mut pos, "fNbytesInfo")?, "fNbytesInfo", true)?;
+    let nbytes_info = check_byte_count(
+        read_u32(&head, &mut pos, "fNbytesInfo")?,
+        "fNbytesInfo",
+        true,
+    )?;
     if nbytes_info > 0 {
         if seek_info == 0 {
             return Err(format!(
@@ -2491,7 +2555,12 @@ pub fn validate_root_file_header_with_cap(
         let mut ipos = 0usize;
         let info_key = parse_raw_key(&info_head, &mut ipos, "TStreamerInfo")?;
         if info_key.nbytes > 0 {
-            check_span(seek_info, info_key.nbytes, "fSeekInfo", "TStreamerInfo.fNbytes")?;
+            check_span(
+                seek_info,
+                info_key.nbytes,
+                "fSeekInfo",
+                "TStreamerInfo.fNbytes",
+            )?;
         }
     }
 
@@ -2593,11 +2662,14 @@ pub fn validate_root_file_header_with_cap(
             let ctx = format!("TKey[{ki}]");
             let key = parse_raw_key(&list_bytes, &mut kpos, &ctx)?;
             if key.nbytes == 0 {
-                return Err(format!(
-                    "corrupted ROOT header: {ctx}.fNbytes is zero"
-                ));
+                return Err(format!("corrupted ROOT header: {ctx}.fNbytes is zero"));
             }
-            check_span(key.seek_key, key.nbytes, &format!("{ctx}.fSeekKey"), &format!("{ctx}.fNbytes"))?;
+            check_span(
+                key.seek_key,
+                key.nbytes,
+                &format!("{ctx}.fSeekKey"),
+                &format!("{ctx}.fNbytes"),
+            )?;
             // Also verify the on-disk TKey header at key.seek_key is bounded.
             let peek_len = (key.nbytes as usize).min(256);
             let on_disk_bytes = read_exact_at(&mut file, key.seek_key, peek_len)?;
@@ -2641,10 +2713,7 @@ mod tests {
             parse_type("std::map<std::string, RooAbsData*>").ok(),
             Some(CppType::Stl {
                 kind: stl::MAP,
-                args: vec![
-                    CppType::StdString,
-                    CppType::Pointer("RooAbsData".into())
-                ]
+                args: vec![CppType::StdString, CppType::Pointer("RooAbsData".into())]
             })
         );
     }

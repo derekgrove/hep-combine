@@ -288,12 +288,13 @@ fn cli07_multipdf_fit_with_bounds_and_profile_scan_use_discrete_profiling() {
     let mut bounded_compiled = ws.compiled().clone();
     let poi_idx = bounded_compiled.model.primary_poi().unwrap();
     bounded_compiled.model.bounds[poi_idx] = (0.0, 5.0);
-    bounded_compiled.model.initial[poi_idx] = bounded_compiled.model.initial[poi_idx].clamp(0.0, 5.0);
+    bounded_compiled.model.initial[poi_idx] =
+        bounded_compiled.model.initial[poi_idx].clamp(0.0, 5.0);
     let plain_fit = fit_parametric(&bounded_compiled.model, &[], None, &hep_combine::quiet)
         .expect("plain parametric fit");
     let dm = DiscreteModel::from_compiled(&bounded_compiled).expect("DiscreteModel");
-    let discrete_fit = fit_discrete(&dm, &[], EnvelopeStrategy::Auto, &hep_combine::quiet)
-        .expect("discrete fit");
+    let discrete_fit =
+        fit_discrete(&dm, &[], EnvelopeStrategy::Auto, &hep_combine::quiet).expect("discrete fit");
     assert_eq!(
         discrete_fit.best_combo,
         vec![1],
@@ -307,11 +308,8 @@ fn cli07_multipdf_fit_with_bounds_and_profile_scan_use_discrete_profiling() {
     );
 
     // `api::fit` WITH `r_min` and `r_max` set MUST match `fit_discrete`, NOT `fit_parametric`!
-    let api_res = fit(
-        &ws,
-        &FitOptions::default().with_r_min(0.0).with_r_max(5.0),
-    )
-    .expect("api::fit with r_min/r_max on RooMultiPdf succeeds");
+    let api_res = fit(&ws, &FitOptions::default().with_r_min(0.0).with_r_max(5.0))
+        .expect("api::fit with r_min/r_max on RooMultiPdf succeeds");
     assert!(api_res.converged);
     assert!(
         (api_res.nll - discrete_fit.best_fit.nll).abs() < 1e-8,
@@ -332,7 +330,8 @@ fn cli07_multipdf_fit_with_bounds_and_profile_scan_use_discrete_profiling() {
     root_comp.model.bounds[r_idx] = (-1.0, 4.0);
     root_comp.model.initial[r_idx] = root_comp.model.initial[r_idx].clamp(-1.0, 4.0);
     let root_dm = DiscreteModel::from_compiled(&root_comp).unwrap();
-    let root_disc = fit_discrete(&root_dm, &[], EnvelopeStrategy::Auto, &hep_combine::quiet).unwrap();
+    let root_disc =
+        fit_discrete(&root_dm, &[], EnvelopeStrategy::Auto, &hep_combine::quiet).unwrap();
     let root_api = fit(
         &root_ws,
         &FitOptions::default().with_r_min(-1.0).with_r_max(4.0),
@@ -366,7 +365,10 @@ fn cli07_multipdf_fit_with_bounds_and_profile_scan_use_discrete_profiling() {
     .expect("api::envelope_scan succeeds");
     assert_eq!(scan.points.len(), env.points.len());
     assert_eq!(
-        scan.provenance.extra.get("discrete_profiling").map(String::as_str),
+        scan.provenance
+            .extra
+            .get("discrete_profiling")
+            .map(String::as_str),
         Some("envelope")
     );
     assert!(
@@ -411,12 +413,18 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
     let fit_orig = fit(&bm, &FitOptions::default()).expect("original quick_demo fit succeeds");
     assert!(fit_orig.converged);
     assert_eq!(fit_orig.provenance.shape_files.len(), 1);
-    assert_eq!(fit_orig.provenance.shape_files[0].sha256, expected_shapes_sha);
+    assert_eq!(
+        fit_orig.provenance.shape_files[0].sha256,
+        expected_shapes_sha
+    );
 
     let lim_orig = asymptotic_limits(&bm, &LimitsConfig::default().with_blind(true))
         .expect("original quick_demo limits succeed");
     assert_eq!(lim_orig.provenance.shape_files.len(), 1);
-    assert_eq!(lim_orig.provenance.shape_files[0].sha256, expected_shapes_sha);
+    assert_eq!(
+        lim_orig.provenance.shape_files[0].sha256,
+        expected_shapes_sha
+    );
 
     // `CLI-15`: modifying a shape file changes `RunProvenance::with_shape_files` digest.
     let dir = scratch_dir("cli15_shapes");
@@ -440,7 +448,9 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
     assert!(orig_n_templates > 0, "quick_demo must have shape templates");
     assert!(orig_n_bb > 0, "quick_demo must have autoMCStats BB bins");
 
-    let prune_opts = PruneOptions::default().with_min_lnn_effect(0.02).with_drop_empty_systematics(true);
+    let prune_opts = PruneOptions::default()
+        .with_min_lnn_effect(0.02)
+        .with_drop_empty_systematics(true);
     let (pruned, report) = bm
         .prune(&prune_opts)
         .expect("CLI-08: pruning shape+autoMCStats card must succeed");
@@ -511,7 +521,10 @@ fn cli08_and_cli15_shape_provenance_and_prune_preserve_templates_and_mcstats() {
         .prune(&prune_opts)
         .expect("in-memory fallback prune preserves templates & MC errors after disk removal");
     assert_eq!(pruned_mem.inner().templates.len(), orig_n_templates);
-    assert_eq!(pruned_mem.inner().bb.iter().filter(|&&b| b).count(), orig_n_bb);
+    assert_eq!(
+        pruned_mem.inner().bb.iter().filter(|&&b| b).count(),
+        orig_n_bb
+    );
     assert_ne!(pruned_mem.source_sha256(), loaded_tmp.source_sha256());
 
     let _ = std::fs::remove_dir_all(&dir);

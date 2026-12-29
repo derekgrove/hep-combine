@@ -88,11 +88,12 @@ fn audit_gradient(label: &str, model: &ParametricModel, params: &[f64]) {
 }
 
 fn fit_val(res: &hep_combine::fit::FitResult, name: &str) -> (f64, f64) {
-    let pos = res
-        .names
-        .iter()
-        .position(|n| n == name)
-        .unwrap_or_else(|| panic!("parameter '{name}' missing from FitResult ({:?})", res.names));
+    let pos = res.names.iter().position(|n| n == name).unwrap_or_else(|| {
+        panic!(
+            "parameter '{name}' missing from FitResult ({:?})",
+            res.names
+        )
+    });
     (res.values[pos], res.errors[pos])
 }
 
@@ -125,7 +126,10 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
         vec!["bkg_exp", "bkg_bern", "bkg_cheb", "bkg_pow"]
     );
     assert_eq!(
-        slot.candidates.iter().map(|c| c.n_params).collect::<Vec<_>>(),
+        slot.candidates
+            .iter()
+            .map(|c| c.n_params)
+            .collect::<Vec<_>>(),
         vec![Some(2.0), Some(4.0), Some(3.0), Some(2.0)]
     );
 
@@ -175,7 +179,13 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
     assert_close(nbkg, 6.9248524880, 1e-4, 1e-4, "hgg idx=0 nbkg");
     assert_close(nbkg_err, 2.7757506702, 1e-3, 1e-3, "hgg idx=0 nbkg_err");
     assert_close(lam, -0.0058190487, 1e-4, 5e-3, "hgg idx=0 bkg_exp_lam");
-    assert_close(lam_err, 0.0161727610, 8e-4, 3e-2, "hgg idx=0 bkg_exp_lam_err");
+    assert_close(
+        lam_err,
+        0.0161727610,
+        8e-4,
+        3e-2,
+        "hgg idx=0 bkg_exp_lam_err",
+    );
 
     // Switch active MultiPdf candidate to index 3 (`bkg_pow` RooGenericPdf) and match live PyROOT MLE!
     let m3 = cw.with_discrete_indices(&[3]).unwrap();
@@ -215,7 +225,11 @@ fn compile_hgg_multipdf_root_and_match_live_roofit() {
         "mass override MH",
     );
     assert!(cw_wgt.model.has_weighted_channels());
-    audit_gradient("hgg_multipdf data_wgt", &cw_wgt.model, &cw_wgt.model.initial);
+    audit_gradient(
+        "hgg_multipdf data_wgt",
+        &cw_wgt.model,
+        &cw_wgt.model.initial,
+    );
 
     let cw_hist = compile_workspace(
         &ws,
@@ -255,9 +269,9 @@ fn compile_all_individual_pdfs_in_hgg_workspace_match_pyroot_values() {
         ("bkg_bern", 0.265869),
         ("pdf_bfast2", 0.318848), // RooBernsteinFast<2> with implicit c0 = 1.0!
         ("bkg_cheb", 0.7325),
-        ("pdf_poly", 2.37563),    // RooPolynomial lowest_order = 1!
-        ("bkg_pow", 0.0951233),   // RooGenericPdf "TMath::Power(x[0]/100.0, x[1])"
-        ("pdf_hist", 9.7),        // RooHistPdf order-1 linear interpolation!
+        ("pdf_poly", 2.37563),  // RooPolynomial lowest_order = 1!
+        ("bkg_pow", 0.0951233), // RooGenericPdf "TMath::Power(x[0]/100.0, x[1])"
+        ("pdf_hist", 9.7),      // RooHistPdf order-1 linear interpolation!
     ];
 
     for &(pdf_name, expected_val) in expected_unnorm_at_177_5 {
@@ -274,9 +288,7 @@ fn compile_all_individual_pdfs_in_hgg_workspace_match_pyroot_values() {
         let ParametricChannel::Unbinned { components, .. } = &cw.model.channels[0] else {
             panic!("expected Unbinned channel for '{pdf_name}'");
         };
-        let got_unnorm = components[0]
-            .pdf
-            .eval_unnorm(&[177.5], &cw.model.initial);
+        let got_unnorm = components[0].pdf.eval_unnorm(&[177.5], &cw.model.initial);
 
         // Note: RooBreitWigner uses 1/((x-m)^2 + (w/2)^2), RooHistPdf density = count / bin_width (48.5 / 5 = 9.7).
         assert_close(
@@ -384,7 +396,13 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
     )
     .unwrap();
     let mu0_idx = cw_snap.model.index("mu0").unwrap();
-    assert_close(cw_snap.model.initial[mu0_idx], 125.0, 1e-12, 1e-12, "snap mu0");
+    assert_close(
+        cw_snap.model.initial[mu0_idx],
+        125.0,
+        1e-12,
+        1e-12,
+        "snap mu0",
+    );
     let nll_snap = cw_snap.model.nll(&cw_snap.model.initial);
     assert_close(
         nll_snap + sim_const_offset,
@@ -401,7 +419,11 @@ fn compile_simul_2d_root_with_snapshot_and_match_live_roofit() {
         1e-6,
         "simul_2d delta NLL (live - snap)",
     );
-    audit_gradient("simul_2d prefit_snap", &cw_snap.model, &cw_snap.model.initial);
+    audit_gradient(
+        "simul_2d prefit_snap",
+        &cw_snap.model,
+        &cw_snap.model.initial,
+    );
 
     // 3. Live RooFit Minuit2(eps=1e-8) MLE parity (mu0, y_mean, lam_ch2 free; dm/voigt/y_sig fixed).
     let fixed = vec![
@@ -520,7 +542,13 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     // Combine gives the exact continuous-Asimov Combine limits below, matching our GL8 Asimov to < 1e-3!
     let lim_cls =
         asymptotic_limits_parametric(&cw.model, &LimitsOptions::default(), &quiet).unwrap();
-    assert_close(lim_cls.observed.unwrap(), 0.6661, 1e-3, 1e-3, "t2w Combine CLs obs");
+    assert_close(
+        lim_cls.observed.unwrap(),
+        0.6661,
+        1e-3,
+        1e-3,
+        "t2w Combine CLs obs",
+    );
     let exp_cls_oracle = [0.1467, 0.2158, 0.3477, 0.5791, 0.9292];
     for (q, &exp_ref) in exp_cls_oracle.iter().enumerate() {
         assert_close(
@@ -539,8 +567,17 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
         &quiet,
     )
     .unwrap();
-    assert_close(lim_pmu.observed.unwrap(), 0.6502, 1e-3, 1e-3, "t2w Combine Pmu obs");
-    assert_eq!(lim_pmu.expected[0], 0.0, "t2w native Pmu exp[0] must be 0.0 (REV-STAT-03)");
+    assert_close(
+        lim_pmu.observed.unwrap(),
+        0.6502,
+        1e-3,
+        1e-3,
+        "t2w Combine Pmu obs",
+    );
+    assert_eq!(
+        lim_pmu.expected[0], 0.0,
+        "t2w native Pmu exp[0] must be 0.0 (REV-STAT-03)"
+    );
     let exp_pmu_oracle = [0.0334, 0.0792, 0.2676, 0.5510, 0.9183];
     for (q, &exp_ref) in exp_pmu_oracle.iter().enumerate().skip(1) {
         let rtol = if q == 4 { 7e-3 } else { 2e-3 };
@@ -555,7 +592,9 @@ fn compile_t2w_parametric_root_and_match_live_hep_combine_sig_limits() {
     // Legacy Combine compat mode reproduces Combine's squared exp-2 branch.
     let lim_pmu_legacy = asymptotic_limits_parametric(
         &cw.model,
-        &LimitsOptions::default().with_rule(LimitRule::Pmu).with_legacy_pmu_compat(true),
+        &LimitsOptions::default()
+            .with_rule(LimitRule::Pmu)
+            .with_legacy_pmu_compat(true),
         &quiet,
     )
     .unwrap();
@@ -595,7 +634,10 @@ fn hs3_v02_roundtrip_compilation_parity_exact_to_1e_10() {
 
     assert_eq!(cw_root.model.channels.len(), cw_hs3.model.channels.len());
     assert_eq!(cw_root.discrete_slots.len(), cw_hs3.discrete_slots.len());
-    assert_eq!(cw_root.model.constraints.len(), cw_hs3.model.constraints.len());
+    assert_eq!(
+        cw_root.model.constraints.len(),
+        cw_hs3.model.constraints.len()
+    );
 
     // Evaluate at identical parameter values mapped by name.
     let mut pt_root = cw_root.model.initial.clone();
@@ -916,7 +958,11 @@ data = "data_obs"
 
     // Fit candidate 0 (Dijet + Gaussian with AsymPow + LinearVar + bifur_gauss + Poisson constraint).
     let fit = fit_parametric(&cw.model, &[], None, &quiet).unwrap();
-    assert!(fit.converged, "declarative TOML fit failed: {}", fit.message);
+    assert!(
+        fit.converged,
+        "declarative TOML fit failed: {}",
+        fit.message
+    );
 }
 
 // =============================================================================
@@ -975,8 +1021,8 @@ pdf_index    discrete
     assert_eq!(cw_param.model.constraints.len(), 3);
 
     // Also verify `load_and_compile` routes `.txt` datacards identically!
-    let cw_auto = load_and_compile(&param_card_path, None, &CompileOptions::default(), &quiet)
-        .unwrap();
+    let cw_auto =
+        load_and_compile(&param_card_path, None, &CompileOptions::default(), &quiet).unwrap();
     assert_close(
         cw_auto.model.nll(&cw_auto.model.initial),
         cw_param.model.nll(&cw_param.model.initial),
@@ -1000,7 +1046,11 @@ pdf_index    discrete
         ("sig_n2".to_string(), 4.5),
     ];
     let fit_p = fit_parametric(&cw_param.model, &shape_fixed, None, &quiet).unwrap();
-    assert!(fit_p.converged, "parametric datacard fit failed: {}", fit_p.message);
+    assert!(
+        fit_p.converged,
+        "parametric datacard fit failed: {}",
+        fit_p.message
+    );
     let (_, r_err_param_only) = fit_val(&fit_p, "r");
 
     // --- 5B. Hybrid datacard: unbinned ch_param + counting ch_count sharing `r` and `lumi`! ---
@@ -1054,7 +1104,10 @@ pdf_index    discrete
         .iter()
         .filter(|c| c.index == lumi_idx)
         .count();
-    assert_eq!(lumi_constr_count, 1, "shared lumi constraint double-counted!");
+    assert_eq!(
+        lumi_constr_count, 1,
+        "shared lumi constraint double-counted!"
+    );
 
     let mut probe_h = cw_hyb.model.initial.clone();
     probe_h[cw_hyb.model.index("r").unwrap()] = 0.4;
@@ -1063,7 +1116,11 @@ pdf_index    discrete
     audit_gradient("hybrid datacard", &cw_hyb.model, &probe_h);
 
     let fit_h = fit_parametric(&cw_hyb.model, &shape_fixed, None, &quiet).unwrap();
-    assert!(fit_h.converged, "hybrid datacard fit failed: {}", fit_h.message);
+    assert!(
+        fit_h.converged,
+        "hybrid datacard fit failed: {}",
+        fit_h.message
+    );
     let (_, r_err_hybrid) = fit_val(&fit_h, "r");
     assert!(
         r_err_hybrid < r_err_param_only,
@@ -1157,8 +1214,18 @@ lumi         lnN   1.04  -
         .channel_expected_yields(0, &cw_norm.model.initial)
         .unwrap();
     assert_close(yields[0].1, 5.0, 1e-12, 1e-12, "sig yield (r=1)");
-    assert_close(yields[1].1, 20.0, 1e-12, 1e-12, "bkg yield (1 * bkg_pdf_norm)");
-    audit_gradient("datacard <pdf>_norm", &cw_norm.model, &cw_norm.model.initial);
+    assert_close(
+        yields[1].1,
+        20.0,
+        1e-12,
+        1e-12,
+        "bkg yield (1 * bkg_pdf_norm)",
+    );
+    audit_gradient(
+        "datacard <pdf>_norm",
+        &cw_norm.model,
+        &cw_norm.model.initial,
+    );
 
     let fit_norm = fit_parametric(&cw_norm.model, &[], None, &quiet).unwrap();
     assert!(fit_norm.converged);
@@ -1445,5 +1512,9 @@ fn compile_binned_datahist_unwraps_parametric_shape_bin_pdf() {
         }
         other => panic!("expected BinnedParametric, got {other:?}"),
     }
-    audit_gradient("unwrapped ParametricShapeBinPdf", &cw.model, &cw.model.initial);
+    audit_gradient(
+        "unwrapped ParametricShapeBinPdf",
+        &cw.model,
+        &cw.model.initial,
+    );
 }

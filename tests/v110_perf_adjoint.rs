@@ -39,7 +39,8 @@ fn build_synth_shape_model(
     for b in 0..n_bins {
         let x = (b as f64 + 0.5) / n_bins as f64;
         let bkg = 2000.0 / n_bins as f64 * 10.0 * (-2.0 * x).exp() + 2.0;
-        let mut sig = 300.0 / n_bins as f64 * 10.0 * (-0.5 * ((x - 0.5) / 0.1).powi(2)).exp() + 0.25;
+        let mut sig =
+            300.0 / n_bins as f64 * 10.0 * (-0.5 * ((x - 0.5) / 0.1).powi(2)).exp() + 0.25;
         if with_crop_or_zero_h0 && b == 0 {
             // In log mode this exercises h0[b] == 0.0; in vertical mode strong negative morph crops below 1e-9.
             sig = if log { 0.0 } else { 0.02 };
@@ -371,10 +372,7 @@ fn rev_num07_adjoint_gradient_exact_parity_all_modes_and_morph_counts() {
                 let p = make_mixed_eval_point(&model);
 
                 let (nll, grad) = model.nll_and_grad(&p);
-                assert!(
-                    nll.is_finite(),
-                    "{mode_name}/{kind}/M={m}: non-finite NLL"
-                );
+                assert!(nll.is_finite(), "{mode_name}/{kind}/M={m}: non-finite NLL");
 
                 // (a) Exact comparison vs explicit t.shape(params, Some(k)) reference (< 1e-12 relative, < 1e-13 norm-scaled!)
                 let grad_ref = full_reference_grad_via_t_shape(&model, &p);
@@ -432,8 +430,10 @@ fn rev_num07_adjoint_gradient_exact_parity_all_modes_and_morph_counts() {
                     let cfd = (model.nll(&up) - model.nll(&dn)) / (up[k] - dn[k]);
 
                     let scale = grad[k].abs().max(fd.abs()).max(1.0);
-                    let rich_tol = (1e-10 * scale).max(64.0 * nll.abs().max(1.0) * f64::EPSILON / h_rich);
-                    let cfd_tol = (1e-6 * scale).max(64.0 * nll.abs().max(1.0) * f64::EPSILON / h_cfd);
+                    let rich_tol =
+                        (1e-10 * scale).max(64.0 * nll.abs().max(1.0) * f64::EPSILON / h_rich);
+                    let cfd_tol =
+                        (1e-6 * scale).max(64.0 * nll.abs().max(1.0) * f64::EPSILON / h_cfd);
                     assert!(
                         (grad[k] - fd).abs() <= rich_tol && (grad[k] - cfd).abs() <= cfd_tol,
                         "{mode_name}/{kind}/M={m}: param[{}] ({}) analytic={:.15e} vs richardson_fd={:.15e} (diff={:.3e}, tol={:.3e}), cfd={:.15e} (diff={:.3e}, tol={:.3e})",
@@ -463,8 +463,7 @@ fn rev_num07_sub_1e11_fd_parity_on_moderate_yield_templates() {
         ("Unnormalized", TemplateMode::Unnormalized),
     ] {
         for &log in &[false, true] {
-            let mut model =
-                build_synth_shape_model(6, 8, mode, log, true, true, true, false);
+            let mut model = build_synth_shape_model(6, 8, mode, log, true, true, true, false);
             // Scale down yields & observations by 1000x so |NLL| is small (~10-50)
             for v in &mut model.n_obs {
                 *v = (*v / 1000.0).round();
@@ -504,16 +503,8 @@ fn rev_num07_smooth_boundary_crop_floor_masked_and_bb_lite_edge_cases() {
     // 2. Active crop floor (bin 0 of sig clamped at 1e-9 -> zero derivative contribution from bin 0)
     // 3. Zero-count bin with BB-lite pinned at mu = 0 AND unpinned zero-count bin
     // 4. Masked channel bins (pull = 0 -> zero gradient contribution)
-    let mut model = build_synth_shape_model(
-        8,
-        8,
-        TemplateMode::Density,
-        false,
-        true,
-        true,
-        true,
-        false,
-    );
+    let mut model =
+        build_synth_shape_model(8, 8, TemplateMode::Density, false, true, true, true, false);
     // Mask bin 3
     model.channel_mask[3] = true;
 
@@ -605,9 +596,26 @@ fn best_time_per_call<F: FnMut()>(reps: usize, inner: usize, mut f: F) -> f64 {
 #[test]
 #[ignore = "wall-clock benchmark; run with --ignored"]
 fn rev_num07_measured_linear_scaling_m8_to_m64_over_50_bins() {
-    let m8 = build_synth_shape_model(50, 8, TemplateMode::Density, false, true, false, false, false);
-    let m64 =
-        build_synth_shape_model(50, 64, TemplateMode::Density, false, true, false, false, false);
+    let m8 = build_synth_shape_model(
+        50,
+        8,
+        TemplateMode::Density,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
+    let m64 = build_synth_shape_model(
+        50,
+        64,
+        TemplateMode::Density,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
     let p8 = make_mixed_eval_point(&m8);
     let p64 = make_mixed_eval_point(&m64);
 
@@ -627,8 +635,12 @@ fn rev_num07_measured_linear_scaling_m8_to_m64_over_50_bins() {
     );
 
     // Also verify Krylov HVP scales linearly O(M B)
-    let v8: Vec<f64> = (0..p8.len()).map(|i| if i % 2 == 0 { 0.5 } else { -0.3 }).collect();
-    let v64: Vec<f64> = (0..p64.len()).map(|i| if i % 2 == 0 { 0.5 } else { -0.3 }).collect();
+    let v8: Vec<f64> = (0..p8.len())
+        .map(|i| if i % 2 == 0 { 0.5 } else { -0.3 })
+        .collect();
+    let v64: Vec<f64> = (0..p64.len())
+        .map(|i| if i % 2 == 0 { 0.5 } else { -0.3 })
+        .collect();
     let th8 = best_time_per_call(7, 150, || {
         std::hint::black_box(hvp(&m8, &p8, &v8));
     });
@@ -652,11 +664,41 @@ fn rev_num07_measured_linear_scaling_m8_to_m64_over_50_bins() {
 #[test]
 fn krylov_hvp_consistency_on_multi_morph_shape_cards() {
     let configs = [
-        ("Density/Vertical/M=16/BB", TemplateMode::Density, false, 16, true),
-        ("Density/LogVertical/M=16/BB", TemplateMode::Density, true, 16, true),
-        ("Events/Vertical/M=16", TemplateMode::Events, false, 16, false),
-        ("Unnormalized/LogVertical/M=16", TemplateMode::Unnormalized, true, 16, false),
-        ("Density/Vertical/M=64/BB", TemplateMode::Density, false, 64, true),
+        (
+            "Density/Vertical/M=16/BB",
+            TemplateMode::Density,
+            false,
+            16,
+            true,
+        ),
+        (
+            "Density/LogVertical/M=16/BB",
+            TemplateMode::Density,
+            true,
+            16,
+            true,
+        ),
+        (
+            "Events/Vertical/M=16",
+            TemplateMode::Events,
+            false,
+            16,
+            false,
+        ),
+        (
+            "Unnormalized/LogVertical/M=16",
+            TemplateMode::Unnormalized,
+            true,
+            16,
+            false,
+        ),
+        (
+            "Density/Vertical/M=64/BB",
+            TemplateMode::Density,
+            false,
+            64,
+            true,
+        ),
     ];
     let mut rng = Rng::new(0x110_AD10);
 
@@ -714,9 +756,19 @@ fn krylov_hvp_consistency_on_multi_morph_shape_cards() {
     }
 
     // End-to-end fit vs fit_krylov parity on a 24-morph shape + BB-lite model
-    let model = build_synth_shape_model(20, 24, TemplateMode::Density, false, true, false, false, false);
+    let model = build_synth_shape_model(
+        20,
+        24,
+        TemplateMode::Density,
+        false,
+        true,
+        false,
+        false,
+        false,
+    );
     let f_res = fit(&model, &[], None, &quiet).expect("fit shape M=24");
-    let k_res = fit_krylov(&model, &[], None, &KrylovOptions::default(), &quiet).expect("fit_krylov shape M=24");
+    let k_res = fit_krylov(&model, &[], None, &KrylovOptions::default(), &quiet)
+        .expect("fit_krylov shape M=24");
     assert!(f_res.converged, "fit M=24 failed: {}", f_res.message);
     assert!(k_res.converged, "fit_krylov M=24 failed: {}", k_res.message);
     assert!(
@@ -766,8 +818,7 @@ R_big   rateParam b3 bkg 3e7  [0,1e9]
     assert!(
         res.converged,
         "mixed extreme-scale fit must converge: {} (edm={:e})",
-        res.message,
-        res.edm
+        res.message, res.edm
     );
 
     let expected: &[(&str, f64, f64)] = &[
@@ -833,8 +884,7 @@ R_big   rateParam b3 bkg {init3} [0,{hi3}]
     assert!(
         res_ext.converged,
         "coupled extreme-scale fit failed: {} (edm={:e})",
-        res_ext.message,
-        res_ext.edm
+        res_ext.message, res_ext.edm
     );
 
     assert!(
@@ -906,8 +956,11 @@ R_mid   rateParam b2    bkg 2.5  [0,100]
 R_big   rateParam b3    bkg 3e7  [0,1e9]
 R_zero  rateParam empty bkg 0.1  [0,10]
 ";
-    let m_ext16 =
-        Model::new(&datacard::parse("ext16_mixed.txt", ext16_mixed_txt).unwrap(), None).unwrap();
+    let m_ext16 = Model::new(
+        &datacard::parse("ext16_mixed.txt", ext16_mixed_txt).unwrap(),
+        None,
+    )
+    .unwrap();
     let res_ext16 = fit(&m_ext16, &[], None, &quiet).expect("fit ext16+mixed");
     assert!(
         res_ext16.converged,

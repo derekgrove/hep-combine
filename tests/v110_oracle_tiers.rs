@@ -38,7 +38,9 @@ use hep_combine::multidim::{multi_dim_fit, MultiDimAlgo, MultiDimOptions};
 use hep_combine::parametric::asymptotic_limits_parametric;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec};
 use hep_combine::stats::{limits_with, significance_with, LimitsOptions, SignificanceOptions};
-use hep_combine::toys::hybrid_new::{eval_hypo_test, hybrid_new_limit, HybridNewOptions, HybridRule};
+use hep_combine::toys::hybrid_new::{
+    eval_hypo_test, hybrid_new_limit, HybridNewOptions, HybridRule,
+};
 use hep_combine::workspace::compile::{
     compile_parametric_datacard, compile_workspace, CompileOptions,
 };
@@ -133,7 +135,13 @@ fn verify_significance_binned(
     let ranged = model.with_combine_ranges(card);
     let sig = significance_with(&ranged, &SignificanceOptions::default(), &quiet)
         .unwrap_or_else(|e| panic!("{id}: significance_with failed: {e}"));
-    assert_close(sig.significance, want_z, atol, 5e-3, &format!("{id} significance Z"));
+    assert_close(
+        sig.significance,
+        want_z,
+        atol,
+        5e-3,
+        &format!("{id} significance Z"),
+    );
 }
 
 fn verify_multidim_singles(id: &str, model: &Model, entry: &Value) {
@@ -153,7 +161,11 @@ fn verify_multidim_singles(id: &str, model: &Model, entry: &Value) {
         .map(|p| p["name"].as_str().expect("poi.name").to_string())
         .collect();
 
-    let opts = MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_parameters(poi_names.clone()).with_float_other_pois(poi_names.len() > 1).with_combine_exact_68(true);
+    let opts = MultiDimOptions::default()
+        .with_algo(MultiDimAlgo::Singles)
+        .with_parameters(poi_names.clone())
+        .with_float_other_pois(poi_names.len() > 1)
+        .with_combine_exact_68(true);
     let res = multi_dim_fit(&m, &opts, &quiet)
         .unwrap_or_else(|e| panic!("{id}: multi_dim_fit singles failed: {e}"));
 
@@ -215,7 +227,13 @@ fn verify_fit_diagnostics_r(id: &str, model: &Model, entry: &Value) {
     let fit_s = diag.fit_s.as_ref().expect("fit_s present");
     assert!(fit_s.result.converged, "{id}: fit_s did not converge");
     let r_hat = fit_s.result.point[m.primary_poi()];
-    assert_close(r_hat, want_r, best_atol, 5e-3, &format!("{id} FitDiagnostics r_hat"));
+    assert_close(
+        r_hat,
+        want_r,
+        best_atol,
+        5e-3,
+        &format!("{id} FitDiagnostics r_hat"),
+    );
     if let (Some(got_lo), Some(want_lo)) = (diag.r_err_68_lo, ref_fd["err_lo"].as_f64()) {
         assert_close(
             got_lo,
@@ -298,7 +316,10 @@ fn manifest_provenance_and_fixture_integrity() {
             "oracle '{id}': card '{}' missing",
             card
         );
-        for aux in entry["auxiliary_files"].as_array().expect("auxiliary_files") {
+        for aux in entry["auxiliary_files"]
+            .as_array()
+            .expect("auxiliary_files")
+        {
             let rel = aux.as_str().expect("aux path string");
             assert!(
                 repo_path(rel).is_file(),
@@ -310,11 +331,17 @@ fn manifest_provenance_and_fixture_integrity() {
             "oracle '{id}': commands must be non-empty"
         );
         assert!(
-            !entry["audit_refs"].as_array().expect("audit_refs").is_empty(),
+            !entry["audit_refs"]
+                .as_array()
+                .expect("audit_refs")
+                .is_empty(),
             "oracle '{id}': audit_refs must be non-empty"
         );
         assert!(
-            !entry["tolerances"].as_object().expect("tolerances").is_empty(),
+            !entry["tolerances"]
+                .as_object()
+                .expect("tolerances")
+                .is_empty(),
             "oracle '{id}': tolerances must be non-empty"
         );
     }
@@ -411,8 +438,20 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
         let analytic_err = ref_fd["analytic_linear_fit_b_err"].as_f64().unwrap();
         let [fb_val, fb_err] = diag.fit_b.yields.bins[0].total_background;
         assert_close(fb_val, fb_ref, 1e-4, y_rtol, "bb.txt fit_b bkg");
-        assert_close(fb_err, fb_err_ref, 1e-4, e_rtol, "bb.txt fit_b bkg err vs Combine");
-        assert_close(fb_err, analytic_err, 1e-3, 5e-3, "bb.txt fit_b bkg err vs analytic");
+        assert_close(
+            fb_err,
+            fb_err_ref,
+            1e-4,
+            e_rtol,
+            "bb.txt fit_b bkg err vs Combine",
+        );
+        assert_close(
+            fb_err,
+            analytic_err,
+            1e-3,
+            5e-3,
+            "bb.txt fit_b bkg err vs analytic",
+        );
     }
 
     // 4B. Masked SR FitDiagnostics (`EXT-13`): matches Combine AND invariant to hidden SR data!
@@ -430,8 +469,8 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
             let shapes_dst = dir.join("shapes.root");
             std::fs::copy(&card_src, &card_dst).expect("copy card.txt");
             std::fs::copy(shapes_src, &shapes_dst).expect("copy shapes.root");
-            let (_, mut model) = load(card_dst.to_str().unwrap(), "125", &quiet)
-                .expect("load masked SR card");
+            let (_, mut model) =
+                load(card_dst.to_str().unwrap(), "125", &quiet).expect("load masked SR card");
             model.set_channel_masked(masked_ch, true);
             let diag = fit_diagnostics_options(&model, &FitDiagnosticsOptions::default(), &quiet)
                 .expect("masked fit_diagnostics");
@@ -489,8 +528,20 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
                 e_rtol,
                 &format!("EXT-13 CR bin{k} err"),
             );
-            assert_close(v1, v2, inv_atol, 0.0, &format!("EXT-13 CR bin{k} val invariance"));
-            assert_close(e1, e2, inv_atol, 0.0, &format!("EXT-13 CR bin{k} err invariance"));
+            assert_close(
+                v1,
+                v2,
+                inv_atol,
+                0.0,
+                &format!("EXT-13 CR bin{k} val invariance"),
+            );
+            assert_close(
+                e1,
+                e2,
+                inv_atol,
+                0.0,
+                &format!("EXT-13 CR bin{k} err invariance"),
+            );
         }
         for (k, &b) in sr_bins.iter().enumerate() {
             let [v1, e1] = d1.fit_b.yields.bins[b].total_background;
@@ -517,8 +568,20 @@ fn oracle_tier_postfit_and_masked_channel_diagnostics() {
                 &format!("EXT-13 SR bin{k} err vs analytic"),
             );
             // Critical EXT-13 invariance: hidden SR observations MUST NOT leak into SR bands!
-            assert_close(v1, v2, inv_atol, 0.0, &format!("EXT-13 SR bin{k} val invariance"));
-            assert_close(e1, e2, inv_atol, 0.0, &format!("EXT-13 SR bin{k} err invariance"));
+            assert_close(
+                v1,
+                v2,
+                inv_atol,
+                0.0,
+                &format!("EXT-13 SR bin{k} val invariance"),
+            );
+            assert_close(
+                e1,
+                e2,
+                inv_atol,
+                0.0,
+                &format!("EXT-13 SR bin{k} err invariance"),
+            );
         }
     }
 }
@@ -583,10 +646,16 @@ fn oracle_tier_hybrid_new_live_combine() {
     let lim_rtol = entry["tolerances"]["limit_rel"].as_f64().unwrap();
 
     // 6A. Single-point CLs at the asymptotic limit r = 4.5682
-    let sp_opts = HybridNewOptions::default().with_toys_per_point(1000).with_full_b_toys(true).with_seed(123456);
+    let sp_opts = HybridNewOptions::default()
+        .with_toys_per_point(1000)
+        .with_full_b_toys(true)
+        .with_seed(123456);
     let pt = eval_hypo_test(&ranged, sp_r, &sp_opts).expect("HybridNew eval_hypo_test");
     let (cls_got, cls_err) = pt.metric(HybridRule::Cls);
-    assert!(cls_err > 0.0 && cls_err < 0.02, "unexpected CLs err {cls_err}");
+    assert!(
+        cls_err > 0.0 && cls_err < 0.02,
+        "unexpected CLs err {cls_err}"
+    );
     assert_close(
         cls_got,
         want_cls,
@@ -596,7 +665,12 @@ fn oracle_tier_hybrid_new_live_combine() {
     );
 
     // 6B. Full observed limit search
-    let lim_opts = HybridNewOptions::default().with_toys_per_point(400).with_seed(123456).with_r_abs_acc(0.05).with_r_rel_acc(0.02).with_cls_acc(0.005);
+    let lim_opts = HybridNewOptions::default()
+        .with_toys_per_point(400)
+        .with_seed(123456)
+        .with_r_abs_acc(0.05)
+        .with_r_rel_acc(0.02)
+        .with_cls_acc(0.005);
     let res = hybrid_new_limit(&ranged, &lim_opts, &quiet).expect("HybridNew observed limit");
     assert!(res.observed.is_finite() && res.observed > 0.0);
     assert_close(
@@ -668,7 +742,13 @@ fn oracle_tier_discrete_multipdf_t2w() {
     let want_r = entry["reference"]["fit_diagnostics"]["best_fit_r"]
         .as_f64()
         .unwrap();
-    assert_close(r_hat, want_r, best_atol, 5e-3, "discrete_multipdf_t2w r_hat");
+    assert_close(
+        r_hat,
+        want_r,
+        best_atol,
+        5e-3,
+        "discrete_multipdf_t2w r_hat",
+    );
 
     // Envelope significance
     let sig = envelope_significance(
@@ -679,7 +759,13 @@ fn oracle_tier_discrete_multipdf_t2w() {
     )
     .expect("envelope_significance");
     let want_z = entry["reference"]["significance"]["z"].as_f64().unwrap();
-    assert_close(sig.significance, want_z, sig_atol, 5e-3, "discrete_multipdf_t2w Z");
+    assert_close(
+        sig.significance,
+        want_z,
+        sig_atol,
+        5e-3,
+        "discrete_multipdf_t2w Z",
+    );
 
     // Envelope asymptotic limits
     let lim = envelope_limits(
@@ -760,7 +846,10 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
             .get(cname)
             .unwrap_or_else(|| panic!("{label}: missing observation for channel '{cname}'"));
         let samples = ch["samples"].as_array().expect("channel.samples");
-        assert!(!samples.is_empty(), "{label}: channel '{cname}' has no samples");
+        assert!(
+            !samples.is_empty(),
+            "{label}: channel '{cname}' has no samples"
+        );
         for s in samples {
             let sname = s["name"].as_str().expect("sample.name");
             let sdata = s["data"].as_array().expect("sample.data");
@@ -771,7 +860,10 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
             );
             for v in sdata {
                 let x = v.as_f64().expect("sample datum finite");
-                assert!(x.is_finite() && x >= 0.0, "{label}: invalid sample data {x}");
+                assert!(
+                    x.is_finite() && x >= 0.0,
+                    "{label}: invalid sample data {x}"
+                );
             }
             let mods = s["modifiers"].as_array().expect("sample.modifiers");
             for m in mods {
@@ -826,9 +918,7 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
         }
     }
 
-    let measurements = doc["measurements"]
-        .as_array()
-        .expect("measurements array");
+    let measurements = doc["measurements"].as_array().expect("measurements array");
     assert!(!measurements.is_empty(), "{label}: measurements empty");
     let cfg = measurements[0]["config"].as_object().expect("config obj");
     let poi = cfg["poi"].as_str().expect("config.poi");
@@ -846,12 +936,19 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
         if pname == "lumi" {
             has_lumi_cfg = true;
         }
-        let init_val = p.get("inits").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(Value::as_f64);
+        let init_val = p
+            .get("inits")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(Value::as_f64);
         if let Some(inits) = p.get("inits") {
             let arr = inits.as_array().expect("inits array");
             assert!(!arr.is_empty());
             for v in arr {
-                assert!(v.as_f64().is_some_and(f64::is_finite), "{label}: non-finite init");
+                assert!(
+                    v.as_f64().is_some_and(f64::is_finite),
+                    "{label}: non-finite init"
+                );
             }
         }
         if let Some(bounds) = p.get("bounds") {
@@ -860,13 +957,16 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
             for pair in arr {
                 let pa = pair.as_array().expect("bound pair [lo, hi]");
                 assert_eq!(pa.len(), 2);
-                let lo = pa[0]
-                    .as_f64()
-                    .unwrap_or_else(|| panic!("{label}: param '{pname}' bound lo must be finite number (no null)"));
-                let hi = pa[1]
-                    .as_f64()
-                    .unwrap_or_else(|| panic!("{label}: param '{pname}' bound hi must be finite number (no null)"));
-                assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "{label}: invalid bounds [{lo}, {hi}]");
+                let lo = pa[0].as_f64().unwrap_or_else(|| {
+                    panic!("{label}: param '{pname}' bound lo must be finite number (no null)")
+                });
+                let hi = pa[1].as_f64().unwrap_or_else(|| {
+                    panic!("{label}: param '{pname}' bound hi must be finite number (no null)")
+                });
+                assert!(
+                    lo.is_finite() && hi.is_finite() && lo <= hi,
+                    "{label}: invalid bounds [{lo}, {hi}]"
+                );
                 if let Some(iv) = init_val {
                     assert!(
                         iv >= lo && iv <= hi,
@@ -877,17 +977,22 @@ fn assert_valid_pyhf_v100_schema(label: &str, doc: &Value) {
         }
     }
     if lumi_count > 0 {
-        assert!(has_lumi_cfg, "{label}: lumi modifier requires lumi entry in measurements");
+        assert!(
+            has_lumi_cfg,
+            "{label}: lumi modifier requires lumi entry in measurements"
+        );
     }
 }
 
 fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64) {
     // 1. Best-fit POI and profile NLL difference relative to r = 0
-    let f_orig = fit(orig, &[], None, &quiet)
-        .unwrap_or_else(|e| panic!("{label}: orig fit failed: {e}"));
-    let f_rt =
-        fit(rt, &[], None, &quiet).unwrap_or_else(|e| panic!("{label}: rt fit failed: {e}"));
-    assert!(f_orig.converged && f_rt.converged, "{label}: convergence failed");
+    let f_orig =
+        fit(orig, &[], None, &quiet).unwrap_or_else(|e| panic!("{label}: orig fit failed: {e}"));
+    let f_rt = fit(rt, &[], None, &quiet).unwrap_or_else(|e| panic!("{label}: rt fit failed: {e}"));
+    assert!(
+        f_orig.converged && f_rt.converged,
+        "{label}: convergence failed"
+    );
     let r_orig = f_orig.point[orig.primary_poi()];
     let r_rt = f_rt.point[rt.primary_poi()];
     assert_close(r_rt, r_orig, tol, tol, &format!("{label} r_hat"));
@@ -896,7 +1001,13 @@ fn verify_model_inference_parity(label: &str, orig: &Model, rt: &Model, tol: f64
     let f0_rt = fit(rt, &[(rt.poi.clone(), 0.0)], None, &quiet).unwrap();
     let dnll_orig = f0_orig.nll - f_orig.nll;
     let dnll_rt = f0_rt.nll - f_rt.nll;
-    assert_close(dnll_rt, dnll_orig, tol, tol, &format!("{label} delta_nll(0)"));
+    assert_close(
+        dnll_rt,
+        dnll_orig,
+        tol,
+        tol,
+        &format!("{label} delta_nll(0)"),
+    );
 
     // 2. Asymptotic CLs limits (observed + all 5 expected quantiles)
     let l_orig = limits_with(orig, &LimitsOptions::default(), &quiet)
@@ -1044,8 +1155,8 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
         let abs = repo_path(rel);
         let abs_str = abs.to_str().unwrap();
         let raw_card = read(abs_str).unwrap_or_else(|e| panic!("{tag}: read failed: {e}"));
-        let (_, orig_model) = load(abs_str, mass, &quiet)
-            .unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
+        let (_, orig_model) =
+            load(abs_str, mass, &quiet).unwrap_or_else(|e| panic!("{tag}: load failed: {e}"));
 
         // --- A. HS3 v0.2 direct export, byte-identical determinism, & < 1e-6 parity ---
         let hs3_a = datacard_to_hs3(&raw_card, mass, tag)
@@ -1067,11 +1178,15 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
                 if let Some(axes) = dom.get("axes").and_then(Value::as_array) {
                     for ax in axes {
                         assert!(
-                            ax.get("min").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                            ax.get("min")
+                                .and_then(Value::as_f64)
+                                .is_some_and(f64::is_finite),
                             "{tag}: HS3 domain axis min must be finite number, got {ax}"
                         );
                         assert!(
-                            ax.get("max").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                            ax.get("max")
+                                .and_then(Value::as_f64)
+                                .is_some_and(f64::is_finite),
                             "{tag}: HS3 domain axis max must be finite number, got {ax}"
                         );
                     }
@@ -1091,10 +1206,12 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
 
         // --- B. pyhf v1.0.0 direct export, schema validation, determinism, & round-trip parity ---
         if let Some(needle) = expect_pyhf_err {
-            let e1 = datacard_to_pyhf(&raw_card, mass)
-                .expect_err(&format!("{tag}: expected loud pyhf Err mentioning '{needle}'"));
-            let e2 = model_to_pyhf(&orig_model)
-                .expect_err(&format!("{tag}: expected loud model_to_pyhf Err mentioning '{needle}'"));
+            let e1 = datacard_to_pyhf(&raw_card, mass).expect_err(&format!(
+                "{tag}: expected loud pyhf Err mentioning '{needle}'"
+            ));
+            let e2 = model_to_pyhf(&orig_model).expect_err(&format!(
+                "{tag}: expected loud model_to_pyhf Err mentioning '{needle}'"
+            ));
             assert!(
                 e1.contains(needle) && e2.contains(needle),
                 "{tag}: expected pyhf Err mentioning '{needle}', got '{e1}' / '{e2}'"
@@ -1134,7 +1251,12 @@ fn hs3_v02_and_pyhf_v100_roundtrip_parity_and_determinism() {
                 .unwrap_or_else(|e| panic!("{tag}: pyhf_to_datacard failed: {e}"));
             let m_dc = Model::new(&dc_rt, None)
                 .unwrap_or_else(|e| panic!("{tag}: Model::new(pyhf_to_datacard) failed: {e}"));
-            verify_model_inference_parity(&format!("{tag} pyhf->Datacard"), &orig_model, &m_dc, 1e-6);
+            verify_model_inference_parity(
+                &format!("{tag} pyhf->Datacard"),
+                &orig_model,
+                &m_dc,
+                1e-6,
+            );
         }
     }
 }
@@ -1171,7 +1293,12 @@ bkg_scale    param   1.0 0.15
     );
     let hs3_refused = datacard_to_hs3(&card_refused, "125", "in_mem_constrained").unwrap();
     let hs3_refused_rt = import_model_from_hs3_json(&hs3_refused).unwrap();
-    verify_model_inference_parity("in_mem constrained HS3", &orig_refused, &hs3_refused_rt, 1e-6);
+    verify_model_inference_parity(
+        "in_mem constrained HS3",
+        &orig_refused,
+        &hs3_refused_rt,
+        1e-6,
+    );
 
     // 2. Unconstrained `bkg_scale` rateParam + Gaussian-constrained `lumi` rateParam + asymmetric lnN
     //    round-trip cleanly through pyhf, pyhf_to_datacard, and HS3!
@@ -1241,8 +1368,12 @@ fn pyhf_and_hs3_standard_multibin_shape_morph_bb_rateparam_exact_roundtrip() {
     let sr = top.add_directory("SR", Directory::new()).unwrap();
     sr.add_histogram(make_h("data_obs", &[56.0, 44.0, 29.0, 14.0], &[0.0; 4]))
         .unwrap();
-    sr.add_histogram(make_h("sig", &[3.0, 6.0, 5.0, 2.0], &[0.2, 0.3, 0.25, 0.15]))
-        .unwrap();
+    sr.add_histogram(make_h(
+        "sig",
+        &[3.0, 6.0, 5.0, 2.0],
+        &[0.2, 0.3, 0.25, 0.15],
+    ))
+    .unwrap();
     sr.add_histogram(make_h(
         "sig_jesUp",
         &[2.8, 6.4, 5.6, 2.4],
@@ -1255,8 +1386,12 @@ fn pyhf_and_hs3_standard_multibin_shape_morph_bb_rateparam_exact_roundtrip() {
         &[0.2, 0.3, 0.25, 0.15],
     ))
     .unwrap();
-    sr.add_histogram(make_h("bkg", &[50.0, 35.0, 22.0, 10.0], &[2.5, 2.0, 1.5, 1.0]))
-        .unwrap();
+    sr.add_histogram(make_h(
+        "bkg",
+        &[50.0, 35.0, 22.0, 10.0],
+        &[2.5, 2.0, 1.5, 1.0],
+    ))
+    .unwrap();
     sr.add_histogram(make_h(
         "bkg_jesUp",
         &[54.0, 36.0, 21.0, 9.0],

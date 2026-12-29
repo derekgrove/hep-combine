@@ -293,7 +293,12 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
 
         let overlay = DataOverlay {
             n_obs: vec![51.0, 58.0, 39.0, 44.0, 123.0],
-            gobs: base.gobs.iter().enumerate().map(|(i, &g)| g + 0.05 * ((i % 3) as f64 - 1.0)).collect(),
+            gobs: base
+                .gobs
+                .iter()
+                .enumerate()
+                .map(|(i, &g)| g + 0.05 * ((i % 3) as f64 - 1.0))
+                .collect(),
             bb_gobs: vec![0.1, -0.2, 0.15, -0.05, 0.2],
         };
         let m_data = base.with_data(
@@ -307,9 +312,7 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
         assert!(base.shares_structure(&m_data2));
         assert_eq!(m_data2.data_overlay(), overlay);
 
-        let m_bounds = base
-            .try_with_poi_bounds(-1.0, 5.0)
-            .expect("valid bounds");
+        let m_bounds = base.try_with_poi_bounds(-1.0, 5.0).expect("valid bounds");
         assert!(base.shares_structure(&m_bounds));
         let m_try_bounds = base.try_with_poi_bounds(-1.0, 5.0).expect("valid bounds");
         assert!(base.shares_structure(&m_try_bounds));
@@ -415,7 +418,10 @@ fn arch01_arc_sharing_cow_detach_overlays_and_scratch_parity() {
             bb_gobs: vec![0.0],
         };
         assert!(base.nll_with_data(&params, &bad_overlay).is_nan());
-        assert!(base.nll_and_grad_with_data(&params, &bad_overlay).0.is_nan());
+        assert!(base
+            .nll_and_grad_with_data(&params, &bad_overlay)
+            .0
+            .is_nan());
     }
 }
 
@@ -462,7 +468,13 @@ fn arch01_clone_and_with_data_speedup_over_deep_structure_copy() {
     let r_idx = n_lnn;
     let cell_yield_scale: Vec<YieldScale> = is_signal
         .iter()
-        .map(|&s| if s { YieldScale::Param(r_idx) } else { YieldScale::One })
+        .map(|&s| {
+            if s {
+                YieldScale::Param(r_idx)
+            } else {
+                YieldScale::One
+            }
+        })
         .collect();
     let constraints: Vec<Constraint> = (0..n_lnn)
         .map(|k| Constraint {
@@ -781,7 +793,11 @@ fn arch02_inf08_inf15_full_systematic_parity_both_mc_stat_models() {
             "{mc_mode:?}: expected non-trivial BB MC-stat impact, got {}",
             imp_dense.total_bb_mc_stat
         );
-        let bb_sq_sum: f64 = imp_dense.bb_impacts.iter().map(|e| e.impact * e.impact).sum();
+        let bb_sq_sum: f64 = imp_dense
+            .bb_impacts
+            .iter()
+            .map(|e| e.impact * e.impact)
+            .sum();
         assert!(
             (bb_sq_sum.sqrt() - imp_dense.total_bb_mc_stat).abs() < 1e-12,
             "{mc_mode:?}: per-bin BB quadrature sum mismatch"
@@ -820,18 +836,13 @@ fn arch02_inf08_inf15_full_systematic_parity_both_mc_stat_models() {
                 ],
             ),
         ];
-        let prop = propagate_masked_observables(
-            &model,
-            &fit_res.point,
-            &[],
-            Some(&cov_full),
-            &specs,
-        )
-        .expect("propagate_masked_observables");
+        let prop =
+            propagate_masked_observables(&model, &fit_res.point, &[], Some(&cov_full), &specs)
+                .expect("propagate_masked_observables");
 
         // Compare `ev_total` and `sr_total` against diagnostics::yields (linear analytic!)
-        let diag_y = yields(&model, &fit_res.point, &cov_full, 0, 1, false)
-            .expect("diagnostics::yields");
+        let diag_y =
+            yields(&model, &fit_res.point, &cov_full, 0, 1, false).expect("diagnostics::yields");
         let ev_idx = model.bins.iter().position(|b| b == "ch_ev").expect("ch_ev");
         let sr_idx = model
             .bins
@@ -879,28 +890,28 @@ fn arch02_inf08_inf15_full_systematic_parity_both_mc_stat_models() {
         let mut alt_obs = model.n_obs.clone();
         alt_obs[sr_idx] = 123456.0;
         let model_alt = model.with_data(Some(alt_obs), None, None);
-        let prop_alt = propagate_masked_observables(
-            &model_alt,
-            &fit_res.point,
-            &[],
-            Some(&cov_full),
-            &specs,
-        )
-        .expect("propagate_masked_observables alt");
+        let prop_alt =
+            propagate_masked_observables(&model_alt, &fit_res.point, &[], Some(&cov_full), &specs)
+                .expect("propagate_masked_observables alt");
         for (a, b) in prop.observables.iter().zip(&prop_alt.observables) {
-            assert_eq!(a.value, b.value, "{mc_mode:?}: blinding leaked value on {}", a.name);
-            assert_eq!(a.error, b.error, "{mc_mode:?}: blinding leaked error on {}", a.name);
+            assert_eq!(
+                a.value, b.value,
+                "{mc_mode:?}: blinding leaked value on {}",
+                a.name
+            );
+            assert_eq!(
+                a.error, b.error,
+                "{mc_mode:?}: blinding leaked error on {}",
+                a.name
+            );
         }
 
         // Exact Asimov check for GammaBbLite: hessian_diag == exact diag(H) & sandwich == exact POI error
         if mc_mode == McStatModel::GammaBbLite {
             let asimov_p = model.initial.clone();
             let (exp_counts, exp_x) = model.expected(&asimov_p);
-            let asimov_model = model.with_data(
-                Some(exp_counts),
-                Some(asimov_p.clone()),
-                Some(exp_x),
-            );
+            let asimov_model =
+                model.with_data(Some(exp_counts), Some(asimov_p.clone()), Some(exp_x));
             let hdiag_a = hessian_diag(&asimov_model, &asimov_p);
             for k in 0..n_params {
                 let mut ek = vec![0.0; n_params];
@@ -952,11 +963,14 @@ fn inf11_fit_krylov_cg_tol_edm_zero_step_logging_and_dense_parity() {
         assert!(
             kf.converged,
             "{mc_mode:?}: fit_krylov failed to converge: {} (edm={}, grad_norm={})",
-            kf.message,
-            kf.edm,
-            kf.grad_norm
+            kf.message, kf.edm, kf.grad_norm
         );
-        assert!(kf.edm < opts.tolerance, "edm={} >= tol={}", kf.edm, opts.tolerance);
+        assert!(
+            kf.edm < opts.tolerance,
+            "edm={} >= tol={}",
+            kf.edm,
+            opts.tolerance
+        );
         assert!(
             (kf.nll - dense.nll).abs() < 1e-7,
             "{mc_mode:?}: NLL mismatch krylov={} vs dense={}",

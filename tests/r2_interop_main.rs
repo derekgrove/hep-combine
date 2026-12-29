@@ -152,11 +152,15 @@ fn assert_hs3_all_bounds_finite(tag: &str, hs3_json: &str) {
         if let Some(axes) = dom.get("axes").and_then(Value::as_array) {
             for ax in axes {
                 assert!(
-                    ax.get("min").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                    ax.get("min")
+                        .and_then(Value::as_f64)
+                        .is_some_and(f64::is_finite),
                     "{tag}: non-finite/null HS3 min bound in {ax}"
                 );
                 assert!(
-                    ax.get("max").and_then(Value::as_f64).is_some_and(f64::is_finite),
+                    ax.get("max")
+                        .and_then(Value::as_f64)
+                        .is_some_and(f64::is_finite),
                     "{tag}: non-finite/null HS3 max bound in {ax}"
                 );
             }
@@ -222,8 +226,8 @@ rA rateParam SR bkg 1
 rB rateParam CR bkg (@0*@0) rA
 "#,
     );
-    let (_, m_s5) = hep_combine::load(s5_path.to_str().unwrap(), "125", &hep_combine::quiet)
-        .expect("load s5");
+    let (_, m_s5) =
+        hep_combine::load(s5_path.to_str().unwrap(), "125", &hep_combine::quiet).expect("load s5");
     let err_s5 = export_pyhf_json(&m_s5).expect_err("non-linear formula must be refused in pyhf");
     assert!(
         err_s5.contains("rB") || err_s5.contains("formula"),
@@ -271,8 +275,8 @@ flatu lnU - - 1.5
 lumi lnN 1.03 - 1.03
 "#,
     );
-    let (_, m_c4) = hep_combine::load(c4_path.to_str().unwrap(), "125", &hep_combine::quiet)
-        .expect("load c4");
+    let (_, m_c4) =
+        hep_combine::load(c4_path.to_str().unwrap(), "125", &hep_combine::quiet).expect("load c4");
     let err_c4 = export_pyhf_json(&m_c4).expect_err("gmN must be refused in pyhf");
     assert!(
         err_c4.contains("gmN") && err_c4.contains("cr"),
@@ -309,8 +313,8 @@ shp shape -    1   -     -   1   -
 SR autoMCStats 1000 0 1
 "#,
     );
-    let (_, m_s6) = hep_combine::load(s6_path.to_str().unwrap(), "125", &hep_combine::quiet)
-        .expect("load s6");
+    let (_, m_s6) =
+        hep_combine::load(s6_path.to_str().unwrap(), "125", &hep_combine::quiet).expect("load s6");
     let err_s6 =
         export_pyhf_json(&m_s6).expect_err("per-process Poisson autoMCStats must be refused");
     assert!(
@@ -341,8 +345,8 @@ basym lnN -    0.75/1.40
 bhilo lnN -    1.20/1.10
 "#,
     );
-    let (_, m_c2) = hep_combine::load(c2_path.to_str().unwrap(), "125", &hep_combine::quiet)
-        .expect("load c2");
+    let (_, m_c2) =
+        hep_combine::load(c2_path.to_str().unwrap(), "125", &hep_combine::quiet).expect("load c2");
     let exp_c2 = export_pyhf_json_with_warnings(&m_c2).expect("c2 exports with warning");
     assert!(
         exp_c2
@@ -356,8 +360,7 @@ bhilo lnN -    1.20/1.10
     let hs3_c2 = export_model_to_hs3_json(&m_c2, "c2").expect("HS3 export of c2");
     assert_hs3_all_bounds_finite("c2", &hs3_c2);
 
-    let (code_c2, _, stderr_c2) =
-        run_cli(&dir.0, &["hs3", "c2_asym.txt", "--to-pyhf", "c2.json"]);
+    let (code_c2, _, stderr_c2) = run_cli(&dir.0, &["hs3", "c2_asym.txt", "--to-pyhf", "c2.json"]);
     assert_eq!(code_c2, 0, "c2 pyhf export should succeed: {stderr_c2}");
     assert!(
         stderr_c2.contains("warning:") && stderr_c2.contains("basym"),
@@ -386,8 +389,8 @@ lumi lnN 1.025 - 1.025 1.025 - 1.025
 SR autoMCStats 0
 "#,
     );
-    let (_, m_s3) = hep_combine::load(s3_path.to_str().unwrap(), "125", &hep_combine::quiet)
-        .expect("load s3");
+    let (_, m_s3) =
+        hep_combine::load(s3_path.to_str().unwrap(), "125", &hep_combine::quiet).expect("load s3");
     let exp_s3 = export_pyhf_json_with_warnings(&m_s3).expect("s3 exports with warning");
     assert!(
         exp_s3
@@ -551,8 +554,8 @@ fn ext36_slv2_rejects_unrepresentable_moments_and_non_psd_with_opt_in_clamp() {
         covariance: DMatrix::from_row_slice(1, 1, &[4.0]),
         third_moments: Some(vec![45.254834]),
     };
-    let err_skew = Slv2Likelihood::new(&sl_skew)
-        .expect_err("SLv2 strict mode must reject |m3|^2 > 8*m2^3");
+    let err_skew =
+        Slv2Likelihood::new(&sl_skew).expect_err("SLv2 strict mode must reject |m3|^2 > 8*m2^3");
     assert!(
         err_skew.contains("third moment") && err_skew.contains("45.25"),
         "expected clear skewness error, got: {err_skew}"
@@ -573,16 +576,17 @@ fn ext36_slv2_rejects_unrepresentable_moments_and_non_psd_with_opt_in_clamp() {
         covariance: DMatrix::from_row_slice(2, 2, &[4.0, -3.9, -3.9, 4.0]),
         third_moments: Some(vec![22.0, 22.0]),
     };
-    let err_corr = Slv2Likelihood::new(&sl_corr)
-        .expect_err("SLv2 strict mode must reject unrepresentable correlation / negative discriminant");
+    let err_corr = Slv2Likelihood::new(&sl_corr).expect_err(
+        "SLv2 strict mode must reject unrepresentable correlation / negative discriminant",
+    );
     assert!(
         err_corr.contains("rho")
             || err_corr.contains("correlation")
             || err_corr.contains("discriminant"),
         "expected correlation/discriminant error, got: {err_corr}"
     );
-    let (_clamped_corr, corr_warns) =
-        Slv2Likelihood::new_clamped(&sl_corr).expect("opt-in clamp succeeds for negative discriminant");
+    let (_clamped_corr, corr_warns) = Slv2Likelihood::new_clamped(&sl_corr)
+        .expect("opt-in clamp succeeds for negative discriminant");
     assert!(
         !corr_warns.is_empty() && corr_warns[0].contains("clamped"),
         "opt-in clamp must record correlation warning: {corr_warns:?}"
@@ -597,8 +601,8 @@ fn ext36_slv2_rejects_unrepresentable_moments_and_non_psd_with_opt_in_clamp() {
         covariance: DMatrix::from_row_slice(2, 2, &[4.0, 3.8, 3.8, 4.0]),
         third_moments: Some(vec![20.0, -20.0]),
     };
-    let err_rho = Slv2Likelihood::new(&sl_rho)
-        .expect_err("SLv2 strict mode must reject |rho_ij| > 1");
+    let err_rho =
+        Slv2Likelihood::new(&sl_rho).expect_err("SLv2 strict mode must reject |rho_ij| > 1");
     assert!(
         err_rho.contains("rho") || err_rho.contains("discriminant"),
         "expected rho/discriminant error, got: {err_rho}"
@@ -717,9 +721,18 @@ fm1     rateParam a fm_b (@0+1.0) rp1
     let opts = PruneOptions::default().with_drop_zero_rate_backgrounds(true);
     let (pruned, rep) = prune_uncertainties(&mixed_card, &opts);
     let kept_procs: Vec<&str> = pruned.cells.iter().map(|(_, p)| p.as_str()).collect();
-    assert!(kept_procs.contains(&"rp_b"), "rateParam cell dropped: {kept_procs:?}");
-    assert!(kept_procs.contains(&"fm_b"), "formula cell dropped: {kept_procs:?}");
-    assert!(kept_procs.contains(&"sh_b"), "shape cell dropped: {kept_procs:?}");
+    assert!(
+        kept_procs.contains(&"rp_b"),
+        "rateParam cell dropped: {kept_procs:?}"
+    );
+    assert!(
+        kept_procs.contains(&"fm_b"),
+        "formula cell dropped: {kept_procs:?}"
+    );
+    assert!(
+        kept_procs.contains(&"sh_b"),
+        "shape cell dropped: {kept_procs:?}"
+    );
     assert!(
         !kept_procs.contains(&"dead_b") && rep.dropped_cells.len() == 1,
         "inert zero-rate bkg should be dropped: kept={kept_procs:?}, dropped={:?}",
@@ -764,12 +777,9 @@ shp shape - 1 - 1
     assert_eq!(code_mv, 0, "prune-card cross-dir failed: {stderr_mv}");
     let (_, m_orig_sh) =
         hep_combine::load(shaped_card.to_str().unwrap(), "125", &hep_combine::quiet).unwrap();
-    let (_, m_moved_sh) = hep_combine::load(
-        moved_out.to_str().unwrap(),
-        "125",
-        &hep_combine::quiet,
-    )
-    .expect("pruned card in different directory must load rebased shapes.root cleanly");
+    let (_, m_moved_sh) =
+        hep_combine::load(moved_out.to_str().unwrap(), "125", &hep_combine::quiet)
+            .expect("pruned card in different directory must load rebased shapes.root cleanly");
     let f_orig = fit(&m_orig_sh, &[], None, &hep_combine::quiet).unwrap();
     let f_moved = fit(&m_moved_sh, &[], None, &hep_combine::quiet).unwrap();
     assert!((f_orig.nll - f_moved.nll).abs() < 1e-9);
@@ -799,8 +809,7 @@ fn ext35_shapes_root_header_guard_rejects_corrupted_allocation_fields() {
 
     // Mutant 1: fNbytesInfo = 4,278,202,393 (exact EXT-35 mutant 483 OOM trigger!)
     let mut m_info = orig_bytes.clone();
-    m_info[nbytes_info_off..nbytes_info_off + 4]
-        .copy_from_slice(&4_278_202_393u32.to_be_bytes());
+    m_info[nbytes_info_off..nbytes_info_off + 4].copy_from_slice(&4_278_202_393u32.to_be_bytes());
     let m_info_path = dir.path("mutant_nbytes_info.root");
     std::fs::write(&m_info_path, &m_info).unwrap();
     let err1 = shapes::validate_root_header(&m_info_path)
@@ -811,9 +820,11 @@ fn ext35_shapes_root_header_guard_rejects_corrupted_allocation_fields() {
     );
 
     // Mutant 2: top TDirectory fNbytesKeys = 3,194,877,869 (exact EXT-35 3.19 GB trigger!)
-    let f_nbytes_name =
-        u32::from_be_bytes(orig_bytes[nbytes_name_off..nbytes_name_off + 4].try_into().unwrap())
-            as usize;
+    let f_nbytes_name = u32::from_be_bytes(
+        orig_bytes[nbytes_name_off..nbytes_name_off + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let tdir_off = f_begin + f_nbytes_name;
     let mut m_keys = orig_bytes.clone();
     m_keys[tdir_off + 10..tdir_off + 14].copy_from_slice(&3_194_877_869u32.to_be_bytes());
@@ -881,7 +892,10 @@ fn ext37_pyhf_hs3_json_validation_no_panic_no_datacard_fallthrough() {
     let inv_path = dir.write("bounds_inverted.json", inverted_json);
     let (code, _, stderr) = run_cli(&dir.0, &["hs3", inv_path.to_str().unwrap(), "--fit"]);
     assert_ne!(code, 0, "inverted bounds must fail");
-    assert_ne!(code, 101, "inverted bounds must NOT panic (exit 101): {stderr}");
+    assert_ne!(
+        code, 101,
+        "inverted bounds must NOT panic (exit 101): {stderr}"
+    );
     assert!(
         !stderr.contains("panicked"),
         "stderr must not contain panic: {stderr}"
@@ -984,7 +998,10 @@ bkg_syst     lnN   -     1.08  -     1.06
             dc_html_path.to_str().unwrap(),
         ],
     );
-    assert_eq!(code_dc, 0, "html-report --mode datacard --blind failed: {stderr_dc}");
+    assert_eq!(
+        code_dc, 0,
+        "html-report --mode datacard --blind failed: {stderr_dc}"
+    );
     let dc_html = std::fs::read_to_string(&dc_html_path).unwrap();
     for secret in ["7319", "4283", "11602"] {
         assert!(
@@ -1005,7 +1022,10 @@ bkg_syst     lnN   -     1.08  -     1.06
             dir.path("cov_blind.html").to_str().unwrap(),
         ],
     );
-    assert_ne!(code_cov_blind, 0, "--mode covariance --blind must be refused");
+    assert_ne!(
+        code_cov_blind, 0,
+        "--mode covariance --blind must be refused"
+    );
 
     // --- EXT-43.5: batch-script creates <out>/logs without <out>/<out>/logs ---
     let simple_card = dir.write(
@@ -1040,7 +1060,10 @@ lumi         lnN   1.05  1.05
         ],
     );
     assert_eq!(code_bc, 0, "batch-script condor failed: {stderr_bc}");
-    assert!(dir.path("bs_condor/logs").is_dir(), "bs_condor/logs must exist");
+    assert!(
+        dir.path("bs_condor/logs").is_dir(),
+        "bs_condor/logs must exist"
+    );
     assert!(
         !dir.path("bs_condor/bs_condor").exists(),
         "stray bs_condor/bs_condor must NOT exist"
@@ -1074,7 +1097,10 @@ lumi         lnN   1.05  1.05
         ],
     );
     assert_eq!(code_bs, 0, "batch-script slurm failed: {stderr_bs}");
-    assert!(dir.path("bs_slurm/logs").is_dir(), "bs_slurm/logs must exist");
+    assert!(
+        dir.path("bs_slurm/logs").is_dir(),
+        "bs_slurm/logs must exist"
+    );
     assert!(
         !dir.path("bs_slurm/bs_slurm").exists(),
         "stray bs_slurm/bs_slurm must NOT exist"
@@ -1194,7 +1220,10 @@ bkg_n        lnN   -     1.10  -     1.05
             gi_json.to_str().unwrap(),
         ],
     );
-    assert_eq!(code_gi1, 0, "global-impacts --r-min -5 failed: {stderr_gi1}");
+    assert_eq!(
+        code_gi1, 0,
+        "global-impacts --r-min -5 failed: {stderr_gi1}"
+    );
     let gi_doc: Value = serde_json::from_str(&std::fs::read_to_string(&gi_json).unwrap()).unwrap();
     assert!(gi_doc["poi_error"].as_f64().unwrap() > 0.1);
     assert!(gi_doc["closure_residual"].as_f64().unwrap() < 1e-6);

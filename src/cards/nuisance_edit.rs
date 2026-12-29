@@ -74,10 +74,7 @@ pub enum NuisanceEdit {
         options: Vec<String>,
     },
     /// `nuisance edit freeze <name_pattern> [ifexists]`
-    Freeze {
-        name: String,
-        options: Vec<String>,
-    },
+    Freeze { name: String, options: Vec<String> },
     /// `nuisance edit flip <process> <channel> <name> [p2n|n2p|ifexists]`
     Flip {
         process: String,
@@ -90,7 +87,14 @@ pub enum NuisanceEdit {
 impl NuisanceEdit {
     /// Whether this edit is a global (non-channel-scoped) rename.
     pub fn is_global_rename(&self) -> bool {
-        matches!(self, NuisanceEdit::Rename { process: None, channel: None, .. })
+        matches!(
+            self,
+            NuisanceEdit::Rename {
+                process: None,
+                channel: None,
+                ..
+            }
+        )
     }
 
     /// Names of nuisances that this directive may create or populate (used by validation and pruning).
@@ -99,7 +103,11 @@ impl NuisanceEdit {
             NuisanceEdit::Add { name, .. } => vec![name.as_str()],
             NuisanceEdit::Rename { new_name, .. } => vec![new_name.as_str()],
             NuisanceEdit::Merge { name1, .. } => vec![name1.as_str()],
-            NuisanceEdit::Split { new_name1, new_name2, .. } => vec![new_name1.as_str(), new_name2.as_str()],
+            NuisanceEdit::Split {
+                new_name1,
+                new_name2,
+                ..
+            } => vec![new_name1.as_str(), new_name2.as_str()],
             _ => Vec::new(),
         }
     }
@@ -108,19 +116,49 @@ impl NuisanceEdit {
     pub fn to_line(&self) -> String {
         let mut parts: Vec<String> = vec!["nuisance".into(), "edit".into()];
         match self {
-            NuisanceEdit::Add { process, channel, name, pdf, gm_n, value, options } => {
-                parts.extend(["add".into(), process.clone(), channel.clone(), name.clone(), pdf.clone()]);
+            NuisanceEdit::Add {
+                process,
+                channel,
+                name,
+                pdf,
+                gm_n,
+                value,
+                options,
+            } => {
+                parts.extend([
+                    "add".into(),
+                    process.clone(),
+                    channel.clone(),
+                    name.clone(),
+                    pdf.clone(),
+                ]);
                 if let Some(n) = gm_n {
                     parts.push(format!("{}", n.round() as i64));
                 }
                 parts.push(value.clone());
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::Drop { process, channel, name, options } => {
-                parts.extend(["drop".into(), process.clone(), channel.clone(), name.clone()]);
+            NuisanceEdit::Drop {
+                process,
+                channel,
+                name,
+                options,
+            } => {
+                parts.extend([
+                    "drop".into(),
+                    process.clone(),
+                    channel.clone(),
+                    name.clone(),
+                ]);
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::Rename { process, channel, old_name, new_name, options } => {
+            NuisanceEdit::Rename {
+                process,
+                channel,
+                old_name,
+                new_name,
+                options,
+            } => {
                 parts.push("rename".into());
                 if let (Some(p), Some(c)) = (process, channel) {
                     parts.push(p.clone());
@@ -130,15 +168,40 @@ impl NuisanceEdit {
                 parts.push(new_name.clone());
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::ChangePdf { name, new_pdf, options } => {
+            NuisanceEdit::ChangePdf {
+                name,
+                new_pdf,
+                options,
+            } => {
                 parts.extend(["changepdf".into(), name.clone(), new_pdf.clone()]);
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::Merge { process, channel, name1, name2, options } => {
-                parts.extend(["merge".into(), process.clone(), channel.clone(), name1.clone(), name2.clone()]);
+            NuisanceEdit::Merge {
+                process,
+                channel,
+                name1,
+                name2,
+                options,
+            } => {
+                parts.extend([
+                    "merge".into(),
+                    process.clone(),
+                    channel.clone(),
+                    name1.clone(),
+                    name2.clone(),
+                ]);
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::Split { process, channel, old_name, new_name1, new_name2, value1, value2, options } => {
+            NuisanceEdit::Split {
+                process,
+                channel,
+                old_name,
+                new_name1,
+                new_name2,
+                value1,
+                value2,
+                options,
+            } => {
                 parts.extend([
                     "split".into(),
                     process.clone(),
@@ -157,8 +220,18 @@ impl NuisanceEdit {
                 parts.extend(["freeze".into(), name.clone()]);
                 parts.extend(options.iter().cloned());
             }
-            NuisanceEdit::Flip { process, channel, name, options } => {
-                parts.extend(["flip".into(), process.clone(), channel.clone(), name.clone()]);
+            NuisanceEdit::Flip {
+                process,
+                channel,
+                name,
+                options,
+            } => {
+                parts.extend([
+                    "flip".into(),
+                    process.clone(),
+                    channel.clone(),
+                    name.clone(),
+                ]);
                 parts.extend(options.iter().cloned());
             }
         }
@@ -230,7 +303,10 @@ fn is_supported_pdf(pdf: &str) -> bool {
 }
 
 fn is_edit_option(word: &str) -> bool {
-    matches!(word, "ifexists" | "overwrite" | "addq" | "unif" | "p2n" | "n2p")
+    matches!(
+        word,
+        "ifexists" | "overwrite" | "addq" | "unif" | "p2n" | "n2p"
+    )
 }
 
 /// Parse a `nuisance edit ...` line (full text line, comments already stripped).
@@ -448,7 +524,9 @@ fn validate_value_for_pdf(pdf: &str, value: &str, place: &str) -> Result<(), Dat
                 .parse()
                 .ok()
                 .filter(|x: &f64| x.is_finite() && *x >= 0.0)
-                .ok_or_else(|| DatacardError(format!("{place}: gmN alpha must be >= 0, got '{value}'")))?;
+                .ok_or_else(|| {
+                    DatacardError(format!("{place}: gmN alpha must be >= 0, got '{value}'"))
+                })?;
             let _ = v;
             Ok(())
         }
@@ -461,7 +539,9 @@ fn validate_value_for_pdf(pdf: &str, value: &str, place: &str) -> Result<(), Dat
                 .parse()
                 .ok()
                 .filter(|x: &f64| x.is_finite() && *x >= 0.0)
-                .ok_or_else(|| DatacardError(format!("{place}: {pdf} value must be >= 0, got '{value}'")))?;
+                .ok_or_else(|| {
+                    DatacardError(format!("{place}: {pdf} value must be >= 0, got '{value}'"))
+                })?;
             let _ = v;
             Ok(())
         }
@@ -479,12 +559,16 @@ fn parse_lnn_value(text: &str, place: &str) -> Result<Option<(f64, f64)>, Dataca
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or_else(|| DatacardError(format!("{place}: lnN kappas must be > 0, got '{text}'")))?;
+            .ok_or_else(|| {
+                DatacardError(format!("{place}: lnN kappas must be > 0, got '{text}'"))
+            })?;
         let hi = hi_s
             .parse::<f64>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or_else(|| DatacardError(format!("{place}: lnN kappas must be > 0, got '{text}'")))?;
+            .ok_or_else(|| {
+                DatacardError(format!("{place}: lnN kappas must be > 0, got '{text}'"))
+            })?;
         return Ok(Some((lo, hi)));
     }
     let k = text
@@ -496,7 +580,9 @@ fn parse_lnn_value(text: &str, place: &str) -> Result<Option<(f64, f64)>, Dataca
         return Ok(None);
     }
     if k < 0.0 {
-        return Err(DatacardError(format!("{place}: lnN kappa must be > 0, got '{text}'")));
+        return Err(DatacardError(format!(
+            "{place}: lnN kappa must be > 0, got '{text}'"
+        )));
     }
     Ok(Some((1.0 / k, k)))
 }
@@ -521,7 +607,11 @@ fn quadrature_add_scalar(a: f64, b: f64, context: &str) -> Result<f64, DatacardE
 }
 
 /// Combine two `(kappa_down, kappa_up)` effects in log-quadrature.
-pub fn quadrature_add(e1: (f64, f64), e2: (f64, f64), context: &str) -> Result<(f64, f64), DatacardError> {
+pub fn quadrature_add(
+    e1: (f64, f64),
+    e2: (f64, f64),
+    context: &str,
+) -> Result<(f64, f64), DatacardError> {
     let down = quadrature_add_scalar(e1.0, e2.0, context)?;
     let up = quadrature_add_scalar(e1.1, e2.1, context)?;
     Ok((down, up))
@@ -671,28 +761,74 @@ pub fn apply_edits(card: &mut Datacard) -> Result<(), DatacardError> {
 /// Apply a single [`NuisanceEdit`] to `card` in place.
 pub fn apply_edit(card: &mut Datacard, edit: &NuisanceEdit) -> Result<(), DatacardError> {
     match edit {
-        NuisanceEdit::Add { process, channel, name, pdf, gm_n, value, options } => {
-            apply_add(card, process, channel, name, pdf, *gm_n, value, options)
-        }
-        NuisanceEdit::Drop { process, channel, name, options } => {
-            apply_drop(card, process, channel, name, options)
-        }
-        NuisanceEdit::Rename { process, channel, old_name, new_name, options } => {
-            apply_rename(card, process.as_deref(), channel.as_deref(), old_name, new_name, options)
-        }
-        NuisanceEdit::ChangePdf { name, new_pdf, options } => {
-            apply_changepdf(card, name, new_pdf, options)
-        }
-        NuisanceEdit::Merge { process, channel, name1, name2, options } => {
-            apply_merge(card, process, channel, name1, name2, options)
-        }
-        NuisanceEdit::Split { process, channel, old_name, new_name1, new_name2, value1, value2, options } => {
-            apply_split(card, process, channel, old_name, new_name1, new_name2, value1, value2.as_deref(), options)
-        }
+        NuisanceEdit::Add {
+            process,
+            channel,
+            name,
+            pdf,
+            gm_n,
+            value,
+            options,
+        } => apply_add(card, process, channel, name, pdf, *gm_n, value, options),
+        NuisanceEdit::Drop {
+            process,
+            channel,
+            name,
+            options,
+        } => apply_drop(card, process, channel, name, options),
+        NuisanceEdit::Rename {
+            process,
+            channel,
+            old_name,
+            new_name,
+            options,
+        } => apply_rename(
+            card,
+            process.as_deref(),
+            channel.as_deref(),
+            old_name,
+            new_name,
+            options,
+        ),
+        NuisanceEdit::ChangePdf {
+            name,
+            new_pdf,
+            options,
+        } => apply_changepdf(card, name, new_pdf, options),
+        NuisanceEdit::Merge {
+            process,
+            channel,
+            name1,
+            name2,
+            options,
+        } => apply_merge(card, process, channel, name1, name2, options),
+        NuisanceEdit::Split {
+            process,
+            channel,
+            old_name,
+            new_name1,
+            new_name2,
+            value1,
+            value2,
+            options,
+        } => apply_split(
+            card,
+            process,
+            channel,
+            old_name,
+            new_name1,
+            new_name2,
+            value1,
+            value2.as_deref(),
+            options,
+        ),
         NuisanceEdit::Freeze { name, options } => apply_freeze(card, name, options),
-        NuisanceEdit::Flip { process, channel, name, options } => {
-            apply_flip(card, process, channel, name, options)
-        }
+        NuisanceEdit::Flip {
+            process,
+            channel,
+            name,
+            options,
+        } => apply_flip(card, process, channel, name, options),
     }
 }
 
@@ -769,9 +905,14 @@ fn apply_add(
         for cell in matched_cells {
             let (b, p) = &card.cells[cell];
             let ctx = format!("nuisance edit add {name} on ({b}, {p})");
-            if let Some(eff) = card.lognormals[idx].effects.iter_mut().find(|e| e.cell == cell) {
+            if let Some(eff) = card.lognormals[idx]
+                .effects
+                .iter_mut()
+                .find(|e| e.cell == cell)
+            {
                 if addq {
-                    let (new_d, new_u) = quadrature_add((eff.kappa_down, eff.kappa_up), (kd, ku), &ctx)?;
+                    let (new_d, new_u) =
+                        quadrature_add((eff.kappa_down, eff.kappa_up), (kd, ku), &ctx)?;
                     eff.kappa_down = new_d;
                     eff.kappa_up = new_u;
                 } else if overwrite {
@@ -819,9 +960,9 @@ fn apply_add(
         let scale = if asym.is_some() {
             1.0
         } else {
-            let s: f64 = value
-                .parse()
-                .map_err(|_| DatacardError(format!("nuisance edit add: invalid scale '{value}'")))?;
+            let s: f64 = value.parse().map_err(|_| {
+                DatacardError(format!("nuisance edit add: invalid scale '{value}'"))
+            })?;
             if s == 0.0 {
                 return Ok(());
             }
@@ -849,7 +990,11 @@ fn apply_add(
         };
         for cell in matched_cells {
             let (b, p) = &card.cells[cell];
-            if let Some(entry) = card.shape_systs[idx].scales.iter_mut().find(|(c, _)| *c == cell) {
+            if let Some(entry) = card.shape_systs[idx]
+                .scales
+                .iter_mut()
+                .find(|(c, _)| *c == cell)
+            {
                 if addq {
                     return Err(DatacardError(format!(
                         "nuisance edit add: quadrature add not supported for pdf '{effective_pdf}'"
@@ -857,7 +1002,8 @@ fn apply_add(
                 } else if overwrite {
                     entry.1 = scale;
                     if let Some((kd, ku)) = asym {
-                        card.shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
+                        card.shape_opt_asym
+                            .insert((name.to_string(), cell), (kd, ku));
                     } else {
                         card.shape_opt_asym.remove(&(name.to_string(), cell));
                     }
@@ -869,7 +1015,8 @@ fn apply_add(
             } else {
                 card.shape_systs[idx].scales.push((cell, scale));
                 if let Some((kd, ku)) = asym {
-                    card.shape_opt_asym.insert((name.to_string(), cell), (kd, ku));
+                    card.shape_opt_asym
+                        .insert((name.to_string(), cell), (kd, ku));
                 }
             }
         }
@@ -890,7 +1037,9 @@ fn apply_add(
             .parse()
             .ok()
             .filter(|v: &f64| v.is_finite() && *v >= 0.0)
-            .ok_or_else(|| DatacardError(format!("nuisance edit add gmN: invalid alpha '{value}'")))?;
+            .ok_or_else(|| {
+                DatacardError(format!("nuisance edit add gmN: invalid alpha '{value}'"))
+            })?;
         if alpha == 0.0 || matched_cells.is_empty() {
             return Ok(());
         }
@@ -997,8 +1146,10 @@ fn apply_drop(
                 if chan_m.is_match(b) && proc_m.is_match(p) {
                     matched_here = true;
                     card.shape_opt_asym.remove(&(ss.name.clone(), *cell));
-                    card.shape_rename_map.remove(&(ss.name.clone(), b.clone(), p.clone()));
-                    card.flipped_shapes.remove(&(ss.name.clone(), b.clone(), p.clone()));
+                    card.shape_rename_map
+                        .remove(&(ss.name.clone(), b.clone(), p.clone()));
+                    card.flipped_shapes
+                        .remove(&(ss.name.clone(), b.clone(), p.clone()));
                     false
                 } else {
                     true
@@ -1056,7 +1207,9 @@ fn apply_drop(
                 let matching_cells: Vec<(String, String)> = card
                     .cells
                     .iter()
-                    .filter(|(b, p)| crate::datacard::matches(bp, b) && crate::datacard::matches(pp, p))
+                    .filter(|(b, p)| {
+                        crate::datacard::matches(bp, b) && crate::datacard::matches(pp, p)
+                    })
                     .cloned()
                     .collect();
                 let any_dropped = matching_cells
@@ -1113,14 +1266,7 @@ fn apply_drop(
     Ok(())
 }
 
-fn check_param_compat(
-    mean1: f64,
-    sd1: f64,
-    su1: f64,
-    mean2: f64,
-    sd2: f64,
-    su2: f64,
-) -> bool {
+fn check_param_compat(mean1: f64, sd1: f64, su1: f64, mean2: f64, sd2: f64, su2: f64) -> bool {
     (mean1 - mean2).abs() <= 1e-6 && (sd1 - sd2).abs() <= 1e-6 && (su1 - su2).abs() <= 1e-6
 }
 
@@ -1165,7 +1311,12 @@ fn apply_rename(
 
     // Check rename safety against existing `new_name`
     if has_lnn {
-        let old_flat = card.lognormals.iter().find(|l| l.name == old_name).unwrap().flat;
+        let old_flat = card
+            .lognormals
+            .iter()
+            .find(|l| l.name == old_name)
+            .unwrap()
+            .flat;
         if card.shape_systs.iter().any(|s| s.name == new_name)
             || card.gammas.iter().any(|g| g.name == new_name)
         {
@@ -1189,7 +1340,13 @@ fn apply_rename(
         }
     }
     if has_shape {
-        let old_kind = card.shape_systs.iter().find(|s| s.name == old_name).unwrap().kind.clone();
+        let old_kind = card
+            .shape_systs
+            .iter()
+            .find(|s| s.name == old_name)
+            .unwrap()
+            .kind
+            .clone();
         if card.lognormals.iter().any(|l| l.name == new_name)
             || card.gammas.iter().any(|g| g.name == new_name)
         {
@@ -1214,15 +1371,28 @@ fn apply_rename(
         }
     }
     if has_param && is_global {
-        let old_p = card.params.iter().find(|p| p.name == old_name).unwrap().clone();
+        let old_p = card
+            .params
+            .iter()
+            .find(|p| p.name == old_name)
+            .unwrap()
+            .clone();
         if let Some(new_p) = card.params.iter().find(|p| p.name == new_name) {
-            if !check_param_compat(old_p.mean, old_p.sigma_down, old_p.sigma_up, new_p.mean, new_p.sigma_down, new_p.sigma_up) {
+            if !check_param_compat(
+                old_p.mean,
+                old_p.sigma_down,
+                old_p.sigma_up,
+                new_p.mean,
+                new_p.sigma_down,
+                new_p.sigma_up,
+            ) {
                 return Err(DatacardError(format!(
                     "nuisance edit rename: cannot rename param '{old_name}' to '{new_name}', which exists with incompatible mean/sigma"
                 )));
             }
         }
-        if (card.lognormals.iter().any(|l| l.name == new_name) || card.shape_systs.iter().any(|s| s.name == new_name))
+        if (card.lognormals.iter().any(|l| l.name == new_name)
+            || card.shape_systs.iter().any(|s| s.name == new_name))
             && !check_param_compat(old_p.mean, old_p.sigma_down, old_p.sigma_up, 0.0, 1.0, 1.0)
         {
             return Err(DatacardError(format!(
@@ -1269,10 +1439,15 @@ fn apply_rename(
                 card.shape_rename_map
                     .insert((new_name.to_string(), b.clone(), p.clone()), orig);
                 if let Some(asym) = card.shape_opt_asym.remove(&(old_name.to_string(), cell)) {
-                    card.shape_opt_asym.insert((new_name.to_string(), cell), asym);
+                    card.shape_opt_asym
+                        .insert((new_name.to_string(), cell), asym);
                 }
-                if card.flipped_shapes.remove(&(old_name.to_string(), b.clone(), p.clone())) {
-                    card.flipped_shapes.insert((new_name.to_string(), b.clone(), p.clone()));
+                if card
+                    .flipped_shapes
+                    .remove(&(old_name.to_string(), b.clone(), p.clone()))
+                {
+                    card.flipped_shapes
+                        .insert((new_name.to_string(), b.clone(), p.clone()));
                 }
             }
             if let Some(new_s) = card.shape_systs.iter_mut().find(|s| s.name == new_name) {
@@ -1298,7 +1473,8 @@ fn apply_rename(
         }
         if let Some(old_pos) = card.params.iter().position(|p| p.name == old_name) {
             let old_p = card.params.remove(old_pos);
-            card.param_rename_map.insert(old_name.to_string(), new_name.to_string());
+            card.param_rename_map
+                .insert(old_name.to_string(), new_name.to_string());
             if !card.params.iter().any(|p| p.name == new_name) {
                 let mut renamed = old_p;
                 renamed.name = new_name.to_string();
@@ -1442,10 +1618,15 @@ fn apply_rename(
                 card.shape_rename_map
                     .insert((new_name.to_string(), b.clone(), p.clone()), orig);
                 if let Some(asym) = card.shape_opt_asym.remove(&(old_name.to_string(), cell)) {
-                    card.shape_opt_asym.insert((new_name.to_string(), cell), asym);
+                    card.shape_opt_asym
+                        .insert((new_name.to_string(), cell), asym);
                 }
-                if card.flipped_shapes.remove(&(old_name.to_string(), b.clone(), p.clone())) {
-                    card.flipped_shapes.insert((new_name.to_string(), b.clone(), p.clone()));
+                if card
+                    .flipped_shapes
+                    .remove(&(old_name.to_string(), b.clone(), p.clone()))
+                {
+                    card.flipped_shapes
+                        .insert((new_name.to_string(), b.clone(), p.clone()));
                 }
                 moved.push((cell, sc));
             } else {
@@ -1494,7 +1675,9 @@ fn apply_rename(
             let matching_cells: Vec<(String, String)> = card
                 .cells
                 .iter()
-                .filter(|(b, p)| crate::datacard::matches(&bp, b) && crate::datacard::matches(&pp, p))
+                .filter(|(b, p)| {
+                    crate::datacard::matches(&bp, b) && crate::datacard::matches(&pp, p)
+                })
                 .cloned()
                 .collect();
             let any_moved = matching_cells
@@ -1595,7 +1778,11 @@ fn apply_changepdf(
             let mut effects = Vec::with_capacity(ss.scales.len());
             for (cell, scale) in ss.scales {
                 if let Some((kd, ku)) = card.shape_opt_asym.remove(&(ss.name.clone(), cell)) {
-                    effects.push(Effect { cell, kappa_down: kd, kappa_up: ku });
+                    effects.push(Effect {
+                        cell,
+                        kappa_down: kd,
+                        kappa_up: ku,
+                    });
                 } else if scale > 0.0 {
                     effects.push(Effect {
                         cell,
@@ -1791,7 +1978,11 @@ fn apply_merge(
         };
         let (b, p) = &card.cells[eff2.cell];
         let ctx = format!("nuisance edit merge {name1} <- {src_name} on ({b}, {p})");
-        if let Some(eff1) = card.lognormals[idx1].effects.iter_mut().find(|e| e.cell == eff2.cell) {
+        if let Some(eff1) = card.lognormals[idx1]
+            .effects
+            .iter_mut()
+            .find(|e| e.cell == eff2.cell)
+        {
             let (new_d, new_u) = quadrature_add(
                 (eff1.kappa_down, eff1.kappa_up),
                 (eff2.kappa_down, eff2.kappa_up),
@@ -1921,32 +2112,37 @@ fn apply_split(
             )),
             None => None,
         };
-        let add_eff = |card: &mut Datacard, target_name: &str, cell: usize, eff: Option<(f64, f64)>| {
-            let Some((kd, ku)) = eff else { return };
-            let idx = match card.lognormals.iter().position(|l| l.name == target_name) {
-                Some(i) => i,
-                None => {
-                    card.lognormals.push(LogNormal {
-                        name: target_name.to_string(),
-                        effects: Vec::new(),
-                        flat,
+        let add_eff =
+            |card: &mut Datacard, target_name: &str, cell: usize, eff: Option<(f64, f64)>| {
+                let Some((kd, ku)) = eff else { return };
+                let idx = match card.lognormals.iter().position(|l| l.name == target_name) {
+                    Some(i) => i,
+                    None => {
+                        card.lognormals.push(LogNormal {
+                            name: target_name.to_string(),
+                            effects: Vec::new(),
+                            flat,
+                        });
+                        ensure_systematic_record(card, target_name, pdf);
+                        card.lognormals.len() - 1
+                    }
+                };
+                if let Some(existing) = card.lognormals[idx]
+                    .effects
+                    .iter_mut()
+                    .find(|e| e.cell == cell)
+                {
+                    existing.kappa_down = kd;
+                    existing.kappa_up = ku;
+                } else {
+                    card.lognormals[idx].effects.push(Effect {
+                        cell,
+                        kappa_down: kd,
+                        kappa_up: ku,
                     });
-                    ensure_systematic_record(card, target_name, pdf);
-                    card.lognormals.len() - 1
                 }
+                card.lognormals[idx].effects.sort_by_key(|e| e.cell);
             };
-            if let Some(existing) = card.lognormals[idx].effects.iter_mut().find(|e| e.cell == cell) {
-                existing.kappa_down = kd;
-                existing.kappa_up = ku;
-            } else {
-                card.lognormals[idx].effects.push(Effect {
-                    cell,
-                    kappa_down: kd,
-                    kappa_up: ku,
-                });
-            }
-            card.lognormals[idx].effects.sort_by_key(|e| e.cell);
-        };
         for e in effects {
             let (e1, e2) = if let Some((f1, f2)) = fraction {
                 (
@@ -1988,7 +2184,9 @@ fn apply_split(
                     0.0
                 } else {
                     value1.parse::<f64>().map_err(|_| {
-                        DatacardError(format!("nuisance edit split: invalid shape scale '{value1}'"))
+                        DatacardError(format!(
+                            "nuisance edit split: invalid shape scale '{value1}'"
+                        ))
                     })?
                 };
                 let s2 = if v2 == "-" {
@@ -2025,7 +2223,11 @@ fn apply_split(
                     card.shape_systs.len() - 1
                 }
             };
-            if let Some(existing) = card.shape_systs[idx].scales.iter_mut().find(|(c, _)| *c == cell) {
+            if let Some(existing) = card.shape_systs[idx]
+                .scales
+                .iter_mut()
+                .find(|(c, _)| *c == cell)
+            {
                 existing.1 = sc;
             } else {
                 card.shape_systs[idx].scales.push((cell, sc));
@@ -2060,8 +2262,26 @@ fn apply_split(
             let was_flipped = card
                 .flipped_shapes
                 .remove(&(src_name.clone(), b.clone(), p.clone()));
-            add_shape(card, new_name1, cell, s1, &b, &p, &orig_hist_syst, was_flipped);
-            add_shape(card, new_name2, cell, s2, &b, &p, &orig_hist_syst, was_flipped);
+            add_shape(
+                card,
+                new_name1,
+                cell,
+                s1,
+                &b,
+                &p,
+                &orig_hist_syst,
+                was_flipped,
+            );
+            add_shape(
+                card,
+                new_name2,
+                cell,
+                s2,
+                &b,
+                &p,
+                &orig_hist_syst,
+                was_flipped,
+            );
         }
         for (_, members) in &mut card.groups {
             if members.iter().any(|m| m == &src_name) {
@@ -2105,7 +2325,11 @@ fn apply_split(
     Ok(())
 }
 
-fn apply_freeze(card: &mut Datacard, pattern: &str, options: &[String]) -> Result<(), DatacardError> {
+fn apply_freeze(
+    card: &mut Datacard,
+    pattern: &str,
+    options: &[String],
+) -> Result<(), DatacardError> {
     let pat = compile_fullmatch(pattern, false)?;
     let ifexists = has_opt(options, "ifexists");
 

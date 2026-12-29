@@ -194,11 +194,7 @@ pub fn fast_scan(
 
 impl FastScan {
     /// Run a `FastScan` 1D NLL and derivative sweep around `reference`.
-    pub fn run(
-        model: &Model,
-        reference: &[f64],
-        config: &FastScanConfig,
-    ) -> Result<Self, String> {
+    pub fn run(model: &Model, reference: &[f64], config: &FastScanConfig) -> Result<Self, String> {
         if reference.len() != model.names.len() {
             return Err(format!(
                 "FastScan: reference vector has {} entries, model has {} parameters",
@@ -374,7 +370,10 @@ impl FastScan {
                 m.insert("name".into(), json!(s.name));
                 m.insert("index".into(), json!(s.index));
                 m.insert("reference".into(), json_num(s.reference));
-                m.insert("range".into(), json!([json_num(s.range.0), json_num(s.range.1)]));
+                m.insert(
+                    "range".into(),
+                    json!([json_num(s.range.0), json_num(s.range.1)]),
+                );
                 m.insert("min_delta_nll".into(), json_num(s.min_delta_nll));
                 m.insert("max_delta_nll".into(), json_num(s.max_delta_nll));
                 m.insert("min_d2nll".into(), json_num(s.min_d2nll));
@@ -404,12 +403,7 @@ fn json_num(x: f64) -> Value {
 }
 
 /// Choose the scan range `[lo, hi]` for parameter `k` around `x0`. Returns `None` if bounds are degenerate (`lo >= hi`).
-fn scan_range(
-    model: &Model,
-    k: usize,
-    x0: f64,
-    config: &FastScanConfig,
-) -> Option<(f64, f64)> {
+fn scan_range(model: &Model, k: usize, x0: f64, config: &FastScanConfig) -> Option<(f64, f64)> {
     let name = &model.names[k];
     if let Some(&(_, lo, hi)) = config.ranges.iter().rev().find(|(n, _, _)| n == name) {
         return Some((lo, hi));
@@ -553,16 +547,7 @@ fn scan_parameter(
 
     let x0 = reference[k];
     let (_, g_ref) = eval_1d(model, reference, k, x0);
-    let d2nll_at_ref = local_d2nll(
-        model,
-        reference,
-        k,
-        x0,
-        g_ref,
-        lo.min(x0),
-        hi.max(x0),
-        eps,
-    );
+    let d2nll_at_ref = local_d2nll(model, reference, k, x0, g_ref, lo.min(x0), hi.max(x0), eps);
 
     let mut min_delta_nll = f64::INFINITY;
     let mut max_delta_nll = f64::NEG_INFINITY;
@@ -652,7 +637,8 @@ fn scan_parameter(
     detect_kinks(model, reference, k, &points, lo, hi, config, &mut anomalies);
 
     // 5. Asymmetry around the reference value (linear-detrended to measure true skewness).
-    let (asymmetry, asym_delta) = compute_asymmetry(model, reference, ref_nll, g_ref, k, x0, lo, hi);
+    let (asymmetry, asym_delta) =
+        compute_asymmetry(model, reference, ref_nll, g_ref, k, x0, lo, hi);
     if asymmetry > config.asymmetry_threshold {
         anomalies.push(Anomaly {
             kind: AnomalyKind::Asymmetry,
@@ -727,8 +713,8 @@ fn detect_kinks(
         let cand_c0 = ((secant - c_avg).abs() > 0.35 * c_scale
             && (p1.grad - p0.grad).abs() > config.kink_grad_jump_abs)
             || trap_err > 0.1 * h * grad_scale;
-        let cand_c1 = (p1.d2nll - p0.d2nll).abs() > 0.25 * c_scale
-            && (p1.d2nll - p0.d2nll).abs() > 0.05;
+        let cand_c1 =
+            (p1.d2nll - p0.d2nll).abs() > 0.25 * c_scale && (p1.d2nll - p0.d2nll).abs() > 0.05;
 
         if !cand_c0 && !cand_c1 {
             continue;

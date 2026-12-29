@@ -157,12 +157,20 @@ impl Ch {
     fn bin_set(&self) -> BTreeSet<&str> {
         let systs = self.systs.iter().map(|s| s.bin.as_str());
         let of_params = self.param_bin.then_some("");
-        self.obs_bins.iter().map(String::as_str).chain(self.procs.iter().map(|p| p.bin.as_str())).chain(systs).chain(of_params).collect()
+        self.obs_bins
+            .iter()
+            .map(String::as_str)
+            .chain(self.procs.iter().map(|p| p.bin.as_str()))
+            .chain(systs)
+            .chain(of_params)
+            .collect()
     }
 
     fn matching<'a>(&'a self, p: &'a Proc) -> impl Iterator<Item = &'a Syst> + 'a {
         // `MatchingProcess`: bin, process and signal flag (the other fields are the same for one card)
-        self.systs.iter().filter(move |s| s.bin == p.bin && s.process == p.process && s.signal == p.signal)
+        self.systs
+            .iter()
+            .filter(move |s| s.bin == p.bin && s.process == p.process && s.signal == p.signal)
     }
 
     fn x(&self, name: &str) -> f64 {
@@ -179,7 +187,11 @@ impl Ch {
                     continue;
                 }
                 let x = self.x(&s.name);
-                p_rate *= if s.asymm { log_kappa_for_x(x * s.scale, s.value_d, s.value_u) } else { s.value_u.powf(x * s.scale) };
+                p_rate *= if s.asymm {
+                    log_kappa_for_x(x * s.scale, s.value_d, s.value_u)
+                } else {
+                    s.value_u.powf(x * s.scale)
+                };
             }
             rate += p_rate;
         }
@@ -189,7 +201,11 @@ impl Ch {
     /// `GetShape()` over `procs` (the processes with a histogram), as a `TH1F`; `None` when nothing was summed,
     /// where CombineHarvester returns a default `TH1F` (see [`default_th1f`]). A process whose histogram is not a
     /// `TH1F` or a `TH1D` is left out and added to `refused`: `ShapeAsTH1F` throws on it.
-    fn shape<'a>(&self, procs: impl Iterator<Item = &'a Proc>, refused: &RefCell<Vec<&'a Proc>>) -> Option<H> {
+    fn shape<'a>(
+        &self,
+        procs: impl Iterator<Item = &'a Proc>,
+        refused: &RefCell<Vec<&'a Proc>>,
+    ) -> Option<H> {
         let mut total: Option<H> = None;
         for p in procs {
             let Some(nominal) = &p.shape else { continue };
@@ -248,7 +264,11 @@ pub fn log_kappa_for_x(x: f64, k_low: f64, k_high: f64) -> f64 {
         return 1.0;
     }
     if x.abs() >= 0.5 {
-        return if x >= 0.0 { k_high.powf(x) } else { k_low.powf(-x) };
+        return if x >= 0.0 {
+            k_high.powf(x)
+        } else {
+            k_low.powf(-x)
+        };
     }
     let (log_hi, log_lo) = (k_high.ln(), -k_low.ln());
     let (avg, halfdiff) = (0.5 * (log_hi + log_lo), 0.5 * (log_hi - log_lo));
@@ -275,13 +295,22 @@ fn shape_diff(x: f64, target: &mut H, nom: &H, low: &H, high: &H, linear: bool) 
         let mut l = low.content(i) as f32;
         let n = nom.content(i) as f32;
         if linear {
-            let v = target.content(i) + 0.5 * x * (((h - l) as f64) + ((h + l) as f64 - 2.0 * n as f64) * fx);
+            let v = target.content(i)
+                + 0.5 * x * (((h - l) as f64) + ((h + l) as f64 - 2.0 * n as f64) * fx);
             target.set_content(i, v);
         } else {
             let t = target.content(i) as f32;
             target.set_content(i, if t > 0.0 { t.ln() as f64 } else { -999.0 });
-            h = if h > 0.0 && n > 0.0 { (h / n).ln() } else { 0.0 };
-            l = if l > 0.0 && n > 0.0 { (l / n).ln() } else { 0.0 };
+            h = if h > 0.0 && n > 0.0 {
+                (h / n).ln()
+            } else {
+                0.0
+            };
+            l = if l > 0.0 && n > 0.0 {
+                (l / n).ln()
+            } else {
+                0.0
+            };
             let v = target.content(i) + 0.5 * x * (((h - l) as f64) + ((h + l) as f64) * fx);
             target.set_content(i, v);
             let e = target.content(i).exp();
@@ -329,7 +358,11 @@ impl ChLine {
 }
 
 fn subst(pattern: &str, bin: &str, process: &str, mass: &str) -> String {
-    pattern.replace("$CHANNEL", bin).replace("$BIN", bin).replace("$PROCESS", process).replace("$MASS", mass)
+    pattern
+        .replace("$CHANNEL", bin)
+        .replace("$BIN", bin)
+        .replace("$PROCESS", process)
+        .replace("$MASS", mass)
 }
 
 /// What follows the last `:` of a workspace pattern (`HistMapping::WorkspaceObj`), the whole when there is none.
@@ -340,10 +373,15 @@ fn object(pattern: &str) -> &str {
 /// `RooWorkspace::function(name)`: the node of that name if it is a `RooAbsReal` (a pdf, a function, a variable;
 /// not a category). `Err` when the file does not describe its class far enough to tell.
 fn function<'w>(w: &'w Ws, name: &str) -> Result<Option<&'w Node>, String> {
-    let Some(n) = w.arg(name) else { return Ok(None) };
+    let Some(n) = w.arg(name) else {
+        return Ok(None);
+    };
     match w.is_a(&n.class_name, "RooAbsReal") {
         Some(real) => Ok(real.then_some(n)),
-        None => Err(format!("the class {} of {name} is not described in the file", n.class_name)),
+        None => Err(format!(
+            "the class {} of {name} is not described in the file",
+            n.class_name
+        )),
     }
 }
 
@@ -358,15 +396,21 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn mapping(&self, process: &str, bin: &str) -> Result<usize, String> {
-        resolve(&self.rules, process, bin).ok_or_else(|| format!("no shapes line for ({bin}, {process}): \"Valid mapping not found\""))
+        resolve(&self.rules, process, bin).ok_or_else(|| {
+            format!("no shapes line for ({bin}, {process}): \"Valid mapping not found\"")
+        })
     }
 
     /// `GetClonedTH1` from the file of mapping `m`.
     fn th1(&mut self, m: usize, name: &str) -> Result<H, String> {
-        let Some(path) = self.mappings[m].file.clone() else { return Err("\"Supplied ROOT file pointer is null\"".into()) };
+        let Some(path) = self.mappings[m].file.clone() else {
+            return Err("\"Supplied ROOT file pointer is null\"".into());
+        };
         match self.files.get(&path, name) {
             Fetched::Hist(h) => Ok(h),
-            Fetched::Missing | Fetched::NoFile(_) => Err(format!("\"TH1 {name} not found in {}\"", path.display())),
+            Fetched::Missing | Fetched::NoFile(_) => {
+                Err(format!("\"TH1 {name} not found in {}\"", path.display()))
+            }
             Fetched::Unreadable(e) => Err(format!("{name} in {}: {e}", path.display())),
         }
     }
@@ -403,7 +447,11 @@ impl Reader<'_> {
     /// when there was none (CombineHarvester stopped there, which is said at that line).
     fn ws(&mut self, m: usize, syst: bool) -> Option<WsRead> {
         let mapping = &self.mappings[m];
-        let pattern = if syst { &mapping.syst_pattern } else { &mapping.pattern };
+        let pattern = if syst {
+            &mapping.syst_pattern
+        } else {
+            &mapping.pattern
+        };
         let name = pattern.rfind(':').map(|at| pattern[..at].to_string())?;
         let path = mapping.file.clone()?;
         self.files.workspace(&path, &name).ok().flatten()
@@ -414,7 +462,9 @@ impl Reader<'_> {
     /// else nothing is found, which CombineHarvester allows (`allow-missing-shapes`). Then the normalisation: a
     /// function `<object>_norm` (the systematics pattern instead, for a pdf with one) multiplies the rate.
     fn load_ws_process(&mut self, m: usize, p: &mut Proc) {
-        let Some(read) = self.ws(m, false) else { return };
+        let Some(read) = self.ws(m, false) else {
+            return;
+        };
         let w = match read.as_ref() {
             Ok(w) => w,
             Err(e) => {
@@ -429,7 +479,12 @@ impl Reader<'_> {
         if let Some(d) = data {
             match d.sum_entries {
                 Some(sum) => p.rate = sum,
-                None => p.unknown = Some(format!("{obj} is a {} whose sum of entries hep-root does not work out", d.class_name)),
+                None => {
+                    p.unknown = Some(format!(
+                        "{obj} is a {} whose sum of entries hep-root does not work out",
+                        d.class_name
+                    ))
+                }
             }
         } else {
             match function(w, obj) {
@@ -437,14 +492,24 @@ impl Reader<'_> {
                 // a function that is not a pdf, with the observable of the channel's data as a server: its rate is
                 // multiplied by its integral over the observable (`Process::rate`). A RooRealVar has no servers; of
                 // another function, what hep-root reads does not say whether the observable is one
-                Ok(Some(n)) if self.obs_ws_bins.contains(&p.bin) && w.is_a(&n.class_name, "RooAbsPdf") != Some(true) && n.class_name != "RooRealVar" => {
+                Ok(Some(n))
+                    if self.obs_ws_bins.contains(&p.bin)
+                        && w.is_a(&n.class_name, "RooAbsPdf") != Some(true)
+                        && n.class_name != "RooRealVar" =>
+                {
                     p.unknown = Some(format!("{obj} is a {}, not a pdf: if the observable is one of its servers, CombineHarvester multiplies the rate by its integral over the observable, which is not evaluated here", n.class_name));
                 }
                 Ok(_) => {}
             }
         }
         let norm = if data.is_none() && !mapping.syst_pattern.is_empty() {
-            object(&subst(&mapping.syst_pattern, &p.bin, &p.process, &self.mass)).to_string()
+            object(&subst(
+                &mapping.syst_pattern,
+                &p.bin,
+                &p.process,
+                &self.mass,
+            ))
+            .to_string()
         } else {
             format!("{obj}_norm")
         };
@@ -455,7 +520,10 @@ impl Reader<'_> {
             Ok(Some(n)) => match w.w.variable(&norm).filter(|_| n.class_name == "RooRealVar") {
                 Some(v) => p.norm = Some((norm, v.value, v.min, v.max)),
                 None => {
-                    p.unknown.get_or_insert(format!("its normalisation {norm} is a {}, whose value is not evaluated here", n.class_name));
+                    p.unknown.get_or_insert(format!(
+                        "its normalisation {norm} is a {}, whose value is not evaluated here",
+                        n.class_name
+                    ));
                 }
             },
             Ok(None) => {}
@@ -474,30 +542,56 @@ impl Reader<'_> {
         let w = match read.as_ref() {
             Ok(w) => w,
             Err(e) => {
-                s.unknown = Some(format!("hep-root does not read the workspace of its Up and Down shapes ({e})"));
+                s.unknown = Some(format!(
+                    "hep-root does not read the workspace of its Up and Down shapes ({e})"
+                ));
                 return;
             }
         };
-        let p_s = subst(object(&self.mappings[m].syst_pattern), &s.bin, &s.process, &self.mass);
-        let names = [object(nominal).to_string(), p_s.replace("$SYSTEMATIC", &format!("{}Up", s.name)), p_s.replace("$SYSTEMATIC", &format!("{}Down", s.name))];
+        let p_s = subst(
+            object(&self.mappings[m].syst_pattern),
+            &s.bin,
+            &s.process,
+            &self.mass,
+        );
+        let names = [
+            object(nominal).to_string(),
+            p_s.replace("$SYSTEMATIC", &format!("{}Up", s.name)),
+            p_s.replace("$SYSTEMATIC", &format!("{}Down", s.name)),
+        ];
         let mut hists = Vec::new();
         for name in &names {
-            match w.data(name).map(|d| (d, w.is_a(&d.class_name, "RooDataHist"))) {
+            match w
+                .data(name)
+                .map(|d| (d, w.is_a(&d.class_name, "RooDataHist")))
+            {
                 Some((d, Some(true))) => hists.push(d),
                 Some((d, None)) => {
-                    s.unknown = Some(format!("the class {} of {name} is not described in the file", d.class_name));
+                    s.unknown = Some(format!(
+                        "the class {} of {name} is not described in the file",
+                        d.class_name
+                    ));
                     return;
                 }
                 _ => return,
             }
         }
-        match (hists[0].sum_entries, hists[1].sum_entries, hists[2].sum_entries) {
+        match (
+            hists[0].sum_entries,
+            hists[1].sum_entries,
+            hists[2].sum_entries,
+        ) {
             (Some(n), Some(u), Some(d)) => {
                 if n > 0.0 {
                     (s.value_u, s.value_d) = (u / n, d / n);
                 }
             }
-            _ => s.unknown = Some(format!("hep-root does not work out the sums of entries of {}", names.join(", "))),
+            _ => {
+                s.unknown = Some(format!(
+                    "hep-root does not work out the sums of entries of {}",
+                    names.join(", ")
+                ))
+            }
         }
     }
 
@@ -561,16 +655,32 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
                 return None;
             }
-            let words: Vec<Word> = split(trimmed, ch_space).into_iter().map(|w| Word { first: w.first + lead, last: w.last + lead, ..w }).collect();
+            let words: Vec<Word> = split(trimmed, ch_space)
+                .into_iter()
+                .map(|w| Word {
+                    first: w.first + lead,
+                    last: w.last + lead,
+                    ..w
+                })
+                .collect();
             if words.is_empty() {
                 return None;
             }
-            Some(ChLine { number: i + 1, words })
+            Some(ChLine {
+                number: i + 1,
+                words,
+            })
         })
         .collect();
     let dir = path.rfind('/').map(|i| &path[..i]);
 
-    let mut reader = Reader { mappings: Vec::new(), rules: Vec::new(), files, mass: mass.to_string(), obs_ws_bins: BTreeSet::new() };
+    let mut reader = Reader {
+        mappings: Vec::new(),
+        rules: Vec::new(),
+        files,
+        mass: mass.to_string(),
+        obs_ws_bins: BTreeSet::new(),
+    };
     let mut shapes_lines: Vec<usize> = Vec::new();
     for l in &lines {
         let n = l.words.len();
@@ -593,11 +703,22 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             });
             shapes_lines.push(l.number);
         } else if n == 4 && iequals(l.w(3), "FAKE") {
-            reader.mappings.push(Mapping { process: l.w(1).into(), category: l.w(2).into(), file: None, pattern: String::new(), syst_pattern: String::new(), fake: true });
+            reader.mappings.push(Mapping {
+                process: l.w(1).into(),
+                category: l.w(2).into(),
+                file: None,
+                pattern: String::new(),
+                syst_pattern: String::new(),
+                fake: true,
+            });
             shapes_lines.push(l.number);
         }
     }
-    reader.rules = reader.mappings.iter().map(|m| (m.process.clone(), m.category.clone())).collect();
+    reader.rules = reader
+        .mappings
+        .iter()
+        .map(|m| (m.process.clone(), m.category.clone()))
+        .collect();
     // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines, and the one of
     // its systematics pattern when it has one (`SystWorkspaceName`, empty when the pattern has no `:`); `ws_store`
     // keeps each under the file as written followed by the workspace's name, in the order of a `std::map`
@@ -606,14 +727,24 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         if !m.is_pdf() {
             continue;
         }
-        let syst = (!m.syst_pattern.is_empty()).then(|| m.syst_pattern.rfind(':').map_or("", |at| &m.syst_pattern[..at]));
+        let syst = (!m.syst_pattern.is_empty()).then(|| {
+            m.syst_pattern
+                .rfind(':')
+                .map_or("", |at| &m.syst_pattern[..at])
+        });
         for ws in std::iter::once(&m.pattern[..m.pattern.rfind(':').unwrap()]).chain(syst) {
             let found = match &m.file {
-                Some(path) => matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace"),
+                Some(path) => {
+                    matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace")
+                }
                 None => false,
             };
             if !found {
-                ch.stops.push(stop(shapes_lines[k], None, format!("\"Workspace not found in file\" ({ws})")));
+                ch.stops.push(stop(
+                    shapes_lines[k],
+                    None,
+                    format!("\"Workspace not found in file\" ({ws})"),
+                ));
                 break;
             }
             let path = m.file.clone().unwrap();
@@ -634,7 +765,11 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             if let Err(e) = rate_params.var(l.w(0)) {
                 ch.stops.push(crash(l.number, l.words[0].columns(), e));
             } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
-                ch.stops.push(stop(l.number, Some(l.words[3].columns()), format!("\"{bad}\" is not a number (boost::bad_lexical_cast)")));
+                ch.stops.push(stop(
+                    l.number,
+                    Some(l.words[3].columns()),
+                    format!("\"{bad}\" is not a number (boost::bad_lexical_cast)"),
+                ));
             }
         } else if n == 3 && from_workspace {
             let tokens: Vec<&str> = l.w(2).split(':').collect();
@@ -647,7 +782,10 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             // the workspace as written, if it has the object (and `_rateParams` does not yet); else the import
             // from the file as written
             let suffix = format!("{}{}", tokens[0], tokens[1]);
-            let from_store = store.iter().find(|(key, _)| key.ends_with(&suffix)).map(|(_, (path, ws))| reader.files.workspace(path, ws));
+            let from_store = store
+                .iter()
+                .find(|(key, _)| key.ends_with(&suffix))
+                .map(|(_, (path, ws))| reader.files.workspace(path, ws));
             if let Some(Ok(Some(read))) = from_store {
                 match read.as_ref() {
                     Ok(w) if w.arg(l.w(0)).is_some() => {
@@ -664,25 +802,35 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             }
             match rate_params.import(l.w(0), l.w(2), reader.files) {
                 Err(e) => ch.stops.push(crash(l.number, l.words[2].columns(), e)),
-                Ok(Some(note)) => ch.notes.push(not_read(l.number, l.words[2].columns(), note)),
+                Ok(Some(note)) => ch
+                    .notes
+                    .push(not_read(l.number, l.words[2].columns(), note)),
                 Ok(None) => {}
             }
         }
     }
 
     let mut r: Option<usize> = None; // the rate line
-    // the values `param` and `rateParam` lines give their names after the processes are loaded
+                                     // the values `param` and `rateParam` lines give their names after the processes are loaded
     let mut set_later: HashMap<String, f64> = HashMap::new();
     let mut bin_names: BTreeSet<String> = BTreeSet::new();
     let mut single_obs: Option<usize> = None;
-    let number = |w: &Word| w.text.parse::<f64>().map_err(|_| format!("\"{}\" is not a number (boost::bad_lexical_cast)", w.text));
+    let number = |w: &Word| {
+        w.text
+            .parse::<f64>()
+            .map_err(|_| format!("\"{}\" is not a number (boost::bad_lexical_cast)", w.text))
+    };
     for i in 0..lines.len() {
         let l = &lines[i];
         let n = l.words.len();
         if n <= 1 {
             continue;
         }
-        if i >= 1 && iequals(l.w(0), "observation") && iequals(lines[i - 1].w(0), "bin") && n == lines[i - 1].words.len() {
+        if i >= 1
+            && iequals(l.w(0), "observation")
+            && iequals(lines[i - 1].w(0), "bin")
+            && n == lines[i - 1].words.len()
+        {
             for p in 1..n {
                 if let Err(e) = number(&l.words[p]) {
                     ch.stops.push(stop(l.number, Some(l.words[p].columns()), e));
@@ -691,14 +839,19 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 let bin = lines[i - 1].w(p).to_string();
                 match load_observation(&mut reader, &bin) {
                     Ok(note) => {
-                        ch.notes.extend(note.map(|e| not_read(l.number, l.words[p].columns(), e)));
+                        ch.notes
+                            .extend(note.map(|e| not_read(l.number, l.words[p].columns(), e)));
                         ch.obs_bins.push(bin);
                     }
                     Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
                 }
             }
         }
-        if iequals(l.w(0), "observation") && (i == 0 || !iequals(lines[i - 1].w(0), "bin")) && n == 2 && single_obs.is_none() {
+        if iequals(l.w(0), "observation")
+            && (i == 0 || !iequals(lines[i - 1].w(0), "bin"))
+            && n == 2
+            && single_obs.is_none()
+        {
             single_obs = Some(i);
         }
         if i >= 3
@@ -714,7 +867,11 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 let bin = lines[i - 3].w(p).to_string();
                 bin_names.insert(bin.clone());
                 let Some((process, signal)) = process_of(&lines[i - 2], &lines[i - 1], p) else {
-                    ch.stops.push(stop(lines[i - 1].number, Some(lines[i - 1].words[p].columns()), "a process index that is not an integer".into()));
+                    ch.stops.push(stop(
+                        lines[i - 1].number,
+                        Some(lines[i - 1].words[p].columns()),
+                        "a process index that is not an integer".into(),
+                    ));
                     continue;
                 };
                 let rate = match number(&l.words[p]) {
@@ -724,7 +881,18 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                         continue;
                     }
                 };
-                let mut proc = Proc { bin, process, signal, rate, unknown: None, shape: None, pdf: false, norm: None, line: l.number, columns: l.words[p].columns() };
+                let mut proc = Proc {
+                    bin,
+                    process,
+                    signal,
+                    rate,
+                    unknown: None,
+                    shape: None,
+                    pdf: false,
+                    norm: None,
+                    line: l.number,
+                    columns: l.words[p].columns(),
+                };
                 match reader.load_process(&mut proc) {
                     Ok(()) => ch.procs.push(proc),
                     Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
@@ -733,8 +901,17 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             r = Some(i);
             continue;
         }
-        if i >= 3 && r.is_none() && iequals(l.w(0), "rate") && iequals(lines[i - 1].w(0), "process") && iequals(lines[i - 2].w(0), "process") && iequals(lines[i - 3].w(0), "bin") {
-            let counts: Vec<String> = (0..4).rev().map(|k| lines[i - k].words.len().to_string()).collect();
+        if i >= 3
+            && r.is_none()
+            && iequals(l.w(0), "rate")
+            && iequals(lines[i - 1].w(0), "process")
+            && iequals(lines[i - 2].w(0), "process")
+            && iequals(lines[i - 3].w(0), "bin")
+        {
+            let counts: Vec<String> = (0..4)
+                .rev()
+                .map(|k| lines[i - k].words.len().to_string())
+                .collect();
             ch.notes.push(
                 Finding::new(
                     "officialToolReadsDifferently",
@@ -754,7 +931,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             // `[lo,hi]` range
             let mut words: Vec<(&Word, String)> = Vec::new();
             match l.w(3).split_once('/') {
-                Some((d, u)) => words.extend([(&l.words[3], d.to_string()), (&l.words[3], u.to_string())]),
+                Some((d, u)) => {
+                    words.extend([(&l.words[3], d.to_string()), (&l.words[3], u.to_string())])
+                }
                 None => words.push((&l.words[3], l.w(3).to_string())),
             }
             if n >= 5 {
@@ -762,15 +941,22 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                     words.extend([(&l.words[4], lo.to_string()), (&l.words[4], hi.to_string())]);
                 }
             }
-            let not_a_number = |t: &str| format!("\"{t}\" is not a number (boost::bad_lexical_cast)");
+            let not_a_number =
+                |t: &str| format!("\"{t}\" is not a number (boost::bad_lexical_cast)");
             if l.w(2).parse::<f64>().is_err() {
-                ch.stops.push(stop(l.number, Some(l.words[2].columns()), not_a_number(l.w(2))));
+                ch.stops.push(stop(
+                    l.number,
+                    Some(l.words[2].columns()),
+                    not_a_number(l.w(2)),
+                ));
             } else if let Err(e) = rate_params.var(l.w(0)) {
                 ch.stops.push(crash(l.number, l.words[0].columns(), e));
             } else if let Some((w, t)) = words.iter().find(|(_, t)| t.parse::<f64>().is_err()) {
-                ch.stops.push(stop(l.number, Some(w.columns()), not_a_number(t)));
+                ch.stops
+                    .push(stop(l.number, Some(w.columns()), not_a_number(t)));
             } else {
-                ch.params.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
+                ch.params
+                    .insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
                 set_later.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
                 ch.param_bin = true;
             }
@@ -784,7 +970,11 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 if let Err(e) = rate_params.var(l.w(0)) {
                     ch.stops.push(crash(l.number, l.words[0].columns(), e));
                 } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
-                    ch.stops.push(stop(l.number, Some(l.words[5].columns()), format!("\"{bad}\" is not a number (boost::bad_lexical_cast)")));
+                    ch.stops.push(stop(
+                        l.number,
+                        Some(l.words[5].columns()),
+                        format!("\"{bad}\" is not a number (boost::bad_lexical_cast)"),
+                    ));
                 } else {
                     set_later.insert(l.w(0).to_string(), l.w(4).parse::<f64>().unwrap());
                 }
@@ -795,7 +985,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             } else if n == 5 && from_workspace {
                 match rate_params.import(l.w(0), l.w(4), reader.files) {
                     Err(e) => ch.stops.push(crash(l.number, l.words[4].columns(), e)),
-                    Ok(Some(note)) => ch.notes.push(not_read(l.number, l.words[4].columns(), note)),
+                    Ok(Some(note)) => ch
+                        .notes
+                        .push(not_read(l.number, l.words[4].columns(), note)),
                     Ok(None) => {}
                 }
             }
@@ -814,9 +1006,19 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         if n >= 3 && iequals(kind, "autoMCStats") {
             // the threshold is cast to double, the optional flags to int, once per bin it applies to
             let applies = l.w(0) != "*" || !bin_names.is_empty();
-            let bad = (2..n.min(5)).find(|&k| if k == 2 { l.w(k).parse::<f64>().is_err() } else { l.w(k).parse::<i32>().is_err() });
+            let bad = (2..n.min(5)).find(|&k| {
+                if k == 2 {
+                    l.w(k).parse::<f64>().is_err()
+                } else {
+                    l.w(k).parse::<i32>().is_err()
+                }
+            });
             if let (true, Some(k)) = (applies, bad) {
-                ch.stops.push(stop(l.number, Some(l.words[k].columns()), format!("\"{}\" is not a number (boost::bad_lexical_cast)", l.w(k))));
+                ch.stops.push(stop(
+                    l.number,
+                    Some(l.words[k].columns()),
+                    format!("\"{}\" is not a number (boost::bad_lexical_cast)", l.w(k)),
+                ));
                 continue;
             }
             if l.w(0) == "*" {
@@ -830,9 +1032,17 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         if n - 1 != rate_line.words.len() {
             continue; // not a nuisance line for CombineHarvester: skipped without a word
         }
-        if !["shape", "shape?", "shapeN", "shapeN2", "shapeU", "lnN", "lnU"].contains(&kind) {
+        if ![
+            "shape", "shape?", "shapeN", "shapeN2", "shapeU", "lnN", "lnU",
+        ]
+        .contains(&kind)
+        {
             if l.words[2..].iter().any(|w| w.text != "-") {
-                ch.stops.push(stop(l.number, Some(l.words[1].columns()), format!("\"Systematic type {kind} not supported\"")));
+                ch.stops.push(stop(
+                    l.number,
+                    Some(l.words[1].columns()),
+                    format!("\"Systematic type {kind} not supported\""),
+                ));
             }
             continue;
         }
@@ -842,7 +1052,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 continue;
             }
             let bin = lines[r - 3].w(p - 1).to_string();
-            let Some((process, signal)) = process_of(&lines[r - 2], &lines[r - 1], p - 1) else { continue };
+            let Some((process, signal)) = process_of(&lines[r - 2], &lines[r - 1], p - 1) else {
+                continue;
+            };
             let mut s = Syst {
                 name: l.w(0).to_string(),
                 kind: kind.to_string(),
@@ -860,18 +1072,34 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 columns: word.columns(),
             };
             let parsed = match word.text.split_once('/') {
-                Some((d, u)) => d.parse::<f64>().and_then(|d| u.parse::<f64>().map(|u| (d, u, true))),
+                Some((d, u)) => d
+                    .parse::<f64>()
+                    .and_then(|d| u.parse::<f64>().map(|u| (d, u, true))),
                 None => word.text.parse::<f64>().map(|u| (0.0, u, false)),
             };
             let Ok((d, u, asymm)) = parsed else {
-                ch.stops.push(stop(l.number, Some(word.columns()), format!("\"{}\" is not a number (boost::bad_lexical_cast)", word.text)));
+                ch.stops.push(stop(
+                    l.number,
+                    Some(word.columns()),
+                    format!(
+                        "\"{}\" is not a number (boost::bad_lexical_cast)",
+                        word.text
+                    ),
+                ));
                 continue;
             };
             (s.value_d, s.value_u, s.asymm) = (d, u, asymm);
             let shape_kind = matches!(kind, "shape" | "shapeN" | "shapeN2" | "shapeU");
             if shape_kind {
                 let Ok(scale) = word.text.parse::<f64>() else {
-                    ch.stops.push(stop(l.number, Some(word.columns()), format!("\"{}\" is not a number (boost::bad_lexical_cast)", word.text)));
+                    ch.stops.push(stop(
+                        l.number,
+                        Some(word.columns()),
+                        format!(
+                            "\"{}\" is not a number (boost::bad_lexical_cast)",
+                            word.text
+                        ),
+                    ));
                     continue;
                 };
                 s.scale = scale;
@@ -891,7 +1119,14 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                     match word.text.parse::<f64>() {
                         Ok(scale) => s.scale = scale,
                         Err(_) => {
-                            ch.stops.push(stop(l.number, Some(word.columns()), format!("\"{}\" is not a number (boost::bad_lexical_cast)", word.text)));
+                            ch.stops.push(stop(
+                                l.number,
+                                Some(word.columns()),
+                                format!(
+                                    "\"{}\" is not a number (boost::bad_lexical_cast)",
+                                    word.text
+                                ),
+                            ));
                             continue;
                         }
                     }
@@ -909,7 +1144,8 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             let bin = bin_names.iter().next().unwrap().clone();
             match load_observation(&mut reader, &bin) {
                 Ok(note) => {
-                    ch.notes.extend(note.map(|e| not_read(l.number, l.words[1].columns(), e)));
+                    ch.notes
+                        .extend(note.map(|e| not_read(l.number, l.words[1].columns(), e)));
                     ch.obs_bins.push(bin);
                 }
                 Err(e) => ch.stops.push(stop(l.number, Some(l.words[1].columns()), e)),
@@ -940,14 +1176,18 @@ fn load_observation(reader: &mut Reader, bin: &str) -> Result<Option<String>, St
     if reader.mappings.is_empty() {
         return Ok(None);
     }
-    let i = resolve(&reader.rules, "data_obs", bin).ok_or_else(|| format!("no shapes line for ({bin}, data_obs): \"Valid mapping not found\""))?;
+    let i = resolve(&reader.rules, "data_obs", bin).ok_or_else(|| {
+        format!("no shapes line for ({bin}, data_obs): \"Valid mapping not found\"")
+    })?;
     let m = &reader.mappings[i];
     if m.fake {
         return Ok(None);
     }
     let name = subst(&m.pattern, bin, "data_obs", &reader.mass);
     if m.is_pdf() {
-        let Some(read) = reader.ws(i, false) else { return Ok(None) };
+        let Some(read) = reader.ws(i, false) else {
+            return Ok(None);
+        };
         reader.obs_ws_bins.insert(bin.to_string());
         return match read.as_ref() {
             Ok(w) if w.data(object(&name)).is_none() => Err(format!("\"RooAbsData not found in workspace\" ({} in {})", object(&name), w.w.name)),
@@ -985,7 +1225,10 @@ fn bad_range(word: &str) -> Option<&str> {
 fn expand(path: &str) -> Option<String> {
     let mut out = String::new();
     let mut rest = path;
-    if let Some(tail) = rest.strip_prefix('~').filter(|t| t.is_empty() || t.starts_with('/')) {
+    if let Some(tail) = rest
+        .strip_prefix('~')
+        .filter(|t| t.is_empty() || t.starts_with('/'))
+    {
         out.push_str(&std::env::var("HOME").ok()?);
         rest = tail;
     }
@@ -998,7 +1241,9 @@ fn expand(path: &str) -> Option<String> {
                 (&after[1..end], &after[end + 1..])
             }
             _ => {
-                let end = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
                 (&after[..end], &after[end..])
             }
         };
@@ -1015,15 +1260,25 @@ fn expand(path: &str) -> Option<String> {
 /// from the environment), it must hold a `RooWorkspace` of that name, and that must own a node called `name` (a
 /// dataset of that name is imported as data, which leaves no `RooAbsArg` of the name). `Err` is ROOT's reason, or
 /// why the pointer CombineHarvester uses is null; `Ok(Some)` is why the object could not be looked for.
-fn import_from_workspace(spec: &str, name: &str, files: &mut Files) -> Result<Option<String>, String> {
+fn import_from_workspace(
+    spec: &str,
+    name: &str,
+    files: &mut Files,
+) -> Result<Option<String>, String> {
     let tokens: Vec<&str> = spec.split(':').collect();
     let [file, workspace] = tokens[..] else {
         return Err(format!("\"ERROR in file specification, expecting 'filename:wsname:objname'\": {spec} is not file:workspace"));
     };
     if file.starts_with('~') && !file.starts_with("~/") {
-        return Ok(Some(format!("{file} is in another user's home directory, which is not looked up")));
+        return Ok(Some(format!(
+            "{file} is in another user's home directory, which is not looked up"
+        )));
     }
-    let Some(path) = expand(file) else { return Err(format!("\"ERROR opening file {file}\": a variable in it is not set")) };
+    let Some(path) = expand(file) else {
+        return Err(format!(
+            "\"ERROR opening file {file}\": a variable in it is not set"
+        ));
+    };
     match files.workspace(Path::new(&path), workspace) {
         Err(_) => Err(format!("\"ERROR opening file {file}\", which is looked for from the working directory, not from the card's")),
         Ok(None) => Err(format!("\"No object named {workspace} in file {file} or object is not a RooWorkspace\"")),
@@ -1040,7 +1295,13 @@ fn import_from_workspace(spec: &str, name: &str, files: &mut Files) -> Result<Op
 
 /// A `workspaceNotEvaluated` finding at a word of the card.
 fn not_read(line: usize, columns: (usize, usize), what: String) -> Finding {
-    Finding::new("workspaceNotEvaluated", Severity::Info, format!("{what}; the official checks go on as if CombineHarvester got past it")).line(line).columns(columns)
+    Finding::new(
+        "workspaceNotEvaluated",
+        Severity::Info,
+        format!("{what}; the official checks go on as if CombineHarvester got past it"),
+    )
+    .line(line)
+    .columns(columns)
 }
 
 /// What the `_rateParams` workspace holds under a name.
@@ -1089,7 +1350,12 @@ impl RateParams {
     /// `SetupRateParamWspObj(name, spec)`: the import, whose outcome CombineHarvester does not look at, and then
     /// the object it expects to have: after a failed import that is a null pointer, unless the name was there
     /// before. `Err` is why it crashes, `Ok(Some)` why that could not be told.
-    fn import(&mut self, name: &str, spec: &str, files: &mut Files) -> Result<Option<String>, String> {
+    fn import(
+        &mut self,
+        name: &str,
+        spec: &str,
+        files: &mut Files,
+    ) -> Result<Option<String>, String> {
         match import_from_workspace(spec, name, files) {
             Ok(note) => {
                 self.imported(name);
@@ -1118,7 +1384,11 @@ impl RateParams {
         let mut args: Vec<&str> = Vec::new();
         for a in arguments.split(',') {
             if !self.held.contains_key(a) {
-                let why = if a.is_empty() { "an empty name in the list of arguments".to_string() } else { format!("{a} is not a param, a rateParam or an extArg that CombineHarvester has read at this line") };
+                let why = if a.is_empty() {
+                    "an empty name in the list of arguments".to_string()
+                } else {
+                    format!("{a} is not a param, a rateParam or an extArg that CombineHarvester has read at this line")
+                };
                 return Some((5, format!("\"RooWorkspace::argSet(_rateParams) no RooAbsArg named \"{a}\" in workspace\": {why}")));
             }
             if !args.contains(&a) {
@@ -1147,21 +1417,36 @@ impl RateParams {
         while i < bytes.len() {
             let c = bytes[i];
             if c == b'@' {
-                let end = (i + 1..bytes.len()).find(|&k| !bytes[k].is_ascii_digit()).unwrap_or(bytes.len());
+                let end = (i + 1..bytes.len())
+                    .find(|&k| !bytes[k].is_ascii_digit())
+                    .unwrap_or(bytes.len());
                 if let Ok(k) = formula[i + 1..end].parse::<usize>() {
                     if k >= args.len() {
                         let n = args.len();
-                        return Some((4, format!("@{k} in a formula with {n} argument{}", if n == 1 { "" } else { "s" })));
+                        return Some((
+                            4,
+                            format!(
+                                "@{k} in a formula with {n} argument{}",
+                                if n == 1 { "" } else { "s" }
+                            ),
+                        ));
                     }
                 }
                 i = end.max(i + 1);
-            } else if c.is_ascii_digit() || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            } else if c.is_ascii_digit()
+                || (c == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit))
+            {
                 // a number, with its exponent and suffix
-                i = (i..bytes.len()).find(|&k| !(word(bytes[k]) || bytes[k] == b'.')).unwrap_or(bytes.len());
+                i = (i..bytes.len())
+                    .find(|&k| !(word(bytes[k]) || bytes[k] == b'.'))
+                    .unwrap_or(bytes.len());
             } else if c.is_ascii_alphabetic() || c == b'_' {
-                let end = (i..bytes.len()).find(|&k| !word(bytes[k])).unwrap_or(bytes.len());
+                let end = (i..bytes.len())
+                    .find(|&k| !word(bytes[k]))
+                    .unwrap_or(bytes.len());
                 let id = &formula[i..end];
-                let member = matches!(bytes.get(end), Some(b'(' | b':')) || (i >= 1 && matches!(bytes[i - 1], b':' | b'.'));
+                let member = matches!(bytes.get(end), Some(b'(' | b':'))
+                    || (i >= 1 && matches!(bytes[i - 1], b':' | b'.'));
                 if !member && self.held.contains_key(id) && !args.contains(&id) {
                     return Some((4, format!("\"RooFormula did not compile or is invalid\": {id} is used in the formula by name and is not one of its arguments")));
                 }
@@ -1180,7 +1465,11 @@ impl RateParams {
 fn process_of(first: &ChLine, second: &ChLine, p: usize) -> Option<(String, bool)> {
     match first.w(p).parse::<i32>() {
         Ok(id) => Some((second.w(p).to_string(), id <= 0)),
-        Err(_) => second.w(p).parse::<i32>().ok().map(|id| (first.w(p).to_string(), id <= 0)),
+        Err(_) => second
+            .w(p)
+            .parse::<i32>()
+            .ok()
+            .map(|id| (first.w(p).to_string(), id <= 0)),
     }
 }
 
@@ -1189,7 +1478,12 @@ fn pct(x: f64) -> String {
 }
 
 fn syst_finding(rule: &'static str, severity: Severity, s: &Syst, message: String) -> Finding {
-    Finding::new(rule, severity, message).channel(&s.bin).process(&s.process).nuisance(&s.name).line(s.line).columns(s.columns)
+    Finding::new(rule, severity, message)
+        .channel(&s.bin)
+        .process(&s.process)
+        .nuisance(&s.name)
+        .line(s.line)
+        .columns(s.columns)
 }
 
 /// The eleven checks of `ValidateCards`, with its thresholds from `o`.
@@ -1198,7 +1492,12 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let bins = ch.bin_set();
     // the processes GetShape() throws on, in the order the checks come to them
     let refused = RefCell::new(Vec::new());
-    let backgrounds = |b: &str| ch.shape(ch.procs.iter().filter(move |p| p.bin == b && !p.signal), &refused);
+    let backgrounds = |b: &str| {
+        ch.shape(
+            ch.procs.iter().filter(move |p| p.bin == b && !p.signal),
+            &refused,
+        )
+    };
 
     if ch.is_shape_card() {
         // ValidateShapeUncertaintyDirection
@@ -1207,16 +1506,37 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             if (u > 1.0 && d > 1.0) || (u < 1.0 && d < 1.0) {
                 let way = if u > 1.0 { "raise" } else { "lower" };
                 out.push(
-                    syst_finding("uncertVarySameDirect", Severity::Warning, s, format!("{}: Up and Down both {way} the yield of {} in {} (x{} and x{})", s.name, s.process, s.bin, g(u, 4), g(d, 4)))
-                        .number("value_u", u)
-                        .number("value_d", d),
+                    syst_finding(
+                        "uncertVarySameDirect",
+                        Severity::Warning,
+                        s,
+                        format!(
+                            "{}: Up and Down both {way} the yield of {} in {} (x{} and x{})",
+                            s.name,
+                            s.process,
+                            s.bin,
+                            g(u, 4),
+                            g(d, 4)
+                        ),
+                    )
+                    .number("value_u", u)
+                    .number("value_d", d),
                 );
             }
         }
         // CheckSizeOfShapeEffect
         for s in ch.systs.iter().filter(|s| s.kind == "shape") {
-            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else { continue };
-            let Some(mut nom) = ch.shape(ch.procs.iter().filter(|p| p.bin == s.bin && p.process == s.process), &refused) else { continue };
+            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
+                continue;
+            };
+            let Some(mut nom) = ch.shape(
+                ch.procs
+                    .iter()
+                    .filter(|p| p.bin == s.bin && p.process == s.process),
+                &refused,
+            ) else {
+                continue;
+            };
             let c = 1.0 / nom.integral();
             nom.scale(c);
             let diff = |h: &H| {
@@ -1250,17 +1570,34 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             }
         }
         // ValidateShapeTemplates
-        for s in ch.systs.iter().filter(|s| s.kind == "shape" && (s.value_u - s.value_d).abs() < 0.0000001) {
-            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else { continue };
+        for s in ch
+            .systs
+            .iter()
+            .filter(|s| s.kind == "shape" && (s.value_u - s.value_d).abs() < 0.0000001)
+        {
+            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
+                continue;
+            };
             let same = (1..=hu.nbins()).all(|i| {
                 let (a, b) = (hu.content(i), hd.content(i));
                 !(a.abs() + b.abs() > 0.0 && 2.0 * (a - b).abs() / (a.abs() + b.abs()) > 0.001)
             });
             if same {
                 out.push(
-                    syst_finding("uncertTemplSame", Severity::Warning, s, format!("{}: the Up and Down templates of {} in {} are identical (x{} both)", s.name, s.process, s.bin, g(s.value_u, 4)))
-                        .number("value_u", s.value_u)
-                        .number("value_d", s.value_d),
+                    syst_finding(
+                        "uncertTemplSame",
+                        Severity::Warning,
+                        s,
+                        format!(
+                            "{}: the Up and Down templates of {} in {} are identical (x{} both)",
+                            s.name,
+                            s.process,
+                            s.bin,
+                            g(s.value_u, 4)
+                        ),
+                    )
+                    .number("value_u", s.value_u)
+                    .number("value_d", s.value_d),
                 );
             }
         }
@@ -1269,20 +1606,34 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             let (total, summed) = match backgrounds(b) {
                 Some(total) => (total, true),
                 // every background histogram of the channel was refused: GetShape() throws
-                None if ch.procs.iter().any(|p| p.bin == b && !p.signal && p.shape.is_some()) => continue,
+                None if ch
+                    .procs
+                    .iter()
+                    .any(|p| p.bin == b && !p.signal && p.shape.is_some()) =>
+                {
+                    continue
+                }
                 None => (default_th1f(), false),
             };
             for i in 1..=total.nbins() {
                 if total.content(i) <= 0.0 {
                     let (severity, message) = if summed {
-                        (Severity::Warning, format!("bin {i} of {b} has no background"))
+                        (
+                            Severity::Warning,
+                            format!("bin {i} of {b} has no background"),
+                        )
                     } else if b.is_empty() {
                         let what = "an artefact of ValidateDatacards.py, not a fault of the card: CombineHarvester files a param line under a channel with no name, which has no process, sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets";
                         (Severity::Info, what.to_string())
                     } else {
                         (Severity::Warning, format!("{b} has no background process: CombineHarvester sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets"))
                     };
-                    out.push(Finding::new("emptyBkgBin", severity, message).channel(b).bin(i).integer("bin", i as i64));
+                    out.push(
+                        Finding::new("emptyBkgBin", severity, message)
+                            .channel(b)
+                            .bin(i)
+                            .integer("bin", i as i64),
+                    );
                 }
             }
         }
@@ -1290,7 +1641,11 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
         for p in ch.procs.iter().filter(|p| ch.auto_bins.contains(&p.bin)) {
             let Some(shape) = &p.shape else { continue };
             let (kind, message) = if shape.error_option != BinErrorOption::Normal {
-                let option = if shape.error_option == BinErrorOption::Poisson { "TH1::kPoisson" } else { "TH1::kPoisson2" };
+                let option = if shape.error_option == BinErrorOption::Poisson {
+                    "TH1::kPoisson"
+                } else {
+                    "TH1::kPoisson2"
+                };
                 (
                     format!("BinErrorOption={option}"),
                     format!("the histogram of {} in {} is set to give Poisson intervals as its bin errors ({option}), not TH1::kNormal: autoMCStats needs sqrt(sum of w^2)", p.process, p.bin),
@@ -1305,10 +1660,19 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             } else {
                 continue;
             };
-            out.push(Finding::new("binErrorIsNotSumw2", Severity::Warning, message).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns).text("error", &kind));
+            out.push(
+                Finding::new("binErrorIsNotSumw2", Severity::Warning, message)
+                    .channel(&p.bin)
+                    .process(&p.process)
+                    .line(p.line)
+                    .columns(p.columns)
+                    .text("error", &kind),
+            );
         }
         for b in bins.iter().filter(|b| ch.auto_bins.contains(**b)) {
-            let Some(total) = backgrounds(b) else { continue };
+            let Some(total) = backgrounds(b) else {
+                continue;
+            };
             for i in 1..=total.nbins() {
                 let content = total.content(i);
                 if content != 0.0 {
@@ -1330,7 +1694,13 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     // GetShape() threw on these (once is enough for the tool; each is said here)
     let mut said = BTreeSet::new();
     for p in refused.into_inner() {
-        let Some(shape) = p.shape.as_ref().filter(|_| said.insert((p.line, p.columns))) else { continue };
+        let Some(shape) = p
+            .shape
+            .as_ref()
+            .filter(|_| said.insert((p.line, p.columns)))
+        else {
+            continue;
+        };
         let message = if shape.class.dimension() == 2 {
             format!(
                 "the histogram of {} in {} is a {}: CombineHarvester's ShapeAsTH1F accepts only TH1F and TH1D (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
@@ -1381,33 +1751,78 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let unknown = |s: &Syst| s.unknown.is_some();
 
     // CheckEmptyShapes
-    let empty: Vec<&Proc> = ch.procs.iter().filter(|p| p.unknown.is_none() && p.rate == 0.0).collect();
+    let empty: Vec<&Proc> = ch
+        .procs
+        .iter()
+        .filter(|p| p.unknown.is_none() && p.rate == 0.0)
+        .collect();
     for p in &empty {
-        out.push(Finding::new("emptyProcessShape", Severity::Warning, format!("{} in {} has zero yield", p.process, p.bin)).channel(&p.bin).process(&p.process).line(p.line).columns(p.columns));
+        out.push(
+            Finding::new(
+                "emptyProcessShape",
+                Severity::Warning,
+                format!("{} in {} has zero yield", p.process, p.bin),
+            )
+            .channel(&p.bin)
+            .process(&p.process)
+            .line(p.line)
+            .columns(p.columns),
+        );
     }
-    let of_empty = |s: &Syst| empty.iter().any(|p| p.bin == s.bin && p.process == s.process && p.signal == s.signal);
-    for s in ch.systs.iter().filter(|s| !of_empty(s) && !unknown(s) && s.kind == "shape" && (s.value_u == 0.0 || s.value_d == 0.0)) {
+    let of_empty = |s: &Syst| {
+        empty
+            .iter()
+            .any(|p| p.bin == s.bin && p.process == s.process && p.signal == s.signal)
+    };
+    for s in ch.systs.iter().filter(|s| {
+        !of_empty(s) && !unknown(s) && s.kind == "shape" && (s.value_u == 0.0 || s.value_d == 0.0)
+    }) {
         let which = match (s.value_u == 0.0, s.value_d == 0.0) {
             (true, true) => "Up and Down templates",
             (true, false) => "Up template",
             _ => "Down template",
         };
         out.push(
-            syst_finding("emptySystematicShape", Severity::Warning, s, format!("{}: the {which} of {} in {} is empty, the nominal is not", s.name, s.process, s.bin))
-                .number("value_u", s.value_u)
-                .number("value_d", s.value_d),
+            syst_finding(
+                "emptySystematicShape",
+                Severity::Warning,
+                s,
+                format!(
+                    "{}: the {which} of {} in {} is empty, the nominal is not",
+                    s.name, s.process, s.bin
+                ),
+            )
+            .number("value_u", s.value_u)
+            .number("value_d", s.value_d),
         );
     }
     // CheckNormEff: both sides for shape, only value_u for lnN
     let t = o.check_uncert_over;
     for s in ch.systs.iter().filter(|s| !of_empty(s) && !unknown(s)) {
-        let large = (s.kind == "shape" && ((s.value_u - 1.0).abs() > t || (s.value_d - 1.0).abs() > t)) || (s.kind == "lnN" && (s.value_u - 1.0).abs() > t);
+        let large = (s.kind == "shape"
+            && ((s.value_u - 1.0).abs() > t || (s.value_d - 1.0).abs() > t))
+            || (s.kind == "lnN" && (s.value_u - 1.0).abs() > t);
         if large {
-            let effect = if s.kind == "shape" { format!("x{} (Up) and x{} (Down)", g(s.value_u, 4), g(s.value_d, 4)) } else { format!("x{}", g(s.value_u, 4)) };
+            let effect = if s.kind == "shape" {
+                format!("x{} (Up) and x{} (Down)", g(s.value_u, 4), g(s.value_d, 4))
+            } else {
+                format!("x{}", g(s.value_u, 4))
+            };
             out.push(
-                syst_finding("largeNormEff", Severity::Warning, s, format!("{} changes the yield of {} in {} by more than {}: {effect}", s.name, s.process, s.bin, pct(t)))
-                    .number("value_u", s.value_u)
-                    .number("value_d", s.value_d),
+                syst_finding(
+                    "largeNormEff",
+                    Severity::Warning,
+                    s,
+                    format!(
+                        "{} changes the yield of {} in {} by more than {}: {effect}",
+                        s.name,
+                        s.process,
+                        s.bin,
+                        pct(t)
+                    ),
+                )
+                .number("value_u", s.value_u)
+                .number("value_d", s.value_d),
             );
         }
     }
@@ -1424,13 +1839,22 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             if rate < o.report_sig_under * total {
                 let first = signals.iter().find(|p| p.process == name).unwrap();
                 out.push(
-                    Finding::new("smallSignalProc", Severity::Info, format!("signal {name} has {} of the {} signal events in {b} (below {})", g(rate, 4), g(total, 4), pct(o.report_sig_under)))
-                        .channel(b)
-                        .process(name)
-                        .line(first.line)
-                        .columns(first.columns)
-                        .number("sigrate_tot", total)
-                        .number("procrate", rate),
+                    Finding::new(
+                        "smallSignalProc",
+                        Severity::Info,
+                        format!(
+                            "signal {name} has {} of the {} signal events in {b} (below {})",
+                            g(rate, 4),
+                            g(total, 4),
+                            pct(o.report_sig_under)
+                        ),
+                    )
+                    .channel(b)
+                    .process(name)
+                    .line(first.line)
+                    .columns(first.columns)
+                    .number("sigrate_tot", total)
+                    .number("procrate", rate),
                 );
             }
         }

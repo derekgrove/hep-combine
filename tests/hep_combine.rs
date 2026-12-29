@@ -62,19 +62,24 @@ fn parse() {
 
 #[test]
 fn unsupported_line_is_an_error() {
-    let err =
-        hep_combine::datacard::parse("bad.txt", &format!("{CARD}x  bogusDist  1.5 - - -\n"))
-            .unwrap_err();
+    let err = hep_combine::datacard::parse("bad.txt", &format!("{CARD}x  bogusDist  1.5 - - -\n"))
+        .unwrap_err();
     assert_eq!(
         err.to_string(),
         "bad.txt:17: 'bogusDist' (x) is not supported yet"
     );
-    let err = hep_combine::datacard::parse("bad.txt", &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"))
-        .unwrap_err();
+    let err = hep_combine::datacard::parse(
+        "bad.txt",
+        &format!("{CARD}y  rateParam A sig (@0*foo(2)) r\n"),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("foo"), "{err}");
-    let err =
-        hep_combine::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n")).unwrap_err();
-    assert!(err.to_string().contains("no such channel/process 'C/bkg'"), "{err}");
+    let err = hep_combine::datacard::parse("bad.txt", &format!("{CARD}z  rateParam C bkg 1\n"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no such channel/process 'C/bkg'"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -228,16 +233,38 @@ fn mc_errors_come_from_the_shapes_file() {
 fn a_channel_rule_comes_before_a_process_rule() {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("precedence");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/shapes.root"), dir.join("shapes.root")).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/shapes.root"),
+        dir.join("shapes.root"),
+    )
+    .unwrap();
     let rules = "shapes * A shapes.root A/$PROCESS\nshapes bkg * shapes.root B/$PROCESS\nshapes * * shapes.root $CHANNEL/$PROCESS\n";
-    let text = std::fs::read_to_string(SMALL).unwrap().replace("shapes * * shapes.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\n", rules);
+    let text = std::fs::read_to_string(SMALL).unwrap().replace(
+        "shapes * * shapes.root $CHANNEL/$PROCESS $CHANNEL/$PROCESS_$SYSTEMATIC\n",
+        rules,
+    );
     assert!(text.contains(rules));
     let path = dir.join("card.txt");
     std::fs::write(&path, text).unwrap();
     let (card, m) = hep_combine::load(path.to_str().unwrap(), "120", &hep_combine::quiet).unwrap();
-    assert_eq!(hep_combine::shapes::rule(&card, "bkg", "A").unwrap().histogram, "A/$PROCESS");
-    assert_eq!(hep_combine::shapes::rule(&card, "bkg", "B").unwrap().histogram, "B/$PROCESS");
-    assert_eq!(hep_combine::shapes::rule(&card, "sig", "B").unwrap().histogram, "$CHANNEL/$PROCESS");
+    assert_eq!(
+        hep_combine::shapes::rule(&card, "bkg", "A")
+            .unwrap()
+            .histogram,
+        "A/$PROCESS"
+    );
+    assert_eq!(
+        hep_combine::shapes::rule(&card, "bkg", "B")
+            .unwrap()
+            .histogram,
+        "B/$PROCESS"
+    );
+    assert_eq!(
+        hep_combine::shapes::rule(&card, "sig", "B")
+            .unwrap()
+            .histogram,
+        "$CHANNEL/$PROCESS"
+    );
     for (got, want) in m.rel_err.iter().zip([0.25, 0.15, 0.3, 1.2]) {
         assert!(close(*got, want, 1e-7), "{got} vs {want}");
     }
@@ -268,7 +295,8 @@ fn small_card_nll_and_gradient_equal_python() {
             );
             if idx != 1 {
                 assert!(
-                    (g[i] - grad[i]).abs() < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
+                    (g[i] - grad[i]).abs()
+                        < 1e-12 * grad.iter().fold(0.0f64, |a, b| a.max(b.abs())),
                     "{params:?} {i}: {} vs {}",
                     g[i],
                     grad[i]
@@ -321,7 +349,14 @@ fn find_minima_lists_the_minima_best_first() {
 #[test]
 fn gradient_on_every_input_type() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/inputs");
-    for name in ["counting", "rate_formula", "shape_plain", "shapeN", "shape_auto", "lowstat"] {
+    for name in [
+        "counting",
+        "rate_formula",
+        "shape_plain",
+        "shapeN",
+        "shape_auto",
+        "lowstat",
+    ] {
         let path = dir.join(format!("{name}.txt"));
         if !path.exists() {
             continue;
@@ -338,7 +373,12 @@ fn gradient_on_every_input_type() {
             u[k] += h;
             d[k] -= h;
             let fd = (m.nll(&u) - m.nll(&d)) / (2.0 * h);
-            assert!((fd - g[k]).abs() < 2e-5 * (1.0 + fd.abs()), "{name} {}: analytic {} numeric {fd}", m.names[k], g[k]);
+            assert!(
+                (fd - g[k]).abs() < 2e-5 * (1.0 + fd.abs()),
+                "{name} {}: analytic {} numeric {fd}",
+                m.names[k],
+                g[k]
+            );
         }
     }
 }

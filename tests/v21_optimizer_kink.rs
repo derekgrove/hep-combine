@@ -60,7 +60,11 @@ fn bifurcated_constraint_kink_keeps_fd_straddle_and_emits_kink_site_and_warning(
     // 1. Engine `fit()` must land at alpha = 0, use FdStraddle covariance, report the kink site
     //    and a human-readable kink warning, and match straddling FD `hesse()`.
     let res = fit(&model, &[], None, &quiet).expect("fit succeeds");
-    assert!(res.converged, "expected converged fit, got: {}", res.message);
+    assert!(
+        res.converged,
+        "expected converged fit, got: {}",
+        res.message
+    );
     assert_eq!(res.hessian_method, HessianMethod::FdStraddle);
 
     let i_alpha = res
@@ -147,14 +151,25 @@ fn bifurcated_constraint_kink_keeps_fd_straddle_and_emits_kink_site_and_warning(
 
 #[test]
 fn two_phase_fit_matches_full_budget_raw_nll_and_consistent_edm() {
-    for card_path in ["examples/quick_demo/card.txt", "examples/scale_500bin/card.txt"] {
+    for card_path in [
+        "examples/quick_demo/card.txt",
+        "examples/scale_500bin/card.txt",
+    ] {
         let (_c, model) = load(card_path, "125", &quiet).expect("load card");
         let res_tp = fit(&model, &[], None, &quiet).expect("two-phase fit");
         // `max_newton = 4` disables coarse Phase 1 (`max_newton >= 5` gate) and runs full-budget L-BFGS + FD Newton.
         let res_ref = fit_with(&model, &[], None, 1e-6, 4, &quiet).expect("full-budget ref fit");
 
-        assert!(res_tp.converged, "{card_path}: two-phase did not converge: {}", res_tp.message);
-        assert!(res_ref.converged, "{card_path}: ref did not converge: {}", res_ref.message);
+        assert!(
+            res_tp.converged,
+            "{card_path}: two-phase did not converge: {}",
+            res_tp.message
+        );
+        assert!(
+            res_ref.converged,
+            "{card_path}: ref did not converge: {}",
+            res_ref.message
+        );
         assert_eq!(res_tp.hessian_method, HessianMethod::FdStraddle);
 
         // `FitResult::nll` must be strictly raw unshifted NLL.
@@ -192,7 +207,11 @@ fn two_phase_fit_matches_full_budget_raw_nll_and_consistent_edm() {
         // `FitResult::edm` must be consistent with `FitResult::covariance` and gradient at `point`.
         let (_v, g_full) = model.nll_and_grad(&res_tp.point);
         let g_free = DVector::from_fn(res_tp.names.len(), |i, _| {
-            let idx = model.names.iter().position(|n| n == &res_tp.names[i]).unwrap();
+            let idx = model
+                .names
+                .iter()
+                .position(|n| n == &res_tp.names[i])
+                .unwrap();
             if res_tp.at_bound.contains(&res_tp.names[i]) {
                 0.0
             } else {
@@ -286,7 +305,8 @@ k_cr   rateParam cr bkg 100.0 [1.0,1e9]
 
 #[test]
 fn two_phase_fit_and_metric_are_bit_reproducible_across_thread_counts() {
-    let (_c, model) = load("examples/scale_500bin/card.txt", "125", &quiet).expect("load scale_500bin");
+    let (_c, model) =
+        load("examples/scale_500bin/card.txt", "125", &quiet).expect("load scale_500bin");
 
     let run_in_pool = |n_threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -304,7 +324,11 @@ fn two_phase_fit_and_metric_are_bit_reproducible_across_thread_counts() {
     let (r4, m4) = run_in_pool(4);
 
     assert!(r1.converged && r4.converged);
-    assert_eq!(r1.nll.to_bits(), r4.nll.to_bits(), "nll must be bitwise identical across 1 vs 4 threads");
+    assert_eq!(
+        r1.nll.to_bits(),
+        r4.nll.to_bits(),
+        "nll must be bitwise identical across 1 vs 4 threads"
+    );
     assert_eq!(r1.values.len(), r4.values.len());
     for i in 0..r1.values.len() {
         assert_eq!(
@@ -335,8 +359,8 @@ fn two_phase_fit_and_metric_are_bit_reproducible_across_thread_counts() {
 #[test]
 fn postfit_shapes_bb_freeze_conditioning_and_jeffreys_and_ccc_analytic_jacobians() {
     // 1. End-to-end `postfit_shapes` with frozen active BB-lite bin (exercises exact BB chain rule).
-    let (_card, model, edges) =
-        load_with_bin_edges("examples/quick_demo/card.txt", "125", &quiet).expect("load quick_demo");
+    let (_card, model, edges) = load_with_bin_edges("examples/quick_demo/card.txt", "125", &quiet)
+        .expect("load quick_demo");
     let fit_s = fit(&model, &[], None, &quiet).expect("fit_s");
     let bb_name = model
         .bb_names
@@ -429,7 +453,8 @@ rate 10 15
 #[test]
 fn prop06_diagnostics_poi_profile_and_multidim_track_errors_are_accurate() {
     // 1. Warm Metric + `fit::minimize` in `diagnostics::fit_diagnostics_options` (68% + 95%).
-    let (_c, model) = load("examples/scale_500bin/card.txt", "125", &quiet).expect("load scale_500bin");
+    let (_c, model) =
+        load("examples/scale_500bin/card.txt", "125", &quiet).expect("load scale_500bin");
     let diag = fit_diagnostics_options(
         &model,
         &FitDiagnosticsOptions {
@@ -480,7 +505,8 @@ fn prop06_diagnostics_poi_profile_and_multidim_track_errors_are_accurate() {
     );
 
     // 2. `multidim` grid with `track_errors` (`fit_minimize` + single `hesse_typed` on winner).
-    let (_cq, mut qmodel) = load("examples/quick_demo/card.txt", "125", &quiet).expect("load quick_demo");
+    let (_cq, mut qmodel) =
+        load("examples/quick_demo/card.txt", "125", &quiet).expect("load quick_demo");
     let q_poi = qmodel.primary_poi();
     qmodel.bounds[q_poi] = (0.0, 2.0);
     let tracked_nuis = qmodel
@@ -505,7 +531,8 @@ fn prop06_diagnostics_poi_profile_and_multidim_track_errors_are_accurate() {
             continue;
         }
         let r_val = pt.poi_values[0];
-        let direct = fit(&qmodel, &[(qmodel.poi.clone(), r_val)], None, &quiet).expect("direct fit");
+        let direct =
+            fit(&qmodel, &[(qmodel.poi.clone(), r_val)], None, &quiet).expect("direct fit");
         let direct_err = direct
             .names
             .iter()

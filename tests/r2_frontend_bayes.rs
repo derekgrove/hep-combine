@@ -383,7 +383,10 @@ fn ext28_multidimfit_1poi_grid_unclamped_negative_deltanll() {
     assert!(
         found_deep_4 && found_neg_3,
         "expected negative deltaNLL basin near r~3.33 and r~4.29; points: {:?}",
-        rs.iter().skip(1).zip(dnlls.iter().skip(1)).collect::<Vec<_>>()
+        rs.iter()
+            .skip(1)
+            .zip(dnlls.iter().skip(1))
+            .collect::<Vec<_>>()
     );
     assert!(
         stderr.to_ascii_lowercase().contains("warning")
@@ -407,7 +410,15 @@ fn ext29_ext42_failing_card_matrix_all_12_methods() {
     let cases: Vec<(&str, Vec<&str>)> = vec![
         (
             "AsymptoticLimits",
-            vec!["combine", "-M", "AsymptoticLimits", "-d", cliff_s, "-n", ".asym"],
+            vec![
+                "combine",
+                "-M",
+                "AsymptoticLimits",
+                "-d",
+                cliff_s,
+                "-n",
+                ".asym",
+            ],
         ),
         (
             "Significance",
@@ -415,7 +426,15 @@ fn ext29_ext42_failing_card_matrix_all_12_methods() {
         ),
         (
             "FitDiagnostics",
-            vec!["combine", "-M", "FitDiagnostics", "-d", cliff_s, "-n", ".fd"],
+            vec![
+                "combine",
+                "-M",
+                "FitDiagnostics",
+                "-d",
+                cliff_s,
+                "-n",
+                ".fd",
+            ],
         ),
         (
             "MultiDimFit none",
@@ -561,7 +580,15 @@ fn ext29_ext42_failing_card_matrix_all_12_methods() {
         ),
         (
             "BayesianSimple",
-            vec!["combine", "-M", "BayesianSimple", "-d", cliff_s, "-n", ".bs"],
+            vec![
+                "combine",
+                "-M",
+                "BayesianSimple",
+                "-d",
+                cliff_s,
+                "-n",
+                ".bs",
+            ],
         ),
         (
             "BayesianToyMC",
@@ -771,7 +798,15 @@ fn ext31_bayesian_rmax_doubling_toymc_flags_and_mcmc_err() {
     // (a) BayesianSimple auto-doubles rMax on c100_80.txt -> ~38.1509 (NOT 19.4223)
     let (_out_auto, err_auto) = run_ok(
         &dir,
-        &["combine", "-M", "BayesianSimple", "-d", c100_s, "-n", ".auto"],
+        &[
+            "combine",
+            "-M",
+            "BayesianSimple",
+            "-d",
+            c100_s,
+            "-n",
+            ".auto",
+        ],
     );
     let lim_auto = column_f64(
         &dir.open("hepCombine.auto.BayesianSimple.mH120.root"),
@@ -1322,7 +1357,8 @@ fn ext39_ext40_ext43_x_rtd_gof_branches_and_banner() {
         ],
     );
     assert!(
-        dir.path("hepCombine.lncheck.FitDiagnostics.mH125.root").is_file(),
+        dir.path("hepCombine.lncheck.FitDiagnostics.mH125.root")
+            .is_file(),
         "main hepCombine file must not be renamed by longName=1; files = {:?}",
         dir.files()
     );

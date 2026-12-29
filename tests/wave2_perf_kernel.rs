@@ -62,7 +62,13 @@ fn scale_500bin_8pt_profile_scan_evals_and_hesse_parity() {
     assert!(cov.positive_definite);
     assert_eq!(cov.names, best.names);
     for (i, (&e_h, &e_f)) in cov.errors.iter().zip(&best.errors).enumerate() {
-        assert_rel_close(&format!("hesse err {}", cov.names[i]), e_h, e_f, 1e-10, 1e-10);
+        assert_rel_close(
+            &format!("hesse err {}", cov.names[i]),
+            e_h,
+            e_f,
+            1e-10,
+            1e-10,
+        );
     }
 
     let metric = Metric::from_model(&model, &best.point, &[]).expect("Metric::from_model");
@@ -81,7 +87,10 @@ fn scale_500bin_8pt_profile_scan_evals_and_hesse_parity() {
 
         let fast_min = minimize(&model, &fixed, Some(&prev_min), Some(&metric))
             .expect("preconditioned minimize");
-        assert!(fast_min.converged, "fast minimize at r={r} did not converge");
+        assert!(
+            fast_min.converged,
+            "fast minimize at r={r} did not converge"
+        );
         prev_min = fast_min.point.clone();
         total_evals += fast_min.evaluations;
 
@@ -144,12 +153,23 @@ fn quick_demo_limits_significance_and_impacts_parity() {
     // 1. ProfileCache NLL parity vs full fit() across multiple r values
     let mut cache = ProfileCache::new(&model).expect("ProfileCache::new");
     let ref_best = fit(&model, &[], None, &quiet).expect("ref best fit");
-    assert_rel_close("quick_demo best NLL", cache.min_nll(), ref_best.nll, 1e-6, 1e-6);
+    assert_rel_close(
+        "quick_demo best NLL",
+        cache.min_nll(),
+        ref_best.nll,
+        1e-6,
+        1e-6,
+    );
 
     for &r in &[0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0] {
         let fast_nll = cache.nll(r);
-        let ref_f = fit(&model, &[(model.poi.clone(), r)], Some(&ref_best.point), &quiet)
-            .expect("ref conditional fit");
+        let ref_f = fit(
+            &model,
+            &[(model.poi.clone(), r)],
+            Some(&ref_best.point),
+            &quiet,
+        )
+        .expect("ref conditional fit");
         assert_rel_close(
             &format!("quick_demo profile NLL at r={r}"),
             fast_nll,
@@ -172,8 +192,13 @@ fn quick_demo_limits_significance_and_impacts_parity() {
 
     let sig = significance_with(&model, &SignificanceOptions::default(), &quiet)
         .expect("quick_demo significance");
-    let ref_r0 = fit(&model, &[(model.poi.clone(), 0.0)], Some(&ref_best.point), &quiet)
-        .expect("ref r=0 fit");
+    let ref_r0 = fit(
+        &model,
+        &[(model.poi.clone(), 0.0)],
+        Some(&ref_best.point),
+        &quiet,
+    )
+    .expect("ref r=0 fit");
     let ref_z = (2.0 * (ref_r0.nll - ref_best.nll)).max(0.0).sqrt();
     assert_rel_close("quick_demo observed Z", sig.significance, ref_z, 1e-5, 1e-4);
 
@@ -188,8 +213,13 @@ fn quick_demo_limits_significance_and_impacts_parity() {
             ("lo", entry.fit[0], entry.r[0]),
             ("hi", entry.fit[2], entry.r[2]),
         ] {
-            let ref_end = fit(&model, &[(entry.name.clone(), val)], Some(&ref_best.point), &quiet)
-                .expect("ref impact endpoint fit");
+            let ref_end = fit(
+                &model,
+                &[(entry.name.clone(), val)],
+                Some(&ref_best.point),
+                &quiet,
+            )
+            .expect("ref impact endpoint fit");
             assert_rel_close(
                 &format!("quick_demo impact {} {side} r", entry.name),
                 r_fast,
@@ -257,7 +287,13 @@ qcdsys lnN   -    -    -     -    -    -     -    -    -     -    1.15 -
     let metric = Metric::from_model(&model, &ref_global.point, &[]);
     // Unconstrained minimize with Metric must reproduce full fit on NLL and all parameters!
     let min_global = minimize(&model, &[], None, metric.as_ref()).expect("ABCD global minimize");
-    assert_rel_close("ABCD global NLL", min_global.nll, ref_global.nll, 1e-6, 1e-6);
+    assert_rel_close(
+        "ABCD global NLL",
+        min_global.nll,
+        ref_global.nll,
+        1e-6,
+        1e-6,
+    );
     for (k, name) in model.names.iter().enumerate() {
         assert_rel_close(
             &format!("ABCD global param {name}"),
@@ -334,7 +370,11 @@ fn model_nll_value_only_matches_nll_and_grad_across_all_features() {
     m_gauss.channel_mask[0] = true;
     m_gauss.bb_frozen[1] = Some(0.4);
     m_gauss.n_obs[2] = 0.0;
-    check_point("scale_500bin GaussianBbLite masked/frozen/zero", &m_gauss, &p_mix);
+    check_point(
+        "scale_500bin GaussianBbLite masked/frozen/zero",
+        &m_gauss,
+        &p_mix,
+    );
 
     let mut m_gamma = m_gauss.clone();
     m_gamma.mc_stat_model = McStatModel::GammaBbLite;
@@ -457,16 +497,20 @@ rp_free   param 1.1 -0.2/+0.3
 
     // Per-process cell_stats (Gaussian + Poisson)
     ks.structure_mut().rel_err[10] = 0.12;
-    ks.structure_mut().cell_stats.push(hep_combine::model::CellStat {
-        cell: 10,
-        param: p_cs_g,
-        poisson: None,
-    });
-    ks.structure_mut().cell_stats.push(hep_combine::model::CellStat {
-        cell: 11,
-        param: p_cs_p,
-        poisson: Some(8.0),
-    });
+    ks.structure_mut()
+        .cell_stats
+        .push(hep_combine::model::CellStat {
+            cell: 10,
+            param: p_cs_g,
+            poisson: None,
+        });
+    ks.structure_mut()
+        .cell_stats
+        .push(hep_combine::model::CellStat {
+            cell: 11,
+            param: p_cs_p,
+            poisson: Some(8.0),
+        });
 
     let mut pt = ks.initial.clone();
     pt[0] = 0.35; // asym_sys interior
@@ -565,6 +609,9 @@ fn scale_500bin_impacts_determinism_and_eval_efficiency() {
         .collect();
     let imp1 = impacts(&model, 0.0, &subset, None, &quiet).expect("scale_500bin impacts 1");
     let imp2 = impacts(&model, 0.0, &subset, None, &quiet).expect("scale_500bin impacts 2");
-    assert_eq!(imp1, imp2, "parallel scale_500bin impacts must be deterministic");
+    assert_eq!(
+        imp1, imp2,
+        "parallel scale_500bin impacts must be deterministic"
+    );
     assert_eq!(imp1.params.len(), subset.len());
 }

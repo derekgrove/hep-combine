@@ -135,7 +135,11 @@ pub fn erf(x: f64) -> f64 {
         return f64::NAN;
     }
     let e = cody_erf_core(x.abs()).0;
-    if x < 0.0 { -e } else { e }
+    if x < 0.0 {
+        -e
+    } else {
+        e
+    }
 }
 
 /// Complementary error function $\operatorname{erfc}(x) = 1 - \operatorname{erf}(x)$ to full IEEE 754 double precision.
@@ -381,8 +385,7 @@ pub fn exp_integral_and_deriv(delta: f64, u1: f64, u2: f64) -> (f64, f64) {
                     + z2 * (1.0 / 840.0
                         + z2 * (1.0 / 45_360.0
                             + z2 * (1.0 / 3_991_680.0
-                                + z2 * (1.0 / 518_918_400.0
-                                    + z2 * (1.0 / 93_405_312_000.0)))))));
+                                + z2 * (1.0 / 518_918_400.0 + z2 * (1.0 / 93_405_312_000.0)))))));
         let em = (delta * m).exp();
         let val = em * h * sinhc;
         let dval = m * val + em * h * r * dsinhc;
@@ -881,8 +884,8 @@ pub(crate) fn adaptive_integrate_vec_typed_min_panels<F: FnMut(f64, &mut [f64]) 
         let right = eval_panel(mid, p.x1, p.depth + 1)?;
 
         total_val += left.res_k + right.res_k - p.res_k;
-        scale_val = (scale_val + left.res_k.abs() + right.res_k.abs() - p.res_k.abs())
-            .max(total_val.abs());
+        scale_val =
+            (scale_val + left.res_k.abs() + right.res_k.abs() - p.res_k.abs()).max(total_val.abs());
         for j in 0..n_extra {
             total_ext[j] += left.ext_k[j] + right.ext_k[j] - p.ext_k[j];
             scale_ext[j] = (scale_ext[j] + left.ext_k[j].abs() + right.ext_k[j].abs()
@@ -993,9 +996,9 @@ pub(crate) fn landau_contour_pdf_deriv_cdf_and_ccdf(lam: f64) -> (f64, f64, f64,
     let s_q1 = landau_find_s(lam - 6.0); // u = e^{-6}
     let s_q2 = landau_find_s(lam - 18.0); // u = e^{-18} (splits wide right-tail log panel)
     let s_max = landau_find_s(lam - 42.0); // u = e^{-42} (1 - exp(-u) < 6e-19)
-    // In the left tail (lam < -1), the integrand concentrates in a Gaussian layer of width
-    // sigma_t = exp((lam + 1)/2) adjacent to s = PI (t = 0). Adding a split at 5*sigma_t
-    // resolves the peak to ~15 digits all the way to lam = -7.5.
+                                           // In the left tail (lam < -1), the integrand concentrates in a Gaussian layer of width
+                                           // sigma_t = exp((lam + 1)/2) adjacent to s = PI (t = 0). Adding a split at 5*sigma_t
+                                           // resolves the peak to ~15 digits all the way to lam = -7.5.
     let s_tail = if lam < -1.0 {
         let half_w = 5.0 * (0.5 * (lam + 1.0)).exp();
         (PI - half_w).clamp(s_min, PI)

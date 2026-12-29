@@ -29,7 +29,10 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn eval_point(model: &hep_combine::parametric::ParametricModel, overrides: &[(&str, f64)]) -> Vec<f64> {
+fn eval_point(
+    model: &hep_combine::parametric::ParametricModel,
+    overrides: &[(&str, f64)],
+) -> Vec<f64> {
     let mut p = model.initial.clone();
     for &(name, val) in overrides {
         let idx = model
@@ -490,10 +493,7 @@ fn rev16_binary_cmshistsum_enum_vector_and_nll_parity() {
 
     let mut found_histsum = 0usize;
     for func in ws_u.functions.values() {
-        if let RooFuncDef::CmsHistSum {
-            vtype, n_procs, ..
-        } = func
-        {
+        if let RooFuncDef::CmsHistSum { vtype, n_procs, .. } = func {
             found_histsum += 1;
             assert_eq!(
                 vtype.len(),
@@ -793,10 +793,11 @@ fn rev17_vertical_interp_pdf_algo_1_and_minus_1_and_validation() {
             for &x in &[3.5_f64, 5.2, 6.7] {
                 let mut g_unnorm = [0.0_f64];
                 let v_u = vip.eval_unnorm_and_grad(&[x], &[th], &mut g_unnorm);
-                let fd_u =
-                    (vip.eval_unnorm(&[x], &[th + eps]) - vip.eval_unnorm(&[x], &[th - eps]))
-                        / (2.0 * eps);
-                let rel_u = (g_unnorm[0] - fd_u).abs() / g_unnorm[0].abs().max(fd_u.abs()).max(1e-8);
+                let fd_u = (vip.eval_unnorm(&[x], &[th + eps])
+                    - vip.eval_unnorm(&[x], &[th - eps]))
+                    / (2.0 * eps);
+                let rel_u =
+                    (g_unnorm[0] - fd_u).abs() / g_unnorm[0].abs().max(fd_u.abs()).max(1e-8);
                 assert!(
                     rel_u < 1e-7 && v_u.is_finite(),
                     "algo={algo} unnorm th={th} x={x}: analytic={} vs fd={} (rel={rel_u:.3e})",
@@ -1260,8 +1261,11 @@ rate     1.0           1.0           1.0           1.0           1.0          10
     let mut m_k1 = Model::new(&parsed, None).unwrap();
     let sum_k1 = apply_physics_model(
         &mut m_k1,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.LHCHCGModels:K1", vec!["BRU=0".into()])
-            .with_mass(125.0),
+        &PhysicsModelSpec::new(
+            "HiggsAnalysis.CombinedLimit.LHCHCGModels:K1",
+            vec!["BRU=0".into()],
+        )
+        .with_mass(125.0),
     )
     .expect("K1 default should succeed");
     assert_eq!(
@@ -1316,8 +1320,11 @@ rate     1.0           1.0           1.0           1.0           1.0          10
     let mut m_k2 = Model::new(&parsed, None).unwrap();
     let sum_k2 = apply_physics_model(
         &mut m_k2,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.LHCHCGModels:K2", vec!["BRU=0".into()])
-            .with_mass(125.0),
+        &PhysicsModelSpec::new(
+            "HiggsAnalysis.CombinedLimit.LHCHCGModels:K2",
+            vec!["BRU=0".into()],
+        )
+        .with_mass(125.0),
     )
     .expect("K2 default should succeed");
     assert_eq!(
@@ -1335,7 +1342,13 @@ rate     1.0           1.0           1.0           1.0           1.0          10
     assert!(m_k2.names.iter().any(|n| n == "kappa_mu"));
 
     // 3. Explicit Combine boolean spellings for dohmm= (true/True/yes/Yes/1 vs false/False/no/No/0)
-    for &truthy in &["dohmm=1", "dohmm=true", "dohmm=True", "dohmm=yes", "dohmm=Yes"] {
+    for &truthy in &[
+        "dohmm=1",
+        "dohmm=true",
+        "dohmm=True",
+        "dohmm=yes",
+        "dohmm=Yes",
+    ] {
         let mut m = Model::new(&parsed, None).unwrap();
         apply_physics_model(
             &mut m,
@@ -1348,7 +1361,13 @@ rate     1.0           1.0           1.0           1.0           1.0          10
         .unwrap_or_else(|e| panic!("'{truthy}' should be accepted: {e}"));
         assert!(m.names.iter().any(|n| n == "kappa_mu"));
     }
-    for &falsy in &["dohmm=0", "dohmm=false", "dohmm=False", "dohmm=no", "dohmm=No"] {
+    for &falsy in &[
+        "dohmm=0",
+        "dohmm=false",
+        "dohmm=False",
+        "dohmm=no",
+        "dohmm=No",
+    ] {
         let mut m = Model::new(&parsed, None).unwrap();
         apply_physics_model(
             &mut m,
@@ -1389,17 +1408,15 @@ rate     1.0           1.0           1.0           1.0           1.0          10
 
     // Invalid boolean spelling must fail closed
     let mut m_bad = Model::new(&parsed, None).unwrap();
-    assert!(
-        apply_physics_model(
-            &mut m_bad,
-            &PhysicsModelSpec::new(
-                "HiggsAnalysis.CombinedLimit.LHCHCGModels:K1",
-                vec!["dohmm=maybe".into()],
-            )
-            .with_mass(125.0),
+    assert!(apply_physics_model(
+        &mut m_bad,
+        &PhysicsModelSpec::new(
+            "HiggsAnalysis.CombinedLimit.LHCHCGModels:K1",
+            vec!["dohmm=maybe".into()],
         )
-        .is_err()
-    );
+        .with_mass(125.0),
+    )
+    .is_err());
 
     // 4. Non-hmm card with "hmm" in bin name (not a Higgs decay channel) must NOT create kappa_mu!
     let card_no_hmm = "\
@@ -1418,8 +1435,11 @@ rate        1.0        10.0
     let mut m_no = Model::new(&parse("no_hmm.txt", card_no_hmm).unwrap(), None).unwrap();
     apply_physics_model(
         &mut m_no,
-        &PhysicsModelSpec::new("HiggsAnalysis.CombinedLimit.LHCHCGModels:K1", vec!["BRU=0".into()])
-            .with_mass(125.0),
+        &PhysicsModelSpec::new(
+            "HiggsAnalysis.CombinedLimit.LHCHCGModels:K1",
+            vec!["BRU=0".into()],
+        )
+        .with_mass(125.0),
     )
     .unwrap();
     assert!(
@@ -1533,13 +1553,13 @@ rate        1              1         1        1        1        1              1
     assert!(sum_zz.pois.iter().any(|p| p == "mu_BR_WW_r_BR_ZZ"));
 
     // 3. Distinct non-Combine per-production-mode alias: stage0PerProc / stage0SignalStrengths
-    for &alias in &["STXSModels:stage0PerProc", "STXSModels:stage0SignalStrengths"] {
+    for &alias in &[
+        "STXSModels:stage0PerProc",
+        "STXSModels:stage0SignalStrengths",
+    ] {
         let mut m_pp = Model::new(&parsed, None).unwrap();
-        let sum_pp = apply_physics_model(
-            &mut m_pp,
-            &PhysicsModelSpec::new(alias, vec![]),
-        )
-        .unwrap_or_else(|e| panic!("{alias} should succeed: {e}"));
+        let sum_pp = apply_physics_model(&mut m_pp, &PhysicsModelSpec::new(alias, vec![]))
+            .unwrap_or_else(|e| panic!("{alias} should succeed: {e}"));
         assert!(sum_pp.pois.iter().any(|p| p == "r_ggH"));
         assert!(sum_pp.pois.iter().any(|p| p == "r_qqH"));
         assert!(sum_pp.pois.iter().any(|p| p == "r_VH"));

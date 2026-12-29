@@ -12,8 +12,7 @@ use hep_combine::workspace::graph::extract_workspace_objects;
 use hep_combine::workspace::streamer::{Infos, Object, Reader, Value};
 use hep_combine::workspace::{
     list_rooworkspaces, parse_rooworkspace_bytes_from_file_infos, parse_rooworkspace_raw_bytes,
-    read_rooworkspace, RooBinning, RooFuncDef,
-    RooPdfDef,
+    read_rooworkspace, RooBinning, RooFuncDef, RooPdfDef,
 };
 use hep_root::source::LocalFile;
 
@@ -91,7 +90,12 @@ fn decode_hgg_multipdf_workspace_complete() {
     let m_var = ws.var("m_varbin").expect("m_varbin");
     match m_var.bins.as_ref().expect("m_varbin binning") {
         RooBinning::Variable { edges } => {
-            assert_slice_close(edges, &[100.0, 110.0, 125.0, 145.0, 180.0], 1e-12, "m_varbin edges");
+            assert_slice_close(
+                edges,
+                &[100.0, 110.0, 125.0, 145.0, 180.0],
+                1e-12,
+                "m_varbin edges",
+            );
         }
         other => panic!("expected Variable binning for m_varbin, got {other:?}"),
     }
@@ -267,7 +271,12 @@ fn decode_hgg_multipdf_workspace_complete() {
             );
             assert_close(*correction, 0.5, 1e-12, 0.0, "multipdf cFactor");
             // PyROOT getCorrection() = cFactor * corr[i]: [1.0, 2.0, 1.5, 1.0] -> corr = [2, 4, 3, 2]
-            assert_slice_close(per_pdf_corrections, &[2.0, 4.0, 3.0, 2.0], 1e-12, "multipdf corr");
+            assert_slice_close(
+                per_pdf_corrections,
+                &[2.0, 4.0, 3.0, 2.0],
+                1e-12,
+                "multipdf corr",
+            );
         }
         other => panic!("expected MultiPdf, got {other:?}"),
     }
@@ -363,7 +372,9 @@ fn decode_hgg_multipdf_workspace_complete() {
     assert_eq!(ds_unw.observables, vec!["CMS_hgg_mass"]);
     assert_slice_close(
         &ds_unw.columns[0],
-        &[105.2, 112.75, 121.3, 124.8, 125.1, 125.6, 132.4, 148.9, 161.0, 174.5],
+        &[
+            105.2, 112.75, 121.3, 124.8, 125.1, 125.6, 132.4, 148.9, 161.0, 174.5,
+        ],
         1e-12,
         "data_unw CMS_hgg_mass",
     );
@@ -408,7 +419,12 @@ fn decode_hgg_multipdf_workspace_complete() {
         1e-12,
         "data_hist_var edges",
     );
-    assert_slice_close(&dh_var.weights, &[12.0, 25.5, 18.25, 9.75], 1e-12, "data_hist_var w");
+    assert_slice_close(
+        &dh_var.weights,
+        &[12.0, 25.5, 18.25, 9.75],
+        1e-12,
+        "data_hist_var w",
+    );
     assert_slice_close(
         &dh_var.sumw2,
         &[144.0, 650.25, 333.0625, 95.0625],
@@ -530,7 +546,13 @@ fn decode_simul_2d_workspace_with_tree_store_and_model_config() {
     // Out-of-line RooTreeDataStore RooDataSet (read via companion TTree key!)
     let ds_tree = ws.dataset("data_tree").expect("data_tree");
     assert_eq!(ds_tree.num_entries, 4);
-    assert_close(ds_tree.sum_weights, 5.5, 1e-12, 0.0, "data_tree sum_weights");
+    assert_close(
+        ds_tree.sum_weights,
+        5.5,
+        1e-12,
+        0.0,
+        "data_tree sum_weights",
+    );
     assert_eq!(ds_tree.observables, vec!["x"]);
     assert_slice_close(
         &ds_tree.columns[0],
@@ -566,13 +588,17 @@ fn decode_simul_2d_workspace_with_tree_store_and_model_config() {
     );
     assert_slice_close(
         &dh2.weights,
-        &[1.0, 2.0, 3.0, 11.0, 12.0, 13.0, 21.0, 22.0, 23.0, 31.0, 32.0, 33.0],
+        &[
+            1.0, 2.0, 3.0, 11.0, 12.0, 13.0, 21.0, 22.0, 23.0, 31.0, 32.0, 33.0,
+        ],
         1e-12,
         "dh2 weights",
     );
     assert_slice_close(
         &dh2.sumw2,
-        &[1.0, 4.0, 9.0, 121.0, 144.0, 169.0, 441.0, 484.0, 529.0, 961.0, 1024.0, 1089.0],
+        &[
+            1.0, 4.0, 9.0, 121.0, 144.0, 169.0, 441.0, 484.0, 529.0, 961.0, 1024.0, 1089.0,
+        ],
         1e-12,
         "dh2 sumw2",
     );
@@ -700,11 +726,16 @@ fn decode_real_text2workspace_parametric_multipdf() {
     assert_eq!(d.observables, vec!["mgg"]);
     assert_slice_close(
         &d.columns[0],
-        &[104.0, 111.5, 119.2, 124.7, 125.2, 125.9, 134.1, 146.8, 158.3, 171.0],
+        &[
+            104.0, 111.5, 119.2, 124.7, 125.2, 125.9, 134.1, 146.8, 158.3, 171.0,
+        ],
         1e-12,
         "data_obs mgg",
     );
-    assert_eq!(d.cat_columns, vec![("CMS_channel".to_string(), vec![0; 10])]);
+    assert_eq!(
+        d.cat_columns,
+        vec![("CMS_channel".to_string(), vec![0; 10])]
+    );
 }
 
 #[test]
@@ -731,8 +762,18 @@ fn synthetic_parametric_shape_bin_pdf_and_asym_pow_extraction() {
         );
     let inner_pdf = Object::new("RooExponential", 2)
         .with("fName", Value::Str("exp_shape".into()))
-        .with("x", Value::Object(Box::new(Object::new("RooTemplateProxy<RooAbsReal>", 1).with("_arg", Value::Pointer(0)))))
-        .with("c", Value::Object(Box::new(Object::new("RooTemplateProxy<RooAbsReal>", 1).with("_arg", Value::Pointer(1)))));
+        .with(
+            "x",
+            Value::Object(Box::new(
+                Object::new("RooTemplateProxy<RooAbsReal>", 1).with("_arg", Value::Pointer(0)),
+            )),
+        )
+        .with(
+            "c",
+            Value::Object(Box::new(
+                Object::new("RooTemplateProxy<RooAbsReal>", 1).with("_arg", Value::Pointer(1)),
+            )),
+        );
     let lam_var = Object::new("RooRealVar", 9)
         .with("fName", Value::Str("lam".into()))
         .with("_value", Value::Float(-0.002))
@@ -877,26 +918,52 @@ fn cross_check_against_hep_root_workspace_and_raw_bytes_api() {
         let graph = read_rooworkspace(&path, Some(wname)).unwrap();
 
         assert_eq!(graph.name, hr_ws.name);
-        assert_eq!(graph.variables.len(), hr_ws.variables.len(), "{fname} var count");
+        assert_eq!(
+            graph.variables.len(),
+            hr_ws.variables.len(),
+            "{fname} var count"
+        );
         for v in &hr_ws.variables {
             let gv = graph
                 .var(&v.name)
                 .unwrap_or_else(|| panic!("{fname}: missing var {}", v.name));
-            assert_close(gv.value, v.value, 1e-12, 0.0, &format!("{fname}::{} value", v.name));
+            assert_close(
+                gv.value,
+                v.value,
+                1e-12,
+                0.0,
+                &format!("{fname}::{} value", v.name),
+            );
             if gv.min.is_infinite() || v.min.is_infinite() {
                 assert_eq!(gv.min, v.min, "{fname}::{} min", v.name);
             } else {
-                assert_close(gv.min, v.min, 1e-12, 0.0, &format!("{fname}::{} min", v.name));
+                assert_close(
+                    gv.min,
+                    v.min,
+                    1e-12,
+                    0.0,
+                    &format!("{fname}::{} min", v.name),
+                );
             }
             if gv.max.is_infinite() || v.max.is_infinite() {
                 assert_eq!(gv.max, v.max, "{fname}::{} max", v.name);
             } else {
-                assert_close(gv.max, v.max, 1e-12, 0.0, &format!("{fname}::{} max", v.name));
+                assert_close(
+                    gv.max,
+                    v.max,
+                    1e-12,
+                    0.0,
+                    &format!("{fname}::{} max", v.name),
+                );
             }
             assert_eq!(gv.constant, v.constant, "{fname}::{} constant", v.name);
         }
 
-        assert_eq!(graph.categories.len(), hr_ws.categories.len(), "{fname} cat count");
+        assert_eq!(
+            graph.categories.len(),
+            hr_ws.categories.len(),
+            "{fname} cat count"
+        );
         for c in &hr_ws.categories {
             let gc = graph
                 .cat(&c.name)
@@ -910,7 +977,8 @@ fn cross_check_against_hep_root_workspace_and_raw_bytes_api() {
         if fname != "simul_2d_ws.root" {
             let key = file.key_at(wname).unwrap();
             let (bytes, origin) = file.read_object(&key).unwrap();
-            let from_bytes = parse_rooworkspace_bytes_from_file_infos(&path, &bytes, origin).unwrap();
+            let from_bytes =
+                parse_rooworkspace_bytes_from_file_infos(&path, &bytes, origin).unwrap();
             assert_eq!(from_bytes, graph, "{fname} parse_rooworkspace_bytes parity");
         }
     }
@@ -925,7 +993,12 @@ fn roo_binning_helpers_uniform_and_variable() {
     };
     assert_eq!(u.nbins(), 4);
     assert_eq!(u.bounds(), (100.0, 140.0));
-    assert_slice_close(&u.edges(), &[100.0, 110.0, 120.0, 130.0, 140.0], 1e-12, "uniform edges");
+    assert_slice_close(
+        &u.edges(),
+        &[100.0, 110.0, 120.0, 130.0, 140.0],
+        1e-12,
+        "uniform edges",
+    );
 
     let v = RooBinning::Variable {
         edges: vec![0.0, 1.5, 4.0, 10.0],

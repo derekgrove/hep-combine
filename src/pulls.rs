@@ -481,7 +481,9 @@ pub fn compat_asym_combine_bug_compat(
     let var0 = sx0 * sx0;
     // Combine's exact buggy precision difference: `(1.0 / (sx * sx)) - (1.0 / sx0 * sx0)` == `(1 / sx^2) - 1.0`.
     let prec_diff_bug = (1.0 / var) - ((1.0 / sx0) * sx0);
-    if var0 - var <= DIFF_PULL_MIN_REDUCTION * var0 || !(prec_diff_bug > 1e-12 && prec_diff_bug.is_finite()) {
+    if var0 - var <= DIFF_PULL_MIN_REDUCTION * var0
+        || !(prec_diff_bug > 1e-12 && prec_diff_bug.is_finite())
+    {
         return CompatDetails {
             pull: PullValue::NotConstrained {
                 sigma_ratio: sx / sx0,
@@ -595,7 +597,11 @@ pub fn prior_of(model: &Model, k: usize) -> ParameterPrior {
                 kind: PriorKind::Poisson,
             };
         }
-        if let Some(ex) = model.exotic_constraints.iter().find(|ex| ex.param_idx() == k) {
+        if let Some(ex) = model
+            .exotic_constraints
+            .iter()
+            .find(|ex| ex.param_idx() == k)
+        {
             let mean = ex.theoretical_mean();
             let var = ex.theoretical_variance();
             let sigma = if var.is_finite() && var >= 0.0 {
@@ -605,7 +611,9 @@ pub fn prior_of(model: &Model, k: usize) -> ParameterPrior {
             };
             let (constrained, kind) = match ex {
                 crate::exotic_pdfs::ExoticConstraint::Uniform { .. } => (false, PriorKind::Flat),
-                crate::exotic_pdfs::ExoticConstraint::GammaMult { .. } => (true, PriorKind::Poisson),
+                crate::exotic_pdfs::ExoticConstraint::GammaMult { .. } => {
+                    (true, PriorKind::Poisson)
+                }
                 _ => (true, PriorKind::Gaussian),
             };
             return ParameterPrior {
@@ -706,7 +714,14 @@ impl FitPulls {
             PullConvention::CombineBugCompat => (sigma_sym, err_hi),
         };
         let (rel_diff, constraint_lo, constraint_hi) = if prior.constrained {
-            rel_diff_asym_errs(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
+            rel_diff_asym_errs(
+                value,
+                err_lo,
+                err_hi,
+                prior.value,
+                prior.sigma_lo,
+                prior.sigma_hi,
+            )
         } else {
             (PullValue::Unconstrained, None, None)
         };
@@ -723,16 +738,28 @@ impl FitPulls {
             }
         };
         let diff_pull = if prior.constrained {
-            diff_pull_asym(value, eff_lo, eff_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
+            diff_pull_asym(
+                value,
+                eff_lo,
+                eff_hi,
+                prior.value,
+                prior.sigma_lo,
+                prior.sigma_hi,
+            )
         } else {
             PullValue::Unconstrained
         };
         let unconst_pull = unconst_pull_asym(value, eff_lo, eff_hi, prior.value);
         let compat = if prior.constrained {
             match convention {
-                PullConvention::Exact => {
-                    compat_asym(value, err_lo, err_hi, prior.value, prior.sigma_lo, prior.sigma_hi)
-                }
+                PullConvention::Exact => compat_asym(
+                    value,
+                    err_lo,
+                    err_hi,
+                    prior.value,
+                    prior.sigma_lo,
+                    prior.sigma_hi,
+                ),
                 PullConvention::CombineBugCompat => compat_asym_combine_bug_compat(
                     value,
                     err_lo,
@@ -750,9 +777,9 @@ impl FitPulls {
             }
         };
         let approx_impact = match (rho_poi, sigma_poi) {
-            (Some(rho), Some(s_poi)) if rho.is_finite() && s_poi.is_finite() => {
-                Some(linear_impact_with_convention(rho, s_poi, sigma_sym, convention))
-            }
+            (Some(rho), Some(s_poi)) if rho.is_finite() && s_poi.is_finite() => Some(
+                linear_impact_with_convention(rho, s_poi, sigma_sym, convention),
+            ),
             _ => None,
         };
         FitPulls {
@@ -1126,14 +1153,8 @@ impl PullTable {
                     cmp_opt_asc(ka, kb)
                 }
                 PullSort::Impact => {
-                    let ka = a
-                        .primary()
-                        .and_then(|p| p.approx_impact)
-                        .map(f64::abs);
-                    let kb = b
-                        .primary()
-                        .and_then(|p| p.approx_impact)
-                        .map(f64::abs);
+                    let ka = a.primary().and_then(|p| p.approx_impact).map(f64::abs);
+                    let kb = b.primary().and_then(|p| p.approx_impact).map(f64::abs);
                     cmp_opt_desc(ka, kb)
                 }
             };
@@ -1159,12 +1180,7 @@ impl PullTable {
         let has_b = rows.iter().any(|r| r.fit_b.is_some());
         let has_s = rows.iter().any(|r| r.fit_s.is_some());
         let show_compat = self.pull_def == PullDef::CompatAsym;
-        let name_w = rows
-            .iter()
-            .map(|r| r.name.len())
-            .max()
-            .unwrap_or(9)
-            .max(9);
+        let name_w = rows.iter().map(|r| r.name.len()).max().unwrap_or(9).max(9);
 
         let mut header = format!("{:<name_w$}", "parameter");
         if has_b {
@@ -1263,7 +1279,10 @@ impl PullTable {
             format!("| {} |", align.join(" | ")),
         ];
         for row in rows {
-            let mut cells = vec![format!("`{}`", row.name), row.prior.kind.as_str().to_string()];
+            let mut cells = vec![
+                format!("`{}`", row.name),
+                row.prior.kind.as_str().to_string(),
+            ];
             if has_b {
                 let (p, c) = format_fit_pair(row.fit_b.as_ref(), self.pull_def);
                 cells.push(p);
@@ -1482,9 +1501,7 @@ fn format_fit_pair(fp: Option<&FitPulls>, def: PullDef) -> (String, String) {
     match fp {
         Some(f) => (
             f.pull(def).format_short(),
-            f.constraint
-                .map(|c| g(c, 3))
-                .unwrap_or_else(|| "-".into()),
+            f.constraint.map(|c| g(c, 3)).unwrap_or_else(|| "-".into()),
         ),
         None => ("-".into(), "-".into()),
     }

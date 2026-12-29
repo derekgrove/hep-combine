@@ -42,8 +42,8 @@ use hep_combine::workspace::declarative::{
     export_declarative_toml, export_hs3_json, parse_declarative_toml, parse_hs3_json,
 };
 use hep_combine::workspace::graph::{
-    RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef,
-    RooVarDef, RooWorkspaceGraph,
+    RooBinning, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
+    RooWorkspaceGraph,
 };
 use hep_combine::workspace::read_rooworkspace;
 
@@ -87,11 +87,12 @@ fn central_fd<F: FnMut(&[f64]) -> f64>(params: &[f64], idx: usize, step: f64, mu
 }
 
 fn fit_val(res: &hep_combine::fit::FitResult, name: &str) -> (f64, f64) {
-    let pos = res
-        .names
-        .iter()
-        .position(|n| n == name)
-        .unwrap_or_else(|| panic!("parameter '{name}' missing from FitResult ({:?})", res.names));
+    let pos = res.names.iter().position(|n| n == name).unwrap_or_else(|| {
+        panic!(
+            "parameter '{name}' missing from FitResult ({:?})",
+            res.names
+        )
+    });
     (res.values[pos], res.errors[pos])
 }
 
@@ -113,7 +114,13 @@ fn audit_1d_pdf_full(
         pdf.eval_norm(&[xv], domain, params).unwrap()
     })
     .unwrap_or_else(|e| panic!("{label}: quadrature normalization check failed: {e}"));
-    assert_close(norm_integral, 1.0, 1e-8, 1e-8, &format!("{label} integral==1"));
+    assert_close(
+        norm_integral,
+        1.0,
+        1e-8,
+        1e-8,
+        &format!("{label} integral==1"),
+    );
 
     // 2. Analytic gradients vs central FD (< 1e-7)
     let x_pt = &[xs[xs.len() / 2]];
@@ -144,29 +151,66 @@ fn audit_1d_pdf_full(
         .bin_integrals_and_grad(bin_edges, params)
         .unwrap_or_else(|e| panic!("{label} bin_integrals_and_grad failed: {e}"));
     let prob_sum: f64 = bin_probs.iter().sum();
-    assert_close(prob_sum, 1.0, 1e-10, 1e-10, &format!("{label} sum(bin_probs)==1"));
+    assert_close(
+        prob_sum,
+        1.0,
+        1e-10,
+        1e-10,
+        &format!("{label} sum(bin_probs)==1"),
+    );
 
     for j in 0..n_p {
         let step = 1e-6 * params[j].abs().max(1.0);
         let fd_u = central_fd(params, j, step, |p| pdf.eval_unnorm(x_pt, p));
-        assert_close(g_unnorm[j], fd_u, 1e-7, 1e-7, &format!("{label} unnorm grad[{j}]"));
+        assert_close(
+            g_unnorm[j],
+            fd_u,
+            1e-7,
+            1e-7,
+            &format!("{label} unnorm grad[{j}]"),
+        );
 
         let fd_i = central_fd(params, j, step, |p| pdf.integral(domain, p).unwrap());
-        assert_close(g_int[j], fd_i, 1e-7, 1e-7, &format!("{label} int grad[{j}]"));
+        assert_close(
+            g_int[j],
+            fd_i,
+            1e-7,
+            1e-7,
+            &format!("{label} int grad[{j}]"),
+        );
 
         let fd_n = central_fd(params, j, step, |p| pdf.eval_norm(x_pt, domain, p).unwrap());
-        assert_close(g_norm[j], fd_n, 1e-7, 1e-7, &format!("{label} norm grad[{j}]"));
+        assert_close(
+            g_norm[j],
+            fd_n,
+            1e-7,
+            1e-7,
+            &format!("{label} norm grad[{j}]"),
+        );
 
         let fd_bu = central_fd(params, j, step, |p| {
-            pdf.eval_log_norm_batch(&[xs], domain, p, None, &mut []).unwrap()
+            pdf.eval_log_norm_batch(&[xs], domain, p, None, &mut [])
+                .unwrap()
         });
-        assert_close(g_batch_unw[j], fd_bu, 1e-7, 1e-7, &format!("{label} batch_unw grad[{j}]"));
+        assert_close(
+            g_batch_unw[j],
+            fd_bu,
+            1e-7,
+            1e-7,
+            &format!("{label} batch_unw grad[{j}]"),
+        );
 
         let fd_bw = central_fd(params, j, step, |p| {
             pdf.eval_log_norm_batch(&[xs], domain, p, Some(&weights), &mut [])
                 .unwrap()
         });
-        assert_close(g_batch_w[j], fd_bw, 1e-7, 1e-7, &format!("{label} batch_w grad[{j}]"));
+        assert_close(
+            g_batch_w[j],
+            fd_bw,
+            1e-7,
+            1e-7,
+            &format!("{label} batch_w grad[{j}]"),
+        );
 
         let b_mid = bin_probs.len() / 2;
         let fd_bin = central_fd(params, j, step, |p| {
@@ -191,29 +235,73 @@ fn audit_1d_pdf_full(
     let mut prep_g_w = vec![0.0; n_p];
     for (i, &xv) in xs.iter().enumerate() {
         let mut gs = vec![0.0; n_p];
-        let p_scalar = pdf.eval_norm_and_grad(&[xv], domain, params, &mut gs).unwrap();
+        let p_scalar = pdf
+            .eval_norm_and_grad(&[xv], domain, params, &mut gs)
+            .unwrap();
         let mut gp = vec![0.0; n_p];
         let p_prep = prep
             .eval_scaled_and_accum_grad(&[xv], 1.0, &mut scratch, &mut gp)
             .unwrap();
-        assert_close(p_prep, p_scalar, 1e-12, 1e-12, &format!("{label} PreparedPdf val[{i}]"));
+        assert_close(
+            p_prep,
+            p_scalar,
+            1e-12,
+            1e-12,
+            &format!("{label} PreparedPdf val[{i}]"),
+        );
         for j in 0..n_p {
-            assert_close(gp[j], gs[j], 1e-12, 1e-12, &format!("{label} PreparedPdf grad[{i},{j}]"));
+            assert_close(
+                gp[j],
+                gs[j],
+                1e-12,
+                1e-12,
+                &format!("{label} PreparedPdf grad[{i},{j}]"),
+            );
             scalar_g_w[j] += weights[i] * gs[j] / p_scalar;
             prep_g_w[j] += weights[i] * gp[j] / p_prep;
         }
         scalar_ll_unw += p_scalar.ln();
         scalar_ll_w += weights[i] * p_scalar.ln();
     }
-    assert_close(ll_unw, scalar_ll_unw, 1e-12, 1e-12, &format!("{label} batch unw sum ll"));
-    assert_close(ll_w, scalar_ll_w, 1e-12, 1e-12, &format!("{label} batch w sum ll"));
+    assert_close(
+        ll_unw,
+        scalar_ll_unw,
+        1e-12,
+        1e-12,
+        &format!("{label} batch unw sum ll"),
+    );
+    assert_close(
+        ll_w,
+        scalar_ll_w,
+        1e-12,
+        1e-12,
+        &format!("{label} batch w sum ll"),
+    );
     for j in 0..n_p {
-        assert_close(g_batch_w[j], scalar_g_w[j], 1e-12, 1e-12, &format!("{label} batch vs scalar grad[{j}]"));
-        assert_close(prep_g_w[j], scalar_g_w[j], 1e-12, 1e-12, &format!("{label} prep vs scalar grad[{j}]"));
+        assert_close(
+            g_batch_w[j],
+            scalar_g_w[j],
+            1e-12,
+            1e-12,
+            &format!("{label} batch vs scalar grad[{j}]"),
+        );
+        assert_close(
+            prep_g_w[j],
+            scalar_g_w[j],
+            1e-12,
+            1e-12,
+            &format!("{label} prep vs scalar grad[{j}]"),
+        );
     }
 }
 
-fn audit_model_gradient(label: &str, model: &ParametricModel, params: &[f64], rtol: f64, atol: f64) {
+fn audit_model_gradient(
+    label: &str,
+    model: &ParametricModel,
+    params: &[f64],
+    rtol: f64,
+    atol: f64,
+) {
     let (v0, grad) = model.nll_and_grad(params);
     assert!(v0.is_finite(), "{label}: NLL is non-finite ({v0})");
     assert_eq!(grad.len(), params.len());
@@ -271,10 +359,26 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
         use_standard_parametrization: true,
     });
     // Live ROOT 6.30.07 oracle checks at x = 3.5, domain [0.5, 20.0], m0 = 4.0, k = 1.6
-    let v_rf = ln_rf.eval_norm(&[3.5], &[(0.5, 20.0)], &[4.0, 1.6]).unwrap();
-    assert_close(v_rf, 2.3299646254626832e-01, 1e-12, 1e-12, "RooLognormal(rf) ROOT oracle");
-    let v_std = ln_std.eval_norm(&[3.5], &[(0.5, 20.0)], &[4.0, 1.6]).unwrap();
-    assert_close(v_std, 6.1924744301523546e-02, 1e-12, 1e-12, "RooLognormal(std) ROOT oracle");
+    let v_rf = ln_rf
+        .eval_norm(&[3.5], &[(0.5, 20.0)], &[4.0, 1.6])
+        .unwrap();
+    assert_close(
+        v_rf,
+        2.3299646254626832e-01,
+        1e-12,
+        1e-12,
+        "RooLognormal(rf) ROOT oracle",
+    );
+    let v_std = ln_std
+        .eval_norm(&[3.5], &[(0.5, 20.0)], &[4.0, 1.6])
+        .unwrap();
+    assert_close(
+        v_std,
+        6.1924744301523546e-02,
+        1e-12,
+        1e-12,
+        "RooLognormal(std) ROOT oracle",
+    );
 
     audit_1d_pdf_full(
         "Lognormal(rf)",
@@ -304,7 +408,13 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
     let v_novo = novo
         .eval_norm(&[123.5], &[(100.0, 160.0)], &[125.0, 2.5, -0.25])
         .unwrap();
-    assert_close(v_novo, 1.2632289231703422e-01, 1e-11, 1e-11, "RooNovosibirsk ROOT oracle");
+    assert_close(
+        v_novo,
+        1.2632289231703422e-01,
+        1e-11,
+        1e-11,
+        "RooNovosibirsk ROOT oracle",
+    );
 
     audit_1d_pdf_full(
         "Novosibirsk(neg_tail)",
@@ -330,8 +440,12 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
     });
     for &tail in &[0.0_f64, 1e-9, -1e-9, 1e-6, -1e-6] {
         for &xv in &[118.0, 123.5, 125.0, 127.8, 133.0] {
-            let vn = novo.eval_norm(&[xv], &[(100.0, 160.0)], &[125.0, 2.5, tail]).unwrap();
-            let vg = gauss.eval_norm(&[xv], &[(100.0, 160.0)], &[125.0, 2.5]).unwrap();
+            let vn = novo
+                .eval_norm(&[xv], &[(100.0, 160.0)], &[125.0, 2.5, tail])
+                .unwrap();
+            let vg = gauss
+                .eval_norm(&[xv], &[(100.0, 160.0)], &[125.0, 2.5])
+                .unwrap();
             let tol = if tail == 0.0 {
                 1e-12
             } else if tail.abs() <= 1e-8 {
@@ -339,7 +453,13 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
             } else {
                 1e-4
             };
-            assert_close(vn, vg, tol, tol, &format!("Novosibirsk tail={tail} -> Gaussian at x={xv}"));
+            assert_close(
+                vn,
+                vg,
+                tol,
+                tol,
+                &format!("Novosibirsk tail={tail} -> Gaussian at x={xv}"),
+            );
         }
     }
     // Analytic gradient across tiny tail regime (|tail| <= 1e-4 Maclaurin branch)
@@ -366,7 +486,13 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
     let v_john = john
         .eval_norm(&[126.2], &[(100.0, 160.0)], &[124.0, 3.2, -0.6, 1.8])
         .unwrap();
-    assert_close(v_john, 1.5840849989751518e-01, 1e-12, 1e-12, "RooJohnson exact threshold-norm");
+    assert_close(
+        v_john,
+        1.5840849989751518e-01,
+        1e-12,
+        1e-12,
+        "RooJohnson exact threshold-norm",
+    );
     // And when mass_threshold <= lo (e.g. domain [105, 160] or thresh <= 100), matches live ROOT 6.30.07 to 1e-12!
     let john_no_cut = Pdf::Johnson(Johnson {
         obs_idx: 0,
@@ -379,7 +505,13 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
     let v_john_root = john_no_cut
         .eval_norm(&[126.2], &[(100.0, 160.0)], &[124.0, 3.2, -0.6, 1.8])
         .unwrap();
-    assert_close(v_john_root, 1.5840847114614956e-01, 1e-12, 1e-12, "RooJohnson ROOT oracle");
+    assert_close(
+        v_john_root,
+        1.5840847114614956e-01,
+        1e-12,
+        1e-12,
+        "RooJohnson ROOT oracle",
+    );
     assert_eq!(
         john.eval_norm(&[102.0], &[(100.0, 160.0)], &[124.0, 3.2, -0.6, 1.8])
             .unwrap(),
@@ -400,9 +532,17 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
         a1: ParamRef::Param(0),
         offset: ParamRef::Param(1),
     });
-    let v_exp = exp_pdf.eval_norm(&[120.0], &[(100.0, 160.0)], &[-0.04, 100.0]).unwrap();
+    let v_exp = exp_pdf
+        .eval_norm(&[120.0], &[(100.0, 160.0)], &[-0.04, 100.0])
+        .unwrap();
     let expected_exp = (-0.04 * 20.0_f64).exp() / ((1.0 - (-0.04 * 60.0_f64).exp()) / 0.04);
-    assert_close(v_exp, expected_exp, 1e-13, 1e-13, "RooExpPdf analytic check");
+    assert_close(
+        v_exp,
+        expected_exp,
+        1e-13,
+        1e-13,
+        "RooExpPdf analytic check",
+    );
     audit_1d_pdf_full(
         "ExpPdf",
         &exp_pdf,
@@ -429,9 +569,21 @@ fn pdf21_new_analytic_pdfs_oracle_normalization_gradients_prepared_and_roundtrip
     // Smooth limit as p -> -1 matches 1 / ((x - off) * ln((hi - off) / (lo - off)))
     let exact_m1 = |xv: f64, off: f64| 1.0 / ((xv - off) * ((160.0 - off) / (100.0 - off)).ln());
     for &p_val in &[-1.0_f64, -1.0 + 1e-8, -1.0 - 1e-8, -1.0 + 1e-6, -1.0 - 1e-6] {
-        let vp = pl_pdf.eval_norm(&[125.0], &[(100.0, 160.0)], &[p_val, 20.0]).unwrap();
-        let tol = if (p_val + 1.0).abs() <= 1e-7 { 1e-8 } else { 1e-5 };
-        assert_close(vp, exact_m1(125.0, 20.0), tol, tol, &format!("PowerLawPdf p={p_val} -> -1"));
+        let vp = pl_pdf
+            .eval_norm(&[125.0], &[(100.0, 160.0)], &[p_val, 20.0])
+            .unwrap();
+        let tol = if (p_val + 1.0).abs() <= 1e-7 {
+            1e-8
+        } else {
+            1e-5
+        };
+        assert_close(
+            vp,
+            exact_m1(125.0, 20.0),
+            tol,
+            tol,
+            &format!("PowerLawPdf p={p_val} -> -1"),
+        );
     }
     audit_1d_pdf_full(
         "PowerLawPdf(p=-1.0)",
@@ -608,7 +760,13 @@ pois = ["n1"]
         1e-12,
         "PDF-21 TOML<->HS3<->TOML round-trip NLL parity",
     );
-    audit_model_gradient("PDF-21 combined 5-PDF model", &c2.model, &c2.model.initial, 1e-6, 1e-7);
+    audit_model_gradient(
+        "PDF-21 combined 5-PDF model",
+        &c2.model,
+        &c2.model.initial,
+        1e-6,
+        1e-7,
+    );
 }
 
 // =============================================================================
@@ -710,16 +868,17 @@ f.Close()
         String::from_utf8_lossy(&out_t2w.stdout),
         String::from_utf8_lossy(&out_t2w.stderr)
     );
-    assert!(ws_root.exists(), "text2workspace.py did not produce ws.root");
+    assert!(
+        ws_root.exists(),
+        "text2workspace.py did not produce ws.root"
+    );
 
     // Step 4: Decode binary ws.root with hep-combine and assert FastVerticalInterpHistPdf nodes!
     let ws = read_rooworkspace(&ws_root, Some("w")).expect("read_rooworkspace on t2w ws.root");
     let fast_vi_names: Vec<&String> = ws
         .pdfs
         .iter()
-        .filter_map(|(k, v)| {
-            matches!(v, RooPdfDef::FastVerticalInterpHistPdf { .. }).then_some(k)
-        })
+        .filter_map(|(k, v)| matches!(v, RooPdfDef::FastVerticalInterpHistPdf { .. }).then_some(k))
         .collect();
     assert!(
         fast_vi_names.len() >= 2,
@@ -754,10 +913,34 @@ f.Close()
     let (lumi_bin, _) = fit_val(&fit_binned, "lumi");
     let (jes_bin, _) = fit_val(&fit_binned, "jes");
 
-    assert_close(r_ws, r_bin, 2e-3, 2e-3, "live t2w FastVerticalInterpHistPdf2 r vs binned Model");
-    assert_close(r_err_ws, r_err_bin, 5e-3, 5e-3, "live t2w r_err vs binned Model");
-    assert_close(lumi_ws, lumi_bin, 5e-3, 5e-3, "live t2w lumi pull vs binned Model");
-    assert_close(jes_ws, jes_bin, 5e-3, 5e-3, "live t2w jes pull vs binned Model");
+    assert_close(
+        r_ws,
+        r_bin,
+        2e-3,
+        2e-3,
+        "live t2w FastVerticalInterpHistPdf2 r vs binned Model",
+    );
+    assert_close(
+        r_err_ws,
+        r_err_bin,
+        5e-3,
+        5e-3,
+        "live t2w r_err vs binned Model",
+    );
+    assert_close(
+        lumi_ws,
+        lumi_bin,
+        5e-3,
+        5e-3,
+        "live t2w lumi pull vs binned Model",
+    );
+    assert_close(
+        jes_ws,
+        jes_bin,
+        5e-3,
+        5e-3,
+        "live t2w jes pull vs binned Model",
+    );
 
     // Compare profiled 2*DeltaNLL(r = 1.0) vs r_hat
     let fit_ws_r1 = fit_parametric(&compiled.model, &[("r".into(), 1.0)], None, &quiet).unwrap();
@@ -958,7 +1141,13 @@ pois = ["rate"]
 "#;
     let g_fvi = roundtrip_toml_hs3_toml(toml_fvi);
     let c_fvi = compile_workspace(&g_fvi, &CompileOptions::default()).expect("compile fvi log");
-    audit_model_gradient("FastVerticalInterpHistPdf(algo=-1)", &c_fvi.model, &c_fvi.model.initial, 1e-6, 1e-6);
+    audit_model_gradient(
+        "FastVerticalInterpHistPdf(algo=-1)",
+        &c_fvi.model,
+        &c_fvi.model.initial,
+        1e-6,
+        1e-6,
+    );
     let fit_fvi = fit_parametric(&c_fvi.model, &[], None, &quiet).expect("fit fvi log");
     assert!(fit_fvi.converged);
 
@@ -1069,7 +1258,13 @@ pois = ["r"]
 "#;
     let g_sum = roundtrip_toml_hs3_toml(toml_sum);
     let c_sum = compile_workspace(&g_sum, &CompileOptions::default()).expect("compile CMSHistSum");
-    audit_model_gradient("CMSHistSum + BB-lite", &c_sum.model, &c_sum.model.initial, 1e-6, 1e-6);
+    audit_model_gradient(
+        "CMSHistSum + BB-lite",
+        &c_sum.model,
+        &c_sum.model.initial,
+        1e-6,
+        1e-6,
+    );
     let fit_sum = fit_parametric(&c_sum.model, &[], None, &quiet).expect("fit CMSHistSum");
     assert!(fit_sum.converged);
     let (r_hat, _) = fit_val(&fit_sum, "r");
@@ -1112,7 +1307,9 @@ fn multivar_gaussian_correlated_constraint_nll_grad_fit_and_live_root_decode() {
     assert_close(nll_cov, nll_prec, 1e-13, 1e-13, "MVG cov vs prec NLL");
     for j in 0..3 {
         assert_close(g_cov[j], g_prec[j], 1e-13, 1e-13, &format!("MVG grad[{j}]"));
-        let fd = central_fd(&theta, j, 1e-6, |p| mvg_cov.nll_and_grad(p, false, &mut []).unwrap());
+        let fd = central_fd(&theta, j, 1e-6, |p| {
+            mvg_cov.nll_and_grad(p, false, &mut []).unwrap()
+        });
         assert_close(g_cov[j], fd, 1e-7, 1e-7, &format!("MVG grad[{j}] vs FD"));
     }
 
@@ -1183,7 +1380,13 @@ pois = ["nuis0"]
     let g_mvg = roundtrip_toml_hs3_toml(toml_mvg);
     let c_mvg = compile_workspace(&g_mvg, &CompileOptions::default()).expect("compile MVG");
     assert_eq!(c_mvg.model.multivar_constraints.len(), 1);
-    audit_model_gradient("MVG correlated constraint model", &c_mvg.model, &[0.4, -0.2], 1e-6, 1e-7);
+    audit_model_gradient(
+        "MVG correlated constraint model",
+        &c_mvg.model,
+        &[0.4, -0.2],
+        1e-6,
+        1e-7,
+    );
 
     let fit_mvg = fit_parametric(&c_mvg.model, &[], None, &quiet).expect("fit MVG");
     assert!(fit_mvg.converged);
@@ -1191,7 +1394,10 @@ pois = ["nuis0"]
     let (n1_hat, _) = fit_val(&fit_mvg, "nuis1");
     // Because nuis1 enters ONLY the bivariate Gaussian with cov=[[1, 0.8], [0.8, 1]],
     // conditional MLE MUST satisfy nuis1_hat == 0.8 * nuis0_hat EXACTLY!
-    assert!(n0_hat > 0.5, "expected positive pull on nuis0 from 140 vs 100 events, got {n0_hat}");
+    assert!(
+        n0_hat > 0.5,
+        "expected positive pull on nuis0 from 140 vs 100 events, got {n0_hat}"
+    );
     assert_close(
         n1_hat,
         0.8 * n0_hat,
@@ -1232,7 +1438,10 @@ w.writeToFile({out:?})
 "#,
             out = root_path.to_str().unwrap()
         );
-        let out = Command::new(&py_bin).args(["-c", &script]).output().expect("run pyroot mvg");
+        let out = Command::new(&py_bin)
+            .args(["-c", &script])
+            .output()
+            .expect("run pyroot mvg");
         assert!(
             out.status.success(),
             "PyROOT RooMultiVarGaussian generation failed:\n{}",
@@ -1261,7 +1470,13 @@ w.writeToFile({out:?})
         let got_c = compiled.model.multivar_constraints[0]
             .nll_and_grad(&[0.5, -0.3], false, &mut [])
             .unwrap();
-        assert_close(got_c, expected_c, 1e-12, 1e-12, "live PyROOT RooMultiVarGaussian NLL");
+        assert_close(
+            got_c,
+            expected_c,
+            1e-12,
+            1e-12,
+            "live PyROOT RooMultiVarGaussian NLL",
+        );
     }
 }
 
@@ -1737,7 +1952,13 @@ pois = ["r"]
     );
     let (r_nested, _) = fit_val(&fit_nested.best_fit, "r");
     let (r_flat, _) = fit_val(&fit_flat.best_fit, "r");
-    assert_close(r_nested, r_flat, 1e-6, 1e-6, "direct nested MultiPdf best-fit r == flat");
+    assert_close(
+        r_nested,
+        r_flat,
+        1e-6,
+        1e-6,
+        "direct nested MultiPdf best-fit r == flat",
+    );
 
     // 6b. RooAddPdf wrapping a RooMultiPdf (fractional mixture inside ExtendPdf) + ProdPdf wrapping a RooMultiPdf
     let toml_wrapped = r#"
@@ -1838,7 +2059,10 @@ pois = ["f_sig"]
         .expect("fit_discrete wrapped");
     assert!(fit_wrap.best_fit.converged);
     let (fsig_hat, _) = fit_val(&fit_wrap.best_fit, "f_sig");
-    assert!(fsig_hat > 0.1 && fsig_hat < 0.6, "unexpected f_sig_hat={fsig_hat}");
+    assert!(
+        fsig_hat > 0.1 && fsig_hat < 0.6,
+        "unexpected f_sig_hat={fsig_hat}"
+    );
 }
 
 // =============================================================================
@@ -1905,7 +2129,13 @@ fn ws11_hist_pdf_and_hist_func_higher_order_interpolation_order_2_3() {
             |xv, _| pdf.eval_norm(&[xv], &[(0.0, 10.0)], &[]).unwrap(),
         )
         .expect("integrate HistPdf Polynomial");
-        assert_close(area, 1.0, 1e-10, 1e-10, &format!("HistPdf order={order} integral == 1"));
+        assert_close(
+            area,
+            1.0,
+            1e-10,
+            1e-10,
+            &format!("HistPdf order={order} integral == 1"),
+        );
     }
 
     // Exact reproduction of a quadratic polynomial f(x) = 2 + 0.5*x + 0.1*x^2 at interior points for order=2!
@@ -2025,7 +2255,13 @@ fn ws11_hist_pdf_and_hist_func_higher_order_interpolation_order_2_3() {
         global_observables: Vec::new(),
     });
     let compiled = compile_workspace(&g, &CompileOptions::default()).expect("compile HistFunc o=2");
-    audit_model_gradient("RooHistFunc order=2 in RooRealSumPdf", &compiled.model, &[1.4], 1e-6, 1e-7);
+    audit_model_gradient(
+        "RooHistFunc order=2 in RooRealSumPdf",
+        &compiled.model,
+        &[1.4],
+        1e-6,
+        1e-7,
+    );
     let fit = fit_parametric(&compiled.model, &[], None, &quiet).expect("fit HistFunc o=2");
     assert!(fit.converged);
 }
@@ -2085,8 +2321,15 @@ data = "data_obs"
 pois = ["n_in_win"]
 "#;
     let g_ext = roundtrip_toml_hs3_toml(toml_ws08_ext);
-    let c_ext = compile_workspace(&g_ext, &CompileOptions::default()).expect("compile WS-08 ExtendPdf");
-    audit_model_gradient("WS-08 ExtendPdf(range_name)", &c_ext.model, &[40.0, -0.025], 1e-6, 1e-7);
+    let c_ext =
+        compile_workspace(&g_ext, &CompileOptions::default()).expect("compile WS-08 ExtendPdf");
+    audit_model_gradient(
+        "WS-08 ExtendPdf(range_name)",
+        &c_ext.model,
+        &[40.0, -0.025],
+        1e-6,
+        1e-7,
+    );
 
     // At MLE for an extended exponential over [100, 160] with total weight W = 109.0:
     // n_in_win_hat MUST equal W * f_exp([120, 130] | [100, 160]; lam_hat)!
@@ -2158,17 +2401,28 @@ data = "data_obs"
 pois = ["f_sig_win"]
 "#;
     let g_add = roundtrip_toml_hs3_toml(toml_ws08_add);
-    let c_add = compile_workspace(&g_add, &CompileOptions::default()).expect("compile WS-08 AddPdf");
-    audit_model_gradient("WS-08 AddPdf(ref_coef_range_name)", &c_add.model, &[0.4, -0.025], 1e-6, 1e-7);
+    let c_add =
+        compile_workspace(&g_add, &CompileOptions::default()).expect("compile WS-08 AddPdf");
+    audit_model_gradient(
+        "WS-08 AddPdf(ref_coef_range_name)",
+        &c_add.model,
+        &[0.4, -0.025],
+        1e-6,
+        1e-7,
+    );
 
     // Undefined range name MUST still fail closed!
-    let toml_undef = toml_ws08_ext.replace("sig_win = [120.0, 130.0]", "other_win = [120.0, 130.0]");
+    let toml_undef =
+        toml_ws08_ext.replace("sig_win = [120.0, 130.0]", "other_win = [120.0, 130.0]");
     let err_undef = compile_workspace(
         &parse_declarative_toml(&toml_undef, None).unwrap(),
         &CompileOptions::default(),
     )
     .expect_err("undefined range_name must fail closed");
-    assert!(err_undef.contains("sig_win"), "error should name missing range: {err_undef}");
+    assert!(
+        err_undef.contains("sig_win"),
+        "error should name missing range: {err_undef}"
+    );
 
     // 8b. PAR-03 / PAR-19: Sideband Blinded Fit [100, 120] U [130, 160] via TOML + HS3 round-trip
     // Proof: injecting a HUGE 500-event signal bump inside (120, 130) has ZERO effect (< 1e-12)
@@ -2391,13 +2645,31 @@ fit_ranges = ["lo_sb", "hi_sb"]
 
     let mb_clean = make_binned_sb(clean_counts);
     let mb_bump = make_binned_sb(bump_counts);
-    audit_model_gradient("BinnedParametric sideband", &mb_bump, &[-0.025, 600.0], 1e-7, 1e-7);
+    audit_model_gradient(
+        "BinnedParametric sideband",
+        &mb_bump,
+        &[-0.025, 600.0],
+        1e-7,
+        1e-7,
+    );
 
     let (bn_c, bg_c) = mb_clean.nll_and_grad(&[-0.025, 600.0]);
     let (bn_b, bg_b) = mb_bump.nll_and_grad(&[-0.025, 600.0]);
-    assert_close(bn_b, bn_c, 1e-12, 1e-12, "BinnedParametric sideband NLL blind invariance");
+    assert_close(
+        bn_b,
+        bn_c,
+        1e-12,
+        1e-12,
+        "BinnedParametric sideband NLL blind invariance",
+    );
     for j in 0..2 {
-        assert_close(bg_b[j], bg_c[j], 1e-12, 1e-12, &format!("BinnedParametric sideband grad[{j}]"));
+        assert_close(
+            bg_b[j],
+            bg_c[j],
+            1e-12,
+            1e-12,
+            &format!("BinnedParametric sideband grad[{j}]"),
+        );
     }
     let fb_clean = fit_parametric(&mb_clean, &[], None, &quiet).unwrap();
     let fb_bump = fit_parametric(&mb_bump, &[], None, &quiet).unwrap();

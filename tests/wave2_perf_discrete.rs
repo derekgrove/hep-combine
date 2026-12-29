@@ -241,8 +241,15 @@ fn par09_3x3_envelope_scan_intervals_and_points_match_exact_unpruned() {
     // 1. Run grid-bracketed 9-point envelope scan.
     let grid: Vec<f64> = (-2..=6).map(|k| 0.5 * k as f64).collect();
     let t0 = Instant::now();
-    let scan =
-        profile_envelope_1d(&model, "r", &grid, &[], EnvelopeStrategy::Exhaustive, &quiet).unwrap();
+    let scan = profile_envelope_1d(
+        &model,
+        "r",
+        &grid,
+        &[],
+        EnvelopeStrategy::Exhaustive,
+        &quiet,
+    )
+    .unwrap();
     let scan_secs = t0.elapsed().as_secs_f64();
     eprintln!(
         "PAR-09 3x3 (27 combos) 9-point envelope_scan took {scan_secs:.3}s (68%={:?}, 95%={:?})",
@@ -436,10 +443,23 @@ fn par18_bias_study_fit_fixed_reuses_envelope_evals_with_identical_output() {
     }
     let model = DiscreteModel::new(base, slots).unwrap();
 
-    let make_cfg = |strategy: EnvelopeStrategy, fit_fixed_combos: bool| BiasStudyConfig::default().with_truth_combos(vec![vec![0, 0]]).with_fit_fixed_combos(fit_fixed_combos).with_injected_signals(vec![1.0]).with_n_toys(6).with_seed(777).with_strategy(strategy).with_pull_threshold(0.14);
+    let make_cfg = |strategy: EnvelopeStrategy, fit_fixed_combos: bool| {
+        BiasStudyConfig::default()
+            .with_truth_combos(vec![vec![0, 0]])
+            .with_fit_fixed_combos(fit_fixed_combos)
+            .with_injected_signals(vec![1.0])
+            .with_n_toys(6)
+            .with_seed(777)
+            .with_strategy(strategy)
+            .with_pull_threshold(0.14)
+    };
 
-    let res_exh = run_bias_study(&model, &make_cfg(EnvelopeStrategy::Exhaustive, true), &quiet)
-        .unwrap();
+    let res_exh = run_bias_study(
+        &model,
+        &make_cfg(EnvelopeStrategy::Exhaustive, true),
+        &quiet,
+    )
+    .unwrap();
     let res_bnb = run_bias_study(
         &model,
         &make_cfg(EnvelopeStrategy::BranchAndBound, true),
@@ -540,7 +560,10 @@ fn assert_hessian_matches_fd(
         for c in 0..n {
             let a = h_analytic[(r, c)];
             let f = h_fd[(r, c)];
-            assert!(a.is_finite() && f.is_finite(), "{label}[{r},{c}]: non-finite ({a}, {f})");
+            assert!(
+                a.is_finite() && f.is_finite(),
+                "{label}[{r},{c}]: non-finite ({a}, {f})"
+            );
             // Check exact symmetry of analytic Hessian
             assert!(
                 (a - h_analytic[(c, r)]).abs() <= 1e-13 * a.abs().max(1.0),
@@ -586,12 +609,14 @@ fn phys25_analytic_hessian_matches_central_fd_for_slv1_and_slv2() {
         signal_nominal: vec![5.0, 9.0, 1.5, 4.0, 2.0],
     };
 
-    let sl1_full = Slv1Likelihood::new(&sl_full)
-        .unwrap()
-        .with_data(sl_full.observed.clone(), Some(vec![0.1, -0.2, 0.05, -0.1, 0.15]));
-    let sl2_full = Slv2Likelihood::new(&sl_full)
-        .unwrap()
-        .with_data(sl_full.observed.clone(), Some(vec![0.1, -0.2, 0.05, -0.1, 0.15]));
+    let sl1_full = Slv1Likelihood::new(&sl_full).unwrap().with_data(
+        sl_full.observed.clone(),
+        Some(vec![0.1, -0.2, 0.05, -0.1, 0.15]),
+    );
+    let sl2_full = Slv2Likelihood::new(&sl_full).unwrap().with_data(
+        sl_full.observed.clone(),
+        Some(vec![0.1, -0.2, 0.05, -0.1, 0.15]),
+    );
 
     for (tag, pt) in [
         ("near_nom", vec![0.2, -0.3, 0.1, 0.4, -0.2, 1.1]),
@@ -616,17 +641,8 @@ fn phys25_analytic_hessian_matches_central_fd_for_slv1_and_slv2() {
 
     // --- Case 2: Rank-deficient PSD covariance (Whitened prior) + zero-variance inactive bin ---
     // 5 bins where bin 4 has 0 variance and bins 0..4 span rank 2: C = L * L^T
-    let l_mat = DMatrix::from_row_slice(
-        5,
-        2,
-        &[
-            2.0, 0.5,
-            1.5, -1.2,
-            0.8, 1.4,
-            -0.6, 1.8,
-            0.0, 0.0,
-        ],
-    );
+    let l_mat =
+        DMatrix::from_row_slice(5, 2, &[2.0, 0.5, 1.5, -1.2, 0.8, 1.4, -0.6, 1.8, 0.0, 0.0]);
     let cov_rank2 = &l_mat * l_mat.transpose();
     // Third moments small enough to be representable on active bins 0..4, 0.0 on inactive bin 4.
     let m3_rank2: Vec<f64> = (0..5)
@@ -650,7 +666,11 @@ fn phys25_analytic_hessian_matches_central_fd_for_slv1_and_slv2() {
     };
 
     let sl1_whitened = Slv1Likelihood::new(&sl_rank2).unwrap();
-    assert_eq!(sl1_whitened.n_nuisances(), 2, "rank-2 covariance must use whitened prior");
+    assert_eq!(
+        sl1_whitened.n_nuisances(),
+        2,
+        "rank-2 covariance must use whitened prior"
+    );
     let (sl2_whitened, _) = Slv2Likelihood::new_clamped(&sl_rank2).unwrap();
     let k2 = sl2_whitened.n_nuisances();
 
@@ -678,9 +698,15 @@ fn phys25_analytic_hessian_matches_central_fd_for_slv1_and_slv2() {
 
     // --- Case 3: SLv2 fit convergence & covariance parity even with strong skewness ---
     let fit_sl2 = sl2_full.fit(None).unwrap();
-    assert!(fit_sl2.converged, "SLv2 full-rank fit failed: {}", fit_sl2.message);
+    assert!(
+        fit_sl2.converged,
+        "SLv2 full-rank fit failed: {}",
+        fit_sl2.message
+    );
     let h_fd_opt = hessian_fg(&|p| sl2_full.nll_and_grad(p), &fit_sl2.point, 1e-5, None);
-    let cov_fd_opt = h_fd_opt.try_inverse().expect("FD Hessian invertible at SLv2 optimum");
+    let cov_fd_opt = h_fd_opt
+        .try_inverse()
+        .expect("FD Hessian invertible at SLv2 optimum");
     for i in 0..fit_sl2.covariance.nrows() {
         for j in 0..fit_sl2.covariance.ncols() {
             let a = fit_sl2.covariance[(i, j)];
@@ -712,9 +738,15 @@ fn phys25_analytic_hessian_matches_central_fd_for_slv1_and_slv2() {
     };
     let sl2_sym = Slv2Likelihood::new(&sl_sym_inactive).unwrap();
     let fit_sym = sl2_sym.fit(None).unwrap();
-    assert!(fit_sym.converged, "symmetric SLv2 w/ inactive bin failed: {}", fit_sym.message);
+    assert!(
+        fit_sym.converged,
+        "symmetric SLv2 w/ inactive bin failed: {}",
+        fit_sym.message
+    );
     let h_fd_sym = hessian_fg(&|p| sl2_sym.nll_and_grad(p), &fit_sym.point, 1e-5, None);
-    let cov_fd_sym = h_fd_sym.try_inverse().expect("symmetric SLv2 FD Hessian invertible");
+    let cov_fd_sym = h_fd_sym
+        .try_inverse()
+        .expect("symmetric SLv2 FD Hessian invertible");
     for i in 0..fit_sym.covariance.nrows() {
         for j in 0..fit_sym.covariance.ncols() {
             let a = fit_sym.covariance[(i, j)];
@@ -803,7 +835,11 @@ fn phys25_quick_demo_slv1_and_slv2_parity_and_speed() {
     // SLv1 Asimov check
     {
         let b_fit = sl1.fit(Some(0.0)).unwrap();
-        let exp_b: Vec<f64> = sl1.expected(&b_fit.point).into_iter().map(|v| v.max(0.0)).collect();
+        let exp_b: Vec<f64> = sl1
+            .expected(&b_fit.point)
+            .into_iter()
+            .map(|v| v.max(0.0))
+            .collect();
         let asimov = sl1.with_data(exp_b, Some(b_fit.point[..sl1.n_nuisances()].to_vec()));
         let a_min = asimov.fit(None).unwrap().nll;
         for (i, &(_, p)) in QUANTILES.iter().enumerate() {
@@ -821,7 +857,10 @@ fn phys25_quick_demo_slv1_and_slv2_parity_and_speed() {
         let qa = (2.0 * (asimov.fit(Some(obs_lim)).unwrap().nll - a_min)).max(0.0);
         let (pmu, one_minus_pb) = if qmu > qa && qa > 0.0 {
             let mos = qa.sqrt();
-            (norm_sf((qmu + qa) / (2.0 * mos)), norm_sf((qmu - qa) / (2.0 * mos)))
+            (
+                norm_sf((qmu + qa) / (2.0 * mos)),
+                norm_sf((qmu - qa) / (2.0 * mos)),
+            )
         } else {
             (norm_sf(qmu.sqrt()), norm_cdf(qa.sqrt() - qmu.sqrt()))
         };
@@ -835,7 +874,11 @@ fn phys25_quick_demo_slv1_and_slv2_parity_and_speed() {
     // SLv2 Asimov check
     {
         let b_fit = sl2.fit(Some(0.0)).unwrap();
-        let exp_b: Vec<f64> = sl2.expected(&b_fit.point).into_iter().map(|v| v.max(0.0)).collect();
+        let exp_b: Vec<f64> = sl2
+            .expected(&b_fit.point)
+            .into_iter()
+            .map(|v| v.max(0.0))
+            .collect();
         let asimov = sl2.with_data(exp_b, Some(b_fit.point[..sl2.n_nuisances()].to_vec()));
         let a_min = asimov.fit(None).unwrap().nll;
         for (i, &(_, p)) in QUANTILES.iter().enumerate() {
@@ -853,7 +896,10 @@ fn phys25_quick_demo_slv1_and_slv2_parity_and_speed() {
         let qa = (2.0 * (asimov.fit(Some(obs_lim)).unwrap().nll - a_min)).max(0.0);
         let (pmu, one_minus_pb) = if qmu > qa && qa > 0.0 {
             let mos = qa.sqrt();
-            (norm_sf((qmu + qa) / (2.0 * mos)), norm_sf((qmu - qa) / (2.0 * mos)))
+            (
+                norm_sf((qmu + qa) / (2.0 * mos)),
+                norm_sf((qmu - qa) / (2.0 * mos)),
+            )
         } else {
             (norm_sf(qmu.sqrt()), norm_cdf(qa.sqrt() - qmu.sqrt()))
         };

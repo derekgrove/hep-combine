@@ -129,7 +129,11 @@ fn eval_morphed_cdf(knots: &[CdfKnot], x: f64) -> (f64, f64) {
     let seg_density = |k: usize| -> f64 {
         let dx = knots[k + 1].x - knots[k].x;
         let dy = knots[k + 1].y - knots[k].y;
-        if dx > 0.0 { dy / dx } else { 0.0 }
+        if dx > 0.0 {
+            dy / dx
+        } else {
+            0.0
+        }
     };
 
     if x < knots[0].x - tol {
@@ -810,7 +814,12 @@ pub(crate) fn moment_morph_1d_combine<T: AsRef<[f64]>>(
 
     for (idx, tpl) in templates.iter().enumerate() {
         let h = tpl.as_ref();
-        let integ = validate_hist(h, n, &format!("templates[{idx}]"), "moment_morph_1d_combine")?;
+        let integ = validate_hist(
+            h,
+            n,
+            &format!("templates[{idx}]"),
+            "moment_morph_1d_combine",
+        )?;
         if integ <= 0.0 {
             return Err(format!(
                 "moment_morph_1d_combine: templates[{idx}] has zero integral"
@@ -1015,7 +1024,11 @@ fn solve_tridiagonal(
 }
 
 /// Convert knot values `ys` and knot slopes `slopes` to Hermite cubic coefficients `(a, b, c, d)`.
-fn hermite_coeffs(xs: &[f64], ys: &[f64], slopes: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+fn hermite_coeffs(
+    xs: &[f64],
+    ys: &[f64],
+    slopes: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     let n_seg = xs.len() - 1;
     let mut a = Vec::with_capacity(n_seg);
     let mut b = Vec::with_capacity(n_seg);
@@ -1089,9 +1102,7 @@ impl Spline1D {
         }
 
         let h: Vec<f64> = (0..(n - 1)).map(|i| xs[i + 1] - xs[i]).collect();
-        let delta: Vec<f64> = (0..(n - 1))
-            .map(|i| (ys[i + 1] - ys[i]) / h[i])
-            .collect();
+        let delta: Vec<f64> = (0..(n - 1)).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
 
         let (a, b, c, d) = match kind {
             Spline1DKind::CubicNatural => {
@@ -1352,7 +1363,9 @@ impl RbfKernel {
         match *self {
             RbfKernel::Multiquadric(eps) | RbfKernel::Gaussian(eps) => {
                 if !(eps.is_finite() && eps > 0.0) {
-                    return Err(format!("RbfKernel: epsilon must be finite and > 0, got {eps}"));
+                    return Err(format!(
+                        "RbfKernel: epsilon must be finite and > 0, got {eps}"
+                    ));
                 }
                 Ok(())
             }
@@ -1432,11 +1445,7 @@ pub struct SplineND {
 impl SplineND {
     /// Build a multi-dimensional RBF spline with default options (`rescale = true`,
     /// `regularization = 0.0`, `linear_polynomial = true`).
-    pub fn new(
-        points: &[Vec<f64>],
-        values: &[f64],
-        kernel: RbfKernel,
-    ) -> Result<Self, String> {
+    pub fn new(points: &[Vec<f64>], values: &[f64], kernel: RbfKernel) -> Result<Self, String> {
         Self::with_options(points, values, kernel, SplineNDOptions::default())
     }
 
@@ -1476,7 +1485,9 @@ impl SplineND {
                 ));
             }
             if pt.iter().any(|v| !v.is_finite()) {
-                return Err(format!("SplineND: point[{i}] contains non-finite coordinate"));
+                return Err(format!(
+                    "SplineND: point[{i}] contains non-finite coordinate"
+                ));
             }
         }
         if values.iter().any(|v| !v.is_finite()) {
@@ -1544,10 +1555,7 @@ impl SplineND {
             phi[(i, i)] += opts.regularization;
         }
 
-        let val_scale = values
-            .iter()
-            .map(|v| v.abs())
-            .fold(1.0_f64, f64::max);
+        let val_scale = values.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
 
         let (weights, poly) = if opts.linear_polynomial {
             let p_dim = ndim + 1;

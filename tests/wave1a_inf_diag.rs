@@ -154,12 +154,12 @@ fn inf01_degen_card_refuses_zero_errors_in_diagnostics_and_postfit_shapes() {
     // warning (logged and in JSON), and NaN yield uncertainties (NEVER silently clamping NaN to 0.0!),
     // and prepost_csv / zscores MUST reject it.
     let diag_logs = Mutex::new(Vec::<String>::new());
-    let lin_diag = fit_diagnostics_options(
-        &model,
-        &FitDiagnosticsOptions::default(),
-        &|s| diag_logs.lock().unwrap().push(s.to_string()),
-    )
-    .expect("linear fit_diagnostics_options returns Diagnostics carrying converged=false + NaN errors");
+    let lin_diag = fit_diagnostics_options(&model, &FitDiagnosticsOptions::default(), &|s| {
+        diag_logs.lock().unwrap().push(s.to_string())
+    })
+    .expect(
+        "linear fit_diagnostics_options returns Diagnostics carrying converged=false + NaN errors",
+    );
     assert!(!lin_diag.fit_b.result.converged);
     assert!(!lin_diag.fit_b.covariance_valid());
     assert!(
@@ -167,7 +167,9 @@ fn inf01_degen_card_refuses_zero_errors_in_diagnostics_and_postfit_shapes() {
             .lock()
             .unwrap()
             .iter()
-            .any(|l| l.contains("WARNING:") && l.contains("NaN") && l.contains("positive definite")),
+            .any(|l| l.contains("WARNING:")
+                && l.contains("NaN")
+                && l.contains("positive definite")),
         "missing non-PD warning in fit_diagnostics log"
     );
     let diag_json = lin_diag.to_json();
@@ -177,7 +179,9 @@ fn inf01_degen_card_refuses_zero_errors_in_diagnostics_and_postfit_shapes() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("NaN") && s.contains("positive definite"))),
+            .any(|w| w
+                .as_str()
+                .is_some_and(|s| s.contains("NaN") && s.contains("positive definite"))),
         "missing non-PD warning in diagnostics.json: {}",
         diag_json["fit_b"]["warnings"]
     );
@@ -225,7 +229,10 @@ fn inf01_degen_card_refuses_zero_errors_in_diagnostics_and_postfit_shapes() {
         csv_err.contains("positive definite") || csv_err.contains("non-finite"),
         "unexpected prepost_csv error: {csv_err}"
     );
-    assert!(!tmp_csv.exists(), "prepost_csv must not write file on error");
+    assert!(
+        !tmp_csv.exists(),
+        "prepost_csv must not write file on error"
+    );
     assert!(
         zscores(&lin_diag, "fit_b").is_err(),
         "zscores must refuse non-finite post-fit uncertainties"
@@ -349,10 +356,7 @@ lumi lnN 1.10 1.10
 #[test]
 fn inf01_cli_diagnostics_and_postfit_shapes_exit_nonzero_on_degen_card() {
     let bin = env!("CARGO_BIN_EXE_hep-combine");
-    let dir = std::env::temp_dir().join(format!(
-        "hep_combine_wave1a_degen_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("hep_combine_wave1a_degen_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let card_path = dir.join("degen.txt");
@@ -409,7 +413,16 @@ fn inf01_cli_diagnostics_and_postfit_shapes_exit_nonzero_on_degen_card() {
 #[test]
 fn inf02_garwood_and_negobs_return_errors_without_panicking() {
     // Direct garwood() / data_error() never panic and return NaN for negative / non-finite counts.
-    for bad in [-10.0, -2.0, -1.0, -0.5, -1e-9, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+    for bad in [
+        -10.0,
+        -2.0,
+        -1.0,
+        -0.5,
+        -1e-9,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
         let (lo, hi) = garwood(bad);
         assert!(lo.is_nan() && hi.is_nan(), "garwood({bad}) = ({lo}, {hi})");
         assert!(data_error(bad).is_nan(), "data_error({bad}) not NaN");
@@ -505,7 +518,8 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
     let gauss_model = gamma_model.with_mc_stat_model(McStatModel::GaussianBbLite);
 
     let diag_gamma = fit_diagnostics(&gamma_model, 0, 1, true, &quiet).expect("GammaBbLite diag");
-    let diag_gauss = fit_diagnostics(&gauss_model, 0, 1, true, &quiet).expect("GaussianBbLite diag");
+    let diag_gauss =
+        fit_diagnostics(&gauss_model, 0, 1, true, &quiet).expect("GaussianBbLite diag");
 
     let fb = &diag_gamma.fit_b.result;
     assert!(fb.converged);
@@ -530,9 +544,11 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
     // 2x2 joint Hessian of L(theta, beta) by central finite differences:
     let h = 1e-5;
     let f00 = nll_joint(theta_hat, beta_hat);
-    let h_tt = (nll_joint(theta_hat + h, beta_hat) - 2.0 * f00 + nll_joint(theta_hat - h, beta_hat))
+    let h_tt = (nll_joint(theta_hat + h, beta_hat) - 2.0 * f00
+        + nll_joint(theta_hat - h, beta_hat))
         / (h * h);
-    let h_bb = (nll_joint(theta_hat, beta_hat + h) - 2.0 * f00 + nll_joint(theta_hat, beta_hat - h))
+    let h_bb = (nll_joint(theta_hat, beta_hat + h) - 2.0 * f00
+        + nll_joint(theta_hat, beta_hat - h))
         / (h * h);
     let h_tb = (nll_joint(theta_hat + h, beta_hat + h)
         - nll_joint(theta_hat + h, beta_hat - h)
@@ -570,8 +586,8 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
     );
 
     // Toys propagation agrees with linear GammaBbLite within Monte Carlo noise.
-    let diag_gamma_toys = fit_diagnostics(&gamma_model, 10_000, 42, true, &quiet)
-        .expect("GammaBbLite toys diag");
+    let diag_gamma_toys =
+        fit_diagnostics(&gamma_model, 10_000, 42, true, &quiet).expect("GammaBbLite toys diag");
     let toy_err = diag_gamma_toys.fit_b.yields.bins[0].total_background[1];
     assert!(
         (toy_err - got_err).abs() / got_err < 0.04,
@@ -588,7 +604,8 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
         1.05,
         McStatModel::GammaBbLite,
     );
-    let diag_zero = fit_diagnostics(&zero_gamma, 0, 1, true, &quiet).expect("zero-count GammaBbLite");
+    let diag_zero =
+        fit_diagnostics(&zero_gamma, 0, 1, true, &quiet).expect("zero-count GammaBbLite");
     let [z_val, z_err] = diag_zero.fit_b.yields.bins[0].total_background;
     assert!(z_val > 0.0 && z_val.is_finite(), "z_val={z_val}");
     assert!(z_err > 0.0 && z_err.is_finite(), "z_err={z_err}");
@@ -627,11 +644,7 @@ fn inf08_gamma_bb_lite_matches_exact_joint_hessian_and_toys_and_schur_freeze() {
         &quiet,
     )
     .expect("GammaBbLite postfit_shapes freeze prop_bin*");
-    let frozen_err = pfs_frozen
-        .channel("fit_b", "b0")
-        .unwrap()
-        .total_bkg
-        .errors[0];
+    let frozen_err = pfs_frozen.channel("fit_b", "b0").unwrap().total_bkg.errors[0];
 
     // Exact refit with bb_frozen[0] pinned at the profiled x_hat:
     let x_hat = gamma_model
@@ -686,11 +699,9 @@ bnorm  lnN   -     -     1.10  -     -     1.10
     );
 
     let diag_logs = Mutex::new(Vec::<String>::new());
-    let diag = fit_diagnostics_options(
-        &model,
-        &FitDiagnosticsOptions::default(),
-        &|s| diag_logs.lock().unwrap().push(s.to_string()),
-    )
+    let diag = fit_diagnostics_options(&model, &FitDiagnosticsOptions::default(), &|s| {
+        diag_logs.lock().unwrap().push(s.to_string())
+    })
     .expect("2-POI diagnostics");
 
     let pfs_logs = Mutex::new(Vec::<String>::new());
@@ -709,11 +720,19 @@ bnorm  lnN   -     -     1.10  -     -     1.10
 
     // Both engines log a note documenting that all POIs are fixed to 0 in fit_b.
     assert!(
-        diag_logs.lock().unwrap().iter().any(|l| l.contains("rA") && l.contains("rB") && l.contains("all POIs")),
+        diag_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("rA") && l.contains("rB") && l.contains("all POIs")),
         "diagnostics missing multi-POI fit_b note"
     );
     assert!(
-        pfs_logs.lock().unwrap().iter().any(|l| l.contains("rA") && l.contains("rB") && l.contains("all POIs")),
+        pfs_logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("rA") && l.contains("rB") && l.contains("all POIs")),
         "postfit_shapes missing multi-POI fit_b note"
     );
 
@@ -782,10 +801,20 @@ lumi lnN 1.15 1.15
     // Default options (`do95: false`, `robust_hesse: false`) MUST compute 68% profile interval!
     let diag = fit_diagnostics_options(&model, &FitDiagnosticsOptions::default(), &quiet)
         .expect("default diagnostics");
-    let lo68 = diag.r_err_68_lo.expect("r_err_68_lo must be Some by default");
-    let hi68 = diag.r_err_68_hi.expect("r_err_68_hi must be Some by default");
-    assert!(diag.r_err_95_lo.is_none(), "r_err_95_lo stays None without --do95");
-    assert!(diag.r_err_95_hi.is_none(), "r_err_95_hi stays None without --do95");
+    let lo68 = diag
+        .r_err_68_lo
+        .expect("r_err_68_lo must be Some by default");
+    let hi68 = diag
+        .r_err_68_hi
+        .expect("r_err_68_hi must be Some by default");
+    assert!(
+        diag.r_err_95_lo.is_none(),
+        "r_err_95_lo stays None without --do95"
+    );
+    assert!(
+        diag.r_err_95_hi.is_none(),
+        "r_err_95_hi stays None without --do95"
+    );
     assert!(lo68 > 0.0 && hi68 > 0.0);
     assert!(
         (hi68 - lo68).abs() > 0.02,
@@ -795,8 +824,20 @@ lumi lnN 1.15 1.15
     // Verify exact ΔNLL = 0.5 at r_hat - lo68 and r_hat + hi68.
     let fs = diag.fit_s.as_ref().unwrap();
     let r_hat = fs.result.point[model.primary_poi()];
-    let at_lo = fit(&model, &[("r".into(), r_hat - lo68)], Some(&fs.result.point), &quiet).unwrap();
-    let at_hi = fit(&model, &[("r".into(), r_hat + hi68)], Some(&fs.result.point), &quiet).unwrap();
+    let at_lo = fit(
+        &model,
+        &[("r".into(), r_hat - lo68)],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
+    let at_hi = fit(
+        &model,
+        &[("r".into(), r_hat + hi68)],
+        Some(&fs.result.point),
+        &quiet,
+    )
+    .unwrap();
     assert!(
         (at_lo.nll - fs.result.nll - DELTA_NLL_68).abs() < 1e-4,
         "lower 68% ΔNLL = {}",

@@ -116,7 +116,9 @@ pub fn brentq(
         if fcur.is_nan() {
             return Err(format!("brentq: NaN evaluation f({xcur}) = {fcur}"));
         }
-        if !fcur.is_finite() && (had_finite_bracket || fcur.is_sign_negative() == fpre.is_sign_negative()) {
+        if !fcur.is_finite()
+            && (had_finite_bracket || fcur.is_sign_negative() == fpre.is_sign_negative())
+        {
             return Err(format!("brentq: non-finite evaluation f({xcur}) = {fcur}"));
         }
     }

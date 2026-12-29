@@ -19,9 +19,7 @@ use hep_combine::cards::tools::{
     AutoRebinOptions, MergeDirection, PruneOptions,
 };
 use hep_combine::ccc::{channel_compatibility_check, CccOptions};
-use hep_combine::datacard::{
-    parse, AutoMcStats, Datacard, Effect, LogNormal, ShapesLine,
-};
+use hep_combine::datacard::{parse, AutoMcStats, Datacard, Effect, LogNormal, ShapesLine};
 use hep_combine::exotic_pdfs::{
     attach_linear_yield_scaling, evaluate_with_exotics, fit_with_exotics, linear_yield_scale,
     ExoticConstraint, SemanticRtdConfig,
@@ -161,7 +159,9 @@ fn build_megascale_1200x600_model() -> (Model, Vec<String>) {
         let sig_rate = 1.8 + 1.2 * (0.5 + 0.5 * phase.sin());
         let bkg_rate = 14.0 + 10.0 * (0.5 + 0.5 * (phase * 1.3).cos());
         // Deterministic non-trivial data around r ~ 1.15 with bin-to-bin modulation
-        let obs = (1.15 * sig_rate + bkg_rate * (1.0 + 0.03 * (phase * 2.1).sin())).round().max(1.0);
+        let obs = (1.15 * sig_rate + bkg_rate * (1.0 + 0.03 * (phase * 2.1).sin()))
+            .round()
+            .max(1.0);
         card.bins.push(bname.clone());
         card.observation.push(obs);
 
@@ -246,7 +246,8 @@ fn build_megascale_1200x600_model() -> (Model, Vec<String>) {
         });
     }
 
-    card.groups.push(("theory".to_string(), theory_members.clone()));
+    card.groups
+        .push(("theory".to_string(), theory_members.clone()));
     card.groups.push(("exp".to_string(), exp_members.clone()));
     card.shapes.push(ShapesLine {
         process: "*".to_string(),
@@ -321,10 +322,7 @@ fn oracle_w4_o1_megascale_krylov_global_impacts_and_masked_sr() {
     );
 
     let r_hat = kfit.value("r").expect("r value");
-    assert!(
-        (r_hat - 1.15).abs() < 0.15,
-        "unexpected r_hat = {r_hat:.4}"
-    );
+    assert!((r_hat - 1.15).abs() < 0.15, "unexpected r_hat = {r_hat:.4}");
     let sigma_r_fit = kfit.poi_error("r").expect("r poi error");
 
     let poi_idx = model.primary_poi();
@@ -605,8 +603,9 @@ tf_bkg    rateParam * bkg 1.0 [0.1,5.0]
     }
 
     // Verify propagate_all_masked_channels discovers SR and agrees
-    let all_masked = propagate_all_masked_channels(&m_zero, &f_zero.point, &[m_zero.primary_poi()], None)
-        .expect("propagate_all_masked_channels");
+    let all_masked =
+        propagate_all_masked_channels(&m_zero, &f_zero.point, &[m_zero.primary_poi()], None)
+            .expect("propagate_all_masked_channels");
     let sr_bkg_auto = all_masked.get("sr/TotalBkg").expect("sr/TotalBkg");
     assert!((sr_bkg_auto.value - prop_zero.get("sr_bkg").expect("sr_bkg").value).abs() < 1e-10);
     assert!((sr_bkg_auto.error - prop_zero.get("sr_bkg").expect("sr_bkg").error).abs() < 1e-7);
@@ -694,17 +693,75 @@ fn oracle_w4_o2_hs3_pyhf_slv1_slv2_and_composite_pipeline() {
     let edges_cr = [0.0, 1.0, 2.0];
 
     let mut ch_sr = Directory::new();
-    ch_sr.add_histogram(make_th1d("data_obs", &edges_sr, &[22.0, 46.0, 31.0, 15.0], &[4.69, 6.78, 5.57, 3.87])).expect("add sr obs");
-    ch_sr.add_histogram(make_th1d("sig", &edges_sr, &[4.0, 12.0, 8.0, 2.0], &[0.3, 0.6, 0.5, 0.2])).expect("add sr sig");
-    ch_sr.add_histogram(make_th1d("bkg", &edges_sr, &[19.0, 33.0, 24.0, 13.0], &[1.2, 1.8, 1.5, 1.0])).expect("add sr bkg");
-    ch_sr.add_histogram(make_th1d("bkg_jesUp", &edges_sr, &[17.5, 34.5, 26.0, 15.0], &[1.2, 1.8, 1.5, 1.0])).expect("add sr jesUp");
-    ch_sr.add_histogram(make_th1d("bkg_jesDown", &edges_sr, &[21.0, 31.0, 22.0, 11.2], &[1.2, 1.8, 1.5, 1.0])).expect("add sr jesDown");
+    ch_sr
+        .add_histogram(make_th1d(
+            "data_obs",
+            &edges_sr,
+            &[22.0, 46.0, 31.0, 15.0],
+            &[4.69, 6.78, 5.57, 3.87],
+        ))
+        .expect("add sr obs");
+    ch_sr
+        .add_histogram(make_th1d(
+            "sig",
+            &edges_sr,
+            &[4.0, 12.0, 8.0, 2.0],
+            &[0.3, 0.6, 0.5, 0.2],
+        ))
+        .expect("add sr sig");
+    ch_sr
+        .add_histogram(make_th1d(
+            "bkg",
+            &edges_sr,
+            &[19.0, 33.0, 24.0, 13.0],
+            &[1.2, 1.8, 1.5, 1.0],
+        ))
+        .expect("add sr bkg");
+    ch_sr
+        .add_histogram(make_th1d(
+            "bkg_jesUp",
+            &edges_sr,
+            &[17.5, 34.5, 26.0, 15.0],
+            &[1.2, 1.8, 1.5, 1.0],
+        ))
+        .expect("add sr jesUp");
+    ch_sr
+        .add_histogram(make_th1d(
+            "bkg_jesDown",
+            &edges_sr,
+            &[21.0, 31.0, 22.0, 11.2],
+            &[1.2, 1.8, 1.5, 1.0],
+        ))
+        .expect("add sr jesDown");
 
     let mut ch_cr = Directory::new();
-    ch_cr.add_histogram(make_th1d("data_obs", &edges_cr, &[112.0, 88.0], &[10.58, 9.38])).expect("add cr obs");
-    ch_cr.add_histogram(make_th1d("bkg", &edges_cr, &[105.0, 92.0], &[4.0, 3.6])).expect("add cr bkg");
-    ch_cr.add_histogram(make_th1d("bkg_jesUp", &edges_cr, &[102.0, 96.0], &[4.0, 3.6])).expect("add cr jesUp");
-    ch_cr.add_histogram(make_th1d("bkg_jesDown", &edges_cr, &[108.5, 88.5], &[4.0, 3.6])).expect("add cr jesDown");
+    ch_cr
+        .add_histogram(make_th1d(
+            "data_obs",
+            &edges_cr,
+            &[112.0, 88.0],
+            &[10.58, 9.38],
+        ))
+        .expect("add cr obs");
+    ch_cr
+        .add_histogram(make_th1d("bkg", &edges_cr, &[105.0, 92.0], &[4.0, 3.6]))
+        .expect("add cr bkg");
+    ch_cr
+        .add_histogram(make_th1d(
+            "bkg_jesUp",
+            &edges_cr,
+            &[102.0, 96.0],
+            &[4.0, 3.6],
+        ))
+        .expect("add cr jesUp");
+    ch_cr
+        .add_histogram(make_th1d(
+            "bkg_jesDown",
+            &edges_cr,
+            &[108.5, 88.5],
+            &[4.0, 3.6],
+        ))
+        .expect("add cr jesDown");
 
     let mut root_dir = Directory::new();
     root_dir.add_directory("sr", ch_sr).expect("add sr dir");
@@ -915,8 +972,16 @@ rate         20.0    20.0    25.0    30.0
 
     let standalone_fit = fit(&model_2poi, &[], None, &quiet).expect("standalone 2-POI fit");
     assert!(standalone_fit.converged);
-    let i_r1_s = standalone_fit.names.iter().position(|n| n == "r1").expect("r1");
-    let i_r2_s = standalone_fit.names.iter().position(|n| n == "r2").expect("r2");
+    let i_r1_s = standalone_fit
+        .names
+        .iter()
+        .position(|n| n == "r1")
+        .expect("r1");
+    let i_r2_s = standalone_fit
+        .names
+        .iter()
+        .position(|n| n == "r2")
+        .expect("r2");
     // Exact standalone Poisson MLEs: (46 - 20)/20 = 1.30, (61 - 30)/25 = 1.24
     assert!(
         (standalone_fit.values[i_r1_s] - 1.30).abs() < 1e-5,
@@ -934,11 +999,7 @@ rate         20.0    20.0    25.0    30.0
     let s1 = 0.25_f64;
     let s2 = 0.20_f64;
     let rho = 0.65_f64;
-    let ext_cov = DMatrix::from_row_slice(
-        2,
-        2,
-        &[s1 * s1, rho * s1 * s2, rho * s1 * s2, s2 * s2],
-    );
+    let ext_cov = DMatrix::from_row_slice(2, 2, &[s1 * s1, rho * s1 * s2, rho * s1 * s2, s2 * s2]);
     let ext_prec = ext_cov.clone().try_inverse().expect("invert ext_cov");
 
     let mut comp_g = CompositeSlLikelihood::new(model_2poi.clone());
@@ -963,10 +1024,7 @@ rate         20.0    20.0    25.0    30.0
     // and exact Hessian: H_joint = diag(n1 * s1^2 / mu1^2, n2 * s2^2 / mu2^2) + Sigma_ext^-1
     let mu1 = 20.0 * r1_hat + 20.0;
     let mu2 = 25.0 * r2_hat + 30.0;
-    let g_pois = DVector::from_vec(vec![
-        20.0 * (1.0 - 46.0 / mu1),
-        25.0 * (1.0 - 61.0 / mu2),
-    ]);
+    let g_pois = DVector::from_vec(vec![20.0 * (1.0 - 46.0 / mu1), 25.0 * (1.0 - 61.0 / mu2)]);
     let diff_ext = DVector::from_vec(vec![r1_hat - ext_obs[0], r2_hat - ext_obs[1]]);
     let g_total_exact = &g_pois + &ext_prec * &diff_ext;
     assert!(
@@ -1190,9 +1248,15 @@ rate         20.0    20.0    25.0    30.0
     let obs_lim = lim_pyhf.observed.expect("pyhf obs limit");
     assert!(obs_lim > f_pyhf.point[idx_mu]);
     for w in lim_pyhf.expected.windows(2) {
-        assert!(w[0] < w[1], "expected limit quantiles not ordered: {:?}", lim_pyhf.expected);
+        assert!(
+            w[0] < w[1],
+            "expected limit quantiles not ordered: {:?}",
+            lim_pyhf.expected
+        );
     }
-    assert!(sig_pyhf.significance > 1.0 && (sig_pyhf.significance - sig_pyhf.q0.sqrt()).abs() < 1e-10);
+    assert!(
+        sig_pyhf.significance > 1.0 && (sig_pyhf.significance - sig_pyhf.q0.sqrt()).abs() < 1e-10
+    );
 }
 
 // ============================================================================
@@ -1461,7 +1525,11 @@ bkg_norm  lnN -       1.12    -       1.12    -       1.12    -       1.12    1.
     .expect("CCC default");
     assert_eq!(ccc_def.ndof, 3);
     assert_eq!(ccc_def.background_only_channels, vec!["cr_top".to_string()]);
-    assert!((ccc_def.chi2 - 5.671957).abs() < 1e-3, "def chi2: {}", ccc_def.chi2);
+    assert!(
+        (ccc_def.chi2 - 5.671957).abs() < 1e-3,
+        "def chi2: {}",
+        ccc_def.chi2
+    );
     assert!((ccc_def.r_nominal - 0.895882).abs() < 1e-3);
     assert!((ccc_def.r_nominal_err_lo - 0.293126).abs() < 1e-3);
     assert!((ccc_def.r_nominal_err_hi - 0.308510).abs() < 1e-3);
@@ -1507,7 +1575,11 @@ bkg_norm  lnN -       1.12    -       1.12    -       1.12    -       1.12    1.
     assert!(ccc_fix.nominal_fixed);
     assert_eq!(ccc_fix.ndof, 4);
     assert!((ccc_fix.r_nominal - 1.0).abs() < 1e-12);
-    assert!((ccc_fix.chi2 - 5.790085).abs() < 1e-3, "fix chi2: {}", ccc_fix.chi2);
+    assert!(
+        (ccc_fix.chi2 - 5.790085).abs() < 1e-3,
+        "fix chi2: {}",
+        ccc_fix.chi2
+    );
     for (ch, &(name, exp_r, exp_lo, exp_hi)) in ccc_fix.channels.iter().zip(&def_expected) {
         assert_eq!(ch.group, name);
         assert!((ch.r_hat - exp_r).abs() < 1e-3);
@@ -1531,7 +1603,11 @@ bkg_norm  lnN -       1.12    -       1.12    -       1.12    -       1.12    1.
     )
     .expect("CCC grouped");
     assert_eq!(ccc_grp.ndof, 1);
-    assert!((ccc_grp.chi2 - 5.247196).abs() < 1e-3, "grp chi2: {}", ccc_grp.chi2);
+    assert!(
+        (ccc_grp.chi2 - 5.247196).abs() < 1e-3,
+        "grp chi2: {}",
+        ccc_grp.chi2
+    );
     assert_eq!(ccc_grp.channels.len(), 2);
     let grp_expected = [
         ("ee", 1.580906, 0.447374, 0.484523),
@@ -1584,67 +1660,68 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
     // ------------------------------------------------------------------------
     // Part A: Multi-channel KS & AD GoF (including zero-count & empty channel)
     // ------------------------------------------------------------------------
-    let build_multi_bin_model = |obs_ch1: [f64; 5], obs_ch2: [f64; 5], obs_empty: [f64; 3]| -> Model {
-        let mut card = empty_datacard("gof_multi.txt");
-        card.signals.insert("sig".to_string());
-        let ch1_sig = [2.0, 5.0, 4.0, 2.0, 1.0];
-        let ch1_bkg = [10.0, 20.0, 15.0, 7.0, 3.0];
-        let ch2_sig = [1.0, 3.0, 6.0, 3.0, 1.0];
-        let ch2_bkg = [6.0, 12.0, 18.0, 9.0, 2.0];
-        let ch3_bkg = [2.0, 3.0, 1.0];
+    let build_multi_bin_model =
+        |obs_ch1: [f64; 5], obs_ch2: [f64; 5], obs_empty: [f64; 3]| -> Model {
+            let mut card = empty_datacard("gof_multi.txt");
+            card.signals.insert("sig".to_string());
+            let ch1_sig = [2.0, 5.0, 4.0, 2.0, 1.0];
+            let ch1_bkg = [10.0, 20.0, 15.0, 7.0, 3.0];
+            let ch2_sig = [1.0, 3.0, 6.0, 3.0, 1.0];
+            let ch2_bkg = [6.0, 12.0, 18.0, 9.0, 2.0];
+            let ch3_bkg = [2.0, 3.0, 1.0];
 
-        let mut channel_of = Vec::new();
-        for i in 0..5 {
-            let b = format!("ch1_b{i}");
-            card.bins.push(b.clone());
-            card.observation.push(obs_ch1[i]);
-            channel_of.push("ch1".to_string());
-            card.cells.push((b.clone(), "sig".to_string()));
-            card.rates.push(ch1_sig[i]);
-            card.process_ids.push(0);
-            card.cells.push((b, "bkg".to_string()));
-            card.rates.push(ch1_bkg[i]);
-            card.process_ids.push(1);
-        }
-        for i in 0..5 {
-            let b = format!("ch2_b{i}");
-            card.bins.push(b.clone());
-            card.observation.push(obs_ch2[i]);
-            channel_of.push("ch2".to_string());
-            card.cells.push((b.clone(), "sig".to_string()));
-            card.rates.push(ch2_sig[i]);
-            card.process_ids.push(0);
-            card.cells.push((b, "bkg".to_string()));
-            card.rates.push(ch2_bkg[i]);
-            card.process_ids.push(1);
-        }
-        for (i, &o) in obs_empty.iter().enumerate() {
-            let b = format!("ch_empty_b{i}");
-            card.bins.push(b.clone());
-            card.observation.push(o);
-            channel_of.push("ch_empty".to_string());
-            card.cells.push((b, "bkg".to_string()));
-            card.rates.push(ch3_bkg[i]);
-            card.process_ids.push(1);
-        }
-        let effects: Vec<Effect> = (0..card.cells.len())
-            .map(|cell| Effect {
-                cell,
-                kappa_down: 1.0 / 1.05,
-                kappa_up: 1.05,
-            })
-            .collect();
-        card.systematics.push("lumi".to_string());
-        card.first_kinds.push("lnN".to_string());
-        card.lognormals.push(LogNormal {
-            name: "lumi".to_string(),
-            effects,
-            flat: false,
-        });
-        let mut model = Model::new(&card, None).expect("build GoF model");
-        model.structure_mut().channel_of = channel_of;
-        model
-    };
+            let mut channel_of = Vec::new();
+            for i in 0..5 {
+                let b = format!("ch1_b{i}");
+                card.bins.push(b.clone());
+                card.observation.push(obs_ch1[i]);
+                channel_of.push("ch1".to_string());
+                card.cells.push((b.clone(), "sig".to_string()));
+                card.rates.push(ch1_sig[i]);
+                card.process_ids.push(0);
+                card.cells.push((b, "bkg".to_string()));
+                card.rates.push(ch1_bkg[i]);
+                card.process_ids.push(1);
+            }
+            for i in 0..5 {
+                let b = format!("ch2_b{i}");
+                card.bins.push(b.clone());
+                card.observation.push(obs_ch2[i]);
+                channel_of.push("ch2".to_string());
+                card.cells.push((b.clone(), "sig".to_string()));
+                card.rates.push(ch2_sig[i]);
+                card.process_ids.push(0);
+                card.cells.push((b, "bkg".to_string()));
+                card.rates.push(ch2_bkg[i]);
+                card.process_ids.push(1);
+            }
+            for (i, &o) in obs_empty.iter().enumerate() {
+                let b = format!("ch_empty_b{i}");
+                card.bins.push(b.clone());
+                card.observation.push(o);
+                channel_of.push("ch_empty".to_string());
+                card.cells.push((b, "bkg".to_string()));
+                card.rates.push(ch3_bkg[i]);
+                card.process_ids.push(1);
+            }
+            let effects: Vec<Effect> = (0..card.cells.len())
+                .map(|cell| Effect {
+                    cell,
+                    kappa_down: 1.0 / 1.05,
+                    kappa_up: 1.05,
+                })
+                .collect();
+            card.systematics.push("lumi".to_string());
+            card.first_kinds.push("lnN".to_string());
+            card.lognormals.push(LogNormal {
+                name: "lumi".to_string(),
+                effects,
+                flat: false,
+            });
+            let mut model = Model::new(&card, None).expect("build GoF model");
+            model.structure_mut().channel_of = channel_of;
+            model
+        };
 
     // Exact analytic check with zero-count bins in ch2 AND completely empty ch_empty!
     let gof_model = build_multi_bin_model(
@@ -1699,8 +1776,13 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
         fit_toys: true,
         mass: 125.0,
     };
-    let good_ks = run_gof_extra(&gof_model, GofAlgorithm::KolmogorovSmirnov, &gof_opts, &quiet)
-        .expect("well-specified KS");
+    let good_ks = run_gof_extra(
+        &gof_model,
+        GofAlgorithm::KolmogorovSmirnov,
+        &gof_opts,
+        &quiet,
+    )
+    .expect("well-specified KS");
     let good_ad = run_gof_extra(&gof_model, GofAlgorithm::AndersonDarling, &gof_opts, &quiet)
         .expect("well-specified AD");
     assert_eq!(good_ks.n_dropped, 0);
@@ -1722,8 +1804,13 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
         [24.0, 18.0, 6.0, 3.0, 1.0],
         [0.0, 0.0, 0.0],
     );
-    let bad_ks = run_gof_extra(&bad_model, GofAlgorithm::KolmogorovSmirnov, &gof_opts, &quiet)
-        .expect("misspecified KS");
+    let bad_ks = run_gof_extra(
+        &bad_model,
+        GofAlgorithm::KolmogorovSmirnov,
+        &gof_opts,
+        &quiet,
+    )
+    .expect("misspecified KS");
     let bad_ad = run_gof_extra(&bad_model, GofAlgorithm::AndersonDarling, &gof_opts, &quiet)
         .expect("misspecified AD");
     assert!(
@@ -1851,7 +1938,8 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
     };
     dfd2_degen.validate().expect("degen dFD2 valid");
     let (dnll, dgrad) = dfd2_degen.nll_and_grad(0.8);
-    let dfd = (dfd2_degen.nll_and_grad(0.8 + 1e-6).0 - dfd2_degen.nll_and_grad(0.8 - 1e-6).0) / 2e-6;
+    let dfd =
+        (dfd2_degen.nll_and_grad(0.8 + 1e-6).0 - dfd2_degen.nll_and_grad(0.8 - 1e-6).0) / 2e-6;
     assert!(dnll.is_finite() && (dgrad - dfd).abs() < 1e-6);
     assert!(dfd2_degen.sample(&mut rng).is_finite());
 
@@ -1963,7 +2051,8 @@ rate         10   30   12   40   8    26
         );
     }
 
-    let ex_fit = fit_with_exotics(&ex_model, &ex_constraints, &[], &quiet).expect("fit_with_exotics");
+    let ex_fit =
+        fit_with_exotics(&ex_model, &ex_constraints, &[], &quiet).expect("fit_with_exotics");
     assert!(
         ex_fit.converged,
         "fit_with_exotics failed to converge: {}",
@@ -2020,14 +2109,23 @@ rp_par   param 1.0 0.2 [0.2,1.8]
     let base_rtd = Model::new(&rtd_card, Some(&rtd_mc))
         .expect("build rtd model")
         .with_combine_ranges(&rtd_card);
-    let idx_lnn = base_rtd.names.iter().position(|n| n == "sys_lnn").expect("lnn");
-    let idx_par = base_rtd.names.iter().position(|n| n == "rp_par").expect("par");
+    let idx_lnn = base_rtd
+        .names
+        .iter()
+        .position(|n| n == "sys_lnn")
+        .expect("lnn");
+    let idx_par = base_rtd
+        .names
+        .iter()
+        .position(|n| n == "rp_par")
+        .expect("par");
     assert_eq!(base_rtd.bounds[idx_lnn], (-7.0, 7.0));
     assert_eq!(base_rtd.bounds[idx_par], (0.2, 1.8));
     assert_eq!(base_rtd.bb_range, Some(7.0));
 
     // OPTIMIZE_BOUNDS=0 leaves all ranges intact
-    let cfg_opt0 = SemanticRtdConfig::parse_rtd_flags(&["OPTIMIZE_BOUNDS=0".to_string()]).expect("opt0");
+    let cfg_opt0 =
+        SemanticRtdConfig::parse_rtd_flags(&["OPTIMIZE_BOUNDS=0".to_string()]).expect("opt0");
     let mut m_opt0 = base_rtd.clone();
     cfg_opt0.apply_to_model(&mut m_opt0);
     assert_eq!(m_opt0.bounds[idx_lnn], (-7.0, 7.0));
@@ -2127,7 +2225,9 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
         let max_v = counts.iter().copied().fold(0.0_f64, f64::max);
         let thresh = 0.05 * max_v;
         (1..(counts.len() - 1))
-            .filter(|&i| counts[i] > thresh && counts[i] >= counts[i - 1] && counts[i] > counts[i + 1])
+            .filter(|&i| {
+                counts[i] > thresh && counts[i] >= counts[i - 1] && counts[i] > counts[i + 1]
+            })
             .count()
     };
 
@@ -2136,9 +2236,8 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
         let exp_sig = true_sigma(target_m);
 
         // 1. Horizontal CDF-quantile morphing (`horizontal_morph_grid`)
-        let (h_cnt, h_der) =
-            horizontal_morph_grid(&edges, &templates, &grid_masses, target_m)
-                .expect("horizontal_morph_grid");
+        let (h_cnt, h_der) = horizontal_morph_grid(&edges, &templates, &grid_masses, target_m)
+            .expect("horizontal_morph_grid");
         let h_sum: f64 = h_cnt.iter().sum();
         assert!(
             (h_sum - exp_norm).abs() < 1e-12,
@@ -2269,9 +2368,14 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
     // Verify true RMS scaling (sigma_mid = 8.0 vs Combine's broken variance-ratio sqrt(80) = 8.944)
     let narrow = make_gauss_template(110.0, 4.0, 100.0);
     let wide = make_gauss_template(150.0, 12.0, 100.0);
-    let (mid_mom, _) =
-        moment_morph_1d(&edges, &[&narrow, &wide], &[110.0, 150.0], 130.0, MomentMorphMode::Linear)
-            .expect("wide-ratio moment morph");
+    let (mid_mom, _) = moment_morph_1d(
+        &edges,
+        &[&narrow, &wide],
+        &[110.0, 150.0],
+        130.0,
+        MomentMorphMode::Linear,
+    )
+    .expect("wide-ratio moment morph");
     let (mid_mean, mid_rms) = hist_mean_rms(&mid_mom);
     assert!((mid_mean - 130.0).abs() < 0.05);
     assert!(
@@ -2288,12 +2392,22 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
             .expect("variable-width zero-bin horizontal morph");
     let expected_var_norm = (1.0 - 0.37) * 65.0 + 0.37 * 80.0;
     assert!((v_cnt.iter().sum::<f64>() - expected_var_norm).abs() < 1e-12);
-    let vp = horizontal_morph_grid(&var_edges, &[&var_h0[..], &var_h1[..]], &[0.0, 1.0], 0.37 + 1e-6)
-        .expect("+")
-        .0;
-    let vm = horizontal_morph_grid(&var_edges, &[&var_h0[..], &var_h1[..]], &[0.0, 1.0], 0.37 - 1e-6)
-        .expect("-")
-        .0;
+    let vp = horizontal_morph_grid(
+        &var_edges,
+        &[&var_h0[..], &var_h1[..]],
+        &[0.0, 1.0],
+        0.37 + 1e-6,
+    )
+    .expect("+")
+    .0;
+    let vm = horizontal_morph_grid(
+        &var_edges,
+        &[&var_h0[..], &var_h1[..]],
+        &[0.0, 1.0],
+        0.37 - 1e-6,
+    )
+    .expect("-")
+    .0;
     for b in 0..6 {
         let fd = (vp[b] - vm[b]) / 2e-6;
         assert!(
@@ -2329,13 +2443,25 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
             assert!((sp.eval(xk) - yk).abs() < 1e-12, "{kind:?} knot mismatch");
         }
         // Exact cubic reproduction for Clamped & NotAKnot
-        if matches!(kind, Spline1DKind::CubicClamped(_, _) | Spline1DKind::CubicNotAKnot) {
+        if matches!(
+            kind,
+            Spline1DKind::CubicClamped(_, _) | Spline1DKind::CubicNotAKnot
+        ) {
             for &q in &[-1.4, -0.2, 0.9, 2.1, 3.5] {
                 let (v, d1) = sp.eval_and_deriv(q);
                 let d2 = sp.eval_deriv2(q);
-                assert!((v - cubic(q)).abs() < 1e-12, "{kind:?} cubic val mismatch at {q}");
-                assert!((d1 - cubic_d1(q)).abs() < 1e-12, "{kind:?} cubic d1 mismatch at {q}");
-                assert!((d2 - cubic_d2(q)).abs() < 1e-11, "{kind:?} cubic d2 mismatch at {q}");
+                assert!(
+                    (v - cubic(q)).abs() < 1e-12,
+                    "{kind:?} cubic val mismatch at {q}"
+                );
+                assert!(
+                    (d1 - cubic_d1(q)).abs() < 1e-12,
+                    "{kind:?} cubic d1 mismatch at {q}"
+                );
+                assert!(
+                    (d2 - cubic_d2(q)).abs() < 1e-11,
+                    "{kind:?} cubic d2 mismatch at {q}"
+                );
             }
         }
         // Central FD parity for eval_and_deriv & eval_deriv2 across ALL 5 kinds
@@ -2364,7 +2490,10 @@ fn oracle_w4_o5_horizontal_moment_morph_and_splines_mass_scan() {
     for i in 0..=400 {
         let x = 0.01 * i as f64;
         let v = pchip.eval(x);
-        assert!(v >= prev - 1e-15 && v <= 1.0 + 1e-15, "PCHIP overshoot at x={x}: {v}");
+        assert!(
+            v >= prev - 1e-15 && v <= 1.0 + 1e-15,
+            "PCHIP overshoot at x={x}: {v}"
+        );
         prev = v;
     }
     let sp_clamp = Spline1D::new(&xs, &ys, Spline1DKind::CubicNotAKnot)
@@ -2493,10 +2622,18 @@ tiny_noise   lnN 1.001  1.002  -      0.999/1.001 1.001 -
     )
     .expect("parse cms_preapproval.txt");
 
-    let prune_opts = PruneOptions::default().with_min_lnn_effect(0.005).with_drop_empty_systematics(true).with_drop_zero_rate_backgrounds(true).with_min_rate(0.0);
+    let prune_opts = PruneOptions::default()
+        .with_min_lnn_effect(0.005)
+        .with_drop_empty_systematics(true)
+        .with_drop_zero_rate_backgrounds(true)
+        .with_min_rate(0.0);
     let (pruned_card, prune_report) = prune_uncertainties(&raw_card, &prune_opts);
-    assert!(prune_report.dropped_systematics.contains(&"tiny_noise".to_string()));
-    assert!(prune_report.dropped_processes.contains(&"zero_bkg".to_string()));
+    assert!(prune_report
+        .dropped_systematics
+        .contains(&"tiny_noise".to_string()));
+    assert!(prune_report
+        .dropped_processes
+        .contains(&"zero_bkg".to_string()));
     assert_eq!(prune_report.kmax_before, 3);
     assert_eq!(prune_report.kmax_after, 2);
     assert_eq!(prune_report.jmax_before, 2);
@@ -2540,8 +2677,7 @@ lumi  lnN    1.05  1.05  1.05
     let sig = significance(&model, false, 1.0, &quiet);
 
     let xss_title = r#"CMS Run-3 </script><script>alert("xss")</script> & <img src=x>"#;
-    let adversarial_svg =
-        r#"<svg viewBox="0 0 100 50"><script>window.pwned=1;</script><rect width="100" height="50"/></svg>"#;
+    let adversarial_svg = r#"<svg viewBox="0 0 100 50"><script>window.pwned=1;</script><rect width="100" height="50"/></svg>"#;
 
     let report = HtmlAnalysisReport {
         title: xss_title.to_string(),
@@ -2654,10 +2790,17 @@ lumi  lnN    1.05  1.05  1.05
         MergeDirection::LowToHigh,
         MergeDirection::LowestContentFirst,
     ] {
-        let ropts = AutoRebinOptions::default().with_min_yield(5.0).with_max_rel_err(0.30).with_min_bins(1).with_direction(direction);
+        let ropts = AutoRebinOptions::default()
+            .with_min_yield(5.0)
+            .with_max_rel_err(0.30)
+            .with_min_bins(1)
+            .with_direction(direction);
         let reb_bkg = auto_rebin_histogram(&h_edges, &bkg_counts, &bkg_sumw2, &ropts)
             .expect("auto_rebin_histogram");
-        assert!(reb_bkg.all_pass(&ropts), "{direction:?}: rebinned histogram did not pass opts");
+        assert!(
+            reb_bkg.all_pass(&ropts),
+            "{direction:?}: rebinned histogram did not pass opts"
+        );
         assert!(reb_bkg.n_bins() < bkg_counts.len());
         assert!((reb_bkg.total_count() - total_bkg_c).abs() < 1e-12);
         assert!((reb_bkg.total_sumw2() - total_bkg_s2).abs() < 1e-12);

@@ -96,11 +96,7 @@ impl<'a> Profile<'a> {
 
 /// Combine's Asimov dataset for limits: r = 0, the nuisances at a background-only fit to the data (or at their
 /// nominal values with `prefit`), global observables moved to match. Returns a model holding that dataset.
-pub fn asimov_background(
-    model: &Model,
-    prefit: bool,
-    log: &dyn Fn(&str),
-) -> EngineResult<Model> {
+pub fn asimov_background(model: &Model, prefit: bool, log: &dyn Fn(&str)) -> EngineResult<Model> {
     if prefit {
         return Ok(model.with_data(
             Some(model.bin_yields(&model.nominal(0.0), true)),

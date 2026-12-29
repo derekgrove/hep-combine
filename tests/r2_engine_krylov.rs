@@ -21,9 +21,7 @@
 use std::path::PathBuf;
 
 use hep_combine::datacard;
-use hep_combine::diagnostics::{
-    fit_diagnostics_with, full_covariance, prefit_nuisance_summary,
-};
+use hep_combine::diagnostics::{fit_diagnostics_with, full_covariance, prefit_nuisance_summary};
 use hep_combine::fit::fit_with;
 use hep_combine::global_impacts::{
     global_observable_impacts, global_observable_impacts_from_fit,
@@ -415,7 +413,10 @@ exp_grp group = lumi bnorm
 
     // EXT-43.10: misspelt group member or empty group returns a clear Err
     let mut m_typo = m.clone();
-    m_typo.structure_mut().groups.push(("typo".into(), vec!["lumii".into()]));
+    m_typo
+        .structure_mut()
+        .groups
+        .push(("typo".into(), vec!["lumii".into()]));
     let err_typo = global_observable_impacts_from_fit(&m_typo, &fres, "r").unwrap_err();
     assert!(
         err_typo.contains("typo") && err_typo.contains("lumii"),
@@ -423,7 +424,10 @@ exp_grp group = lumi bnorm
     );
 
     let mut m_empty = m.clone();
-    m_empty.structure_mut().groups.push(("empty_grp".into(), Vec::new()));
+    m_empty
+        .structure_mut()
+        .groups
+        .push(("empty_grp".into(), Vec::new()));
     let err_empty = global_observable_impacts_from_fit(&m_empty, &fres, "r").unwrap_err();
     assert!(
         err_empty.contains("empty_grp"),
@@ -703,18 +707,39 @@ lumi   lnN   1.05  1.05
     let cov = full_covariance(&m_a, &fs);
 
     let c_rgx = condition_covariance(&m_a, &cov, &["rgx{jes_[0-9]{1,2}}".into()]).unwrap();
-    assert_eq!(c_rgx[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())], 0.0);
-    assert_eq!(c_rgx[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())], 0.0);
+    assert_eq!(
+        c_rgx[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())],
+        0.0
+    );
+    assert_eq!(
+        c_rgx[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())],
+        0.0
+    );
     assert!(c_rgx[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())] > 0.0);
 
     let c_csv = condition_covariance(&m_a, &cov, &["rgx{jes_[0-9]{1,2}},lumi".into()]).unwrap();
-    assert_eq!(c_csv[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())], 0.0);
-    assert_eq!(c_csv[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())], 0.0);
-    assert_eq!(c_csv[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())], 0.0);
+    assert_eq!(
+        c_csv[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())],
+        0.0
+    );
+    assert_eq!(
+        c_csv[(m_a.index("jes_2").unwrap(), m_a.index("jes_2").unwrap())],
+        0.0
+    );
+    assert_eq!(
+        c_csv[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())],
+        0.0
+    );
 
     let c_var = condition_covariance(&m_a, &cov, &["var{r|lumi}".into()]).unwrap();
-    assert_eq!(c_var[(m_a.index("r").unwrap(), m_a.index("r").unwrap())], 0.0);
-    assert_eq!(c_var[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())], 0.0);
+    assert_eq!(
+        c_var[(m_a.index("r").unwrap(), m_a.index("r").unwrap())],
+        0.0
+    );
+    assert_eq!(
+        c_var[(m_a.index("lumi").unwrap(), m_a.index("lumi").unwrap())],
+        0.0
+    );
     assert!(c_var[(m_a.index("jes_1").unwrap(), m_a.index("jes_1").unwrap())] > 0.0);
 
     // Unknown literal still fails cleanly
@@ -770,7 +795,11 @@ lnk    lnN   -     1.1051709180756477
     let mut all_opts = base_opts.clone();
     all_opts.frozen_params = vec!["allConstrainedNuisances".into()];
     let all_frozen = compute_postfit_shapes(&m_bb, None, &all_opts, &quiet).unwrap();
-    let err_all = all_frozen.channel("fit_b", "ch").unwrap().total_procs.errors[0];
+    let err_all = all_frozen
+        .channel("fit_b", "ch")
+        .unwrap()
+        .total_procs
+        .errors[0];
     assert!(
         err_all < 1e-12,
         "allConstrainedNuisances should freeze both lnk and BB bin (got err={err_all})"
@@ -808,7 +837,9 @@ fn ext43_11_multidim_impact_recomputes_from_deeper_global_minimum_with_warning()
 
     let res = multi_dim_fit(
         &m,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Impact("bkgsys".into())).with_parameters(vec!["r".into()]),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Impact("bkgsys".into()))
+            .with_parameters(vec!["r".into()]),
         &quiet,
     )
     .expect("MultiDimFit Impact on double-well card");

@@ -399,7 +399,10 @@ fn invalid(name: &str, text: &str) -> String {
 /// float is the float nearest to it (`1e-40` is 9.99995e-41 and `1e-46` is 0; libc++ fails), and a hexadecimal
 /// float is not read (libc++ reads `0x1p3`).
 fn read_by_boost(text: &str, single: bool) -> Option<f64> {
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text).to_ascii_lowercase();
+    let unsigned = text
+        .strip_prefix(['+', '-'])
+        .unwrap_or(text)
+        .to_ascii_lowercase();
     if unsigned == "nan" || (unsigned.starts_with("nan(") && unsigned.ends_with(')')) {
         return Some(f64::NAN);
     }
@@ -411,7 +414,10 @@ fn read_by_boost(text: &str, single: bool) -> Option<f64> {
         });
     }
     if single {
-        text.parse::<f32>().ok().filter(|v| v.is_finite()).map(f64::from)
+        text.parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(f64::from)
     } else {
         text.parse::<f64>().ok().filter(|v| v.is_finite())
     }
@@ -519,9 +525,9 @@ fn pairs(text: &str) -> Result<Vec<(String, f64)>, String> {
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .map(|p| {
-            let (k, v) = p
-                .split_once('=')
-                .ok_or(format!("--setParameters {text}: expected name=value[,name=value...]"))?;
+            let (k, v) = p.split_once('=').ok_or(format!(
+                "--setParameters {text}: expected name=value[,name=value...]"
+            ))?;
             let k = k.trim();
             Ok((
                 k.to_string(),
@@ -781,11 +787,8 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let mut refused = Refused::default();
     // The runtime defines: a name, its value, where it stands and how it was given
     let mut defines: Vec<(String, i32, usize, String)> = Vec::new();
-    let (mut minimizer, mut algorithm, mut fallbacks) = (
-        String::from("Minuit2"),
-        String::from("Migrad"),
-        Vec::new(),
-    );
+    let (mut minimizer, mut algorithm, mut fallbacks) =
+        (String::from("Minuit2"), String::from("Migrad"), Vec::new());
     let mut tolerance_set = false;
     // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
     // from a first reading of the command line with the options every method has.
@@ -865,7 +868,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
         };
         if seen.iter().any(|s| s == name) && !repeatable {
-            return Err(format!("option '{name}' cannot be specified more than once"));
+            return Err(format!(
+                "option '{name}' cannot be specified more than once"
+            ));
         }
         seen.push(name.to_string());
         let val = |i: &mut usize| inline.clone().map(Ok).unwrap_or_else(|| value(i, name));
@@ -927,12 +932,14 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             "--toysH" => {
                 let text = val(&mut i)?;
                 let n = whole::<i32>(name, &text)?;
-                o.toys_h = Some(refused.keep(
-                    usize::try_from(n)
-                        .ok()
-                        .filter(|&k| k > 0)
-                        .ok_or_else(|| format!("--toysH {text}: out of range")),
-                ));
+                o.toys_h = Some(
+                    refused.keep(
+                        usize::try_from(n)
+                            .ok()
+                            .filter(|&k| k > 0)
+                            .ok_or_else(|| format!("--toysH {text}: out of range")),
+                    ),
+                );
             }
             "--seed" => o.seed = whole(name, &val(&mut i)?)?,
             "--cl" => {
@@ -1010,12 +1017,11 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|p| {
-                        p.parse::<usize>()
-                            .ok()
-                            .filter(|&n| n > 0)
-                            .ok_or_else(|| {
-                                format!("--gridPoints {text}: expected comma-separated positive integers")
-                            })
+                        p.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                            format!(
+                                "--gridPoints {text}: expected comma-separated positive integers"
+                            )
+                        })
                     })
                     .collect();
                 o.grid_points = refused.keep(parsed);
@@ -1237,31 +1243,37 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             "--tries" => {
                 let text = val(&mut i)?;
                 let n = whole::<i32>(name, &text)?;
-                o.tries = Some(refused.keep(
-                    usize::try_from(n)
-                        .ok()
-                        .filter(|&k| k > 0)
-                        .ok_or_else(|| format!("--tries {text}: out of range")),
-                ));
+                o.tries = Some(
+                    refused.keep(
+                        usize::try_from(n)
+                            .ok()
+                            .filter(|&k| k > 0)
+                            .ok_or_else(|| format!("--tries {text}: out of range")),
+                    ),
+                );
             }
             "--iterations" => {
                 let text = val(&mut i)?;
                 let n = whole::<i32>(name, &text)?;
-                o.iterations = Some(refused.keep(
-                    usize::try_from(n)
-                        .ok()
-                        .filter(|&k| k > 0)
-                        .ok_or_else(|| format!("--iterations {text}: out of range")),
-                ));
+                o.iterations = Some(
+                    refused.keep(
+                        usize::try_from(n)
+                            .ok()
+                            .filter(|&k| k > 0)
+                            .ok_or_else(|| format!("--iterations {text}: out of range")),
+                    ),
+                );
             }
             "--burnInSteps" => {
                 let text = val(&mut i)?;
                 let n = whole::<i32>(name, &text)?;
-                o.burn_in_steps = Some(refused.keep(
-                    usize::try_from(n)
-                        .ok()
-                        .ok_or_else(|| format!("--burnInSteps {text}: out of range")),
-                ));
+                o.burn_in_steps = Some(
+                    refused.keep(
+                        usize::try_from(n)
+                            .ok()
+                            .ok_or_else(|| format!("--burnInSteps {text}: out of range")),
+                    ),
+                );
             }
             "--proposal" => o.proposal = val(&mut i)?,
             "--saveChain" => o.save_chain = bare()?,
@@ -1287,7 +1299,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             }
             "--trackParameters" => o.track_parameters.push(val(&mut i)?),
             "--trackErrors" => o.track_errors.push(val(&mut i)?),
-            "--rAbsAcc" | "--rRelAcc" | "--cminDefaultMinimizerTolerance"
+            "--rAbsAcc"
+            | "--rRelAcc"
+            | "--cminDefaultMinimizerTolerance"
             | "--cminDiscreteMinTol" => {
                 // (doubles in Combine)
                 let v = refused.keep(real(name, name, &val(&mut i)?, false)?);
@@ -1355,9 +1369,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             push_unique_str(&mut o.ignored_tuning_options, "--rRelAcc");
         }
     }
-    let uses_robust_crossing =
-        (matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit") && o.robust_fit)
-            || o.method == "MultiDimFit";
+    let uses_robust_crossing = (matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit")
+        && o.robust_fit)
+        || o.method == "MultiDimFit";
     if o.step_size.is_some() && !uses_robust_crossing {
         push_unique_str(&mut o.ignored_tuning_options, "--stepSize");
     }
@@ -1497,10 +1511,7 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
         o.minos.to_ascii_lowercase().as_str(),
         "none" | "poi" | "all"
     ) {
-        return Some(format!(
-            "--minos {}: expected none, poi, or all",
-            o.minos
-        ));
+        return Some(format!("--minos {}: expected none, poi, or all", o.minos));
     }
     let algo = o.algo.as_str();
     match o.method.as_str() {
@@ -1621,10 +1632,9 @@ pub(super) fn save_workspace_snapshot(
         obj.insert("datacard".into(), serde_json::Value::String(resolved_card));
     }
     let snap_path = snapshot_companion_path(root_path);
-    let text = serde_json::to_string_pretty(&val)
-        .map_err(|e| format!("{}: {e}", snap_path.display()))?;
-    std::fs::write(&snap_path, text + "\n")
-        .map_err(|e| format!("{}: {e}", snap_path.display()))?;
+    let text =
+        serde_json::to_string_pretty(&val).map_err(|e| format!("{}: {e}", snap_path.display()))?;
+    std::fs::write(&snap_path, text + "\n").map_err(|e| format!("{}: {e}", snap_path.display()))?;
     println!(
         "Saved workspace snapshot '{}' to {}",
         snap.label,
@@ -1639,7 +1649,10 @@ fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>)
     let val: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let snap = Snapshot::from_json(&val).map_err(|e| format!("{}: {e}", path.display()))?;
-    let datacard = val.get("datacard").and_then(|v| v.as_str()).map(String::from);
+    let datacard = val
+        .get("datacard")
+        .and_then(|v| v.as_str())
+        .map(String::from);
     Ok((snap, datacard))
 }
 
@@ -1676,10 +1689,16 @@ pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<S
                 keyword_values: o.keyword_values.clone(),
                 ..Default::default()
             };
-            candidates.push(snapshot_companion_path(&file_name(&test_o, &o.snapshot_name)));
+            candidates.push(snapshot_companion_path(&file_name(
+                &test_o,
+                &o.snapshot_name,
+            )));
             test_o.toys = 0;
             test_o.seed = 123456;
-            candidates.push(snapshot_companion_path(&file_name(&test_o, &o.snapshot_name)));
+            candidates.push(snapshot_companion_path(&file_name(
+                &test_o,
+                &o.snapshot_name,
+            )));
         }
         let mut found = candidates.into_iter().find(|p| p.is_file());
         if found.is_none() {
@@ -1943,9 +1962,9 @@ fn apply_common_combine_options<T: CombineOptionTarget>(
             if trimmed.is_empty() {
                 continue;
             }
-            let (sel, val_s) = trimmed.split_once('=').ok_or_else(|| {
-                format!("--setParameters '{trimmed}': expected selector=value")
-            })?;
+            let (sel, val_s) = trimmed
+                .split_once('=')
+                .ok_or_else(|| format!("--setParameters '{trimmed}': expected selector=value"))?;
             let sel = sel.trim();
             let val = parse_finite_param_val(val_s, "--setParameters")?;
 
@@ -2591,8 +2610,7 @@ pub(super) fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
         return Ok(());
     }
     let poi_idx = model.primary_poi();
-    if !model.is_constraint_ignored(poi_idx)
-        && model.constraints.iter().any(|c| c.index == poi_idx)
+    if !model.is_constraint_ignored(poi_idx) && model.constraints.iter().any(|c| c.index == poi_idx)
     {
         return Ok(());
     }
@@ -2713,7 +2731,10 @@ fn unwrap_selector_braced<'a>(token: &'a str, prefix: &str) -> Result<Option<&'a
     Ok(None)
 }
 
-pub(super) fn match_wave3_names(names: &[String], token: &str) -> Result<(Vec<usize>, bool), String> {
+pub(super) fn match_wave3_names(
+    names: &[String],
+    token: &str,
+) -> Result<(Vec<usize>, bool), String> {
     if token == "all" {
         return Ok(((0..names.len()).collect(), true));
     }
@@ -2721,8 +2742,7 @@ pub(super) fn match_wave3_names(names: &[String], token: &str) -> Result<(Vec<us
         unwrap_selector_braced(token, "rgx")?.or(unwrap_selector_braced(token, "var")?)
     {
         let anchored = format!("^(?:{pat})$");
-        let re =
-            regex::Regex::new(&anchored).map_err(|e| format!("invalid regex '{pat}': {e}"))?;
+        let re = regex::Regex::new(&anchored).map_err(|e| format!("invalid regex '{pat}': {e}"))?;
         let matched = names
             .iter()
             .enumerate()
@@ -2981,8 +3001,7 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
     }
 
     fn has_literal_param(&self, name: &str) -> bool {
-        self.dm.base.index(name).is_some()
-            || self.dm.slots.iter().any(|s| s.index_name == name)
+        self.dm.base.index(name).is_some() || self.dm.slots.iter().any(|s| s.index_name == name)
     }
 
     fn all_nuisances(&self) -> Vec<TargetParam> {

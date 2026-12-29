@@ -169,10 +169,18 @@ pub fn bin_z(n: f64, b: f64, s: f64) -> (f64, f64, f64) {
         }
     };
     if n > b && p_excess < 0.5 {
-        return (norm_isf(p_excess.max(f64::MIN_POSITIVE)), p_excess, p_deficit);
+        return (
+            norm_isf(p_excess.max(f64::MIN_POSITIVE)),
+            p_excess,
+            p_deficit,
+        );
     }
     if n < b && p_deficit < 0.5 {
-        return (-norm_isf(p_deficit.max(f64::MIN_POSITIVE)), p_excess, p_deficit);
+        return (
+            -norm_isf(p_deficit.max(f64::MIN_POSITIVE)),
+            p_excess,
+            p_deficit,
+        );
     }
     (0.0, p_excess, p_deficit)
 }
@@ -541,9 +549,7 @@ impl GofSummary {
             .ok_or_else(|| "gof.json: top-level value must be a JSON object".to_string())?;
         // Bare entry object (has "obs" directly at top level).
         if obj.contains_key("obs") && !obj["obs"].is_object() {
-            let m = mass
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(120.0);
+            let m = mass.and_then(|s| s.parse::<f64>().ok()).unwrap_or(120.0);
             return parse_gof_entry(m, obj);
         }
         let (key, entry) = match mass {
@@ -623,8 +629,7 @@ impl GofSummary {
 
     /// Read one mass point from a `gof.json` file on disk.
     pub fn read_json(path: &Path, mass: Option<&str>) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_json(&val, mass)
@@ -639,8 +644,7 @@ impl GofSummary {
 
     /// Read all mass points from a `gof.json` file on disk.
     pub fn read_all_json(path: &Path) -> Result<Vec<Self>, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let val: Value =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::from_json_all(&val)
@@ -775,6 +779,9 @@ mod tests {
         let (z, p_excess, p_deficit) = super::bin_z(0.3, 0.5, 0.1);
         let exact = (-0.495_f64).exp() * crate::stats::norm_cdf(4.9) / crate::stats::norm_cdf(5.0);
         assert!((p_excess - 1.0).abs() < 1e-12);
-        assert!((p_deficit - exact).abs() < 1e-12 && z == 0.0, "got {p_deficit} vs exact {exact}");
+        assert!(
+            (p_deficit - exact).abs() < 1e-12 && z == 0.0,
+            "got {p_deficit} vs exact {exact}"
+        );
     }
 }

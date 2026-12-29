@@ -37,10 +37,8 @@ struct ScratchDir(PathBuf);
 impl ScratchDir {
     fn new(tag: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "wave1a_shapes_{tag}_{}_{n}",
-            std::process::id()
-        ));
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("wave1a_shapes_{tag}_{}_{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -232,11 +230,20 @@ lumi lnN 1.02 1.02
     assert!(expanded_fake.is_none());
     assert!(files_fake.is_empty());
     let edges_fake = shapes::read_bin_edges(&card_fake, "125").expect("FAKE edges succeed");
-    assert_eq!(edges_fake, vec![("sr".into(), BinEdges::OneD(vec![0.0, 1.0]))]);
+    assert_eq!(
+        edges_fake,
+        vec![("sr".into(), BinEdges::OneD(vec![0.0, 1.0]))]
+    );
     let (_, model_fake) = hep_combine::load(fake_path.to_str().unwrap(), "125", &quiet).unwrap();
     let fit_fake = fit(&model_fake, &[], None, &quiet).unwrap();
     assert!(fit_fake.converged);
-    assert_close(fit_fake.point[model_fake.index("r").unwrap()], 1.0, 1e-6, 0.0, "FAKE r");
+    assert_close(
+        fit_fake.point[model_fake.index("r").unwrap()],
+        1.0,
+        1e-6,
+        0.0,
+        "FAKE r",
+    );
 }
 
 // ============================================================================
@@ -307,11 +314,20 @@ lumi lnN 1.02 1.02
     );
     let card_a = datacard::read(neg_a_path.to_str().unwrap()).unwrap();
     let (exp_a, mc_a, extra_a) = shapes::expand(&card_a, "125", &quiet).unwrap().unwrap();
-    assert!(extra_a.templates.is_empty(), "unmorphed Density keeps templates empty");
+    assert!(
+        extra_a.templates.is_empty(),
+        "unmorphed Density keeps templates empty"
+    );
     // Background bins occupy cells 5..10 (sig is 0..5).
     let bkg_rates_a = &exp_a.rates[5..10];
     let bkg_sum_a: f64 = bkg_rates_a.iter().sum();
-    assert_close(bkg_sum_a, 26.0, 1e-12, 0.0, "unmorphed Density signed integral");
+    assert_close(
+        bkg_sum_a,
+        26.0,
+        1e-12,
+        0.0,
+        "unmorphed Density signed integral",
+    );
     assert!(
         bkg_rates_a.iter().all(|&v| v > 0.0),
         "clipped bins must be strictly positive (1e-9 density floor): {bkg_rates_a:?}"
@@ -420,11 +436,41 @@ lumi lnN 1.02 1.02
         0.0,
         "Events (autoMCStats) clips without renormalizing (sum = 26.5)",
     );
-    assert_close(bkg_yields_auto[0], 10.0, 1e-12, 0.0, "Events bin 0 unchanged");
-    assert_close(bkg_yields_auto[1], 8.0, 1e-12, 0.0, "Events bin 1 unchanged");
-    assert_close(bkg_yields_auto[2], 6.0, 1e-12, 0.0, "Events bin 2 unchanged");
-    assert_close(bkg_yields_auto[3], 1e-9, 1e-15, 0.0, "Events bin 3 clipped to 1e-9");
-    assert_close(bkg_yields_auto[4], 2.5, 1e-12, 0.0, "Events bin 4 unchanged");
+    assert_close(
+        bkg_yields_auto[0],
+        10.0,
+        1e-12,
+        0.0,
+        "Events bin 0 unchanged",
+    );
+    assert_close(
+        bkg_yields_auto[1],
+        8.0,
+        1e-12,
+        0.0,
+        "Events bin 1 unchanged",
+    );
+    assert_close(
+        bkg_yields_auto[2],
+        6.0,
+        1e-12,
+        0.0,
+        "Events bin 2 unchanged",
+    );
+    assert_close(
+        bkg_yields_auto[3],
+        1e-9,
+        1e-15,
+        0.0,
+        "Events bin 3 clipped to 1e-9",
+    );
+    assert_close(
+        bkg_yields_auto[4],
+        2.5,
+        1e-12,
+        0.0,
+        "Events bin 4 unchanged",
+    );
 
     // 4) Non-negative template with legitimate 0.0 bins must NOT perturb exact zeros.
     let zero_root = dir.path().join("zero_ok.root");
@@ -454,9 +500,15 @@ rate    -1  -1
     );
     let card_zero = datacard::read(zero_card_path.to_str().unwrap()).unwrap();
     let (exp_zero, _, _) = shapes::expand(&card_zero, "125", &quiet).unwrap().unwrap();
-    assert_eq!(exp_zero.rates[0], 0.0, "legitimate zero bin stays exact 0.0");
+    assert_eq!(
+        exp_zero.rates[0], 0.0,
+        "legitimate zero bin stays exact 0.0"
+    );
     assert_eq!(exp_zero.rates[1], 2.0);
-    assert_eq!(exp_zero.rates[2], 0.0, "legitimate zero bin stays exact 0.0");
+    assert_eq!(
+        exp_zero.rates[2], 0.0,
+        "legitimate zero bin stays exact 0.0"
+    );
 }
 
 #[test]
@@ -536,8 +588,12 @@ process 0   1
 rate    10  90
 ",
     );
-    let err = shapes::expand(&datacard::read(obsmis_path.to_str().unwrap()).unwrap(), "125", &quiet)
-        .expect_err("CARD-04: multi-bin observation mismatch must fail");
+    let err = shapes::expand(
+        &datacard::read(obsmis_path.to_str().unwrap()).unwrap(),
+        "125",
+        &quiet,
+    )
+    .expect_err("CARD-04: multi-bin observation mismatch must fail");
     assert!(
         err.contains("Mismatch in normalizations for observed data"),
         "unexpected error: {err}"
@@ -563,8 +619,12 @@ rate    10  90
 ",
     );
     assert!(
-        shapes::expand(&datacard::read(obs_tol_ok.to_str().unwrap()).unwrap(), "125", &quiet)
-            .is_ok(),
+        shapes::expand(
+            &datacard::read(obs_tol_ok.to_str().unwrap()).unwrap(),
+            "125",
+            &quiet
+        )
+        .is_ok(),
         "0.4% observation discrepancy must be within Combine's 0.5% tolerance"
     );
 
@@ -585,8 +645,12 @@ rate    10  90
 ",
     );
     assert!(
-        shapes::expand(&datacard::read(obs_tol_bad.to_str().unwrap()).unwrap(), "125", &quiet)
-            .is_err(),
+        shapes::expand(
+            &datacard::read(obs_tol_bad.to_str().unwrap()).unwrap(),
+            "125",
+            &quiet
+        )
+        .is_err(),
         "0.6% observation discrepancy must exceed Combine's 0.5% tolerance"
     );
 
@@ -623,7 +687,12 @@ process 0   1
 rate    2   4
 ",
     );
-    assert!(shapes::expand(&datacard::read(z_ok.to_str().unwrap()).unwrap(), "125", &quiet).is_ok());
+    assert!(shapes::expand(
+        &datacard::read(z_ok.to_str().unwrap()).unwrap(),
+        "125",
+        &quiet
+    )
+    .is_ok());
 
     let z_bad = write_card(
         dir.path(),
@@ -641,9 +710,12 @@ process 0   1
 rate    2   4
 ",
     );
-    assert!(
-        shapes::expand(&datacard::read(z_bad.to_str().unwrap()).unwrap(), "125", &quiet).is_err()
-    );
+    assert!(shapes::expand(
+        &datacard::read(z_bad.to_str().unwrap()).unwrap(),
+        "125",
+        &quiet
+    )
+    .is_err());
 
     // (d) 1-bin shape channel (no shape systs, no autoMCStats, explicit rates & obs):
     //     Must NOT skip checks via early return!
@@ -735,8 +807,12 @@ lumi lnN 1.02 1.02
     );
     let card_one_ok = datacard::read(one_ok_path.to_str().unwrap()).unwrap();
     let (exp_opt, files) = shapes::expand_with_files(&card_one_ok, "125", &quiet).unwrap();
-    let (_, _, extra) = exp_opt.expect("1-bin shape card returns Expanded with edges & shape_files");
-    assert_eq!(extra.edges_of("one"), Some(&BinEdges::OneD(vec![50.0, 150.0])));
+    let (_, _, extra) =
+        exp_opt.expect("1-bin shape card returns Expanded with edges & shape_files");
+    assert_eq!(
+        extra.edges_of("one"),
+        Some(&BinEdges::OneD(vec![50.0, 150.0]))
+    );
     let canon_one = std::fs::canonicalize(&one_root).unwrap();
     assert_eq!(extra.shape_files(), std::slice::from_ref(&canon_one));
     assert_eq!(files, vec![canon_one]);
@@ -811,7 +887,10 @@ rate    -1  -1
     second.file = "other.root".into();
     card_dup_wild.shapes.push(second);
     for (label, res) in [
-        ("expand", shapes::expand(&card_dup_wild, "125", &quiet).err()),
+        (
+            "expand",
+            shapes::expand(&card_dup_wild, "125", &quiet).err(),
+        ),
         (
             "read_bin_edges",
             shapes::read_bin_edges(&card_dup_wild, "125").err(),
@@ -1008,8 +1087,20 @@ rate    -1  -1
     )
     .unwrap()
     .unwrap();
-    assert_close(exp_ok.rates[0] + exp_ok.rates[1], 4.5, 1e-12, 0.0, "sig rate -1");
-    assert_close(exp_ok.rates[2] + exp_ok.rates[3], 30.0, 1e-12, 0.0, "bkg rate -1");
+    assert_close(
+        exp_ok.rates[0] + exp_ok.rates[1],
+        4.5,
+        1e-12,
+        0.0,
+        "sig rate -1",
+    );
+    assert_close(
+        exp_ok.rates[2] + exp_ok.rates[3],
+        30.0,
+        1e-12,
+        0.0,
+        "bkg rate -1",
+    );
 
     // Mixed card with a real shape channel + a `FAKE` interference channel having negative rate
     // `-50.0` (analogous to `wave2_physics_unfold.rs` HH interference) remains allowed!
@@ -1039,7 +1130,13 @@ rate    -1       -1       70        -50       100
     .unwrap();
     // Cells: ch_shape__b1/b2 sig (0,1), ch_shape__b1/b2 bkg (2,3), ch_fake ggHH_box (4), ggHH_int (5), bkg (6)
     assert_close(exp_mix.rates[4], 70.0, 1e-12, 0.0, "FAKE box rate");
-    assert_close(exp_mix.rates[5], -50.0, 1e-12, 0.0, "FAKE negative interference rate");
+    assert_close(
+        exp_mix.rates[5],
+        -50.0,
+        1e-12,
+        0.0,
+        "FAKE negative interference rate",
+    );
     assert_close(exp_mix.rates[6], 100.0, 1e-12, 0.0, "FAKE bkg rate");
 }
 
@@ -1078,10 +1175,7 @@ fn cli15_tracks_all_unique_sorted_canonical_shape_files_across_channels_and_syst
             ),
         ],
     );
-    write_root_hists(
-        &file_b,
-        vec![make_th1d("bkg", &e, &[12.0, 8.0], None)],
-    );
+    write_root_hists(&file_b, vec![make_th1d("bkg", &e, &[12.0, 8.0], None)]);
     write_root_hists(
         &file_up,
         vec![make_th1d("bkg_jesUp", &e, &[11.0, 6.2], None)],
@@ -1148,8 +1242,12 @@ jes shape - 1 - - - -
     assert_eq!(extra.shape_files(), expected.as_slice());
     assert_eq!(files_helper, expected);
     // Unused files are not listed:
-    assert!(!extra.shape_files.contains(&std::fs::canonicalize(&file_up).unwrap()));
-    assert!(!extra.shape_files.contains(&std::fs::canonicalize(&file_dn).unwrap()));
+    assert!(!extra
+        .shape_files
+        .contains(&std::fs::canonicalize(&file_up).unwrap()));
+    assert!(!extra
+        .shape_files
+        .contains(&std::fs::canonicalize(&file_dn).unwrap()));
 }
 
 // ============================================================================
@@ -1167,7 +1265,12 @@ fn card18_indexed_shape_systs_with_rename_flip_and_opt_asym_scale_cleanly() {
     let mut subdirs = Vec::with_capacity(n_ch);
     for c in 0..n_ch {
         let mut hists = Vec::new();
-        hists.push(make_th1d("data_obs", &edges, &[22.0, 18.0, 14.0, 10.0], None));
+        hists.push(make_th1d(
+            "data_obs",
+            &edges,
+            &[22.0, 18.0, 14.0, 10.0],
+            None,
+        ));
         for p in 0..n_proc {
             let pname = if p == 0 {
                 "sig".to_string()
@@ -1203,8 +1306,18 @@ fn card18_indexed_shape_systs_with_rename_flip_and_opt_asym_scale_cleanly() {
                     base[2] * 1.02,
                     base[3] * 1.06,
                 ];
-                hists.push(make_th1d(&format!("{pname}_{key_base}Up"), &edges, &up, None));
-                hists.push(make_th1d(&format!("{pname}_{key_base}Down"), &edges, &dn, None));
+                hists.push(make_th1d(
+                    &format!("{pname}_{key_base}Up"),
+                    &edges,
+                    &up,
+                    None,
+                ));
+                hists.push(make_th1d(
+                    &format!("{pname}_{key_base}Down"),
+                    &edges,
+                    &dn,
+                    None,
+                ));
             }
         }
         subdirs.push((format!("ch{c}"), hists));
@@ -1219,7 +1332,8 @@ fn card18_indexed_shape_systs_with_rename_flip_and_opt_asym_scale_cleanly() {
             }
             root.add_directory(&name, sub).unwrap();
         }
-        root.write_file(&root_path, &WriteOptions::default()).unwrap();
+        root.write_file(&root_path, &WriteOptions::default())
+            .unwrap();
     }
 
     let mut text = String::new();
@@ -1285,7 +1399,10 @@ fn card18_indexed_shape_systs_with_rename_flip_and_opt_asym_scale_cleanly() {
     let t_ch0_bkg1 = &extra.templates[1];
     let m_s0 = t_ch0_bkg1.morphs.iter().find(|m| m.name == "s0").unwrap();
     let m_s1 = t_ch0_bkg1.morphs.iter().find(|m| m.name == "s1").unwrap();
-    assert!(m_s0.diff[0] > 0.0, "renamed s0 should have positive diff[0]");
+    assert!(
+        m_s0.diff[0] > 0.0,
+        "renamed s0 should have positive diff[0]"
+    );
     assert_close(
         m_s1.diff[0],
         -m_s0.diff[0],
@@ -1301,8 +1418,20 @@ fn card18_indexed_shape_systs_with_rename_flip_and_opt_asym_scale_cleanly() {
         .find(|l| l.name == format!("s{}", n_syst - 1))
         .expect("shape? fallback lnN must be created");
     assert_eq!(lnn_opt.effects.len(), n_ch * n_proc * 4);
-    assert_close(lnn_opt.effects[0].kappa_down, 0.92, 1e-12, 0.0, "shape? asym down");
-    assert_close(lnn_opt.effects[0].kappa_up, 1.09, 1e-12, 0.0, "shape? asym up");
+    assert_close(
+        lnn_opt.effects[0].kappa_down,
+        0.92,
+        1e-12,
+        0.0,
+        "shape? asym down",
+    );
+    assert_close(
+        lnn_opt.effects[0].kappa_up,
+        1.09,
+        1e-12,
+        0.0,
+        "shape? asym up",
+    );
 
     // And the expanded model builds cleanly:
     let model = Model::build(&exp, Some(&mc), Some(extra)).unwrap();

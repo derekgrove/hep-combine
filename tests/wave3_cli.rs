@@ -149,10 +149,9 @@ fn column_f64(file: &RootFile<LocalFile>, tree: &str, branch: &str) -> Vec<f64> 
 }
 
 fn read_json(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    serde_json::from_str(&text)
-        .unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse json {}: {e}", path.display()))
 }
 
 /// Clean synthetic 1D H->gammagamma-style declarative TOML workspace with a 2-PDF RooMultiPdf
@@ -347,9 +346,18 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     assert!(stdout_stat.contains("Best discrete PDF:"), "{stdout_stat}");
     let f_stat = dir_fd_stat.open("hepFitDiagnosticsTest.root");
     let stat_branches = branch_names(&f_stat, "tree_fit_sb");
-    assert!(!stat_branches.contains(&"lumi".to_string()), "lumi should be frozen: {stat_branches:?}");
-    assert!(!stat_branches.contains(&"asym_sys".to_string()), "asym_sys should be frozen: {stat_branches:?}");
-    assert!(stat_branches.contains(&"pdfindex_ch1".to_string()), "pdfindex_ch1 should remain tracked: {stat_branches:?}");
+    assert!(
+        !stat_branches.contains(&"lumi".to_string()),
+        "lumi should be frozen: {stat_branches:?}"
+    );
+    assert!(
+        !stat_branches.contains(&"asym_sys".to_string()),
+        "asym_sys should be frozen: {stat_branches:?}"
+    );
+    assert!(
+        stat_branches.contains(&"pdfindex_ch1".to_string()),
+        "pdfindex_ch1 should remain tracked: {stat_branches:?}"
+    );
     let r_stat = column_f64(&f_stat, "tree_fit_sb", "r")[0];
     assert!(r_stat.is_finite() && r_stat > 0.0);
 
@@ -394,7 +402,10 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     assert!(pval_out.contains("p-value of background:"), "{pval_out}");
     let f_sig_p = dir_sig_p.open("hepCombineTest.Significance.mH120.root");
     let p_obs = column_f64(&f_sig_p, "limit", "limit")[0];
-    assert!(p_obs > 0.0 && p_obs < 0.02, "expected p ~ 0.01, got {p_obs}");
+    assert!(
+        p_obs > 0.0 && p_obs < 0.02,
+        "expected p ~ 0.01, got {p_obs}"
+    );
 
     // Expected Asimov significance (`-t -1 --expectSignal 1`) with floating RooMultiPdf
     let dir_sig_exp = Scratch::new("t2w-sig-exp");
@@ -415,7 +426,10 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     let z_exp = column_f64(&f_sig_exp, "limit", "limit")[0];
     let i_toy = column_f64(&f_sig_exp, "limit", "iToy")[0];
     assert_eq!(i_toy, -1.0);
-    assert!(z_exp > 1.8 && z_exp < 2.5, "expected pre-fit Asimov Z ~ 2.06, got {z_exp}");
+    assert!(
+        z_exp > 1.8 && z_exp < 2.5,
+        "expected pre-fit Asimov Z ~ 2.06, got {z_exp}"
+    );
 
     // Post-fit frequentist Asimov (`-t -1 --expectSignal 1 --toysFrequentist`)
     let dir_sig_freq = Scratch::new("t2w-sig-exp-freq");
@@ -435,7 +449,10 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     );
     let f_sig_freq = dir_sig_freq.open("hepCombineTest.Significance.mH120.root");
     let z_freq = column_f64(&f_sig_freq, "limit", "limit")[0];
-    assert!(z_freq > 5.0, "expected post-fit frequentist Asimov Z > 5, got {z_freq}");
+    assert!(
+        z_freq > 5.0,
+        "expected post-fit frequentist Asimov Z > 5, got {z_freq}"
+    );
 
     // 1D. AsymptoticLimits locked (exact live Combine oracle CLs & Pmu!) + floating + CLsplusb refusal!
     let dir_lim = Scratch::new("t2w-limits-cls");
@@ -508,7 +525,14 @@ fn combine_t2w_fit_diagnostics_significance_limits_match_oracle() {
     // IR-06: CLsplusb still refused on workspace!
     let err = run_err(
         &dir_lim_env,
-        &["combine", "-M", "AsymptoticLimits", &ws, "--rule", "CLsplusb"],
+        &[
+            "combine",
+            "-M",
+            "AsymptoticLimits",
+            &ws,
+            "--rule",
+            "CLsplusb",
+        ],
     );
     assert!(err.contains("CLsplusb"), "{err}");
 }
@@ -533,7 +557,10 @@ fn combine_t2w_multidimfit_and_generate_only() {
         ],
     );
     assert!(out_s.contains("--- MultiDimFit ---"), "{out_s}");
-    assert!(out_s.contains("(68%)") && out_s.contains("(95%)"), "{out_s}");
+    assert!(
+        out_s.contains("(68%)") && out_s.contains("(95%)"),
+        "{out_s}"
+    );
     let f_s = dir_singles.open("hepCombineTest.MultiDimFit.mH120.root");
     let r_s = column_f64(&f_s, "limit", "r");
     let q_s = column_f64(&f_s, "limit", "quantileExpected");
@@ -616,9 +643,15 @@ fn combine_t2w_multidimfit_and_generate_only() {
             "1.0",
         ],
     );
-    assert!(gen_out.contains("Generated 4 parametric toy(s)"), "{gen_out}");
+    assert!(
+        gen_out.contains("Generated 4 parametric toy(s)"),
+        "{gen_out}"
+    );
     let f_gen = dir_gen.open("hepCombineTest.GenerateOnly.mH120.77.root");
-    assert_eq!(column_f64(&f_gen, "limit", "iToy"), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        column_f64(&f_gen, "limit", "iToy"),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
     assert!(
         !dir_gen
             .path("hepCombineTest.GenerateOnly.mH120.77.root.toys.json")
@@ -830,8 +863,9 @@ fn native_inspect_workspace_and_hs3_roundtrip_into_parametric_fit() {
 
     // 2. JSON inspection mode
     let (json_stdout, _) = run_ok(&dir, &["inspect-workspace", &ws, "--json"]);
-    let info: Value = serde_json::from_str(&json_stdout)
-        .unwrap_or_else(|e| panic!("invalid JSON from inspect-workspace --json: {e}\n{json_stdout}"));
+    let info: Value = serde_json::from_str(&json_stdout).unwrap_or_else(|e| {
+        panic!("invalid JSON from inspect-workspace --json: {e}\n{json_stdout}")
+    });
     assert_eq!(info["name"].as_str(), Some("w"));
     assert_eq!(info["valid"].as_bool(), Some(true));
     assert_eq!(
@@ -871,7 +905,13 @@ fn native_inspect_workspace_and_hs3_roundtrip_into_parametric_fit() {
     let r_root = jr["parameters"]["r"]["value"].as_f64().unwrap();
     let r_hs3 = jh["parameters"]["r"]["value"].as_f64().unwrap();
     assert_close(r_hs3, r_root, 1e-5, 1e-5, "HS3 round-trip r_hat vs ROOT");
-    assert_close(r_root, 0.2558613, 2e-4, 1e-3, "ROOT parametric-fit r_hat vs oracle");
+    assert_close(
+        r_root,
+        0.2558613,
+        2e-4,
+        1e-3,
+        "ROOT parametric-fit r_hat vs oracle",
+    );
 }
 
 #[test]
@@ -1084,7 +1124,10 @@ fn native_envelope_scan_and_bias_study() {
         bias_args.push(bias_plot.to_str().unwrap());
     }
     let (bias_out, _) = run_ok(&dir, &bias_args);
-    assert!(bias_out.contains("Overall envelope bias check"), "{bias_out}");
+    assert!(
+        bias_out.contains("Overall envelope bias check"),
+        "{bias_out}"
+    );
     assert!(bias_out.contains("envelope"), "{bias_out}");
     let jb = read_json(&bias_json);
     assert_eq!(jb["poi"].as_str(), Some("r"));
@@ -1146,9 +1189,18 @@ fn native_limits_and_significance_on_root_and_toml_workspaces() {
     let root_obs = jl["t2w_parametric_ws"]["obs"].as_f64().unwrap();
     let root_med = jl["t2w_parametric_ws"]["exp0"].as_f64().unwrap();
     let toml_obs = jl["hgg_decl"]["obs"].as_f64().unwrap();
-    assert!(root_obs.is_finite() && root_obs > 0.0, "root obs={root_obs}");
-    assert!(root_med.is_finite() && root_med > 0.0, "root med={root_med}");
-    assert!(toml_obs.is_finite() && toml_obs > 0.0, "toml obs={toml_obs}");
+    assert!(
+        root_obs.is_finite() && root_obs > 0.0,
+        "root obs={root_obs}"
+    );
+    assert!(
+        root_med.is_finite() && root_med > 0.0,
+        "root med={root_med}"
+    );
+    assert!(
+        toml_obs.is_finite() && toml_obs > 0.0,
+        "toml obs={toml_obs}"
+    );
 
     // 2. Native `significance` on `.root` and `.toml` (`--uncapped --pvalue --json`)
     let sig_json = dir.path("sig.json");

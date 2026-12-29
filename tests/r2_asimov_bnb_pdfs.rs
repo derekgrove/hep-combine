@@ -29,9 +29,7 @@ use hep_combine::discrete::{
 };
 use hep_combine::exotic_pdfs::ExoticConstraint;
 use hep_combine::fit::Rng;
-use hep_combine::morph::{
-    moment_morph_1d, MomentMorphMode, RbfKernel, SplineND, SplineNDOptions,
-};
+use hep_combine::morph::{moment_morph_1d, MomentMorphMode, RbfKernel, SplineND, SplineNDOptions};
 use hep_combine::parametric::{
     asymptotic_limits_parametric, BinnedParametricData, ParamComponent, ParametricChannel,
     ParametricFitOptions, ParametricModel, UnbinnedDataset,
@@ -98,11 +96,23 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F1.txt");
-    assert_rel_close("EXT-23 card_F1 median vs exact 2.18089", lim_f1.expected[2], 2.18089, 2e-3);
-    assert_rel_close("EXT-23 card_F1 median vs Combine 2.1797", lim_f1.expected[2], 2.1797, 2e-3);
+    assert_rel_close(
+        "EXT-23 card_F1 median vs exact 2.18089",
+        lim_f1.expected[2],
+        2.18089,
+        2e-3,
+    );
+    assert_rel_close(
+        "EXT-23 card_F1 median vs Combine 2.1797",
+        lim_f1.expected[2],
+        2.1797,
+        2e-3,
+    );
     assert!(
-        lim_f1.expected[0] > 1.0 && lim_f1.expected[0] < 1.35
-            && lim_f1.expected[4] > 3.7 && lim_f1.expected[4] < 4.4,
+        lim_f1.expected[0] > 1.0
+            && lim_f1.expected[0] < 1.35
+            && lim_f1.expected[4] > 3.7
+            && lim_f1.expected[4] < 4.4,
         "EXT-23 card_F1 +/-2sigma bands out of range: {:?}",
         lim_f1.expected
     );
@@ -123,7 +133,12 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         &hep_combine::quiet,
     )
     .expect("asymptotic limits card_F2.txt");
-    assert_rel_close("EXT-23 card_F2 median vs exact 2.01436", lim_f2.expected[2], 2.01436, 2e-3);
+    assert_rel_close(
+        "EXT-23 card_F2 median vs exact 2.01436",
+        lim_f2.expected[2],
+        2.01436,
+        2e-3,
+    );
 
     // 3. Narrow sigma = 0.2 on [100, 180] with MH free over the FULL [100, 180] range:
     //    Exact continuum ref = 2.837 (previously 11.06, x3.9 wrong!).
@@ -174,7 +189,12 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
             &hep_combine::quiet,
         )
         .unwrap();
-        assert_rel_close("EXT-23 sigma=0.2 [100,180] median vs 2.837", lim.expected[2], 2.837, 5e-3);
+        assert_rel_close(
+            "EXT-23 sigma=0.2 [100,180] median vs 2.837",
+            lim.expected[2],
+            2.837,
+            5e-3,
+        );
     }
 
     // 4. Gaussian-constrained MH (sigma_MH = 5, bounds = +/-50, sigma = 0.5 on [100, 1000]):
@@ -229,7 +249,12 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
             &hep_combine::quiet,
         )
         .unwrap();
-        assert_rel_close("EXT-23 mhcon sigma_MH=5 median", lim.expected[2], 1.97513, 2e-3);
+        assert_rel_close(
+            "EXT-23 mhcon sigma_MH=5 median",
+            lim.expected[2],
+            1.97513,
+            2e-3,
+        );
         assert!(
             lim.expected[3] < 3.2 && lim.expected[4] < 4.2,
             "EXT-23 mhcon +1sigma/+2sigma bands blew up (should NOT be 87.25): {:?}",
@@ -252,8 +277,8 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
         m.add_gaussian_constraint(th, 0.0, 1.0).unwrap();
         let si = m.add_constant_param("S", s).unwrap();
         let bi = m.add_constant_param("NB", nb).unwrap();
-        let sig_ref = ParamRef::from_expr_str(&format!("{sigma:e} * (1 + 0.2 * @0)"), vec![th])
-            .unwrap();
+        let sig_ref =
+            ParamRef::from_expr_str(&format!("{sigma:e} * (1 + 0.2 * @0)"), vec![th]).unwrap();
         m.add_channel(ParametricChannel::Unbinned {
             name: "ch".into(),
             observables: vec!["x".into()],
@@ -290,7 +315,12 @@ fn ext23_card_f1_f2_narrow_hgg_mhcon_and_resnuis() {
             &hep_combine::quiet,
         )
         .unwrap();
-        assert_rel_close("EXT-23 resnuis median vs 2.009153", lim.expected[2], 2.009153, 2e-3);
+        assert_rel_close(
+            "EXT-23 resnuis median vs 2.009153",
+            lim.expected[2],
+            2.009153,
+            2e-3,
+        );
     }
 }
 
@@ -311,34 +341,33 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         let edges: Vec<f64> = (0..=nbins)
             .map(|i| lo + (hi - lo) * (i as f64) / (nbins as f64))
             .collect();
-        let make_counts =
-            |n_bkg: f64, f_exp: f64, sigma: f64, bumps: &[(f64, f64)]| -> Vec<f64> {
-                let e = Pdf::Exponential(Exponential {
+        let make_counts = |n_bkg: f64, f_exp: f64, sigma: f64, bumps: &[(f64, f64)]| -> Vec<f64> {
+            let e = Pdf::Exponential(Exponential {
+                obs_idx: 0,
+                lambda: ParamRef::Const(-0.03),
+            });
+            let p = Pdf::PowerLaw(PowerLaw {
+                obs_idx: 0,
+                alpha: ParamRef::Const(-4.083),
+            });
+            let (pe, _) = e.bin_integrals_and_grad(&edges, &[]).unwrap();
+            let (pp, _) = p.bin_integrals_and_grad(&edges, &[]).unwrap();
+            let mut c: Vec<f64> = (0..nbins)
+                .map(|b| n_bkg * (f_exp * pe[b] + (1.0 - f_exp) * pp[b]))
+                .collect();
+            for &(m, y) in bumps {
+                let g = Pdf::Gaussian(Gaussian {
                     obs_idx: 0,
-                    lambda: ParamRef::Const(-0.03),
+                    mean: ParamRef::Const(m),
+                    sigma: ParamRef::Const(sigma),
                 });
-                let p = Pdf::PowerLaw(PowerLaw {
-                    obs_idx: 0,
-                    alpha: ParamRef::Const(-4.083),
-                });
-                let (pe, _) = e.bin_integrals_and_grad(&edges, &[]).unwrap();
-                let (pp, _) = p.bin_integrals_and_grad(&edges, &[]).unwrap();
-                let mut c: Vec<f64> = (0..nbins)
-                    .map(|b| n_bkg * (f_exp * pe[b] + (1.0 - f_exp) * pp[b]))
-                    .collect();
-                for &(m, y) in bumps {
-                    let g = Pdf::Gaussian(Gaussian {
-                        obs_idx: 0,
-                        mean: ParamRef::Const(m),
-                        sigma: ParamRef::Const(sigma),
-                    });
-                    let (pg, _) = g.bin_integrals_and_grad(&edges, &[]).unwrap();
-                    for b in 0..nbins {
-                        c[b] += y * pg[b];
-                    }
+                let (pg, _) = g.bin_integrals_and_grad(&edges, &[]).unwrap();
+                for b in 0..nbins {
+                    c[b] += y * pg[b];
                 }
-                c
-            };
+            }
+            c
+        };
 
         let a_bumps = [(122.44, 189.0), (134.81, 46.0), (116.70, 87.0)];
         let b_bumps = [(141.81, 743.0), (121.07, 731.0)];
@@ -347,13 +376,20 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
         let r_idx = base.add_poi("r", 1.0, (-50.0, 50.0)).unwrap();
         let mh_idx = base.add_param("MH", 115.23, (110.0, 150.0)).unwrap();
         if mh_con > 0.0 {
-            base.add_gaussian_constraint(mh_idx, 129.74, mh_con).unwrap();
+            base.add_gaussian_constraint(mh_idx, 129.74, mh_con)
+                .unwrap();
         }
         let mut slots = Vec::new();
         type CatSpec<'a> = (String, f64, f64, f64, &'a [(f64, f64)]);
         let mut cats: Vec<CatSpec<'_>> = Vec::new();
         for i in 0..n_a {
-            cats.push((format!("A{i}"), 0.13 + (i as f64) * dfa, 168.0, 0.3, &a_bumps));
+            cats.push((
+                format!("A{i}"),
+                0.13 + (i as f64) * dfa,
+                168.0,
+                0.3,
+                &a_bumps,
+            ));
         }
         cats.push(("B".into(), 0.75, 993.0, 8.0, &b_bumps));
 
@@ -501,7 +537,11 @@ fn ext33_bnb_constrained_multimodal_floating_mh_and_cold_leaf_start() {
 fn run_ext35_root_header_guard_checks(check_wall_clock: bool) {
     let fixture = repo_path("tests/vectors/wave3/hgg_multipdf_ws.root");
     let raw = std::fs::read(&fixture).expect("read hgg_multipdf_ws.root");
-    assert!(raw.len() < 64 * 1024, "fixture should be ~21 kB, got {}", raw.len());
+    assert!(
+        raw.len() < 64 * 1024,
+        "fixture should be ~21 kB, got {}",
+        raw.len()
+    );
 
     // Valid fixture passes cleanly!
     validate_root_file_header(&fixture).expect("valid hgg_multipdf_ws.root must pass guard");
@@ -514,9 +554,11 @@ fn run_ext35_root_header_guard_checks(check_wall_clock: bool) {
     let large = (version as u32) >= 1_000_000;
     let f_begin = i32::from_be_bytes(raw[8..12].try_into().unwrap()) as usize;
     let f_nbytes_name_off = if large { 36 } else { 28 };
-    let f_nbytes_name =
-        u32::from_be_bytes(raw[f_nbytes_name_off..f_nbytes_name_off + 4].try_into().unwrap())
-            as usize;
+    let f_nbytes_name = u32::from_be_bytes(
+        raw[f_nbytes_name_off..f_nbytes_name_off + 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
     let f_nbytes_info_off = if large { 53 } else { 41 };
 
     // Top TDirectory starts at fBEGIN + fNbytesName.
@@ -529,9 +571,17 @@ fn run_ext35_root_header_guard_checks(check_wall_clock: bool) {
         dir_off + 26
     };
     let f_seek_keys = if dir_ver > 1000 {
-        i64::from_be_bytes(raw[f_seek_keys_off..f_seek_keys_off + 8].try_into().unwrap()) as usize
+        i64::from_be_bytes(
+            raw[f_seek_keys_off..f_seek_keys_off + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize
     } else {
-        i32::from_be_bytes(raw[f_seek_keys_off..f_seek_keys_off + 4].try_into().unwrap()) as usize
+        i32::from_be_bytes(
+            raw[f_seek_keys_off..f_seek_keys_off + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize
     };
     // KeyList TKey header at f_seek_keys: fKeylen at +14..+16; body starts with nKeys (4 bytes)
     // followed immediately by TKey[0] (fNbytes at +0..+4, fObjlen at +6..+10).
@@ -540,11 +590,31 @@ fn run_ext35_root_header_guard_checks(check_wall_clock: bool) {
     let key0_off = f_seek_keys + list_key_len + 4;
 
     let mutations: [(&str, usize, u32); 5] = [
-        ("EXT-35 mutant 483 (fNbytesInfo=4.28GB)", f_nbytes_info_off, 4_278_202_393u32),
-        ("EXT-35 mutant 373 (fNbytesKeys=3.19GB)", f_nbytes_keys_off, 3_194_877_869u32),
-        ("EXT-35 mutant 83919 (TKey0.fNbytes=2.15GB)", key0_off, 2_147_483_647u32),
-        ("EXT-35 decompression bomb (TKey0.fObjlen=2.15GB)", key0_off + 6, 2_147_483_647u32),
-        ("EXT-35 negative fNbytesInfo (-1)", f_nbytes_info_off, (-1i32) as u32),
+        (
+            "EXT-35 mutant 483 (fNbytesInfo=4.28GB)",
+            f_nbytes_info_off,
+            4_278_202_393u32,
+        ),
+        (
+            "EXT-35 mutant 373 (fNbytesKeys=3.19GB)",
+            f_nbytes_keys_off,
+            3_194_877_869u32,
+        ),
+        (
+            "EXT-35 mutant 83919 (TKey0.fNbytes=2.15GB)",
+            key0_off,
+            2_147_483_647u32,
+        ),
+        (
+            "EXT-35 decompression bomb (TKey0.fObjlen=2.15GB)",
+            key0_off + 6,
+            2_147_483_647u32,
+        ),
+        (
+            "EXT-35 negative fNbytesInfo (-1)",
+            f_nbytes_info_off,
+            (-1i32) as u32,
+        ),
     ];
 
     for (label, off, val) in mutations {
@@ -613,9 +683,8 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
             let b = -2.0 * a * mu;
             let c = a * mu * mu;
             let formula = format!("exp(({a:.17e})*@0*@0 + ({b:.17e})*@0 + ({c:.17e}))");
-            let pdf = Pdf::Generic(
-                GenericPdf::from_str(&formula, vec![GenericArg::Obs(0)]).unwrap(),
-            );
+            let pdf =
+                Pdf::Generic(GenericPdf::from_str(&formula, vec![GenericArg::Obs(0)]).unwrap());
             let z = pdf.integral(&[(0.0, 1.0)], &[]).unwrap();
             let exact_z = sigma * sqrt_2pi;
             assert_rel_close(
@@ -643,12 +712,16 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
         let hid_formula = format!(
             "exp(-0.5*((@0-{mu_w})/{sw:e})^2) + {an:.17e}*exp(({a:.17e})*@0*@0 + ({b:.17e})*@0 + ({c:.17e}))"
         );
-        let hid_pdf = Pdf::Generic(
-            GenericPdf::from_str(&hid_formula, vec![GenericArg::Obs(0)]).unwrap(),
-        );
+        let hid_pdf =
+            Pdf::Generic(GenericPdf::from_str(&hid_formula, vec![GenericArg::Obs(0)]).unwrap());
         let z_hid = hid_pdf.integral(&[(100.0, 1000.0)], &[]).unwrap();
         let exact_z = 2.0 * sw * sqrt_2pi;
-        assert_rel_close("EXT-38 wide+hidden narrow expanded quad (sn=0.01) Z", z_hid, exact_z, 1e-5);
+        assert_rel_close(
+            "EXT-38 wide+hidden narrow expanded quad (sn=0.01) Z",
+            z_hid,
+            exact_z,
+            1e-5,
+        );
 
         let build_sum_model = |sig_pdf: Pdf| -> ParametricModel {
             let mut m = ParametricModel::new();
@@ -716,9 +789,12 @@ fn ext38_generic_pdf_hidden_peaks_sum_and_zero_integral_err() {
             coeffs: vec![ParamRef::Const(0.5)],
             mode: AddMode::Fractions { recursive: false },
         });
-        let lim_hid_q =
-            asymptotic_limits_parametric(&build_sum_model(hid_q_pdf), &lim_opts, &hep_combine::quiet)
-                .unwrap();
+        let lim_hid_q = asymptotic_limits_parametric(
+            &build_sum_model(hid_q_pdf),
+            &lim_opts,
+            &hep_combine::quiet,
+        )
+        .unwrap();
         let lim_ref_q =
             asymptotic_limits_parametric(&build_sum_model(ref_q), &lim_opts, &hep_combine::quiet)
                 .unwrap();
@@ -1048,8 +1124,14 @@ fn ext41_moment_morph_sine_linear_matches_root_630_and_spline_nd_guard() {
         let (c, d) = if nt == 2 {
             moment_morph_1d(&edges, &tpls2, &[0.0, 1.0], p, MomentMorphMode::SineLinear).unwrap()
         } else {
-            moment_morph_1d(&edges, &tpls3, &[0.0, 1.0, 2.0], p, MomentMorphMode::SineLinear)
-                .unwrap()
+            moment_morph_1d(
+                &edges,
+                &tpls3,
+                &[0.0, 1.0, 2.0],
+                p,
+                MomentMorphMode::SineLinear,
+            )
+            .unwrap()
         };
         let total: f64 = c.iter().sum();
         let probs: Vec<f64> = c.iter().map(|&x| x / total).collect();
@@ -1069,18 +1151,42 @@ fn ext41_moment_morph_sine_linear_matches_root_630_and_spline_nd_guard() {
         // Verify central-FD derivative accuracy!
         let h = 1e-6;
         let (cp, _) = if nt == 2 {
-            moment_morph_1d(&edges, &tpls2, &[0.0, 1.0], p + h, MomentMorphMode::SineLinear)
-                .unwrap()
+            moment_morph_1d(
+                &edges,
+                &tpls2,
+                &[0.0, 1.0],
+                p + h,
+                MomentMorphMode::SineLinear,
+            )
+            .unwrap()
         } else {
-            moment_morph_1d(&edges, &tpls3, &[0.0, 1.0, 2.0], p + h, MomentMorphMode::SineLinear)
-                .unwrap()
+            moment_morph_1d(
+                &edges,
+                &tpls3,
+                &[0.0, 1.0, 2.0],
+                p + h,
+                MomentMorphMode::SineLinear,
+            )
+            .unwrap()
         };
         let (cm, _) = if nt == 2 {
-            moment_morph_1d(&edges, &tpls2, &[0.0, 1.0], p - h, MomentMorphMode::SineLinear)
-                .unwrap()
+            moment_morph_1d(
+                &edges,
+                &tpls2,
+                &[0.0, 1.0],
+                p - h,
+                MomentMorphMode::SineLinear,
+            )
+            .unwrap()
         } else {
-            moment_morph_1d(&edges, &tpls3, &[0.0, 1.0, 2.0], p - h, MomentMorphMode::SineLinear)
-                .unwrap()
+            moment_morph_1d(
+                &edges,
+                &tpls3,
+                &[0.0, 1.0, 2.0],
+                p - h,
+                MomentMorphMode::SineLinear,
+            )
+            .unwrap()
         };
         let max_d = d.iter().map(|x| x.abs()).fold(1.0_f64, f64::max);
         let max_d_err = d
@@ -1095,7 +1201,10 @@ fn ext41_moment_morph_sine_linear_matches_root_630_and_spline_nd_guard() {
         );
         checked += 1;
     }
-    assert!(checked >= 4, "expected >= 4 ROOT SineLinear reference rows, got {checked}");
+    assert!(
+        checked >= 4,
+        "expected >= 4 ROOT SineLinear reference rows, got {checked}"
+    );
 
     // 2. SplineND near-duplicate node guard (prevents 3.9e6 blowup when nodes are 1e-8 apart!).
     let base: Vec<Vec<f64>> = (0..10)
@@ -1147,7 +1256,10 @@ fn ext41_exotic_pdfs_dfd_trg_far_tail_dfd2_and_gmm() {
         };
         let mid = 0.5 * (lo + hi);
         let (nll, grad) = tg.nll_and_grad(mid);
-        assert!(nll.is_finite(), "EXT-41 trG [{lo}, {hi}] NLL must be finite, got {nll}");
+        assert!(
+            nll.is_finite(),
+            "EXT-41 trG [{lo}, {hi}] NLL must be finite, got {nll}"
+        );
         let h = 1e-5;
         let fd = (tg.nll_and_grad(mid + h).0 - tg.nll_and_grad(mid - h).0) / (2.0 * h);
         assert_rel_close(&format!("EXT-41 trG [{lo}, {hi}] grad"), grad, fd, 1e-6);
@@ -1168,7 +1280,12 @@ fn ext41_exotic_pdfs_dfd_trg_far_tail_dfd2_and_gmm() {
         let area: f64 = (0..n)
             .map(|i| (-tg.nll_and_grad(lo + (i as f64 + 0.5) * dx).0).exp() * dx)
             .sum();
-        assert_rel_close(&format!("EXT-41 trG [{lo}, {hi}] normalization"), area, 1.0, 1e-4);
+        assert_rel_close(
+            &format!("EXT-41 trG [{lo}, {hi}] normalization"),
+            area,
+            1.0,
+            1e-4,
+        );
     }
 
     // TruncatedGauss huge sigma = 1e8 on [-1, 1]: approaches Uniform(-1, 1), variance = 1/3 (NOT -2.22!).
@@ -1216,7 +1333,8 @@ fn ext41_exotic_pdfs_dfd_trg_far_tail_dfd2_and_gmm() {
     let (nll_neg, g_neg) = dfd_neg.nll_and_grad(-799.5);
     assert!(nll_neg.is_finite() && g_neg.is_finite());
     let h = 1e-5;
-    let fd_neg = (dfd_neg.nll_and_grad(-799.5 + h).0 - dfd_neg.nll_and_grad(-799.5 - h).0) / (2.0 * h);
+    let fd_neg =
+        (dfd_neg.nll_and_grad(-799.5 + h).0 - dfd_neg.nll_and_grad(-799.5 - h).0) / (2.0 * h);
     assert_rel_close("EXT-41 dFD center=-800 grad", g_neg, fd_neg, 1e-6);
 
     // 3. DoubleFermiDirac sharp edge w = 1e-6 on [-1, 1]: variance = 1/3 (previously 0.333123!).

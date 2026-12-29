@@ -700,7 +700,8 @@ fn self_roundtrip_sha256_and_tampered_hash_normative_fallback() {
     let mut edited = doc.clone();
     let orig_obs0 = edited["data"][0]["contents"][0].as_f64().unwrap();
     edited["data"][0]["contents"][0] = json!(orig_obs0 + 25.0);
-    let rt_edited = import_model_from_hs3_json(&edited.to_string()).expect("edited normative import");
+    let rt_edited =
+        import_model_from_hs3_json(&edited.to_string()).expect("edited normative import");
     assert_close(
         rt_edited.n_obs[0],
         orig_obs0 + 25.0,
@@ -752,7 +753,9 @@ fn portable_exact_hygiene_profiles_warnings_and_version_gate() {
     }
     // Check portable expression hygiene on every function
     for f in doc["functions"].as_array().expect("functions array") {
-        let expr = f["expression"].as_str().expect("generic_function expression");
+        let expr = f["expression"]
+            .as_str()
+            .expect("generic_function expression");
         for bad in ['@', '^', '?', ':'] {
             assert!(
                 !expr.contains(bad),
@@ -907,7 +910,10 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
     missing_expr["functions"] = json!([{ "name": "f_scale", "type": "generic_function" }]);
     let err_me = import_model_from_hs3_json(&missing_expr.to_string())
         .expect_err("generic_function missing expression must error");
-    assert!(err_me.contains("expression") || err_me.contains("f_scale"), "got: {err_me}");
+    assert!(
+        err_me.contains("expression") || err_me.contains("f_scale"),
+        "got: {err_me}"
+    );
 
     // P0.2: Unknown function type MUST error (never silently evaluate to "1"!)
     let mut unknown_fn = base_hs3.clone();
@@ -918,14 +924,27 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
 
     // P0.3: `product`, `sum`, and `interpolation` functions evaluate accurately
     let mut prod_doc = base_hs3.clone();
-    prod_doc["functions"] = json!([{ "name": "f_scale", "type": "product", "factors": ["a", "b", 0.5] }]);
-    let m_prod = import_model_from_hs3_json(&prod_doc.to_string()).expect("import product function");
-    assert_close(m_prod.cell_yields(&m_prod.initial)[0], 10.0 * 1.5 * 2.0 * 0.5, 1e-12, "product fn");
+    prod_doc["functions"] =
+        json!([{ "name": "f_scale", "type": "product", "factors": ["a", "b", 0.5] }]);
+    let m_prod =
+        import_model_from_hs3_json(&prod_doc.to_string()).expect("import product function");
+    assert_close(
+        m_prod.cell_yields(&m_prod.initial)[0],
+        10.0 * 1.5 * 2.0 * 0.5,
+        1e-12,
+        "product fn",
+    );
 
     let mut sum_doc = base_hs3.clone();
-    sum_doc["functions"] = json!([{ "name": "f_scale", "type": "sum", "summands": ["a", "b", 0.25] }]);
+    sum_doc["functions"] =
+        json!([{ "name": "f_scale", "type": "sum", "summands": ["a", "b", 0.25] }]);
     let m_sum = import_model_from_hs3_json(&sum_doc.to_string()).expect("import sum function");
-    assert_close(m_sum.cell_yields(&m_sum.initial)[0], 10.0 * (1.5 + 2.0 + 0.25), 1e-12, "sum fn");
+    assert_close(
+        m_sum.cell_yields(&m_sum.initial)[0],
+        10.0 * (1.5 + 2.0 + 0.25),
+        1e-12,
+        "sum fn",
+    );
 
     let mut interp_doc = base_hs3.clone();
     interp_doc["functions"] = json!([{
@@ -960,7 +979,8 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
         "logAsymmKappa": [],
         "otherFactorList": ["b"]
     }]);
-    let m_pn = import_model_from_hs3_json(&pn_doc.to_string()).expect("import CMS::process_normalization");
+    let m_pn =
+        import_model_from_hs3_json(&pn_doc.to_string()).expect("import CMS::process_normalization");
     assert_close(
         m_pn.cell_yields(&m_pn.initial)[0],
         10.0 * 2.0 * (0.1_f64 * 1.5).exp() * 2.0,
@@ -971,16 +991,13 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
     // P0.5: `lognormal_dist` auxiliary constraint
     let mut ln_doc = base_hs3.clone();
     ln_doc["functions"] = json!([{ "name": "f_scale", "type": "product", "factors": ["a"] }]);
-    ln_doc["distributions"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "name": "constr_a_ln",
-            "type": "lognormal_dist",
-            "x": "a_obs",
-            "mu": "a",
-            "sigma": 0.2
-        }));
+    ln_doc["distributions"].as_array_mut().unwrap().push(json!({
+        "name": "constr_a_ln",
+        "type": "lognormal_dist",
+        "x": "a_obs",
+        "mu": "a",
+        "sigma": 0.2
+    }));
     ln_doc["likelihoods"][0]["aux_distributions"] = json!(["constr_a_ln"]);
     ln_doc["parameter_points"][0]["parameters"]
         .as_array_mut()
@@ -994,7 +1011,8 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
     // Expected yield term difference at a=0.4 vs a=0.0 plus 0.5*(0.4/0.2)^2 = 2.0
     let y0: f64 = 50.0;
     let y1: f64 = 50.0 + 10.0 * 0.4;
-    let expected_dnll = (y1 - 62.0 * y1.ln()) - (y0 - 62.0 * y0.ln()) + 0.5 * (0.4 / 0.2_f64).powi(2);
+    let expected_dnll =
+        (y1 - 62.0 * y1.ln()) - (y0 - 62.0 * y0.ln()) + 0.5 * (0.4 / 0.2_f64).powi(2);
     assert_close(dnll_ln, expected_dnll, 1e-10, "lognormal_dist aux ΔNLL");
 
     // P0.6: Optional `analyses` fallback to first scalar `normfactor` & explicit POI override
@@ -1013,7 +1031,10 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
         FuncKind::from_hs3_type("CMS::process_normalization"),
         Some(FuncKind::ProcessNormalization)
     );
-    assert_eq!(FuncKind::from_hs3_type("CMS::asympow"), Some(FuncKind::AsymPow));
+    assert_eq!(
+        FuncKind::from_hs3_type("CMS::asympow"),
+        Some(FuncKind::AsymPow)
+    );
     assert_eq!(
         PdfKind::from_hs3_type("CMS::fastverticalinterphistpdf2"),
         Some(PdfKind::FastVerticalInterpHistPdf)
@@ -1195,18 +1216,23 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
     assert!(legacy_mp.contains("multi_pdf_dist"));
     mp_ws.pdfs.remove("env");
     mp_ws.discrete_params.clear();
-    assert!(export_workspace_to_hs3_json_with_profile(&mp_ws, Hs3ExportProfile::PortableExact).is_ok());
+    assert!(
+        export_workspace_to_hs3_json_with_profile(&mp_ws, Hs3ExportProfile::PortableExact).is_ok()
+    );
 
     // P0.9: Check that portable formula serialization rewrites `^` to `pow(x, y)` cleanly
     let mut pow_model = build_lnn_only_asym_model();
     let r_idx = pow_model.index("r").unwrap();
     let expr = formula::parse("@0^2 + 1.0").unwrap();
-    pow_model.structure_mut().formulas.push(hep_combine::model::Formula {
-        name: "pow_rp".into(),
-        expr,
-        args: vec![r_idx],
-        cells: vec![0],
-    });
+    pow_model
+        .structure_mut()
+        .formulas
+        .push(hep_combine::model::Formula {
+            name: "pow_rp".into(),
+            expr,
+            args: vec![r_idx],
+            cells: vec![0],
+        });
     let pow_hs3 = export_model_to_hs3_json(&pow_model, "pow_test").expect("export pow formula");
     let pow_doc: Value = serde_json::from_str(&pow_hs3).unwrap();
     let f_pow = pow_doc["functions"]
@@ -1217,7 +1243,10 @@ fn p0_import_fixes_functions_lognormal_optional_analyses_and_cms_aliases() {
         .expect("pow_rp function exported");
     let pow_expr = f_pow["expression"].as_str().unwrap();
     assert!(pow_expr.contains("pow("), "expected pow() in {pow_expr}");
-    assert!(!pow_expr.contains('^') && !pow_expr.contains('@'), "got: {pow_expr}");
+    assert!(
+        !pow_expr.contains('^') && !pow_expr.contains('@'),
+        "got: {pow_expr}"
+    );
 }
 
 #[test]
@@ -1248,16 +1277,23 @@ jes     lnN   0.92/1.11  0.96/1.05
     let loaded_str = load_binned_hs3_json(&hs3_str).expect("api::load_binned_hs3_json");
     let fit_orig = api::fit(&bm, &FitOptions::default()).expect("fit orig");
     let fit_rt = api::fit(&loaded_str, &FitOptions::default()).expect("fit rt");
-    assert_close(fit_rt.nll, fit_orig.nll, 1e-10, "api::load_binned_hs3_json fit NLL");
+    assert_close(
+        fit_rt.nll,
+        fit_orig.nll,
+        1e-10,
+        "api::load_binned_hs3_json fit NLL",
+    );
 
     // Also test file-backed load_binned_hs3
-    let tmp = std::env::temp_dir().join(format!(
-        "hep_combine_api_hs3_{}.json",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("hep_combine_api_hs3_{}.json", std::process::id()));
     std::fs::write(&tmp, &hs3_str).expect("write temp HS3");
     let loaded_file = load_binned_hs3(&tmp).expect("api::load_binned_hs3");
     let _ = std::fs::remove_file(&tmp);
     let fit_file = api::fit(&loaded_file, &FitOptions::default()).expect("fit file");
-    assert_close(fit_file.nll, fit_orig.nll, 1e-10, "api::load_binned_hs3 fit NLL");
+    assert_close(
+        fit_file.nll,
+        fit_orig.nll,
+        1e-10,
+        "api::load_binned_hs3 fit NLL",
+    );
 }

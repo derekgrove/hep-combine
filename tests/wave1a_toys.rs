@@ -31,10 +31,7 @@ fn model_from_card(text: &str) -> Model {
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "hep_combine_wave1a_{tag}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("hep_combine_wave1a_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -159,7 +156,11 @@ fn toy01_zero_clb_returns_nan_and_valid_cls_is_uncapped() {
         TailDirection::Right,
     );
     assert_eq!(pt_zero_clb.clb, 0.0);
-    assert!(pt_zero_clb.cls.is_nan(), "CLs must be NaN when CLb = 0, got {}", pt_zero_clb.cls);
+    assert!(
+        pt_zero_clb.cls.is_nan(),
+        "CLs must be NaN when CLb = 0, got {}",
+        pt_zero_clb.cls
+    );
     assert!(
         pt_zero_clb.cls_err.is_nan(),
         "CLs_err must be NaN when CLb = 0, got {}",
@@ -192,7 +193,15 @@ fn toy01_cdef0_deficit_resolves_instead_of_collapsing_across_seeds() {
     for seed in 1u64..=6 {
         let res = hybrid_new_limit(
             &model,
-            &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(500).with_seed(seed).with_r_min(0.0).with_r_max(20.0),
+            &HybridNewOptions::default()
+                .with_test_stat(TestStatKind::Lhc)
+                .with_toy_mode(ToyMode::NoSystematics)
+                .with_rule(HybridRule::Cls)
+                .with_cl(0.95)
+                .with_toys_per_point(500)
+                .with_seed(seed)
+                .with_r_min(0.0)
+                .with_r_max(20.0),
             &quiet,
         )
         .unwrap_or_else(|e| panic!("cdef0 seed {seed} failed unexpectedly: {e}"));
@@ -234,7 +243,14 @@ rate 1.0 50.0
     let model = model_from_card(card);
     let err = hybrid_new_limit(
         &model,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(40).with_seed(7).with_r_min(0.0).with_r_max(20.0),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_rule(HybridRule::Cls)
+            .with_toys_per_point(40)
+            .with_seed(7)
+            .with_r_min(0.0)
+            .with_r_max(20.0),
         &quiet,
     )
     .expect_err("unresolvable CLb = 0 must return Err, never silently exclude");
@@ -251,7 +267,19 @@ fn toy20_bracket_tight_sets_converged_true_with_explicit_stop_reason() {
     // `half_bracket <= 0.25 * dr_req`: MUST set `converged = true` and `StopReason::BracketTight`!
     let res = hybrid_new_limit(
         &model,
-        &HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_cl(0.95).with_toys_per_point(150).with_cls_acc(1e-6).with_r_abs_acc(0.0).with_r_rel_acc(0.05).with_seed(42).with_r_min(0.0).with_r_max(20.0).with_max_iters(30),
+        &HybridNewOptions::default()
+            .with_test_stat(TestStatKind::Lhc)
+            .with_toy_mode(ToyMode::NoSystematics)
+            .with_rule(HybridRule::Cls)
+            .with_cl(0.95)
+            .with_toys_per_point(150)
+            .with_cls_acc(1e-6)
+            .with_r_abs_acc(0.0)
+            .with_r_rel_acc(0.05)
+            .with_seed(42)
+            .with_r_min(0.0)
+            .with_r_max(20.0)
+            .with_max_iters(30),
         &quiet,
     )
     .expect("hybrid_new_limit succeeds");
@@ -275,7 +303,13 @@ fn toy03_batch_script_merge_command_executes_successfully() {
     std::fs::create_dir_all(&out_dir).unwrap();
 
     let model = model_from_card(CARD_C1);
-    let eval_opts = HybridNewOptions::default().with_test_stat(TestStatKind::Lhc).with_toy_mode(ToyMode::NoSystematics).with_rule(HybridRule::Cls).with_toys_per_point(300).with_full_b_toys(true).with_seed(101);
+    let eval_opts = HybridNewOptions::default()
+        .with_test_stat(TestStatKind::Lhc)
+        .with_toy_mode(ToyMode::NoSystematics)
+        .with_rule(HybridRule::Cls)
+        .with_toys_per_point(300)
+        .with_full_b_toys(true)
+        .with_seed(101);
 
     // Write two worker grid files matching the batch manifest naming convention.
     for (ri, &r_val) in [2.0_f64, 8.0_f64].iter().enumerate() {
@@ -379,7 +413,10 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
     assert!(res_cap.at_upper_boundary);
     assert!(res_cap.hit_upper_scan_edge);
     assert!(!res_cap.converged);
-    assert!(res_cap.upper_err.is_nan(), "truncated upper_err must be NaN, not 0");
+    assert!(
+        res_cap.upper_err.is_nan(),
+        "truncated upper_err must be NaN, not 0"
+    );
     assert!(!res_cap.warnings.is_empty());
 
     // (c) Artificial lower scan edge r_min = 3.0 > phys_lo = 0.0 on c8.txt -> hit_lower_scan_edge!
@@ -421,7 +458,10 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
     )
     .expect("FC c1.txt");
     assert!(res_c1.at_lower_boundary);
-    assert!(!res_c1.hit_lower_scan_edge, "r=0 is physical lower boundary, not scan edge");
+    assert!(
+        !res_c1.hit_lower_scan_edge,
+        "r=0 is physical lower boundary, not scan edge"
+    );
     assert_eq!(res_c1.lower, 0.0);
     assert_eq!(res_c1.lower_err, 0.0);
     assert!(res_c1.converged);
@@ -447,8 +487,14 @@ fn toy07_lhcfc_sign_flip_matches_live_combine_and_lhc_fc_preset_uses_pl_pmu() {
     let q_lhcfc_2 = evaluate_test_stat(&m8, TestStatKind::LhcFc, 2.0).unwrap();
     let q_prof_2 = evaluate_test_stat(&m8, TestStatKind::Profile, 2.0).unwrap();
     assert_eq!(q_lhc_2, 0.0);
-    assert!((q_lhcfc_2 - (-1.52006)).abs() < 1e-4, "Q_LHCFC(2) = {q_lhcfc_2}");
-    assert!((q_prof_2 - 1.52006).abs() < 1e-4, "Q_Profile(2) = {q_prof_2}");
+    assert!(
+        (q_lhcfc_2 - (-1.52006)).abs() < 1e-4,
+        "Q_LHCFC(2) = {q_lhcfc_2}"
+    );
+    assert!(
+        (q_prof_2 - 1.52006).abs() < 1e-4,
+        "Q_Profile(2) = {q_prof_2}"
+    );
 
     let q_lhc_8 = evaluate_test_stat(&m8, TestStatKind::Lhc, 8.0).unwrap();
     let q_lhcfc_8 = evaluate_test_stat(&m8, TestStatKind::LhcFc, 8.0).unwrap();
@@ -459,7 +505,10 @@ fn toy07_lhcfc_sign_flip_matches_live_combine_and_lhc_fc_preset_uses_pl_pmu() {
 
     // Alias mapping and Combine `--LHCmode LHC-feldman-cousins` preset (`PL` + `Pmu`).
     assert_eq!(TestStatKind::parse("sfpl").unwrap(), TestStatKind::LhcFc);
-    assert_eq!(TestStatKind::parse("profilefc").unwrap(), TestStatKind::Profile);
+    assert_eq!(
+        TestStatKind::parse("profilefc").unwrap(),
+        TestStatKind::Profile
+    );
     assert_eq!(TestStatKind::parse("fc").unwrap(), TestStatKind::Profile);
     let fc_preset = HybridNewOptions::lhc_feldman_cousins();
     assert_eq!(fc_preset.test_stat, TestStatKind::Profile);
@@ -496,7 +545,10 @@ lumi lnN     1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05
         mass: 125.0,
     };
 
-    for algo in [GofAlgorithm::KolmogorovSmirnov, GofAlgorithm::AndersonDarling] {
+    for algo in [
+        GofAlgorithm::KolmogorovSmirnov,
+        GofAlgorithm::AndersonDarling,
+    ] {
         let r0 = run_gof_extra_with_expect_signal(&model, algo, &opts, Some(0.0), &quiet).unwrap();
         let r5 = run_gof_extra_with_expect_signal(&model, algo, &opts, Some(5.0), &quiet).unwrap();
         let mean0: f64 = r0.toy_values.iter().sum::<f64>() / r0.toy_values.len() as f64;
@@ -525,7 +577,9 @@ lumi lnN     1.05  1.05  1.05  1.05
 ";
     let mut model = model_from_card(card);
     let r1 = model.primary_poi();
-    let r2 = model.add_parameter("r2".to_string(), 1.0, (0.0, 20.0)).unwrap();
+    let r2 = model
+        .add_parameter("r2".to_string(), 1.0, (0.0, 20.0))
+        .unwrap();
     model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
@@ -661,7 +715,10 @@ fn toy08_bayesian_simple_matches_60node_gh_ref_on_c3_and_c3cr_and_unifies_log_z(
 #[test]
 fn toy16_prior_kind_parses_combine_inv_sqrt_alias() {
     assert_eq!(PriorKind::parse("1/sqrt(r)").unwrap(), PriorKind::Jeffreys);
-    assert_eq!(PriorKind::parse(" 1 / sqrt(r) ").unwrap(), PriorKind::Jeffreys);
+    assert_eq!(
+        PriorKind::parse(" 1 / sqrt(r) ").unwrap(),
+        PriorKind::Jeffreys
+    );
     assert_eq!(PriorKind::parse("jeffreys").unwrap(), PriorKind::Jeffreys);
     assert_eq!(PriorKind::parse("flat").unwrap(), PriorKind::Flat);
     assert_eq!(PriorKind::parse("1/r").unwrap(), PriorKind::LogUniform);
@@ -763,9 +820,17 @@ fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
     )
     .expect("MH c3");
 
-    assert!(hmc.max_split_rhat < 1.02, "HMC rank split-Rhat = {}", hmc.max_split_rhat);
+    assert!(
+        hmc.max_split_rhat < 1.02,
+        "HMC rank split-Rhat = {}",
+        hmc.max_split_rhat
+    );
     assert!(hmc.ess_tail > 400.0, "HMC tail ESS = {}", hmc.ess_tail);
-    assert!(hmc.min_ess_tail > 200.0, "HMC min tail ESS = {}", hmc.min_ess_tail);
+    assert!(
+        hmc.min_ess_tail > 200.0,
+        "HMC min tail ESS = {}",
+        hmc.min_ess_tail
+    );
     let upper_tol = 0.25_f64.max(5.0 * hmc.limit_err);
     assert!(
         (hmc.upper - 6.3733).abs() < upper_tol,
@@ -773,7 +838,12 @@ fn toy22_mcmc_diagnostics_rank_rhat_tail_ess_and_monotone_quantile_mcse() {
         hmc.upper,
         hmc.limit_err
     );
-    assert!(hmc.ess > mh.ess, "HMC ESS ({}) should exceed MH ESS ({})", hmc.ess, mh.ess);
+    assert!(
+        hmc.ess > mh.ess,
+        "HMC ESS ({}) should exceed MH ESS ({})",
+        hmc.ess,
+        mh.ess
+    );
     assert!(
         hmc.limit_err < mh.limit_err,
         "HMC quantile MCSE ({:.5}) must be smaller than lower-ESS MH MCSE ({:.5})",
@@ -795,7 +865,11 @@ fn toy09_zero_tail_significance_is_marked_lower_bound_without_symmetric_err() {
     for seed in 1u64..=10 {
         let sig = hybrid_new_significance(
             &m10,
-            &HybridNewOptions::default().with_test_stat(TestStatKind::Mlz).with_toy_mode(ToyMode::NoSystematics).with_toys_per_point(200).with_seed(seed),
+            &HybridNewOptions::default()
+                .with_test_stat(TestStatKind::Mlz)
+                .with_toy_mode(ToyMode::NoSystematics)
+                .with_toys_per_point(200)
+                .with_seed(seed),
         )
         .unwrap();
         if sig.k_tail == 0 {
@@ -808,16 +882,28 @@ fn toy09_zero_tail_significance_is_marked_lower_bound_without_symmetric_err() {
             assert!(sig.z_lower > 2.0 && sig.z_lower < 3.2);
             assert!(sig.z_symmetric_err.is_none());
             let line = sig.format_summary(false);
-            assert!(line.contains('>'), "expected lower-bound '>' in summary: {line}");
-            assert!(line.contains("0 of 200"), "expected '0 of 200' in summary: {line}");
-            assert!(!line.contains("+/-"), "zero-tail summary must not show '+/-': {line}");
+            assert!(
+                line.contains('>'),
+                "expected lower-bound '>' in summary: {line}"
+            );
+            assert!(
+                line.contains("0 of 200"),
+                "expected '0 of 200' in summary: {line}"
+            );
+            assert!(
+                !line.contains("+/-"),
+                "zero-tail summary must not show '+/-': {line}"
+            );
             let j = sig.to_json();
             assert_eq!(j["is_lower_bound"], true);
             assert!(j["significance_err"].is_null());
             break;
         }
     }
-    assert!(found_zero, "expected at least one seed on c10.txt (200 toys) to have k_tail == 0");
+    assert!(
+        found_zero,
+        "expected at least one seed on c10.txt (200 toys) to have k_tail == 0"
+    );
 }
 
 // =========================================================================
@@ -839,31 +925,49 @@ rate         10.0  10.0  10.0  20.0
 ";
     let mut model = model_from_card(card);
     let r1 = model.primary_poi();
-    let r2 = model.add_parameter("r2".to_string(), 1.0, (-5.0, 10.0)).unwrap();
+    let r2 = model
+        .add_parameter("r2".to_string(), 1.0, (-5.0, 10.0))
+        .unwrap();
     model.bounds[r1] = (-5.0, 10.0);
     model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
     let res_default = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Cross)
+            .with_cl(0.68),
         &quiet,
     )
     .unwrap();
-    assert_eq!(res_default.points.len(), 5, "default Cross must emit 1 + 2K = 5 rows");
+    assert_eq!(
+        res_default.points.len(),
+        5,
+        "default Cross must emit 1 + 2K = 5 rows"
+    );
 
     let res_diag = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Cross).with_cl(0.68).with_include_diagonal_rays(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Cross)
+            .with_cl(0.68)
+            .with_include_diagonal_rays(true),
         &quiet,
     )
     .unwrap();
-    assert_eq!(res_diag.points.len(), 9, "opt-in diagonal Cross must emit 1 + 4 + 4 = 9 rows");
+    assert_eq!(
+        res_diag.points.len(),
+        9,
+        "opt-in diagonal Cross must emit 1 + 4 + 4 = 9 rows"
+    );
 }
 
 #[test]
 fn toy18_contour2d_counts_nan_cells_and_reports_zero_on_clean_model() {
-    assert_eq!(count_nan_grid_cells(&[0.0, f64::NAN, 1.5, f64::INFINITY]), 2);
+    assert_eq!(
+        count_nan_grid_cells(&[0.0, f64::NAN, 1.5, f64::INFINITY]),
+        2
+    );
     let card = "\
 imax 2
 jmax 3
@@ -877,14 +981,18 @@ rate         10.0  10.0  10.0  20.0
 ";
     let mut model = model_from_card(card);
     let r1 = model.primary_poi();
-    let r2 = model.add_parameter("r2".to_string(), 1.0, (-2.0, 6.0)).unwrap();
+    let r2 = model
+        .add_parameter("r2".to_string(), 1.0, (-2.0, 6.0))
+        .unwrap();
     model.bounds[r1] = (-2.0, 6.0);
     model.structure_mut().cell_yield_scale[2] = YieldScale::Param(r2);
     model.redefine_pois(vec![r1, r2]).unwrap();
 
     let res = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Contour2D).with_contour_grid_points(Some(11)),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Contour2D)
+            .with_contour_grid_points(Some(11)),
         &quiet,
     )
     .unwrap();
@@ -917,7 +1025,9 @@ kA rateParam A bkg (1+0.5*(@0-2)*(@0-2)) r
     model.initial[poi] = 2.0; // local barrier where NLL is high
     let res = multi_dim_fit(
         &model,
-        &MultiDimOptions::default().with_algo(MultiDimAlgo::Singles).with_skip_initial_fit(true),
+        &MultiDimOptions::default()
+            .with_algo(MultiDimAlgo::Singles)
+            .with_skip_initial_fit(true),
         &quiet,
     )
     .expect("Singles reruns from discovered deeper minimum and stabilizes");
@@ -1005,12 +1115,24 @@ bkgall lnN - 1.10 - 1.10 - 1.10
         r_max: 20.0,
         ..CccOptions::default()
     };
-    let res_norm = channel_compatibility_check(&model_from_card(&make_card(19.0)), &opts, &quiet).unwrap();
-    let res_zero = channel_compatibility_check(&model_from_card(&make_card(0.0)), &opts, &quiet).unwrap();
-    let res_high = channel_compatibility_check(&model_from_card(&make_card(80.0)), &opts, &quiet).unwrap();
-    assert_eq!(res_norm.ndof, 1, "EXT-32c: structurally insensitive chC excluded");
-    assert_eq!(res_zero.ndof, res_norm.ndof, "ndof must not depend on observed data!");
-    assert_eq!(res_high.ndof, res_norm.ndof, "ndof must not depend on observed data!");
+    let res_norm =
+        channel_compatibility_check(&model_from_card(&make_card(19.0)), &opts, &quiet).unwrap();
+    let res_zero =
+        channel_compatibility_check(&model_from_card(&make_card(0.0)), &opts, &quiet).unwrap();
+    let res_high =
+        channel_compatibility_check(&model_from_card(&make_card(80.0)), &opts, &quiet).unwrap();
+    assert_eq!(
+        res_norm.ndof, 1,
+        "EXT-32c: structurally insensitive chC excluded"
+    );
+    assert_eq!(
+        res_zero.ndof, res_norm.ndof,
+        "ndof must not depend on observed data!"
+    );
+    assert_eq!(
+        res_high.ndof, res_norm.ndof,
+        "ndof must not depend on observed data!"
+    );
 
     // (b) YieldScale::Expr composition: signal cells scaled by `r * 2.0` via Expr.
     //     Previously CCC overwrote YieldScale::Expr with bare YieldScale::Param, breaking nesting!

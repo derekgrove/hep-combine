@@ -73,7 +73,10 @@ fn expr_eval_grad_into_parity_and_large_arity() {
             "@0 > 0.5 ? log(@1 + 2.0) + sqrt(@2 + 1.0) : tanh(@0) * @1 - @2",
             &[0.2, 1.5, 0.6],
         ),
-        ("min(@0 * 2.0, @1 + @2) + max(@0, @2 * 3.0)", &[0.7, 0.9, 0.4]),
+        (
+            "min(@0 * 2.0, @1 + @2) + max(@0, @2 * 3.0)",
+            &[0.7, 0.9, 0.4],
+        ),
     ];
 
     for &(src, args) in cases {
@@ -262,7 +265,13 @@ fn hoisted_formula_derived_paramrefs_gradient_parity() {
         let ll_val_only = prep_val
             .eval_log_norm_batch(&[&test_xs], None, &mut [])
             .unwrap();
-        assert_close(&format!("{label} batch ll val-only"), ll_val_only, ll_prep, 1e-12, 1e-12);
+        assert_close(
+            &format!("{label} batch ll val-only"),
+            ll_val_only,
+            ll_prep,
+            1e-12,
+            1e-12,
+        );
 
         let mut ll_ref = 0.0;
         let mut g_batch_ref = vec![0.0; n_params];
@@ -395,7 +404,10 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
 
     // Verify DynamicLeaf (cond_gauss) and conditional ProdPdf
     for (label, pdf) in [
-        ("DynamicLeaf Gaussian(hoisted mean + MixedExpr sigma)", &cond_gauss),
+        (
+            "DynamicLeaf Gaussian(hoisted mean + MixedExpr sigma)",
+            &cond_gauss,
+        ),
         ("ProdPdf(conditional DynamicLeaf * dm4l)", &prod_cond),
     ] {
         let prep_val = pdf.prepare(&domain, &params, false).unwrap();
@@ -408,13 +420,25 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
                 .unwrap();
 
             let p_val = prep_val.eval(&x, &mut scratch).unwrap();
-            assert_close(&format!("{label} val-only ({x0},{x1})"), p_val, p_ref, 1e-13, 1e-13);
+            assert_close(
+                &format!("{label} val-only ({x0},{x1})"),
+                p_val,
+                p_ref,
+                1e-13,
+                1e-13,
+            );
 
             let mut g_prep = vec![0.0; n_params];
             let p_prep = prep_grad
                 .eval_scaled_and_accum_grad(&x, 2.5, &mut scratch, &mut g_prep)
                 .unwrap();
-            assert_close(&format!("{label} val ({x0},{x1})"), p_prep, p_ref, 1e-13, 1e-13);
+            assert_close(
+                &format!("{label} val ({x0},{x1})"),
+                p_prep,
+                p_ref,
+                1e-13,
+                1e-13,
+            );
             for j in 0..n_params {
                 assert_close(
                     &format!("{label} grad[{j}] ({x0},{x1})"),
@@ -446,7 +470,13 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
             .unwrap();
         assert_close("GenericPdf const val", p_prep, p_ref, 1e-13, 1e-13);
         for j in 0..n_params {
-            assert_close(&format!("GenericPdf const grad[{j}]"), g_prep[j], g_ref[j], 1e-12, 1e-12);
+            assert_close(
+                &format!("GenericPdf const grad[{j}]"),
+                g_prep[j],
+                g_ref[j],
+                1e-12,
+                1e-12,
+            );
         }
     }
     let mut g_gc_batch = vec![0.0; n_params];
@@ -456,7 +486,13 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
     let ll_gc_val = prep_gc_val
         .eval_log_norm_batch(&[&xs_1d], None, &mut [])
         .unwrap();
-    assert_close("GenericPdf const batch val-only", ll_gc_val, ll_gc, 1e-12, 1e-12);
+    assert_close(
+        "GenericPdf const batch val-only",
+        ll_gc_val,
+        ll_gc,
+        1e-12,
+        1e-12,
+    );
     for j in generic_const.active_params() {
         let h = 1e-6;
         let mut up = params;
@@ -470,7 +506,13 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
             .eval_log_norm_batch(&[&xs_1d], &dom1, &dn, None, &mut [])
             .unwrap();
         let fd = (ll_up - ll_dn) / (2.0 * h);
-        assert_close(&format!("GenericPdf const FD grad[{j}]"), g_gc_batch[j], fd, 1e-6, 1e-6);
+        assert_close(
+            &format!("GenericPdf const FD grad[{j}]"),
+            g_gc_batch[j],
+            fd,
+            1e-6,
+            1e-6,
+        );
     }
 
     // Verify dynamic GenericPdf (MixedExpr inside GenericPdf over 2D domain)
@@ -490,7 +532,13 @@ fn observable_dependent_mixed_expr_and_generic_pdf_parity() {
             .unwrap();
         assert_close("GenericPdf dyn val", p_prep, p_ref, 1e-13, 1e-13);
         for j in 0..n_params {
-            assert_close(&format!("GenericPdf dyn grad[{j}]"), g_prep[j], g_ref[j], 1e-12, 1e-12);
+            assert_close(
+                &format!("GenericPdf dyn grad[{j}]"),
+                g_prep[j],
+                g_ref[j],
+                1e-12,
+                1e-12,
+            );
         }
     }
 }
@@ -523,7 +571,11 @@ fn pdf_integral_ratio_conditional_uses_obs_and_not_hoisted() {
     );
     let mut obs = Vec::new();
     ratio_cond.collect_obs(&mut obs);
-    assert_eq!(obs, vec![1], "PdfIntegralRatio should report only conditioning obs 1");
+    assert_eq!(
+        obs,
+        vec![1],
+        "PdfIntegralRatio should report only conditioning obs 1"
+    );
 
     // Unconditional PdfIntegralRatio MUST still report uses_obs() == false and empty collect_obs!
     let inner_uncond = Pdf::Gaussian(Gaussian {
@@ -583,13 +635,25 @@ fn pdf_integral_ratio_conditional_uses_obs_and_not_hoisted() {
             .eval_norm_and_grad(&x, &domain, &params, &mut g_ref)
             .unwrap();
         let p_v = prep_val.eval(&x, &mut scratch).unwrap();
-        assert_close(&format!("cond PdfIntegralRatio val-only ev={idx}"), p_v, p_ref, 1e-12, 1e-12);
+        assert_close(
+            &format!("cond PdfIntegralRatio val-only ev={idx}"),
+            p_v,
+            p_ref,
+            1e-12,
+            1e-12,
+        );
 
         let mut g_prep = vec![0.0; params.len()];
         let p_g = prep_grad
             .eval_scaled_and_accum_grad(&x, 1.0, &mut scratch, &mut g_prep)
             .unwrap();
-        assert_close(&format!("cond PdfIntegralRatio val ev={idx}"), p_g, p_ref, 1e-12, 1e-12);
+        assert_close(
+            &format!("cond PdfIntegralRatio val ev={idx}"),
+            p_g,
+            p_ref,
+            1e-12,
+            1e-12,
+        );
         for j in 0..params.len() {
             assert_close(
                 &format!("cond PdfIntegralRatio grad[{j}] ev={idx}"),
@@ -638,18 +702,18 @@ fn pdf_integral_ratio_conditional_uses_obs_and_not_hoisted() {
 fn param_ref_uses_obs_exhaustive_variants() {
     assert!(!ParamRef::Const(1.0).uses_obs());
     assert!(!ParamRef::Param(0).uses_obs());
-    assert!(!ParamRef::from_expr_str("@0 + 1", vec![0]).unwrap().uses_obs());
+    assert!(!ParamRef::from_expr_str("@0 + 1", vec![0])
+        .unwrap()
+        .uses_obs());
     assert!(ParamRef::Obs(0).uses_obs());
     assert!(
         !ParamRef::MixedExpr(parse_expr("@0 + 1").unwrap(), vec![VarBinding::Param(0)]).uses_obs()
     );
-    assert!(
-        ParamRef::MixedExpr(
-            parse_expr("@0 + @1").unwrap(),
-            vec![VarBinding::Param(0), VarBinding::Obs(1)]
-        )
-        .uses_obs()
-    );
+    assert!(ParamRef::MixedExpr(
+        parse_expr("@0 + @1").unwrap(),
+        vec![VarBinding::Param(0), VarBinding::Obs(1)]
+    )
+    .uses_obs());
 
     // Conditional GenericPdf inside PdfIntegralRatio (obs 1 >= domain_len 1)
     let cond_gen = Pdf::Generic(
@@ -862,13 +926,25 @@ fn non_finite_hoisted_paramref_falls_back_cleanly() {
             .eval_norm_and_grad(&[xv], &domain, &params_a, &mut g_ref)
             .unwrap();
         let p_val = prep_a_val.eval(&[xv], &mut scratch).unwrap();
-        assert_close("GenericPdf non-finite fallback val-only", p_val, p_ref, 1e-13, 1e-13);
+        assert_close(
+            "GenericPdf non-finite fallback val-only",
+            p_val,
+            p_ref,
+            1e-13,
+            1e-13,
+        );
 
         let mut g_prep = vec![0.0; params_a.len()];
         let p_g = prep_a_grad
             .eval_scaled_and_accum_grad(&[xv], 1.0, &mut scratch, &mut g_prep)
             .unwrap();
-        assert_close("GenericPdf non-finite fallback val", p_g, p_ref, 1e-13, 1e-13);
+        assert_close(
+            "GenericPdf non-finite fallback val",
+            p_g,
+            p_ref,
+            1e-13,
+            1e-13,
+        );
         for j in 0..params_a.len() {
             assert_close(
                 &format!("GenericPdf non-finite fallback grad[{j}]"),
@@ -893,9 +969,17 @@ fn non_finite_hoisted_paramref_falls_back_cleanly() {
     });
     let params_b = [1.0, 2.0];
     let prep_b_val = gauss_inf_deriv.prepare(&domain, &params_b, false).unwrap();
-    let p_b_ref = gauss_inf_deriv.eval_norm(&[126.0], &domain, &params_b).unwrap();
+    let p_b_ref = gauss_inf_deriv
+        .eval_norm(&[126.0], &domain, &params_b)
+        .unwrap();
     let p_b_val = prep_b_val.eval(&[126.0], &mut scratch).unwrap();
-    assert_close("Gaussian finite-val/inf-deriv val-only", p_b_val, p_b_ref, 1e-13, 1e-13);
+    assert_close(
+        "Gaussian finite-val/inf-deriv val-only",
+        p_b_val,
+        p_b_ref,
+        1e-13,
+        1e-13,
+    );
 
     let prep_b_grad = gauss_inf_deriv.prepare(&domain, &params_b, true).unwrap();
     let mut g_b_ref = vec![0.0; 2];
@@ -906,8 +990,20 @@ fn non_finite_hoisted_paramref_falls_back_cleanly() {
     let p_b_gprep = prep_b_grad
         .eval_scaled_and_accum_grad(&[126.0], 1.0, &mut scratch, &mut g_b_prep)
         .unwrap();
-    assert_close("Gaussian finite-val/inf-deriv val", p_b_gprep, p_b_gref, 1e-13, 1e-13);
-    assert_close("Gaussian finite-val/inf-deriv grad[1]", g_b_prep[1], g_b_ref[1], 1e-12, 1e-12);
+    assert_close(
+        "Gaussian finite-val/inf-deriv val",
+        p_b_gprep,
+        p_b_gref,
+        1e-13,
+        1e-13,
+    );
+    assert_close(
+        "Gaussian finite-val/inf-deriv grad[1]",
+        g_b_prep[1],
+        g_b_ref[1],
+        1e-12,
+        1e-12,
+    );
     assert_eq!(g_b_prep[0].is_finite(), g_b_ref[0].is_finite());
 
     // Case C: Gaussian with NaN mean from sqrt(-1.0) returns Err consistently.
