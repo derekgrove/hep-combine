@@ -17,11 +17,17 @@ use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyRuntimeError, PyValue
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
+// The fits, limits and exports carry these names so that `tests/wave1b_api_python.rs` (`CLI-20`)
+// can see that the bindings go through the facade.
 use ::hep_combine::api::{
-    self, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm, ApiLimitRule, ApiTestStat,
-    ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig, FitOptions, FitSummary, GofConfig,
-    HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig, SignalGridOptions, SignalPointSpec,
-    SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
+    self, asymptotic_limits as rust_api_limits, diagnostics as rust_api_diagnostics,
+    envelope_scan as rust_api_envelope_scan, export_pyhf as rust_api_export_pyhf,
+    fit as rust_api_fit, goodness_of_fit as rust_api_goodness_of_fit,
+    hybrid_limits as rust_api_hybrid_limits, impacts as rust_api_impacts,
+    significance as rust_api_significance, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm,
+    ApiLimitRule, ApiTestStat, ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig,
+    FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
+    SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
 use ::hep_combine::cards::tools::{
     self, card_to_csv, card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions,
@@ -572,7 +578,7 @@ impl PyModel {
         let opts = fit_options(fixed, r_min, r_max, include_covariance)?
             .with_starts(starts)
             .with_seed(seed);
-        PyFitResult::from_fit(py, || api::fit(&self.inner, &opts))
+        PyFitResult::from_fit(py, || rust_api_fit(&self.inner, &opts))
     }
 
     /// Compute asymptotic upper limits (`AsymptoticLimits`) via `hep_combine::api::asymptotic_limits`.
@@ -599,9 +605,7 @@ impl PyModel {
             signal_for_expected,
             r_min,
         )?;
-        json_of(py, || {
-            to_json_pretty(&api::asymptotic_limits(&self.inner, &cfg)?)
-        })
+        json_of(py, || to_json_pretty(&rust_api_limits(&self.inner, &cfg)?))
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
@@ -617,7 +621,7 @@ impl PyModel {
     ) -> PyResult<Bound<'py, PyAny>> {
         let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
         json_of(py, || {
-            to_json_pretty(&api::significance(&self.inner, &cfg)?)
+            to_json_pretty(&rust_api_significance(&self.inner, &cfg)?)
         })
     }
 
@@ -643,7 +647,9 @@ impl PyModel {
             .with_do95(do95)
             .with_init_from_bonly(init_from_bonly);
         cfg.r_min = r_min;
-        json_of(py, || to_json_pretty(&api::diagnostics(&self.inner, &cfg)?))
+        json_of(py, || {
+            to_json_pretty(&rust_api_diagnostics(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute exact profile-likelihood nuisance impacts via `hep_combine::api::impacts`.
@@ -661,7 +667,7 @@ impl PyModel {
             .with_nuisances(nuisances.unwrap_or_default());
         cfg.poi = poi;
         cfg.expect_signal = expect_signal;
-        json_of(py, || to_json_pretty(&api::impacts(&self.inner, &cfg)?))
+        json_of(py, || to_json_pretty(&rust_api_impacts(&self.inner, &cfg)?))
     }
 
     /// Run a shared-background multi-signal hypothesis grid scan on this loaded model.
@@ -759,7 +765,7 @@ impl PyModel {
             .with_mass(mass);
         cfg.fixed_r = fixed_r;
         json_of(py, || {
-            to_json_pretty(&api::goodness_of_fit(&self.inner, &cfg)?)
+            to_json_pretty(&rust_api_goodness_of_fit(&self.inner, &cfg)?)
         })
     }
 
@@ -800,13 +806,13 @@ impl PyModel {
             .with_r_max(r_max)
             .with_max_iters(max_iters);
         json_of(py, || {
-            to_json_pretty(&api::hybrid_limits(&self.inner, &cfg)?)
+            to_json_pretty(&rust_api_hybrid_limits(&self.inner, &cfg)?)
         })
     }
 
     /// Export this binned model to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON.
     fn export_pyhf(&self, py: Python<'_>) -> PyResult<String> {
-        detached(py, || api::export_pyhf(&self.inner))
+        detached(py, || rust_api_export_pyhf(&self.inner))
     }
 
     /// Export this binned model to HS3 `v0.2` JSON (`"portable_exact"` default, `"compact_approx"`,
@@ -985,7 +991,8 @@ impl PyModel {
             .with_drop_empty_systematics(drop_empty_systematics)
             .with_drop_zero_rate_backgrounds(drop_zero_rate_backgrounds)
             .with_min_rate(min_rate);
-        let (inner, report) = detached(py, || self.inner.prune(&opts))?;
+        let bm = &self.inner;
+        let (inner, report) = detached(py, || bm.prune(&opts))?;
         Ok((Self { inner }, report.summary()))
     }
 
@@ -1218,7 +1225,7 @@ impl PyWorkspace {
         include_covariance: bool,
     ) -> PyResult<PyFitResult> {
         let opts = fit_options(fixed, r_min, r_max, include_covariance)?;
-        PyFitResult::from_fit(py, || api::fit(&self.inner, &opts))
+        PyFitResult::from_fit(py, || rust_api_fit(&self.inner, &opts))
     }
 
     /// Run an unbinned/binned/hybrid parametric (or `RooMultiPdf` discrete-profiled) fit via
@@ -1247,7 +1254,9 @@ impl PyWorkspace {
             apply_snapshot,
             false,
         );
-        PyFitResult::from_fit(py, || api::fit(&self.with_overrides(&overrides)?, &opts))
+        PyFitResult::from_fit(py, || {
+            rust_api_fit(&self.with_overrides(&overrides)?, &opts)
+        })
     }
 
     /// Compute asymptotic upper limits via `hep_combine::api::asymptotic_limits`.
@@ -1274,9 +1283,7 @@ impl PyWorkspace {
             signal_for_expected,
             r_min,
         )?;
-        json_of(py, || {
-            to_json_pretty(&api::asymptotic_limits(&self.inner, &cfg)?)
-        })
+        json_of(py, || to_json_pretty(&rust_api_limits(&self.inner, &cfg)?))
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
@@ -1292,7 +1299,7 @@ impl PyWorkspace {
     ) -> PyResult<Bound<'py, PyAny>> {
         let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
         json_of(py, || {
-            to_json_pretty(&api::significance(&self.inner, &cfg)?)
+            to_json_pretty(&rust_api_significance(&self.inner, &cfg)?)
         })
     }
 
@@ -1354,7 +1361,7 @@ impl PyWorkspace {
         }
         cfg.poi = poi;
         let scan = || {
-            to_json_pretty(&api::envelope_scan(
+            to_json_pretty(&rust_api_envelope_scan(
                 &self.with_overrides(&overrides)?,
                 &cfg,
             )?)
@@ -1514,7 +1521,7 @@ fn api_fit<'py>(
         .with_starts(starts)
         .with_seed(seed);
     on_card(py, path, mass, |model| {
-        to_json_pretty(&api::fit(model, &opts)?)
+        to_json_pretty(&rust_api_fit(model, &opts)?)
     })
 }
 
@@ -1545,7 +1552,7 @@ fn api_limits<'py>(
         r_min,
     )?;
     on_card(py, path, mass, |model| {
-        to_json_pretty(&api::asymptotic_limits(model, &cfg)?)
+        to_json_pretty(&rust_api_limits(model, &cfg)?)
     })
 }
 
@@ -1564,7 +1571,7 @@ fn api_significance<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
     on_card(py, path, mass, |model| {
-        to_json_pretty(&api::significance(model, &cfg)?)
+        to_json_pretty(&rust_api_significance(model, &cfg)?)
     })
 }
 
