@@ -188,6 +188,16 @@ fn accum_sparse(sparse: &[(usize, f64)], adjoint: f64, grad_out: &mut [f64]) {
     }
 }
 
+/// `grad_out[idx] += factor * grad[idx]` for the `active` global parameters.
+#[inline]
+fn accum_active(active: &[usize], factor: f64, grad: &[f64], grad_out: &mut [f64]) {
+    for &idx in active {
+        if let Some(dst) = grad_out.get_mut(idx) {
+            *dst += factor * grad[idx];
+        }
+    }
+}
+
 /// A parameter reference at a fixed parameter point.
 enum PreparedParam<'a> {
     Obs(usize),
@@ -1460,11 +1470,7 @@ impl<'a> PreparedPdf<'a> {
         }
         scratch.with_frame(self.params.len(), active, |_, frame| {
             let val = eval(frame)?;
-            for &idx in active {
-                if let Some(dst) = grad_out.get_mut(idx) {
-                    *dst += scale * frame[idx];
-                }
-            }
+            accum_active(active, scale, frame, grad_out);
             Ok(val)
         })
     }
@@ -1687,11 +1693,7 @@ impl<'a> PreparedPdf<'a> {
                     return Ok(leaf.eval_unnorm(x));
                 }
                 let (val, leaf_grad) = leaf.eval_unnorm_and_grad(x, active, &mut scratch.leaf_grad);
-                for &idx in active {
-                    if let Some(dst) = grad_out.get_mut(idx) {
-                        *dst += scale * leaf_grad[idx];
-                    }
-                }
+                accum_active(active, scale, leaf_grad, grad_out);
                 Ok(val)
             }
             PreparedFactor::OverlapConst { factors, norm, .. } => {
@@ -1742,13 +1744,6 @@ impl<'a> PreparedPdf<'a> {
             }
         };
         let column = |obs_idx: usize| columns.get(obs_idx).copied().unwrap_or(&[]);
-        let accum_active = |factor: f64, src: &[f64], grad_out: &mut [f64]| {
-            for &idx in &self.active {
-                if let Some(dst) = grad_out.get_mut(idx) {
-                    *dst += factor * src[idx];
-                }
-            }
-        };
 
         match &self.kind {
             PreparedKind::Gaussian {
@@ -1805,7 +1800,7 @@ impl<'a> PreparedPdf<'a> {
                     let (g, leaf_grad) =
                         leaf.eval_unnorm_and_grad(&x_buf, &self.active, &mut scratch.leaf_grad);
                     let g = positive_density(g)?;
-                    accum_active(grad_weight / g, leaf_grad, grad);
+                    accum_active(&self.active, grad_weight / g, leaf_grad, grad);
                     Ok(g.ln())
                 })
             }
@@ -1826,7 +1821,7 @@ impl<'a> PreparedPdf<'a> {
                     }
                     let g = generic.eval_unnorm(&x_buf, self.params, formula, leaf_grad);
                     let g = positive_density(g)?;
-                    accum_active(grad_weight / g, leaf_grad, grad);
+                    accum_active(&self.active, grad_weight / g, leaf_grad, grad);
                     Ok(g.ln())
                 })
             }
@@ -1855,7 +1850,7 @@ impl<'a> PreparedPdf<'a> {
                     }
                     total_ll += we * p.ln();
                     if event_wants_grad {
-                        accum_active(we / p, ev_grad, grad_out);
+                        accum_active(&self.active, we / p, ev_grad, grad_out);
                     }
                 }
                 Ok(total_ll)
