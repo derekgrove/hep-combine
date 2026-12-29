@@ -3,7 +3,7 @@
 //! Broken into focused per-concern validators with `#[deny(clippy::wildcard_enum_match_arm)]`
 //! on every `RooPdfDef` and `RooFuncDef` match (`ARCH-08`, `PAR-14`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::workspace::graph::{RooBinning, RooFuncDef, RooPdfDef, RooWorkspaceGraph};
@@ -802,17 +802,16 @@ fn validate_model_configs_and_discrete(graph: &RooWorkspaceGraph) -> Result<(), 
     Ok(())
 }
 
-pub(super) fn reachable_pdfs(root: &str, pdfs: &BTreeMap<String, RooPdfDef>) -> HashSet<String> {
-    let mut visited = HashSet::new();
-    let mut stack = vec![root.to_string()];
-    while let Some(cur) = stack.pop() {
-        if !visited.insert(cur.clone()) {
-            continue;
-        }
-        if let Some(pdef) = pdfs.get(&cur) {
-            for child in pdf_children(pdef) {
-                stack.push(child.to_string());
-            }
+/// The names of a PDF and of all that it is made of, sorted.
+pub(super) fn reachable_pdfs<'a>(
+    root: &'a str,
+    pdfs: &'a BTreeMap<String, RooPdfDef>,
+) -> BTreeSet<&'a str> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(name) = stack.pop() {
+        if visited.insert(name) {
+            stack.extend(pdfs.get(name).map(pdf_children).unwrap_or_default());
         }
     }
     visited

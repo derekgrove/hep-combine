@@ -245,6 +245,37 @@ fn huge_counts() {
     }
 }
 
+/// The observables that a model has by default come in the same order in every run.
+#[test]
+fn order_of_default_observables() {
+    let mut text = SIGNAL_ON_BACKGROUND.to_string();
+    for i in 0..8 {
+        text += &format!(
+            r#"
+            [[category]]
+            name = "cat{i}"
+            states = ["u", "v"]
+            [[pdf]]
+            name = "sim{i}"
+            kind = "simultaneous"
+            index_cat = "cat{i}"
+            channels = {{ u = "signal", v = "background" }}
+            "#
+        );
+    }
+    text += r#"
+        [[pdf]]
+        name = "all"
+        kind = "product"
+        pdfs = ["sim7", "sim2", "sim0", "sim1", "sim3", "sim4", "sim5", "sim6"]
+        [model]
+        pdf = "all"
+    "#;
+    let graph = parse_declarative_toml(&text, None).unwrap();
+    let expected = "mass cat0 cat1 cat2 cat3 cat4 cat5 cat6 cat7";
+    assert_eq!(graph.model_configs[0].observables.join(" "), expected);
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {

@@ -2041,8 +2041,7 @@ fn parse_decl_model(
             let mut obs = declared.observables.clone();
             if let Some(root_pdf) = &pdf {
                 for pname in reachable_pdfs(root_pdf, &graph.pdfs) {
-                    if let Some(RooPdfDef::Simultaneous { index_cat, .. }) = graph.pdfs.get(&pname)
-                    {
+                    if let Some(RooPdfDef::Simultaneous { index_cat, .. }) = graph.pdfs.get(pname) {
                         push_unique(&mut obs, index_cat.clone());
                     }
                 }
