@@ -11,11 +11,13 @@
 use std::path::Path;
 
 use super::axes::{
-    auto_ticks, draw_ticks, grid, labelled, linear_ticks, log_ticks, xlabel, ylabel, Axes, Scale,
-    Side, TickStyle,
+    cms_ticks, draw_ticks, header, labelled, linear_ticks, linspace, xlabel, ylabel, Axes, Scale,
+    Side, TickStyle, Ticks,
 };
-use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::{cms_ticks, CMS_TEXT};
+use super::canvas::{pt, Canvas, HAlign, Stroke};
+use super::histogram::{room_on_the_right, Bins};
+use super::legend::{text_lines, Legend, Swatch};
+use super::CMS_TEXT;
 use crate::diagnostics::garwood;
 use crate::parametric::{ParamComponent, ParametricChannel, ParametricModel};
 
@@ -63,63 +65,141 @@ impl Default for ParametricPlotOptions {
     }
 }
 
-/// Evaluate a 1D slice (or exact 1D density) of `comp.pdf` at `x_val` over `domain`.
-fn eval_component_density_1d(
-    comp: &ParamComponent,
-    x_val: f64,
-    domain: &[(f64, f64)],
-    params: &[f64],
-    cond_defaults: &[f64],
-) -> Result<f64, String> {
-    let mut x_buf = cond_defaults.to_vec();
-    if x_buf.is_empty() {
-        x_buf.push(x_val);
-    } else {
-        x_buf[0] = x_val;
-    }
-    comp.pdf.eval_norm(&x_buf, domain, params)
+/// What is drawn of one channel.
+struct ChannelData<'a> {
+    edges: Vec<f64>,
+    counts: Vec<f64>,
+    /// The sum of squared weights in each bin, for weighted data.
+    sumw2: Option<Vec<f64>>,
+    components: &'a [ParamComponent],
+    domain: Vec<(f64, f64)>,
+    /// Where the observables sit while the first one is scanned: at their means.
+    at: Vec<f64>,
 }
 
-/// Evaluate exact expected bin counts for all components over `edges`.
-fn expected_bin_counts(
-    components: &[ParamComponent],
-    edges: &[f64],
-    domain: &[(f64, f64)],
-    params: &[f64],
-    cond_defaults: &[f64],
-) -> Result<Vec<f64>, String> {
-    let n_bins = edges.len().saturating_sub(1);
-    let mut totals = vec![0.0_f64; n_bins];
-    for comp in components {
-        let nu = comp.yield_ref.eval(params);
-        if !nu.is_finite() {
-            return Err(format!(
-                "plot_parametric_fit: component '{}' has non-finite yield {nu}",
-                comp.name
-            ));
-        }
-        if comp.pdf.observables().len() == 1 {
-            let (probs, _) = comp.pdf.bin_integrals_and_grad(edges, params)?;
-            for b in 0..n_bins {
-                totals[b] += nu * probs[b];
-            }
-        } else {
-            // Multi-observable fallback: 4-point midpoint composite quadrature per bin along obs 0.
-            for b in 0..n_bins {
-                let a = edges[b];
-                let c = edges[b + 1];
-                let step = (c - a) / 4.0;
-                let mut sum = 0.0_f64;
-                for k in 0..4 {
-                    let xm = a + (k as f64 + 0.5) * step;
-                    let p = eval_component_density_1d(comp, xm, domain, params, cond_defaults)?;
-                    sum += p * step;
+impl<'a> ChannelData<'a> {
+    fn new(channel: &'a ParametricChannel, n_bins: usize) -> Result<Self, String> {
+        match channel {
+            ParametricChannel::Unbinned {
+                domain,
+                components,
+                data,
+                ..
+            } => {
+                if n_bins == 0 {
+                    return Err("plot_parametric_fit: opts.n_bins must be >= 1".into());
                 }
-                totals[b] += nu * sum;
+                let (lo, hi) = domain[0];
+                let bins = Bins { lo, hi, n: n_bins };
+                let (mut counts, mut sumw2) = (vec![0.0; n_bins], vec![0.0; n_bins]);
+                let events = data.columns.first().into_iter().flatten().enumerate();
+                for (event, bin) in events.filter_map(|(e, &x)| Some((e, bins.find(x)?))) {
+                    let weight = data.weights.as_ref().map_or(1.0, |w| w[event]);
+                    counts[bin] += weight;
+                    sumw2[bin] += weight * weight;
+                }
+                let mut at = vec![0.5 * (lo + hi); data.columns.len()];
+                for (mean, column) in at.iter_mut().zip(&data.columns).skip(1) {
+                    if !column.is_empty() {
+                        *mean = column.iter().sum::<f64>() / column.len() as f64;
+                    }
+                }
+                Ok(ChannelData {
+                    edges: bins.edges(),
+                    counts,
+                    sumw2: data.weights.is_some().then_some(sumw2),
+                    components,
+                    domain: domain.clone(),
+                    at,
+                })
             }
+            ParametricChannel::BinnedParametric {
+                bin_edges,
+                components,
+                data,
+                ..
+            } => {
+                let (lo, hi) = (bin_edges[0], bin_edges[bin_edges.len() - 1]);
+                Ok(ChannelData {
+                    edges: bin_edges.clone(),
+                    counts: data.counts.clone(),
+                    sumw2: data.sumw2.clone(),
+                    components,
+                    domain: vec![(lo, hi)],
+                    at: vec![0.5 * (lo + hi)],
+                })
+            }
+            ParametricChannel::BinnedTemplate { name, .. } => Err(format!(
+                "plot_parametric_fit: channel '{name}' is a BinnedTemplate channel (use plots::stack for template channels)"
+            )),
         }
     }
-    Ok(totals)
+
+    /// The error bars (down, up) of the counts.
+    fn errors(&self) -> Vec<(f64, f64)> {
+        match &self.sumw2 {
+            Some(sumw2) => {
+                let errors = sumw2.iter().map(|w2| w2.max(0.0).sqrt());
+                errors.map(|e| (e, e)).collect()
+            }
+            None => self.counts.iter().map(|n| garwood(n.max(0.0))).collect(),
+        }
+    }
+
+    /// The density of a component at `x` of the first observable.
+    fn density(&self, comp: &ParamComponent, x: f64, params: &[f64]) -> Result<f64, String> {
+        let mut point = self.at.clone();
+        match point.first_mut() {
+            Some(first) => *first = x,
+            None => point.push(x),
+        }
+        comp.pdf.eval_norm(&point, &self.domain, params)
+    }
+
+    /// The expected events per unit of `x` of a component at every `x`.
+    fn rate(&self, comp: &ParamComponent, xs: &[f64], params: &[f64]) -> Result<Vec<f64>, String> {
+        let events = comp.yield_ref.eval(params);
+        let rate = |&x: &f64| Ok(events * self.density(comp, x, params)?);
+        xs.iter().map(rate).collect()
+    }
+
+    /// The expected events in each bin, all components together.
+    fn expected(&self, params: &[f64]) -> Result<Vec<f64>, String> {
+        let mut totals = vec![0.0; self.counts.len()];
+        for comp in self.components {
+            let events = comp.yield_ref.eval(params);
+            if !events.is_finite() {
+                return Err(format!(
+                    "plot_parametric_fit: component '{}' has non-finite yield {events}",
+                    comp.name
+                ));
+            }
+            let fractions = if comp.pdf.observables().len() == 1 {
+                comp.pdf.bin_integrals_and_grad(&self.edges, params)?.0
+            } else {
+                self.slice_integrals(comp, params)?
+            };
+            for (total, fraction) in totals.iter_mut().zip(fractions) {
+                *total += events * fraction;
+            }
+        }
+        Ok(totals)
+    }
+
+    /// The integrals over the bins of a density of several observables, along the first one (midpoint rule, four
+    /// points per bin).
+    fn slice_integrals(&self, comp: &ParamComponent, params: &[f64]) -> Result<Vec<f64>, String> {
+        let integral = |bin: &[f64]| {
+            let step = (bin[1] - bin[0]) / 4.0;
+            let mut sum = 0.0;
+            for k in 0..4 {
+                let x = bin[0] + (k as f64 + 0.5) * step;
+                sum += self.density(comp, x, params)? * step;
+            }
+            Ok(sum)
+        };
+        self.edges.windows(2).map(integral).collect()
+    }
 }
 
 /// Render a publication-grade parametric fit & pull/residual plot for `model.channels[channel_idx]`
@@ -156,628 +236,283 @@ pub fn plot_parametric_fit(
             model.channels.len()
         )
     })?;
-
-    struct ChannelPlotData<'a> {
-        edges: Vec<f64>,
-        counts: Vec<f64>,
-        sumw2_opt: Option<Vec<f64>>,
-        components: &'a [ParamComponent],
-        domain: Vec<(f64, f64)>,
-        cond_defaults: Vec<f64>,
-    }
-
-    // Extract bin edges, observed counts, per-bin sumw2 (if weighted), components, and domain.
-    let ChannelPlotData {
-        edges,
-        counts,
-        sumw2_opt,
-        components,
-        domain,
-        cond_defaults,
-    } = match channel {
-        ParametricChannel::Unbinned {
-            domain,
-            components,
-            data,
-            ..
-        } => {
-            if opts.n_bins == 0 {
-                return Err("plot_parametric_fit: opts.n_bins must be >= 1".into());
-            }
-            let (x_lo, x_hi) = domain[0];
-            let nb = opts.n_bins;
-            let width = (x_hi - x_lo) / nb as f64;
-            let edges: Vec<f64> = (0..=nb)
-                .map(|i| {
-                    if i == nb {
-                        x_hi
-                    } else {
-                        x_lo + width * i as f64
-                    }
-                })
-                .collect();
-            let mut counts = vec![0.0_f64; nb];
-            let mut sumw2 = vec![0.0_f64; nb];
-            let is_weighted = data.weights.is_some();
-            if let Some(col0) = data.columns.first() {
-                for (e, &xv) in col0.iter().enumerate() {
-                    if xv >= x_lo && xv <= x_hi {
-                        let b = (((xv - x_lo) / width).floor() as usize).min(nb - 1);
-                        let we = data.weights.as_ref().map_or(1.0, |ws| ws[e]);
-                        counts[b] += we;
-                        sumw2[b] += we * we;
-                    }
-                }
-            }
-            // Mean defaults for any extra conditioning observables (d >= 1).
-            let mut cond_defaults = vec![0.5 * (x_lo + x_hi); data.columns.len()];
-            for (dst, col) in cond_defaults[1..].iter_mut().zip(&data.columns[1..]) {
-                if !col.is_empty() {
-                    *dst = col.iter().sum::<f64>() / col.len() as f64;
-                }
-            }
-            ChannelPlotData {
-                edges,
-                counts,
-                sumw2_opt: is_weighted.then_some(sumw2),
-                components: components.as_slice(),
-                domain: domain.clone(),
-                cond_defaults,
-            }
-        }
-        ParametricChannel::BinnedParametric {
-            bin_edges,
-            components,
-            data,
-            ..
-        } => {
-            let x_lo = bin_edges[0];
-            let x_hi = bin_edges[bin_edges.len() - 1];
-            ChannelPlotData {
-                edges: bin_edges.clone(),
-                counts: data.counts.clone(),
-                sumw2_opt: data.sumw2.clone(),
-                components: components.as_slice(),
-                domain: vec![(x_lo, x_hi)],
-                cond_defaults: vec![0.5 * (x_lo + x_hi)],
-            }
-        }
-        ParametricChannel::BinnedTemplate { name, .. } => {
-            return Err(format!(
-                "plot_parametric_fit: channel '{name}' is a BinnedTemplate channel (use plots::stack for template channels)"
-            ));
-        }
-    };
-
-    let n_bins = counts.len();
-    let x_lo = edges[0];
-    let x_hi = edges[n_bins];
+    let data = ChannelData::new(channel, opts.n_bins)?;
+    let (edges, counts, components) = (&data.edges, &data.counts, data.components);
+    let (x_lo, x_hi) = (edges[0], edges[counts.len()]);
     let widths: Vec<f64> = edges.windows(2).map(|w| w[1] - w[0]).collect();
-    let w_min = widths.iter().copied().fold(f64::INFINITY, f64::min);
-    let w_max = widths.iter().copied().fold(0.0_f64, f64::max);
-    let uniform_bins = w_min > 0.0 && (w_max - w_min) / w_max <= 1e-3;
-    let curve_scale = if uniform_bins { widths[0] } else { 1.0 };
-
-    // Convert plotted data to counts/bin (when uniform) or density counts/unit-x (when variable-width).
-    let mut y_data = Vec::with_capacity(n_bins);
-    let mut y_err_lo = Vec::with_capacity(n_bins);
-    let mut y_err_hi = Vec::with_capacity(n_bins);
-    let mut raw_err_lo = Vec::with_capacity(n_bins);
-    let mut raw_err_hi = Vec::with_capacity(n_bins);
-    for b in 0..n_bins {
-        let cnt = counts[b];
-        let (elo, ehi) = match &sumw2_opt {
-            Some(s2) => {
-                let sig = s2[b].max(0.0).sqrt();
-                (sig, sig)
+    let narrowest = widths.iter().copied().fold(f64::INFINITY, f64::min);
+    let widest = widths.iter().copied().fold(0.0_f64, f64::max);
+    // events per bin for equal bins, else per unit of x
+    let equal_bins = narrowest > 0.0 && (widest - narrowest) / widest <= 1e-3;
+    let curve_scale = if equal_bins { widths[0] } else { 1.0 };
+    let errors = data.errors();
+    let points: Vec<DataPoint> = (0..counts.len())
+        .map(|b| {
+            let unit = if equal_bins { 1.0 } else { widths[b] };
+            DataPoint {
+                bin: (edges[b], edges[b + 1]),
+                y: counts[b] / unit,
+                down: errors[b].0 / unit,
+                up: errors[b].1 / unit,
             }
-            None => garwood(cnt.max(0.0)),
-        };
-        raw_err_lo.push(elo);
-        raw_err_hi.push(ehi);
-        let div = if uniform_bins { 1.0 } else { widths[b] };
-        y_data.push(cnt / div);
-        y_err_lo.push(elo / div);
-        y_err_hi.push(ehi / div);
-    }
-
-    // Evaluate smooth curves across [x_lo, x_hi].
-    const N_CURVE: usize = 300;
-    let curve_x: Vec<f64> = (0..N_CURVE)
-        .map(|i| x_lo + (x_hi - x_lo) * (i as f64 / (N_CURVE - 1) as f64))
+        })
         .collect();
 
-    let mut comp_curves: Vec<Vec<f64>> = vec![Vec::with_capacity(N_CURVE); components.len()];
-    let mut total_curve: Vec<f64> = vec![0.0_f64; N_CURVE];
-    for (c, comp) in components.iter().enumerate() {
-        let nu = comp.yield_ref.eval(fit_point);
-        for (i, &xv) in curve_x.iter().enumerate() {
-            let dens = eval_component_density_1d(comp, xv, &domain, fit_point, &cond_defaults)?;
-            let yv = (nu * dens * curve_scale).max(0.0);
-            comp_curves[c].push(yv);
-            total_curve[i] += yv;
+    let curve_x = linspace(x_lo, x_hi, 300);
+    let mut component_curves: Vec<Vec<f64>> = Vec::with_capacity(components.len());
+    let mut total = vec![0.0; curve_x.len()];
+    for comp in components {
+        let mut curve = data.rate(comp, &curve_x, fit_point)?;
+        for (y, total) in curve.iter_mut().zip(&mut total) {
+            *y = (*y * curve_scale).max(0.0);
+            *total += *y;
         }
+        component_curves.push(curve);
     }
-
-    let bonly_curve: Option<Vec<f64>> = match bonly_point {
-        Some(bp) => {
-            let mut curve = vec![0.0_f64; N_CURVE];
+    let bonly_curve = match bonly_point {
+        Some(params) => {
+            let mut total = vec![0.0; curve_x.len()];
             for comp in components {
-                let nu = comp.yield_ref.eval(bp);
-                if nu == 0.0 {
+                if comp.yield_ref.eval(params) == 0.0 {
                     continue;
                 }
-                for (i, &xv) in curve_x.iter().enumerate() {
-                    let dens = eval_component_density_1d(comp, xv, &domain, bp, &cond_defaults)?;
-                    curve[i] += nu * dens * curve_scale;
+                let curve = data.rate(comp, &curve_x, params)?;
+                for (total, y) in total.iter_mut().zip(curve) {
+                    *total += y * curve_scale;
                 }
             }
-            Some(curve)
+            Some(total)
         }
         None => None,
     };
 
-    // Exact bin-integrated expected yields for pulls `(Data - Fit) / sigma`.
-    let exp_fit = expected_bin_counts(components, &edges, &domain, fit_point, &cond_defaults)?;
-    let mut pulls = Vec::with_capacity(n_bins);
-    for b in 0..n_bins {
-        let diff = counts[b] - exp_fit[b];
-        let sigma = if diff >= 0.0 {
-            raw_err_lo[b]
-        } else {
-            raw_err_hi[b]
-        };
-        let fallback_sig = exp_fit[b].max(1.0).sqrt();
-        let denom = if sigma > 0.0 && sigma.is_finite() {
-            sigma
-        } else {
-            fallback_sig
-        };
-        let pull = if denom > 0.0 { diff / denom } else { 0.0 };
-        pulls.push(pull);
-    }
-
-    // Determine upper panel Y range.
-    let mut y_max = 0.0_f64;
-    let mut y_min_pos = f64::INFINITY;
-    for b in 0..n_bins {
-        let top = y_data[b] + y_err_hi[b];
-        if top.is_finite() {
-            y_max = y_max.max(top);
-        }
-        if y_data[b] > 0.0 && y_data[b].is_finite() {
-            y_min_pos = y_min_pos.min(y_data[b]);
-        }
-    }
-    for &yv in &total_curve {
-        if yv.is_finite() {
-            y_max = y_max.max(yv);
-            if yv > 0.0 {
-                y_min_pos = y_min_pos.min(yv);
+    // pulls (data - fit) / sigma, from the exact integrals over the bins
+    let expected = data.expected(fit_point)?;
+    let pulls: Vec<f64> = (0..counts.len())
+        .map(|b| {
+            let difference = counts[b] - expected[b];
+            let sigma = if difference >= 0.0 {
+                errors[b].0
+            } else {
+                errors[b].1
+            };
+            if sigma > 0.0 && sigma.is_finite() {
+                difference / sigma
+            } else {
+                difference / expected[b].max(1.0).sqrt()
             }
-        }
-    }
-    if let Some(bc) = &bonly_curve {
-        for &yv in bc {
-            if yv.is_finite() {
-                y_max = y_max.max(yv);
-            }
-        }
-    }
-    if y_max <= 0.0 || !y_max.is_finite() {
-        y_max = 1.0;
-    }
+        })
+        .collect();
 
-    let y_scale = if opts.log_y {
-        let lo = if y_min_pos.is_finite() && y_min_pos > 0.0 {
-            (y_min_pos * 0.25).min(0.5)
-        } else {
-            0.1
-        };
-        Scale::log(lo, (y_max * 12.0).max(lo * 100.0))
-    } else {
-        Scale::linear(0.0, y_max * 1.32)
-    };
-
-    // Canvas and panel geometry.
-    let fig_h = if opts.show_pull_panel { 7.0 } else { 5.8 };
-    let mut c = Canvas::new(7.4, fig_h);
+    let y_scale = y_scale(&points, &total, bonly_curve.as_deref(), opts.log_y);
+    let mut c = Canvas::new(7.4, if opts.show_pull_panel { 7.0 } else { 5.8 });
     let x_scale = Scale::linear(x_lo, x_hi);
-    let (ax, pull_ax_opt) = if opts.show_pull_panel {
-        let upper = Axes::at(&c, [0.14, 0.34, 0.81, 0.58], x_scale, y_scale);
-        let max_pull = pulls
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .map(f64::abs)
-            .fold(0.0_f64, f64::max);
-        let pull_lim = (max_pull * 1.15).ceil().clamp(3.5, 8.0);
-        let lower = Axes::at(
-            &c,
-            [0.14, 0.11, 0.81, 0.20],
-            x_scale,
-            Scale::linear(-pull_lim, pull_lim),
-        );
-        (upper, Some(lower))
+    let area = if opts.show_pull_panel {
+        [0.14, 0.34, 0.81, 0.58]
     } else {
-        (
-            Axes::at(&c, [0.14, 0.14, 0.81, 0.77], x_scale, y_scale),
-            None,
-        )
+        [0.14, 0.14, 0.81, 0.77]
     };
-
-    let xticks = auto_ticks(&ax.x, ax.width, 12.5, true);
-    let yticks = if opts.log_y {
-        Vec::new()
-    } else {
-        auto_ticks(&ax.y, ax.height, 12.5, false)
-    };
-
-    // ---- Draw Upper Panel ----
+    let ax = Axes::at(&c, area, x_scale, y_scale);
+    let ticks = Ticks::new(&ax, 12.5);
     ax.clip(&mut c);
-    if !opts.log_y {
-        grid(
-            &mut c,
-            &ax,
-            &xticks,
-            &yticks,
-            &Stroke::dotted("#e2e2e2", 0.7),
-        );
-    }
+    ticks.grid(&mut c, &ax, &Stroke::dotted("#e2e2e2", 0.7));
 
-    // Helper to convert curve (x, y) into clipped pixel polyline points.
-    let to_px = |ys: &[f64]| -> Vec<(f64, f64)> {
-        curve_x
-            .iter()
-            .zip(ys)
-            .filter_map(|(&xv, &yv)| {
-                if !yv.is_finite() {
-                    return None;
-                }
-                if opts.log_y {
-                    let clamped = yv.max(y_scale.lo * 0.5);
-                    Some(ax.p(xv, clamped))
-                } else {
-                    Some(ax.p(xv, yv))
-                }
-            })
-            .collect()
-    };
-
-    // 1. Subtle per-component curves.
-    for (ci, comp_y) in comp_curves.iter().enumerate() {
-        let color = COMPONENT_COLORS[ci % COMPONENT_COLORS.len()];
-        let stroke = if components[ci].is_signal {
-            Stroke::dashed(color, 1.5, &[4.0, 2.0, 1.2, 2.0]).alpha(0.85)
+    let mut draw_curve = |ys: &[f64], stroke: &Stroke| {
+        let lowest = if opts.log_y {
+            y_scale.lo * 0.5
         } else {
-            Stroke::dotted(color, 1.5).alpha(0.85)
+            f64::NEG_INFINITY
         };
-        let pts = to_px(comp_y);
-        if pts.len() >= 2 {
-            c.polyline(&pts, &stroke);
-        }
+        let finite = curve_x.iter().zip(ys).filter(|(_, y)| y.is_finite());
+        let points: Vec<(f64, f64)> = finite.map(|(&x, y)| ax.p(x, y.max(lowest))).collect();
+        c.polyline(&points, stroke);
+    };
+    for (i, curve) in component_curves.iter().enumerate() {
+        draw_curve(curve, &component_stroke(i, &components[i]));
     }
-
-    // 2. Dashed B-only curve (if provided).
-    if let Some(bc) = &bonly_curve {
-        let pts = to_px(bc);
-        if pts.len() >= 2 {
-            c.polyline(&pts, &Stroke::dashes("#d62728", 1.9));
-        }
+    let bonly_stroke = Stroke::dashes("#d62728", 1.9);
+    if let Some(curve) = &bonly_curve {
+        draw_curve(curve, &bonly_stroke);
     }
+    let total_stroke = Stroke::solid("#1f77b4", 2.2);
+    draw_curve(&total, &total_stroke);
+    draw_data(&mut c, &ax, &points);
 
-    // 3. Bold solid total S+B fit curve.
-    let tot_pts = to_px(&total_curve);
-    if tot_pts.len() >= 2 {
-        c.polyline(&tot_pts, &Stroke::solid("#1f77b4", 2.2));
+    let mut entries = vec![
+        (Swatch::Point, "Data".to_string()),
+        (Swatch::Line(total_stroke), "Total fit (S+B)".to_string()),
+    ];
+    if bonly_curve.is_some() {
+        entries.push((Swatch::Line(bonly_stroke), "B-only fit".to_string()));
     }
-
-    // 4. Data points with asymmetric Garwood / SumW2 error bars.
-    let err_stroke = Stroke::solid("black", 1.25);
-    for b in 0..n_bins {
-        let xm = 0.5 * (edges[b] + edges[b + 1]);
-        let yv = y_data[b];
-        if opts.log_y && yv <= 0.0 {
-            continue;
-        }
-        let px = ax.px(xm);
-        let py = ax.py(yv);
-        let y_low = (yv - y_err_lo[b]).max(if opts.log_y { y_scale.lo } else { 0.0 });
-        let y_high = yv + y_err_hi[b];
-        // Vertical error bar.
-        c.line((px, ax.py(y_low)), (px, ax.py(y_high)), &err_stroke);
-        // Horizontal bin bar.
-        c.line(
-            (ax.px(edges[b]), py),
-            (ax.px(edges[b + 1]), py),
-            &err_stroke,
-        );
-        // Crisp circular marker.
-        c.marker(px, py, 5.2, "black");
+    for (i, comp) in components.iter().enumerate() {
+        let label = opts.component_labels.get(i).unwrap_or(&comp.name);
+        entries.push((Swatch::Line(component_stroke(i, comp)), label.clone()));
     }
-
-    // 5. Auto-placed legend box (opposite the data center of mass).
-    let place_right = choose_legend_right(&edges, &counts, x_lo, x_hi);
-    draw_parametric_legend(
-        &mut c,
-        &ax,
-        components,
-        bonly_curve.is_some(),
-        opts,
-        place_right,
-    );
-
+    let on_the_right = room_on_the_right(edges, counts.iter().map(|n| n.max(0.0)));
+    draw_parametric_legend(&mut c, &ax, opts.title.as_ref(), &entries, on_the_right);
     c.end_clip();
 
-    // Upper panel frame, ticks, and y-axis label.
     ax.frame(&mut c);
-    let mut upper_x_style = cms_ticks();
-    if opts.show_pull_panel {
-        upper_x_style.labels = false;
-    }
-    let upper_below = draw_ticks(
-        &mut c,
-        &ax,
-        Side::Bottom,
-        &labelled(&xticks),
-        &upper_x_style,
-    );
-    let y_tick_style = cms_ticks();
-    let upper_left = if opts.log_y {
-        draw_ticks(
-            &mut c,
-            &ax,
-            Side::Left,
-            &log_ticks(ax.y.lo, ax.y.hi),
-            &y_tick_style,
-        )
-    } else {
-        draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &y_tick_style)
+    let x_style = TickStyle {
+        labels: !opts.show_pull_panel,
+        ..cms_ticks()
     };
-    ylabel(&mut c, &ax, &opts.y_label, 14.5, upper_left, false);
+    let x_ticks = labelled(&ticks.x);
+    let below = draw_ticks(&mut c, &ax, Side::Bottom, &x_ticks, &x_style);
+    let y_ticks = ticks.labelled_y(&ax);
+    let left = draw_ticks(&mut c, &ax, Side::Left, &y_ticks, &cms_ticks());
+    ylabel(&mut c, &ax, &opts.y_label, 14.5, left, false);
     if !opts.show_pull_panel {
-        xlabel(&mut c, &ax, &opts.x_label, 15.0, upper_below);
+        xlabel(&mut c, &ax, &opts.x_label, 15.0, below);
     }
-
-    // CMS & luminosity headers.
-    c.text(
-        ax.left,
-        ax.top - pt(7.0),
-        &opts.cms_label,
-        &TextStyle::new(15.0),
-    );
-    if let Some(lumi) = &opts.lumi_label {
-        c.text(
-            ax.right(),
-            ax.top - pt(7.0),
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        );
+    header(&mut c, &ax, &opts.cms_label, opts.lumi_label.as_deref());
+    if opts.show_pull_panel {
+        draw_pull_panel(&mut c, edges, &pulls, &x_ticks, &opts.x_label);
     }
-
-    // ---- Draw Lower Pull Panel ----
-    if let Some(pax) = pull_ax_opt {
-        pax.clip(&mut c);
-        // Subtle ±2σ and ±1σ horizontal bands + reference lines.
-        let y_p2 = pax.py(2.0);
-        let y_m2 = pax.py(-2.0);
-        c.rect(
-            pax.left,
-            y_p2,
-            pax.width,
-            (y_m2 - y_p2).max(0.0),
-            "#f5f5f5",
-            0.85,
-            false,
-        );
-        let y_p1 = pax.py(1.0);
-        let y_m1 = pax.py(-1.0);
-        c.rect(
-            pax.left,
-            y_p1,
-            pax.width,
-            (y_m1 - y_p1).max(0.0),
-            "#e8f1fa",
-            0.85,
-            false,
-        );
-        for level in [-2.0_f64, 2.0] {
-            let py = pax.py(level);
-            c.line(
-                (pax.left, py),
-                (pax.right(), py),
-                &Stroke::dashed("#999999", 0.85, &[3.0, 3.0]),
-            );
-        }
-        for level in [-1.0_f64, 1.0] {
-            let py = pax.py(level);
-            c.line(
-                (pax.left, py),
-                (pax.right(), py),
-                &Stroke::dashed("#6c8ebf", 0.9, &[4.0, 2.5]),
-            );
-        }
-        let y0 = pax.py(0.0);
-        c.line(
-            (pax.left, y0),
-            (pax.right(), y0),
-            &Stroke::solid("#444444", 0.9),
-        );
-
-        // Pull bars from y = 0 to pull[b].
-        for b in 0..n_bins {
-            let pv = pulls[b];
-            if !pv.is_finite() {
-                continue;
-            }
-            let x0 = pax.px(edges[b]);
-            let x1 = pax.px(edges[b + 1]);
-            let pad = 0.08 * (x1 - x0);
-            let bx = x0 + pad;
-            let bw = ((x1 - x0) - 2.0 * pad).max(1.0);
-            let yp = pax.py(pv);
-            let (top, h) = if pv >= 0.0 {
-                (yp, (y0 - yp).max(0.5))
-            } else {
-                (y0, (yp - y0).max(0.5))
-            };
-            let fill = if pv.abs() > 2.0 { "#d62728" } else { "#4c78a8" };
-            c.rect(bx, top, bw, h, fill, 0.78, true);
-        }
-        pax.end_clip_helper(&mut c);
-
-        pax.frame(&mut c);
-        let p_style = TickStyle {
-            inward: true,
-            mirror: true,
-            ..TickStyle::new(12.0)
-        };
-        let below = draw_ticks(&mut c, &pax, Side::Bottom, &labelled(&xticks), &p_style);
-        let py_ticks = linear_ticks(pax.y.lo, pax.y.hi, 4);
-        let left = draw_ticks(&mut c, &pax, Side::Left, &labelled(&py_ticks), &p_style);
-        xlabel(&mut c, &pax, &opts.x_label, 15.0, below);
-        ylabel(&mut c, &pax, r"(Data − Fit) / $\sigma$", 11.5, left, false);
-    }
-
     c.save(out_path)
 }
 
-/// Extension trait to keep clip-end calls clean.
-trait EndClipHelper {
-    fn end_clip_helper(&self, canvas: &mut Canvas);
+/// A bin's content as it is drawn, with its error bars.
+struct DataPoint {
+    bin: (f64, f64),
+    y: f64,
+    down: f64,
+    up: f64,
 }
 
-impl EndClipHelper for Axes {
-    fn end_clip_helper(&self, canvas: &mut Canvas) {
-        canvas.end_clip();
+/// The dash-dotted line of a signal component or the dotted one of a background.
+fn component_stroke(i: usize, comp: &ParamComponent) -> Stroke {
+    let color = COMPONENT_COLORS[i % COMPONENT_COLORS.len()];
+    let stroke = if comp.is_signal {
+        Stroke::dashed(color, 1.5, &[4.0, 2.0, 1.2, 2.0])
+    } else {
+        Stroke::dotted(color, 1.5)
+    };
+    stroke.alpha(0.85)
+}
+
+/// A y range that holds the data with their error bars and the curves, with room for the legend.
+fn y_scale(points: &[DataPoint], total: &[f64], bonly: Option<&[f64]>, log: bool) -> Scale {
+    let tops = points.iter().map(|p| p.y + p.up);
+    let curves = total.iter().chain(bonly.unwrap_or_default()).copied();
+    let finite = tops.chain(curves).filter(|y| y.is_finite());
+    let mut highest = finite.fold(0.0, f64::max);
+    if highest <= 0.0 {
+        highest = 1.0;
+    }
+    if !log {
+        return Scale::linear(0.0, highest * 1.32);
+    }
+    let heights = points.iter().map(|p| p.y).chain(total.iter().copied());
+    let positive = heights.filter(|y| y.is_finite() && *y > 0.0);
+    let lowest = positive.fold(f64::INFINITY, f64::min);
+    let lo = if lowest.is_finite() {
+        (lowest * 0.25).min(0.5)
+    } else {
+        0.1
+    };
+    Scale::log(lo, (highest * 12.0).max(lo * 100.0))
+}
+
+fn draw_data(c: &mut Canvas, ax: &Axes, points: &[DataPoint]) {
+    let stroke = Stroke::solid("black", 1.25);
+    for point in points.iter().filter(|p| !ax.y.log || p.y > 0.0) {
+        let (lo, hi) = point.bin;
+        let (x, y) = ax.p(0.5 * (lo + hi), point.y);
+        let low = (point.y - point.down).max(ax.y.lo);
+        c.line((x, ax.py(low)), (x, ax.py(point.y + point.up)), &stroke);
+        c.line((ax.px(lo), y), (ax.px(hi), y), &stroke);
+        c.marker(x, y, 5.2, "black");
     }
 }
 
-fn choose_legend_right(edges: &[f64], counts: &[f64], x_lo: f64, x_hi: f64) -> bool {
-    let mut sum_w = 0.0_f64;
-    let mut sum_x = 0.0_f64;
-    for (b, &cnt) in counts.iter().enumerate() {
-        let mid = 0.5 * (edges[b] + edges[b + 1]);
-        sum_w += cnt.max(0.0);
-        sum_x += cnt.max(0.0) * mid;
+/// The panel below the fit: a bar per bin from zero to its pull, over bands at one and two standard deviations.
+fn draw_pull_panel(
+    c: &mut Canvas,
+    edges: &[f64],
+    pulls: &[f64],
+    x_ticks: &[(f64, Option<String>, bool)],
+    x_label: &str,
+) {
+    let finite = pulls.iter().copied().filter(|v| v.is_finite());
+    let largest = finite.map(f64::abs).fold(0.0, f64::max);
+    let limit = (largest * 1.15).ceil().clamp(3.5, 8.0);
+    let ax = Axes::at(
+        c,
+        [0.14, 0.11, 0.81, 0.20],
+        Scale::linear(edges[0], edges[edges.len() - 1]),
+        Scale::linear(-limit, limit),
+    );
+    ax.clip(c);
+    for (level, color) in [(2.0, "#f5f5f5"), (1.0, "#e8f1fa")] {
+        let (top, bottom) = (ax.py(level), ax.py(-level));
+        c.rect(ax.left, top, ax.width, bottom - top, color, 0.85, false);
     }
-    if sum_w <= 0.0 {
-        return true;
+    let two_sigma = Stroke::dashed("#999999", 0.85, &[3.0, 3.0]);
+    let one_sigma = Stroke::dashed("#6c8ebf", 0.9, &[4.0, 2.5]);
+    for (level, stroke) in [(2.0, two_sigma), (1.0, one_sigma)] {
+        ax.horizontal(c, -level, &stroke);
+        ax.horizontal(c, level, &stroke);
     }
-    let com = (sum_x / sum_w - x_lo) / (x_hi - x_lo);
-    com <= 0.55
+    ax.horizontal(c, 0.0, &Stroke::solid("#444444", 0.9));
+    for (bin, &pull) in edges.windows(2).zip(pulls) {
+        if !pull.is_finite() {
+            continue;
+        }
+        let (left, right) = (ax.px(bin[0]), ax.px(bin[1]));
+        let pad = 0.08 * (right - left);
+        let width = ((right - left) - 2.0 * pad).max(1.0);
+        let top = ax.py(pull.max(0.0));
+        let height = (ax.py(pull.min(0.0)) - top).max(0.5);
+        let fill = if pull.abs() > 2.0 {
+            "#d62728"
+        } else {
+            "#4c78a8"
+        };
+        c.rect(left + pad, top, width, height, fill, 0.78, true);
+    }
+    c.end_clip();
+
+    ax.frame(c);
+    let style = TickStyle {
+        inward: true,
+        mirror: true,
+        ..TickStyle::new(12.0)
+    };
+    let below = draw_ticks(c, &ax, Side::Bottom, x_ticks, &style);
+    let y_ticks = labelled(&linear_ticks(ax.y.lo, ax.y.hi, 4));
+    let left = draw_ticks(c, &ax, Side::Left, &y_ticks, &style);
+    xlabel(c, &ax, x_label, 15.0, below);
+    ylabel(c, &ax, r"(Data − Fit) / $\sigma$", 11.5, left, false);
 }
 
 fn draw_parametric_legend(
     c: &mut Canvas,
     ax: &Axes,
-    components: &[ParamComponent],
-    has_bonly: bool,
-    opts: &ParametricPlotOptions,
-    place_right: bool,
+    title: Option<&String>,
+    entries: &[(Swatch, String)],
+    on_the_right: bool,
 ) {
-    enum EntryKind {
-        Data,
-        Line(Stroke),
-    }
-
-    let mut items: Vec<(EntryKind, String)> = vec![
-        (EntryKind::Data, "Data".to_string()),
-        (
-            EntryKind::Line(Stroke::solid("#1f77b4", 2.2)),
-            "Total fit (S+B)".to_string(),
-        ),
-    ];
-    if has_bonly {
-        items.push((
-            EntryKind::Line(Stroke::dashes("#d62728", 1.9)),
-            "B-only fit".to_string(),
-        ));
-    }
-    for (ci, comp) in components.iter().enumerate() {
-        let label = opts
-            .component_labels
-            .get(ci)
-            .cloned()
-            .unwrap_or_else(|| comp.name.clone());
-        let color = COMPONENT_COLORS[ci % COMPONENT_COLORS.len()];
-        let stroke = if comp.is_signal {
-            Stroke::dashed(color, 1.5, &[4.0, 2.0, 1.2, 2.0]).alpha(0.85)
-        } else {
-            Stroke::dotted(color, 1.5).alpha(0.85)
-        };
-        items.push((EntryKind::Line(stroke), label));
-    }
-
-    let font_size = 10.5;
-    let pad = pt(6.5);
-    let row_h = pt(font_size * 1.48);
-    let swatch_w = pt(18.0);
-    let gap = pt(6.0);
-
-    let title_w = opts
-        .title
-        .as_deref()
-        .map_or(0.0, |t| measure(t, font_size).0);
-    let max_item_w = items
-        .iter()
-        .map(|(_, l)| swatch_w + gap + measure(l, font_size).0)
-        .fold(0.0_f64, f64::max);
-    let box_w = (title_w.max(max_item_w) + 2.0 * pad).min(ax.width * 0.52);
-    let title_rows = usize::from(opts.title.is_some());
-    let box_h = 2.0 * pad + (items.len() + title_rows) as f64 * row_h;
-
-    let margin = pt(8.0);
-    let bx = if place_right {
-        ax.right() - box_w - margin
+    let legend = Legend {
+        size: 10.5,
+        row: pt(10.5 * 1.48),
+        swatch: pt(18.0),
+        gap: pt(6.0),
+    };
+    let title = title.map_or(&[][..], std::slice::from_ref);
+    let (pad, margin) = (pt(6.5), pt(8.0));
+    let content = super::axes::widest(title, legend.size).max(legend.width(entries));
+    let width = (content + 2.0 * pad).min(ax.width * 0.52);
+    let height = 2.0 * pad + (entries.len() + title.len()) as f64 * legend.row;
+    let left = if on_the_right {
+        ax.right() - width - margin
     } else {
         ax.left + margin
     };
-    let by = ax.top + margin;
-
-    c.rect(bx, by, box_w, box_h, "white", 0.88, false);
-    c.polyline(
-        &[
-            (bx, by),
-            (bx + box_w, by),
-            (bx + box_w, by + box_h),
-            (bx, by + box_h),
-            (bx, by),
-        ],
-        &Stroke::solid("#d0d0d0", 0.8),
-    );
-
-    let mut y = by + pad + 0.5 * row_h;
-    if let Some(title) = &opts.title {
-        c.text(
-            bx + pad,
-            y,
-            title,
-            &TextStyle::new(font_size).align(HAlign::Left, VAlign::Center),
-        );
-        y += row_h;
-    }
-
-    let lx = bx + pad;
-    for (kind, label) in &items {
-        match kind {
-            EntryKind::Data => {
-                let cx = lx + 0.5 * swatch_w;
-                let s = Stroke::solid("black", 1.2);
-                c.line((lx + pt(2.0), y), (lx + swatch_w - pt(2.0), y), &s);
-                c.line((cx, y - pt(4.0)), (cx, y + pt(4.0)), &s);
-                c.marker(cx, y, 4.8, "black");
-            }
-            EntryKind::Line(stroke) => {
-                c.line((lx, y), (lx + swatch_w, y), stroke);
-            }
-        }
-        c.text(
-            lx + swatch_w + gap,
-            y,
-            label,
-            &TextStyle::new(font_size).align(HAlign::Left, VAlign::Center),
-        );
-        y += row_h;
-    }
+    let top = ax.top + margin;
+    c.card(left, top, width, height, 0.88, "#d0d0d0");
+    let first = (left + pad, top + pad + 0.5 * legend.row);
+    let next = text_lines(c, first, HAlign::Left, title, legend.size, legend.row);
+    legend.draw(c, left + pad, next, entries);
 }

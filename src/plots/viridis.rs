@@ -260,9 +260,17 @@ pub const VIRIDIS: [[u8; 3]; 256] = [
     [253, 231, 37],
 ];
 
-/// The colour of `t` in [0, 1], as matplotlib picks it (the entry floor(256 t), the last for t = 1), as `#rrggbb`.
-pub fn color(t: f64) -> String {
-    let i = ((t * 256.0).floor().max(0.0) as usize).min(255);
-    let [r, g, b] = VIRIDIS[i];
+/// The entry of `t` in [0, 1], as matplotlib picks it: floor(256 t), the last for t = 1.
+pub fn rgb(t: f64) -> [u8; 3] {
+    VIRIDIS[((t * 256.0).floor().max(0.0) as usize).min(255)]
+}
+
+/// Entry `i` as `#rrggbb`.
+pub fn color(i: usize) -> String {
+    hex(VIRIDIS[i])
+}
+
+/// A colour as `#rrggbb`.
+pub fn hex([r, g, b]: [u8; 3]) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }

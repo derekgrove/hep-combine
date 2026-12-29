@@ -20,9 +20,11 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::axes::{auto_ticks, draw_ticks, grid, labelled, xlabel, ylabel, Axes, Scale, Side};
-use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::{cms_ticks, CMS_TEXT};
+use super::axes::{header, widest, Axes, Scale, Ticks};
+use super::canvas::{pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
+use super::legend::{text_lines, Legend, Swatch};
+use super::spline::CubicSpline;
+use super::CMS_TEXT;
 use crate::pyfmt::g;
 use crate::roots::brentq;
 
@@ -261,28 +263,23 @@ impl ScanSummary {
 
     /// All 68% CL allowed intervals (primary plus any disjoint secondary intervals), sorted left-to-right.
     pub fn all_1sigma_intervals(&self) -> Vec<LevelInterval> {
-        let mut all = Vec::with_capacity(1 + self.secondary_1sigma.len());
-        all.push(self.ci_1sigma);
-        all.extend(self.secondary_1sigma.iter().copied());
-        all.sort_by(|a, b| interval_left_key(a).total_cmp(&interval_left_key(b)));
-        all
+        left_to_right(self.ci_1sigma, &self.secondary_1sigma)
     }
 
     /// All 95% CL allowed intervals (primary plus any disjoint secondary intervals), sorted left-to-right.
     pub fn all_95_intervals(&self) -> Vec<LevelInterval> {
-        let mut all = Vec::with_capacity(1 + self.secondary_95.len());
-        all.push(self.ci_95);
-        all.extend(self.secondary_95.iter().copied());
-        all.sort_by(|a, b| interval_left_key(a).total_cmp(&interval_left_key(b)));
-        all
+        left_to_right(self.ci_95, &self.secondary_95)
     }
 }
 
-fn interval_left_key(iv: &LevelInterval) -> f64 {
-    match iv.lo {
+fn left_to_right(primary: LevelInterval, secondary: &[LevelInterval]) -> Vec<LevelInterval> {
+    let left = |iv: &LevelInterval| match iv.lo {
         Crossing::Crossed(x) => x,
         Crossing::Unbounded { edge, .. } => edge,
-    }
+    };
+    let mut all = [&[primary], secondary].concat();
+    all.sort_by(|a, b| left(a).total_cmp(&left(b)));
+    all
 }
 
 /// One quadrature-decomposed uncertainty component from `--breakdown` overlays.
@@ -371,7 +368,8 @@ struct PreparedCurve {
     clean: Vec<(f64, f64)>,
     interp: Interpolator,
     summary: ScanSummary,
-    color: String,
+    /// What is subtracted from the curve: its minimum when the scan is re-zeroed.
+    shift: f64,
     stroke: Stroke,
 }
 
@@ -390,55 +388,46 @@ pub fn plot_scan(
         let clean = clean_points(curve)?;
         let interp = Interpolator::new(&clean);
         let summary = summarize_curve(&curve.label, &clean, &interp, opts.rezero_minimum);
-        let color = curve
-            .color
-            .clone()
-            .unwrap_or_else(|| CURVE_COLORS[idx % CURVE_COLORS.len()].to_string());
-        let style = curve
-            .style
-            .unwrap_or(DEFAULT_STYLES[idx % DEFAULT_STYLES.len()]);
+        let default_color = CURVE_COLORS[idx % CURVE_COLORS.len()];
+        let color = curve.color.as_deref().unwrap_or(default_color);
+        let default_style = DEFAULT_STYLES[idx % DEFAULT_STYLES.len()];
         let width = if idx == 0 { 2.2 } else { 2.0 };
-        let stroke = style.stroke(&color, width);
         prepared.push(PreparedCurve {
+            stroke: curve.style.unwrap_or(default_style).stroke(color, width),
+            shift: if opts.rezero_minimum {
+                summary.best_y
+            } else {
+                0.0
+            },
             clean,
             interp,
             summary,
-            color,
-            stroke,
         });
     }
 
     let summaries: Vec<ScanSummary> = prepared.iter().map(|p| p.summary.clone()).collect();
     let breakdown = compute_breakdown(&summaries, &opts.breakdown_labels);
 
-    // Axis bounds.
-    let (auto_x_min, auto_x_max) = prepared
-        .iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
-            (lo.min(p.summary.x_min), hi.max(p.summary.x_max))
-        });
-    let (x_lo, x_hi) = opts.x_range.unwrap_or((auto_x_min, auto_x_max));
+    let (x_lo, x_hi) = opts.x_range.unwrap_or_else(|| {
+        let lows = summaries.iter().map(|s| s.x_min);
+        let highs = summaries.iter().map(|s| s.x_max);
+        (
+            lows.fold(f64::INFINITY, f64::min),
+            highs.fold(f64::NEG_INFINITY, f64::max),
+        )
+    });
     if !(x_lo.is_finite() && x_hi.is_finite() && x_hi > x_lo) {
         return Err(format!("plot_scan: invalid x-axis range [{x_lo}, {x_hi}]"));
     }
-
-    let mut observed_y_max = 0.0f64;
-    for p in &prepared {
-        let shift = if opts.rezero_minimum {
-            p.summary.best_y
-        } else {
-            0.0
-        };
-        for &(x, y) in &p.clean {
-            if x >= x_lo && x <= x_hi {
-                observed_y_max = observed_y_max.max(y - shift);
-            }
-        }
-    }
+    let in_range = |x: f64| x >= x_lo && x <= x_hi;
     let y_hi = opts.y_max.unwrap_or_else(|| {
         // Leave headroom above the 2-sigma line (3.8415) for the top legend & annotation box.
-        let base = observed_y_max.clamp(4.5, 12.0);
-        (base * 1.32).max(6.5)
+        let heights = prepared.iter().flat_map(|p| {
+            let visible = p.clean.iter().filter(|(x, _)| in_range(*x));
+            visible.map(|(_, y)| y - p.shift)
+        });
+        let highest = heights.fold(0.0, f64::max).clamp(4.5, 12.0);
+        (highest * 1.32).max(6.5)
     });
     if !(y_hi.is_finite() && y_hi > 0.0) {
         return Err(format!("plot_scan: invalid y_max {y_hi}"));
@@ -471,7 +460,6 @@ pub fn plot_scan(
         math_lines.push(title.clone());
     }
 
-    // Draw figure.
     let mut c = Canvas::new(7.0, 6.0);
     let ax = Axes::at(
         &c,
@@ -479,130 +467,66 @@ pub fn plot_scan(
         Scale::linear(x_lo, x_hi),
         Scale::linear(0.0, y_hi),
     );
-
-    let xticks = auto_ticks(&ax.x, ax.width, 13.0, true);
-    let yticks = auto_ticks(&ax.y, ax.height, 13.0, false);
-
+    let ticks = Ticks::new(&ax, 13.0);
     ax.clip(&mut c);
-    grid(
-        &mut c,
-        &ax,
-        &xticks,
-        &yticks,
-        &Stroke::dotted("#cccccc", 0.7),
-    );
+    ticks.grid(&mut c, &ax, &Stroke::dotted("#cccccc", 0.7));
 
     // Horizontal 68% CL (1-sigma, 1.0) and 95% CL (3.8415) reference lines (`VAL-20`).
-    let ref_stroke = Stroke::dashed("#666666", 1.1, &[4.0, 3.0]);
-    for (level, label) in [(LEVEL_1SIGMA, r"68% CL ($1\sigma$)"), (LEVEL_95, "95% CL")] {
-        if level < y_hi {
-            let py = ax.py(level);
-            c.line((ax.left, py), (ax.right(), py), &ref_stroke);
-            c.text(
-                ax.right() - pt(5.0),
-                py - pt(3.0),
-                label,
-                &TextStyle::new(9.5)
-                    .color("#555555")
-                    .align(HAlign::Right, VAlign::Bottom)
-                    .halo(2.0),
-            );
-        }
-    }
+    let levels = [(LEVEL_1SIGMA, r"68% CL ($1\sigma$)"), (LEVEL_95, "95% CL")];
+    draw_levels(&mut c, &ax, "#666666", levels);
 
-    // Subtle vertical drop-lines for primary and secondary 68% CL crossings (`VAL-11`).
-    let drop_stroke = Stroke::dotted("#888888", 1.0);
-    for iv in std::iter::once(&primary.ci_1sigma).chain(&primary.secondary_1sigma) {
-        for crossing in [iv.lo, iv.hi] {
-            if let Crossing::Crossed(xc) = crossing {
-                if xc >= x_lo && xc <= x_hi && LEVEL_1SIGMA <= y_hi {
-                    c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_1SIGMA), &drop_stroke);
-                }
+    // Subtle vertical drop-lines for the primary and secondary 68% CL crossings, and the secondary 95% CL ones
+    // (`VAL-11`).
+    let mut drop_lines = |intervals: &[LevelInterval], level: f64, stroke: Stroke| {
+        for crossing in intervals.iter().flat_map(|iv| [iv.lo, iv.hi]) {
+            if let Some(x) = crossing.crossed().filter(|x| in_range(*x) && level <= y_hi) {
+                c.line(ax.p(x, 0.0), ax.p(x, level), &stroke);
             }
         }
-    }
-    if !primary.secondary_95.is_empty() && LEVEL_95 <= y_hi {
-        let drop95 = Stroke::dotted("#aaaaaa", 0.9);
-        for iv in &primary.secondary_95 {
-            for crossing in [iv.lo, iv.hi] {
-                if let Crossing::Crossed(xc) = crossing {
-                    if xc >= x_lo && xc <= x_hi {
-                        c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_95), &drop95);
-                    }
-                }
-            }
-        }
-    }
+    };
+    let drop_68 = Stroke::dotted("#888888", 1.0);
+    drop_lines(&[primary.ci_1sigma], LEVEL_1SIGMA, drop_68.clone());
+    drop_lines(&primary.secondary_1sigma, LEVEL_1SIGMA, drop_68);
+    let drop_95 = Stroke::dotted("#aaaaaa", 0.9);
+    drop_lines(&primary.secondary_95, LEVEL_95, drop_95);
 
     // Smooth densely sampled curves (draw secondary overlays first, primary on top).
-    let n_dense = 320usize;
+    const SAMPLES: usize = 320;
     for p in prepared.iter().rev() {
-        let shift = if opts.rezero_minimum {
-            p.summary.best_y
-        } else {
-            0.0
-        };
-        let seg_lo = p.summary.x_min.max(x_lo);
-        let seg_hi = p.summary.x_max.min(x_hi);
-        if seg_hi > seg_lo {
-            let mut poly = Vec::with_capacity(n_dense);
-            for i in 0..n_dense {
-                let x = seg_lo + (seg_hi - seg_lo) * (i as f64) / ((n_dense - 1) as f64);
-                let y = (p.interp.eval(x) - shift).max(0.0);
-                poly.push(ax.p(x, y));
-            }
-            c.polyline(&poly, &p.stroke);
+        let lo = p.summary.x_min.max(x_lo);
+        let hi = p.summary.x_max.min(x_hi);
+        if hi > lo {
+            let x = |i: usize| lo + (hi - lo) * (i as f64) / ((SAMPLES - 1) as f64);
+            let height = |x: f64| (p.interp.eval(x) - p.shift).max(0.0);
+            let curve: Vec<(f64, f64)> = (0..SAMPLES).map(|i| ax.p(x(i), height(x(i)))).collect();
+            c.polyline(&curve, &p.stroke);
         }
         if opts.show_points {
-            for &(x, y) in &p.clean {
-                if x >= x_lo && x <= x_hi {
-                    c.marker(ax.px(x), ax.py((y - shift).max(0.0)), 4.0, &p.color);
-                }
+            for &(x, y) in p.clean.iter().filter(|(x, _)| in_range(*x)) {
+                let (px, py) = ax.p(x, (y - p.shift).max(0.0));
+                c.marker(px, py, 4.0, &p.stroke.color);
             }
         }
     }
 
-    // Primary minimum marker.
-    if primary.best_x >= x_lo && primary.best_x <= x_hi {
-        let y0 = if opts.rezero_minimum {
-            0.0
-        } else {
-            primary.best_y.max(0.0)
-        };
-        c.marker(ax.px(primary.best_x), ax.py(y0), 5.5, &prepared[0].color);
+    if in_range(primary.best_x) {
+        let (px, py) = ax.p(
+            primary.best_x,
+            (primary.best_y - prepared[0].shift).max(0.0),
+        );
+        c.marker(px, py, 5.5, &prepared[0].stroke.color);
     }
 
-    // Top annotation + legend card (centered near top inside axes frame).
     draw_scan_header_box(&mut c, &ax, &math_lines, &prepared);
-
     c.end_clip();
 
-    // Frame, ticks, and axis titles.
-    ax.frame(&mut c);
-    let tick_style = cms_ticks();
-    let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &tick_style);
-    let left = draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &tick_style);
-    let x_label = opts.x_title.as_deref().unwrap_or(&opts.poi);
-    let y_label = opts
-        .y_title
-        .as_deref()
-        .unwrap_or(r"$-2\Delta\mathrm{ln}\,L$");
-    xlabel(&mut c, &ax, x_label, 16.0, below);
-    ylabel(&mut c, &ax, y_label, 16.0, left, false);
-
-    // CMS & luminosity headers.
+    let titles = [
+        opts.x_title.as_deref().unwrap_or(&opts.poi),
+        opts.y_title.as_deref().unwrap_or(super::DELTA_NLL_TITLE),
+    ];
+    ticks.finish(&mut c, &ax, titles, 16.0);
     let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
-    if !cms.is_empty() {
-        c.text(ax.left, ax.top - pt(7.0), cms, &TextStyle::new(15.0));
-    }
-    if let Some(lumi) = &opts.lumi {
-        c.text(
-            ax.right(),
-            ax.top - pt(7.0),
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        );
-    }
+    header(&mut c, &ax, cms, opts.lumi.as_deref());
 
     c.save(out)?;
     Ok(ScanPlotResult {
@@ -612,84 +536,57 @@ pub fn plot_scan(
     })
 }
 
+/// A dashed line at each level inside the axes, labelled at its right end.
+pub(super) fn draw_levels(c: &mut Canvas, ax: &Axes, color: &str, levels: [(f64, &str); 2]) {
+    let stroke = Stroke::dashed(color, 1.1, &[4.0, 3.0]);
+    let style = TextStyle::new(9.5)
+        .color("#555555")
+        .align(HAlign::Right, VAlign::Bottom)
+        .halo(2.0);
+    for (level, label) in levels {
+        if level < ax.y.hi {
+            ax.horizontal(c, level, &stroke);
+            c.text(ax.right() - pt(5.0), ax.py(level) - pt(3.0), label, &style);
+        }
+    }
+}
+
+/// The card with the results and the curves' legend, centred below the top of the axes.
 fn draw_scan_header_box(
     c: &mut Canvas,
     ax: &Axes,
     math_lines: &[String],
     prepared: &[PreparedCurve],
 ) {
-    let text_size = 10.5;
-    let legend_size = 10.0;
+    let (size, row) = (10.5, pt(10.5 * 1.48));
+    let legend = Legend {
+        size: 10.0,
+        row: pt(10.0 * 1.45),
+        swatch: pt(20.0),
+        gap: pt(6.0),
+    };
+    let entries: Vec<(Swatch, String)> = if prepared.len() > 1
+        || !prepared[0].summary.label.is_empty()
+    {
+        let entry = |p: &PreparedCurve| (Swatch::Line(p.stroke.clone()), p.summary.label.clone());
+        prepared.iter().map(entry).collect()
+    } else {
+        Vec::new()
+    };
     let pad = pt(7.0);
-    let line_h = pt(text_size * 1.48);
-    let leg_h = pt(legend_size * 1.45);
-    let swatch_w = pt(20.0);
-    let swatch_gap = pt(6.0);
+    let gap = if entries.is_empty() { 0.0 } else { pt(4.0) };
+    let content = widest(math_lines, size).max(legend.width(&entries));
+    let width = (content + 2.0 * pad).min(ax.width - 2.0 * pt(6.0));
+    let height =
+        2.0 * pad + math_lines.len() as f64 * row + gap + entries.len() as f64 * legend.row;
+    let left = ax.left + (ax.width - width) / 2.0;
+    let top = ax.top + pt(8.0);
+    c.card(left, top, width, height, 0.88, "#cccccc");
 
-    let max_text_w = math_lines
-        .iter()
-        .map(|l| measure(l, text_size).0)
-        .fold(0.0f64, f64::max);
-    let show_legend = prepared.len() > 1 || !prepared[0].summary.label.is_empty();
-    let max_leg_w = if show_legend {
-        prepared
-            .iter()
-            .map(|p| swatch_w + swatch_gap + measure(&p.summary.label, legend_size).0)
-            .fold(0.0f64, f64::max)
-    } else {
-        0.0
-    };
-
-    let content_w = max_text_w.max(max_leg_w);
-    let n_leg = if show_legend { prepared.len() } else { 0 };
-    let gap_between = if !math_lines.is_empty() && n_leg > 0 {
-        pt(4.0)
-    } else {
-        0.0
-    };
-    let box_w = (content_w + 2.0 * pad).min(ax.width - 2.0 * pt(6.0));
-    let box_h = 2.0 * pad + math_lines.len() as f64 * line_h + gap_between + n_leg as f64 * leg_h;
-    let bx = ax.left + (ax.width - box_w) / 2.0;
-    let by = ax.top + pt(8.0);
-
-    // Semi-transparent white card with thin light-gray border.
-    c.rect(bx, by, box_w, box_h, "white", 0.88, false);
-    c.polyline(
-        &[
-            (bx, by),
-            (bx + box_w, by),
-            (bx + box_w, by + box_h),
-            (bx, by + box_h),
-            (bx, by),
-        ],
-        &Stroke::solid("#cccccc", 0.8),
-    );
-
-    let mut y = by + pad + 0.5 * line_h;
-    for line in math_lines {
-        c.text(
-            bx + box_w / 2.0,
-            y,
-            line,
-            &TextStyle::new(text_size).align(HAlign::Center, VAlign::Center),
-        );
-        y += line_h;
-    }
-
-    if show_legend {
-        y += gap_between + 0.5 * (leg_h - line_h);
-        let lx = bx + pad;
-        for p in prepared {
-            c.line((lx, y), (lx + swatch_w, y), &p.stroke);
-            c.text(
-                lx + swatch_w + swatch_gap,
-                y,
-                &p.summary.label,
-                &TextStyle::new(legend_size).align(HAlign::Left, VAlign::Center),
-            );
-            y += leg_h;
-        }
-    }
+    let first = (left + width / 2.0, top + pad + 0.5 * row);
+    let next = text_lines(c, first, HAlign::Center, math_lines, size, row);
+    let first_entry = next + (gap + 0.5 * (legend.row - row));
+    legend.draw(c, left + pad, first_entry, &entries);
 }
 
 /// Filter, sort, and deduplicate `(x, y)` points (keeping minimum `y` on duplicate `x`).
@@ -745,29 +642,21 @@ enum Interpolator {
 
 impl Interpolator {
     fn new(pts: &[(f64, f64)]) -> Self {
-        let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-        if let Some(spline) = CubicSpline::not_a_knot(pts) {
-            // Guard against severe Runge oscillation dipping far below the input grid minimum.
-            let mut bad = false;
-            for seg in 0..pts.len() - 1 {
-                let (x0, x1) = (pts[seg].0, pts[seg + 1].0);
-                for k in 1..8 {
-                    let x = x0 + (x1 - x0) * (k as f64 / 8.0);
-                    let y = spline.eval(x);
-                    if !y.is_finite() || y < min_y - 0.5 {
-                        bad = true;
-                        break;
-                    }
-                }
-                if bad {
-                    break;
-                }
-            }
-            if !bad {
-                return Interpolator::Spline(spline);
-            }
+        let (x, y): (Vec<f64>, Vec<f64>) = pts.iter().copied().unzip();
+        let lowest = y.iter().copied().fold(f64::INFINITY, f64::min);
+        // Guard against severe Runge oscillation dipping far below the input grid minimum.
+        let follows_the_points = |spline: &CubicSpline| {
+            x.windows(2).all(|w| {
+                (1..8).all(|k| {
+                    let y = spline.eval(w[0] + (w[1] - w[0]) * (k as f64 / 8.0));
+                    y.is_finite() && y >= lowest - 0.5
+                })
+            })
+        };
+        match CubicSpline::not_a_knot(&x, &y).filter(follows_the_points) {
+            Some(spline) => Interpolator::Spline(spline),
+            None => Interpolator::Linear(pts.to_vec()),
         }
-        Interpolator::Linear(pts.to_vec())
     }
 
     fn eval(&self, x: f64) -> f64 {
@@ -778,40 +667,30 @@ impl Interpolator {
     }
 
     fn find_minimum(&self, pts: &[(f64, f64)]) -> (f64, f64) {
-        let mut best = pts[0];
-        for &p in pts.iter().skip(1) {
-            if p.1 < best.1 {
-                best = p;
+        let lower = |best: (f64, f64), p: (f64, f64)| if p.1 < best.1 { p } else { best };
+        let mut best = pts[1..].iter().copied().fold(pts[0], lower);
+        let Interpolator::Spline(spline) = self else {
+            return best;
+        };
+        for (i, knots) in spline.x.windows(2).enumerate() {
+            let (b, c, d) = spline.coefficients(i);
+            // Stationary points of S'(t) = 3 d t^2 + 2 c t + b = 0 inside the segment, using the
+            // cancellation-free Citardauq formula so near-parabolic segments (|d| ~ 1e-13) stay exact.
+            let discriminant = c * c - 3.0 * b * d;
+            if discriminant < 0.0 {
+                continue;
             }
-        }
-        if let Interpolator::Spline(s) = self {
-            for seg in 0..s.x.len() - 1 {
-                let h = s.x[seg + 1] - s.x[seg];
-                let (b, c, d) = (s.b[seg], s.c[seg], s.d[seg]);
-                // Stationary points of S'(t) = 3 d t^2 + 2 c t + b = 0 inside (0, h), using the
-                // cancellation-free Citardauq formula so near-parabolic segments (|d| ~ 1e-13) stay exact.
-                let mut candidates = Vec::with_capacity(2);
-                let disc = c * c - 3.0 * b * d;
-                if disc >= 0.0 {
-                    let root = disc.sqrt();
-                    let q = -(c + c.signum() * root);
-                    if q.abs() > 1e-15 {
-                        candidates.push(b / q);
-                    }
-                    if d.abs() > 1e-15 {
-                        candidates.push(q / (3.0 * d));
-                    } else if c.abs() > 1e-15 {
-                        candidates.push(-b / (2.0 * c));
-                    }
-                }
-                for t in candidates {
-                    if t > 0.0 && t < h {
-                        let x = s.x[seg] + t;
-                        let y = s.eval(x);
-                        if y.is_finite() && y < best.1 {
-                            best = (x, y);
-                        }
-                    }
+            let q = -(c + c.signum() * discriminant.sqrt());
+            let first = (q.abs() > 1e-15).then(|| b / q);
+            let second = if d.abs() > 1e-15 {
+                Some(q / (3.0 * d))
+            } else {
+                (c.abs() > 1e-15).then(|| -b / (2.0 * c))
+            };
+            for t in [first, second].into_iter().flatten() {
+                if t > 0.0 && t < knots[1] - knots[0] {
+                    let x = knots[0] + t;
+                    best = lower(best, (x, spline.eval(x)));
                 }
             }
         }
@@ -820,147 +699,16 @@ impl Interpolator {
 }
 
 fn eval_linear(pts: &[(f64, f64)], x: f64) -> f64 {
+    let last = pts.len() - 1;
     if x <= pts[0].0 {
         return pts[0].1;
     }
-    let last = pts.len() - 1;
     if x >= pts[last].0 {
         return pts[last].1;
     }
-    let idx = pts
-        .partition_point(|p| p.0 < x)
-        .saturating_sub(1)
-        .min(last - 1);
-    let (x0, y0) = pts[idx];
-    let (x1, y1) = pts[idx + 1];
-    let frac = (x - x0) / (x1 - x0);
-    y0 + frac * (y1 - y0)
-}
-
-/// Not-a-knot cubic spline ($C^2$, exact on all polynomials up to degree 3).
-struct CubicSpline {
-    x: Vec<f64>,
-    a: Vec<f64>,
-    b: Vec<f64>,
-    c: Vec<f64>,
-    d: Vec<f64>,
-}
-
-impl CubicSpline {
-    fn not_a_knot(pts: &[(f64, f64)]) -> Option<Self> {
-        let n = pts.len();
-        if n < 2 {
-            return None;
-        }
-        let x: Vec<f64> = pts.iter().map(|p| p.0).collect();
-        let y: Vec<f64> = pts.iter().map(|p| p.1).collect();
-        let h: Vec<f64> = x.windows(2).map(|w| w[1] - w[0]).collect();
-        if h.iter().any(|&hi| hi <= 0.0 || !hi.is_finite()) {
-            return None;
-        }
-        let delta: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / h[i]).collect();
-
-        if n == 2 {
-            return Some(CubicSpline {
-                x,
-                a: vec![y[0]],
-                b: vec![delta[0]],
-                c: vec![0.0],
-                d: vec![0.0],
-            });
-        }
-        if n == 3 {
-            let c = (delta[1] - delta[0]) / (h[0] + h[1]);
-            return Some(CubicSpline {
-                x,
-                a: vec![y[0], y[1]],
-                b: vec![delta[0] - c * h[0], delta[0] + c * h[0]],
-                c: vec![c, c],
-                d: vec![0.0, 0.0],
-            });
-        }
-
-        // Solve the (n - 2) x (n - 2) tridiagonal system for interior second derivatives m[1..n-1].
-        let k = n - 2;
-        let mut lower = vec![0.0; k];
-        let mut diag = vec![0.0; k];
-        let mut upper = vec![0.0; k];
-        let mut rhs = vec![0.0; k];
-
-        for j in 0..k {
-            let i = j + 1; // knot index 1..n-2
-            rhs[j] = 6.0 * (delta[i] - delta[i - 1]);
-            if j == 0 {
-                diag[0] = (h[0] + h[1]) * (h[0] + 2.0 * h[1]) / h[1];
-                upper[0] = (h[1] * h[1] - h[0] * h[0]) / h[1];
-            } else if j == k - 1 {
-                lower[j] = (h[n - 3] * h[n - 3] - h[n - 2] * h[n - 2]) / h[n - 3];
-                diag[j] = (h[n - 3] + h[n - 2]) * (2.0 * h[n - 3] + h[n - 2]) / h[n - 3];
-            } else {
-                lower[j] = h[i - 1];
-                diag[j] = 2.0 * (h[i - 1] + h[i]);
-                upper[j] = h[i];
-            }
-        }
-
-        let inner_m = solve_tridiagonal(&lower, &diag, &upper, &rhs)?;
-        let mut m = vec![0.0; n];
-        m[1..n - 1].copy_from_slice(&inner_m);
-        m[0] = ((h[0] + h[1]) * m[1] - h[0] * m[2]) / h[1];
-        m[n - 1] = ((h[n - 3] + h[n - 2]) * m[n - 2] - h[n - 2] * m[n - 3]) / h[n - 3];
-
-        let mut a = Vec::with_capacity(n - 1);
-        let mut b = Vec::with_capacity(n - 1);
-        let mut c = Vec::with_capacity(n - 1);
-        let mut d = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            a.push(y[i]);
-            b.push(delta[i] - h[i] * (2.0 * m[i] + m[i + 1]) / 6.0);
-            c.push(0.5 * m[i]);
-            d.push((m[i + 1] - m[i]) / (6.0 * h[i]));
-        }
-        Some(CubicSpline { x, a, b, c, d })
-    }
-
-    fn eval(&self, x: f64) -> f64 {
-        let last = self.x.len() - 1;
-        let clamped = x.clamp(self.x[0], self.x[last]);
-        let idx = self
-            .x
-            .partition_point(|&xi| xi < clamped)
-            .saturating_sub(1)
-            .min(last - 1);
-        let t = clamped - self.x[idx];
-        ((self.d[idx] * t + self.c[idx]) * t + self.b[idx]) * t + self.a[idx]
-    }
-}
-
-fn solve_tridiagonal(lower: &[f64], diag: &[f64], upper: &[f64], rhs: &[f64]) -> Option<Vec<f64>> {
-    let n = diag.len();
-    if n == 0 {
-        return Some(Vec::new());
-    }
-    let mut c_prime = vec![0.0; n];
-    let mut d_prime = vec![0.0; n];
-    if diag[0].abs() < 1e-15 {
-        return None;
-    }
-    c_prime[0] = upper[0] / diag[0];
-    d_prime[0] = rhs[0] / diag[0];
-    for i in 1..n {
-        let denom = diag[i] - lower[i] * c_prime[i - 1];
-        if denom.abs() < 1e-15 || !denom.is_finite() {
-            return None;
-        }
-        c_prime[i] = if i + 1 < n { upper[i] / denom } else { 0.0 };
-        d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) / denom;
-    }
-    let mut x = vec![0.0; n];
-    x[n - 1] = d_prime[n - 1];
-    for i in (0..n - 1).rev() {
-        x[i] = d_prime[i] - c_prime[i] * x[i + 1];
-    }
-    x.iter().all(|v| v.is_finite()).then_some(x)
+    let right = pts.partition_point(|p| p.0 < x);
+    let ((x0, y0), (x1, y1)) = (pts[right - 1], pts[right]);
+    y0 + (x - x0) / (x1 - x0) * (y1 - y0)
 }
 
 #[allow(deprecated)]

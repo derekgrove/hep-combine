@@ -638,6 +638,26 @@ fn escape(text: &str) -> String {
 /// A rectangle in pixels: left, top, right, bottom.
 pub type Bounds = (f64, f64, f64, f64);
 
+/// The smallest rectangle around `points`.
+fn bounds(points: &[(f64, f64)]) -> Bounds {
+    let (left, right) = min_max(points.iter().map(|p| p.0));
+    let (top, bottom) = min_max(points.iter().map(|p| p.1));
+    (left, top, right, bottom)
+}
+
+/// The smallest and the largest of `values`, NaNs ignored; (inf, -inf) if there are none.
+pub fn min_max(values: impl IntoIterator<Item = f64>) -> (f64, f64) {
+    let start = (f64::INFINITY, f64::NEG_INFINITY);
+    let widen = |(lo, hi): (f64, f64), v: f64| (lo.min(v), hi.max(v));
+    values.into_iter().fold(start, widen)
+}
+
+/// `points` as the value of an SVG `points` attribute.
+fn points_attribute(points: &[(f64, f64)]) -> String {
+    let pairs = points.iter().map(|(x, y)| format!("{x:.2},{y:.2}"));
+    pairs.collect::<Vec<_>>().join(" ")
+}
+
 /// The drawing: its size in pixels, and its SVG elements so far.
 pub struct Canvas {
     /// Width in pixels.
@@ -675,18 +695,7 @@ impl Canvas {
         if points.is_empty() {
             return;
         }
-        let (mut l, mut t, mut r, mut b) = (
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        );
-        for &(x, y) in points {
-            l = l.min(x);
-            r = r.max(x);
-            t = t.min(y);
-            b = b.max(y);
-        }
+        let (l, t, r, b) = bounds(points);
         self.grow((l - pad, t - pad, r + pad, b + pad));
     }
 
@@ -712,14 +721,10 @@ impl Canvas {
         if points.len() < 2 {
             return;
         }
-        let p: Vec<String> = points
-            .iter()
-            .map(|(x, y)| format!("{x:.2},{y:.2}"))
-            .collect();
         let _ = writeln!(
             self.body,
             r#"<polyline points="{}" {}/>"#,
-            p.join(" "),
+            points_attribute(points),
             stroke.attributes()
         );
         self.grow_points(points, pt(stroke.width) / 2.0);
@@ -730,6 +735,18 @@ impl Canvas {
         self.polyline(&[a, b], stroke);
     }
 
+    /// The outline of a rectangle.
+    pub fn outline(&mut self, x: f64, y: f64, w: f64, h: f64, stroke: &Stroke) {
+        let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
+        self.polyline(&corners, stroke);
+    }
+
+    /// A white card for text, with a thin border.
+    pub fn card(&mut self, x: f64, y: f64, w: f64, h: f64, opacity: f64, border: &str) {
+        self.rect(x, y, w, h, "white", opacity, false);
+        self.outline(x, y, w, h, &Stroke::solid(border, 0.8));
+    }
+
     /// A filled polygon, optionally outlined.
     pub fn polygon(
         &mut self,
@@ -738,14 +755,10 @@ impl Canvas {
         opacity: f64,
         stroke: Option<&Stroke>,
     ) {
-        let p: Vec<String> = points
-            .iter()
-            .map(|(x, y)| format!("{x:.2},{y:.2}"))
-            .collect();
         let _ = write!(
             self.body,
             r#"<polygon points="{}" fill="{fill}""#,
-            p.join(" ")
+            points_attribute(points)
         );
         if opacity < 1.0 {
             let _ = write!(self.body, r#" fill-opacity="{opacity}""#);
@@ -822,6 +835,33 @@ impl Canvas {
             VAlign::Center => (l.ascent - l.descent) / 2.0,
             VAlign::Top => l.ascent,
         };
+        if !text.is_empty() {
+            self.write_runs(&l.runs, (x, y), (x0, y0), style);
+        }
+        // the rotated box
+        let corners = [
+            (x0, y0 - l.ascent),
+            (x0 + w, y0 - l.ascent),
+            (x0, y0 + l.descent),
+            (x0 + w, y0 + l.descent),
+        ];
+        let (s, c) = (-style.rotation).to_radians().sin_cos();
+        let rotated: Vec<(f64, f64)> = corners
+            .iter()
+            .map(|&(u, v)| (x + u * c - v * s, y + u * s + v * c))
+            .collect();
+        self.grow_points(&rotated, 0.0);
+        bounds(&rotated)
+    }
+
+    /// The runs of a text, shifted by (x0, y0) and then rotated about (x, y).
+    fn write_runs(
+        &mut self,
+        runs: &[Run],
+        (x, y): (f64, f64),
+        (x0, y0): (f64, f64),
+        style: &TextStyle,
+    ) {
         let _ = writeln!(
             self.body,
             r#"<g transform="translate({x:.3},{y:.3}) rotate({:.3})" fill="{}">"#,
@@ -832,7 +872,7 @@ impl Canvas {
             if pass && style.halo.is_none() {
                 continue;
             }
-            for run in &l.runs {
+            for run in runs {
                 let face = match run.font {
                     Font::Regular => "",
                     Font::Italic => r#" font-style="oblique""#,
@@ -856,27 +896,6 @@ impl Canvas {
             }
         }
         self.body.push_str("</g>\n");
-        // the rotated box
-        let corners = [
-            (x0, y0 - l.ascent),
-            (x0 + w, y0 - l.ascent),
-            (x0, y0 + l.descent),
-            (x0 + w, y0 + l.descent),
-        ];
-        let (s, c) = (-style.rotation).to_radians().sin_cos();
-        let rotated: Vec<(f64, f64)> = corners
-            .iter()
-            .map(|&(u, v)| (x + u * c - v * s, y + u * s + v * c))
-            .collect();
-        self.grow_points(&rotated, 0.0);
-        let xs = rotated.iter().map(|p| p.0);
-        let ys = rotated.iter().map(|p| p.1);
-        (
-            xs.clone().fold(f64::INFINITY, f64::min),
-            ys.clone().fold(f64::INFINITY, f64::min),
-            xs.fold(f64::NEG_INFINITY, f64::max),
-            ys.fold(f64::NEG_INFINITY, f64::max),
-        )
     }
 
     /// Crop the figure to what was drawn, with `pad` inches around it (matplotlib's `bbox_inches="tight"`).

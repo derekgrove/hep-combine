@@ -13,12 +13,13 @@ use std::path::Path;
 
 use statrs::distribution::{ChiSquared, Continuous};
 
-use super::axes::{
-    auto_ticks, draw_ticks, grid, labelled, log_ticks, xlabel, ylabel, Axes, Scale, Side,
-};
-use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::{cms_ticks, CMS_TEXT};
+use super::axes::{header, Axes, Scale, Ticks};
+use super::canvas::{Canvas, Stroke};
+use super::histogram::{bars, room_on_the_right, steps, Arrow, AutoBins, Bins, ResultCard};
+use super::legend::Swatch;
+use super::CMS_TEXT;
 use crate::pyfmt::g;
+use crate::toys::TailDirection;
 use crate::zscore::GofSummary;
 
 /// Configuration for [`plot_gof`].
@@ -65,6 +66,24 @@ pub struct GofPlotResult {
     pub p_value_err: Option<f64>,
 }
 
+const BINS: AutoBins = AutoBins {
+    margin: 0.06,
+    more: 1,
+    fewest: 12,
+    most: 50,
+};
+const OBSERVED: Arrow = Arrow {
+    color: "#d62728",
+    guide_opacity: 0.45,
+    start: 0.52,
+};
+const RESULTS: ResultCard = ResultCard {
+    text: (10.0, 1.48),
+    legend: (9.5, 1.45),
+    widest: 0.55,
+    opacity: 0.90,
+};
+
 /// Render a Goodness-of-Fit toy distribution histogram, shaded tail, observed arrow, and p-value box to `out`
 /// (PNG, SVG, or PDF by extension).
 pub fn plot_gof(
@@ -78,222 +97,78 @@ pub fn plot_gof(
     if !summary.obs.is_finite() {
         return Err("plot_gof: observed test statistic is not finite".into());
     }
-
-    let mut sorted: Vec<f64> = summary
-        .toys
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
+    let toys = summary.toys.iter().copied();
+    let mut sorted: Vec<f64> = toys.filter(|v| v.is_finite()).collect();
     if sorted.is_empty() {
         return Err("plot_gof: summary contains no finite toys".into());
     }
     sorted.sort_by(f64::total_cmp);
+    let bins = BINS.choose("plot_gof", &sorted, summary.obs, opts.x_range, opts.bins)?;
 
-    let (x_lo, x_hi) = match opts.x_range {
-        Some((lo, hi)) => {
-            if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-                return Err(format!("plot_gof: invalid x_range [{lo}, {hi}]"));
-            }
-            (lo, hi)
-        }
-        None => auto_x_range(&sorted, summary.obs),
-    };
-
-    let nbins = match opts.bins {
-        Some(n) if n >= 1 => n,
-        Some(_) => return Err("plot_gof: bins must be at least 1".into()),
-        None => auto_bin_count(&sorted, x_lo, x_hi),
-    };
-
-    let width = (x_hi - x_lo) / nbins as f64;
-    let bin_edges: Vec<f64> = (0..=nbins)
-        .map(|i| {
-            if i == nbins {
-                x_hi
-            } else {
-                x_lo + width * i as f64
-            }
-        })
-        .collect();
-
-    let mut counts = vec![0usize; nbins];
-    let mut underflow = 0usize;
-    let mut overflow = 0usize;
-    for &t in &sorted {
-        if t < x_lo {
-            underflow += 1;
-        } else if t > x_hi {
-            overflow += 1;
-        } else {
-            let idx = (((t - x_lo) / width).floor() as usize).min(nbins - 1);
-            counts[idx] += 1;
+    let mut counts = vec![0usize; bins.n];
+    let (mut underflow, mut overflow) = (0, 0);
+    for &toy in &sorted {
+        match bins.find(toy) {
+            Some(bin) => counts[bin] += 1,
+            None if toy < bins.lo => underflow += 1,
+            None => overflow += 1,
         }
     }
-
-    let max_count = counts.iter().copied().max().unwrap_or(1).max(1) as f64;
-    let chi2_curve = opts.chi2_ndof.and_then(|ndof| {
-        if ndof.is_finite() && ndof > 0.0 {
-            ChiSquared::new(ndof).ok().map(|dist| {
-                let scale = sorted.len() as f64 * width;
-                let mut pts = Vec::with_capacity(220);
-                for i in 0..220 {
-                    let x = x_lo + (x_hi - x_lo) * (i as f64 / 219.0);
-                    if x > 0.0 {
-                        let y = scale * dist.pdf(x);
-                        if y.is_finite() {
-                            pts.push((x, y));
-                        }
-                    }
-                }
-                (ndof, pts)
-            })
-        } else {
-            None
-        }
+    let heights: Vec<f64> = counts.iter().map(|&count| count as f64).collect();
+    let ndof = opts.chi2_ndof.filter(|k| k.is_finite() && *k > 0.0);
+    let chi2_curve = ndof.map_or(Vec::new(), |k| {
+        chi2_curve(k, &bins, sorted.len() as f64 * bins.width())
     });
-    let chi2_peak = chi2_curve
-        .as_ref()
-        .map(|(_, pts)| pts.iter().map(|p| p.1).fold(0.0f64, f64::max))
-        .unwrap_or(0.0);
-    let y_peak = max_count.max(chi2_peak);
-
+    let curve_heights = chi2_curve.iter().map(|point| point.1);
+    let peak = heights
+        .iter()
+        .copied()
+        .chain(curve_heights)
+        .fold(1.0, f64::max);
     let y_scale = if opts.log_y {
-        Scale::log(0.5, (y_peak * 4.0).max(5.0))
+        Scale::log(0.5, (peak * 4.0).max(5.0))
     } else {
-        Scale::linear(0.0, y_peak * 1.30)
+        Scale::linear(0.0, peak * 1.30)
     };
 
-    // Draw figure.
     let mut c = Canvas::new(7.0, 6.0);
-    let ax = Axes::at(
-        &c,
-        [0.14, 0.14, 0.81, 0.77],
-        Scale::linear(x_lo, x_hi),
-        y_scale,
-    );
-
-    let xticks = auto_ticks(&ax.x, ax.width, 13.0, true);
-    let yticks = if opts.log_y {
-        Vec::new()
-    } else {
-        auto_ticks(&ax.y, ax.height, 13.0, false)
-    };
-
+    let x_scale = Scale::linear(bins.lo, bins.hi);
+    let ax = Axes::at(&c, [0.14, 0.14, 0.81, 0.77], x_scale, y_scale);
+    let ticks = Ticks::new(&ax, 13.0);
     ax.clip(&mut c);
-    if !opts.log_y {
-        grid(
-            &mut c,
-            &ax,
-            &xticks,
-            &yticks,
-            &Stroke::dotted("#dddddd", 0.7),
-        );
+    ticks.grid(&mut c, &ax, &Stroke::dotted("#dddddd", 0.7));
+
+    let bin_edges = bins.edges();
+    let tail = (summary.obs, TailDirection::Right);
+    let fills = [("#e6eef7", 1.0), ("#5b9bd5", 0.58)];
+    bars(&mut c, &ax, &bin_edges, &heights, tail, fills);
+    let outline = Stroke::solid("#1f4e79", 1.6);
+    steps(&mut c, &ax, &bin_edges, &heights, &outline);
+    let curve: Vec<(f64, f64)> = chi2_curve
+        .iter()
+        .filter(|(_, y)| !opts.log_y || *y >= y_scale.lo)
+        .map(|&(x, y)| ax.p(x, y))
+        .collect();
+    c.polyline(&curve, &Stroke::dashes("#444444", 1.7));
+    OBSERVED.draw(&mut c, &ax, summary.obs);
+
+    let mut results: Vec<String> = opts.title.iter().cloned().collect();
+    results.extend(result_lines(summary));
+    if underflow > 0 || overflow > 0 {
+        results.push(format!("underflow: {underflow}, overflow: {overflow}"));
     }
-
-    let baseline_py = ax.bottom();
-
-    // 1. Base histogram fill + shaded tail (t >= obs), splitting the straddling bin cleanly at obs.
-    for (b, &cnt) in counts.iter().enumerate() {
-        if cnt == 0 {
-            continue;
-        }
-        let y_top = ax.py(cnt as f64);
-        let h = (baseline_py - y_top).max(0.0);
-        if h <= 0.0 {
-            continue;
-        }
-        let e0 = bin_edges[b];
-        let e1 = bin_edges[b + 1];
-        let x0 = ax.px(e0);
-        let x1 = ax.px(e1);
-        c.rect(x0, y_top, x1 - x0, h, "#e6eef7", 1.0, true);
-
-        if e1 > summary.obs {
-            let tail_start = e0.max(summary.obs);
-            let tx0 = ax.px(tail_start);
-            if x1 > tx0 {
-                c.rect(tx0, y_top, x1 - tx0, h, "#5b9bd5", 0.58, true);
-            }
-        }
-    }
-
-    // 2. Crisp step outline for the toy distribution.
-    let mut step_pts: Vec<(f64, f64)> = Vec::with_capacity(2 * nbins + 2);
-    step_pts.push((ax.px(bin_edges[0]), baseline_py));
-    for (b, &cnt) in counts.iter().enumerate() {
-        let y_px = if cnt > 0 {
-            ax.py(cnt as f64)
-        } else {
-            baseline_py
-        };
-        step_pts.push((ax.px(bin_edges[b]), y_px));
-        step_pts.push((ax.px(bin_edges[b + 1]), y_px));
-    }
-    step_pts.push((ax.px(bin_edges[nbins]), baseline_py));
-    c.polyline(&step_pts, &Stroke::solid("#1f4e79", 1.6));
-
-    // 3. Optional reference chi2(ndof) overlay curve.
-    if let Some((_, pts)) = &chi2_curve {
-        let px_pts: Vec<(f64, f64)> = pts
-            .iter()
-            .filter(|&&(_, y)| !opts.log_y || y >= y_scale.lo)
-            .map(|&(x, y)| ax.p(x, y))
-            .collect();
-        c.polyline(&px_pts, &Stroke::dashes("#444444", 1.7));
-    }
-
-    // 4. Vertical observed-value arrow (or explicit edge indicator if outside explicit x_range).
-    draw_observed_arrow(&mut c, &ax, summary.obs, x_lo, x_hi);
-
-    // 5. Auto-placed annotation + legend box (opposite side of the histogram's center of mass).
-    let place_right = choose_box_right(&bin_edges, &counts, x_lo, x_hi);
-    draw_gof_info_box(
-        &mut c,
-        &ax,
-        summary,
-        underflow,
-        overflow,
-        chi2_curve.as_ref().map(|(k, _)| *k),
-        opts.title.as_deref(),
-        place_right,
-    );
-
+    let on_the_right = room_on_the_right(&bin_edges, heights);
+    RESULTS.draw(&mut c, &ax, on_the_right, &results, &legend_entries(ndof));
     c.end_clip();
 
-    // Frame, ticks, and axis labels.
-    ax.frame(&mut c);
-    let tick_style = cms_ticks();
-    let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &tick_style);
-    let left = if opts.log_y {
-        draw_ticks(
-            &mut c,
-            &ax,
-            Side::Left,
-            &log_ticks(ax.y.lo, ax.y.hi),
-            &tick_style,
-        )
-    } else {
-        draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &tick_style)
-    };
     let default_x = format!("Goodness of fit ({})", summary.algo);
-    let x_label = opts.x_title.as_deref().unwrap_or(&default_x);
-    let y_label = opts.y_title.as_deref().unwrap_or("Number of toys");
-    xlabel(&mut c, &ax, x_label, 16.0, below);
-    ylabel(&mut c, &ax, y_label, 16.0, left, false);
-
-    // CMS & luminosity headers.
+    let titles = [
+        opts.x_title.as_deref().unwrap_or(&default_x),
+        opts.y_title.as_deref().unwrap_or("Number of toys"),
+    ];
+    ticks.finish(&mut c, &ax, titles, 16.0);
     let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
-    c.text(ax.left, ax.top - pt(7.0), cms, &TextStyle::new(15.0));
-    if let Some(lumi) = &opts.lumi {
-        c.text(
-            ax.right(),
-            ax.top - pt(7.0),
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        );
-    }
-
+    header(&mut c, &ax, cms, opts.lumi.as_deref());
     c.save(out)?;
     Ok(GofPlotResult {
         bin_edges,
@@ -307,319 +182,57 @@ pub fn plot_gof(
     })
 }
 
-fn auto_x_range(sorted_toys: &[f64], obs: f64) -> (f64, f64) {
-    let lo_data = sorted_toys[0].min(obs);
-    let hi_data = sorted_toys[sorted_toys.len() - 1].max(obs);
-    let span = hi_data - lo_data;
-    if span <= 1e-12 {
-        let pad = lo_data.abs().max(1.0) * 0.25;
-        let lo = if lo_data >= 0.0 {
-            (lo_data - pad).max(0.0)
-        } else {
-            lo_data - pad
-        };
-        return (lo, hi_data + pad);
-    }
-    let pad = 0.06 * span;
-    let lo = if lo_data >= 0.0 {
-        (lo_data - pad).max(0.0)
-    } else {
-        lo_data - pad
+/// The density of chi-squared with `ndof` degrees of freedom over the bins' range, times `scale`.
+fn chi2_curve(ndof: f64, bins: &Bins, scale: f64) -> Vec<(f64, f64)> {
+    let Ok(density) = ChiSquared::new(ndof) else {
+        return Vec::new();
     };
-    (lo, hi_data + pad)
+    (0..220)
+        .map(|i| bins.lo + (bins.hi - bins.lo) * (i as f64 / 219.0))
+        .filter(|x| *x > 0.0)
+        .map(|x| (x, scale * density.pdf(x)))
+        .filter(|(_, y)| y.is_finite())
+        .collect()
 }
 
-fn auto_bin_count(sorted_toys: &[f64], x_lo: f64, x_hi: f64) -> usize {
-    let n = sorted_toys.len();
-    if n < 4 {
-        return 12;
-    }
-    let q25 = sorted_toys[n / 4];
-    let q75 = sorted_toys[(3 * n) / 4];
-    let iqr = q75 - q25;
-    let fd = if iqr > 0.0 {
-        let h = 2.0 * iqr * (n as f64).powf(-1.0 / 3.0);
-        if h > 0.0 {
-            ((x_hi - x_lo) / h).ceil() as usize
-        } else {
-            0
-        }
-    } else {
-        0
+fn result_lines(summary: &GofSummary) -> Vec<String> {
+    let n = summary.toys.len();
+    let dropped = match summary.n_dropped {
+        0 => String::new(),
+        k => format!(" ({k} dropped)"),
     };
-    let sturges = ((n as f64).log2().ceil() as usize + 1).max(12);
-    let chosen = if fd > 0 { fd } else { sturges };
-    chosen.clamp(12, 50)
-}
-
-fn choose_box_right(edges: &[f64], counts: &[usize], x_lo: f64, x_hi: f64) -> bool {
-    let mut sum_w = 0.0;
-    let mut sum_x = 0.0;
-    for (b, &cnt) in counts.iter().enumerate() {
-        let w = cnt as f64;
-        let mid = 0.5 * (edges[b] + edges[b + 1]);
-        sum_w += w;
-        sum_x += w * mid;
-    }
-    if sum_w <= 0.0 {
-        return true;
-    }
-    let com = (sum_x / sum_w - x_lo) / (x_hi - x_lo);
-    com <= 0.55
-}
-
-fn draw_observed_arrow(c: &mut Canvas, ax: &Axes, obs: f64, x_lo: f64, x_hi: f64) {
-    let color = "#d62728";
-    if obs >= x_lo && obs <= x_hi {
-        let px = ax.px(obs);
-        // Subtle dashed guide line across the full plot height.
-        c.line(
-            (px, ax.top),
-            (px, ax.bottom()),
-            &Stroke::dashed(color, 1.1, &[3.5, 3.0]).alpha(0.45),
-        );
-        // Bold downward arrow pointing at the observed value on the x-axis.
-        let arrow_top = ax.top + 0.52 * ax.height;
-        let tip_y = ax.bottom() - pt(1.5);
-        let head_len = pt(9.0);
-        let head_half_w = pt(4.5);
-        let shaft_end = (tip_y - head_len).max(arrow_top);
-        c.line((px, arrow_top), (px, shaft_end), &Stroke::solid(color, 2.4));
-        c.polygon(
-            &[
-                (px, tip_y),
-                (px - head_half_w, tip_y - head_len),
-                (px + head_half_w, tip_y - head_len),
-            ],
-            color,
-            1.0,
-            None,
-        );
-        // Place "Observed" label to the left or right of the shaft with a halo.
-        let frac = (obs - x_lo) / (x_hi - x_lo);
-        let (lx, ha) = if frac > 0.72 {
-            (px - pt(6.0), HAlign::Right)
-        } else {
-            (px + pt(6.0), HAlign::Left)
-        };
-        c.text(
-            lx,
-            arrow_top + pt(6.0),
-            "Observed",
-            &TextStyle::new(10.5)
-                .color(color)
-                .align(ha, VAlign::Top)
-                .halo(2.5),
-        );
-    } else {
-        // Explicit off-range arrow indicator so an out-of-range observed value is never silently invisible.
-        let y_mid = ax.top + 0.52 * ax.height;
-        let head_len = pt(8.0);
-        let head_half = pt(4.0);
-        if obs > x_hi {
-            let tip_x = ax.right() - pt(3.0);
-            let start_x = tip_x - pt(26.0);
-            c.line(
-                (start_x, y_mid),
-                (tip_x - head_len, y_mid),
-                &Stroke::solid(color, 2.2),
-            );
-            c.polygon(
-                &[
-                    (tip_x, y_mid),
-                    (tip_x - head_len, y_mid - head_half),
-                    (tip_x - head_len, y_mid + head_half),
-                ],
-                color,
-                1.0,
-                None,
-            );
-            c.text(
-                tip_x - pt(4.0),
-                y_mid - pt(7.0),
-                &format!("Obs = {} (> range)", g(obs, 4)),
-                &TextStyle::new(9.5)
-                    .color(color)
-                    .align(HAlign::Right, VAlign::Bottom)
-                    .halo(2.0),
-            );
-        } else {
-            let tip_x = ax.left + pt(3.0);
-            let start_x = tip_x + pt(26.0);
-            c.line(
-                (start_x, y_mid),
-                (tip_x + head_len, y_mid),
-                &Stroke::solid(color, 2.2),
-            );
-            c.polygon(
-                &[
-                    (tip_x, y_mid),
-                    (tip_x + head_len, y_mid - head_half),
-                    (tip_x + head_len, y_mid + head_half),
-                ],
-                color,
-                1.0,
-                None,
-            );
-            c.text(
-                tip_x + pt(4.0),
-                y_mid - pt(7.0),
-                &format!("Obs = {} (< range)", g(obs, 4)),
-                &TextStyle::new(9.5)
-                    .color(color)
-                    .align(HAlign::Left, VAlign::Bottom)
-                    .halo(2.0),
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_gof_info_box(
-    c: &mut Canvas,
-    ax: &Axes,
-    summary: &GofSummary,
-    underflow: usize,
-    overflow: usize,
-    chi2_ndof: Option<f64>,
-    title: Option<&str>,
-    place_right: bool,
-) {
-    let text_size = 10.0;
-    let leg_size = 9.5;
-    let pad = pt(7.0);
-    let line_h = pt(text_size * 1.48);
-    let leg_h = pt(leg_size * 1.45);
-    let swatch_w = pt(16.0);
-    let swatch_gap = pt(6.0);
-
-    let mut stat_lines: Vec<String> = Vec::new();
-    if let Some(t) = title {
-        stat_lines.push(t.to_string());
-    }
-    stat_lines.push(format!(r"$t_{{\mathrm{{obs}}}} = {}$", g(summary.obs, 4)));
-    let toys_line = if summary.n_dropped > 0 {
-        format!(
-            r"$N_{{\mathrm{{toys}}}} = {}$ ({} dropped)",
-            summary.toys.len(),
-            summary.n_dropped
-        )
-    } else {
-        format!(r"$N_{{\mathrm{{toys}}}} = {}$", summary.toys.len())
-    };
-    stat_lines.push(toys_line);
-    if let (Some(p), Some(pe)) = (summary.p_value, summary.p_value_err) {
-        stat_lines.push(format!(r"$p = {:.3} \pm {:.3}$", p, pe));
-    }
-    if underflow > 0 || overflow > 0 {
-        stat_lines.push(format!("underflow: {underflow}, overflow: {overflow}"));
-    }
-
-    enum Swatch {
-        Hist,
-        Tail,
-        Obs,
-        Chi2,
-    }
-    let mut legend_items: Vec<(Swatch, String)> = vec![
-        (Swatch::Hist, "Toy distribution".to_string()),
-        (
-            Swatch::Tail,
-            r"Tail ($t \geq t_{\mathrm{obs}}$)".to_string(),
-        ),
-        (Swatch::Obs, "Observed".to_string()),
+    let mut lines = vec![
+        format!(r"$t_{{\mathrm{{obs}}}} = {}$", g(summary.obs, 4)),
+        format!(r"$N_{{\mathrm{{toys}}}} = {n}${dropped}"),
     ];
-    if let Some(ndof) = chi2_ndof {
-        legend_items.push((Swatch::Chi2, format!(r"$\chi^2$ (ndof = {})", g(ndof, 3))));
+    if let (Some(p), Some(error)) = (summary.p_value, summary.p_value_err) {
+        lines.push(format!(r"$p = {p:.3} \pm {error:.3}$"));
     }
+    lines
+}
 
-    let max_stat_w = stat_lines
-        .iter()
-        .map(|l| measure(l, text_size).0)
-        .fold(0.0f64, f64::max);
-    let max_leg_w = legend_items
-        .iter()
-        .map(|(_, l)| swatch_w + swatch_gap + measure(l, leg_size).0)
-        .fold(0.0f64, f64::max);
-
-    let content_w = max_stat_w.max(max_leg_w);
-    let sep_gap = pt(5.0);
-    let box_w = (content_w + 2.0 * pad).min(ax.width * 0.55);
-    let box_h =
-        2.0 * pad + stat_lines.len() as f64 * line_h + sep_gap + legend_items.len() as f64 * leg_h;
-    let margin = pt(8.0);
-    let bx = if place_right {
-        ax.right() - box_w - margin
-    } else {
-        ax.left + margin
+fn legend_entries(ndof: Option<f64>) -> Vec<(Swatch, String)> {
+    let patch = |fill, opacity, border| Swatch::Patch {
+        fill,
+        opacity,
+        height: RESULTS.patch_height(),
+        border,
     };
-    let by = ax.top + margin;
-
-    c.rect(bx, by, box_w, box_h, "white", 0.90, false);
-    c.polyline(
-        &[
-            (bx, by),
-            (bx + box_w, by),
-            (bx + box_w, by + box_h),
-            (bx, by + box_h),
-            (bx, by),
-        ],
-        &Stroke::solid("#cccccc", 0.8),
-    );
-
-    let mut y = by + pad + 0.5 * line_h;
-    for line in &stat_lines {
-        c.text(
-            bx + pad,
-            y,
-            line,
-            &TextStyle::new(text_size).align(HAlign::Left, VAlign::Center),
-        );
-        y += line_h;
+    let outline = Some(Stroke::solid("#1f4e79", 1.1));
+    let mut entries = vec![
+        (patch("#e6eef7", 1.0, outline), "Toy distribution".into()),
+        (
+            patch("#5b9bd5", 0.65, None),
+            r"Tail ($t \geq t_{\mathrm{obs}}$)".into(),
+        ),
+        (
+            Swatch::Line(Stroke::solid(OBSERVED.color, 2.2)),
+            "Observed".into(),
+        ),
+    ];
+    if let Some(ndof) = ndof {
+        let label = format!(r"$\chi^2$ (ndof = {})", g(ndof, 3));
+        entries.push((Swatch::Line(Stroke::dashes("#444444", 1.5)), label));
     }
-
-    // Thin divider rule between statistics and legend swatches.
-    let div_y = y - 0.5 * line_h + 0.5 * sep_gap;
-    c.line(
-        (bx + pad, div_y),
-        (bx + box_w - pad, div_y),
-        &Stroke::solid("#e0e0e0", 0.7),
-    );
-    y = div_y + 0.5 * sep_gap + 0.5 * leg_h;
-
-    let lx = bx + pad;
-    let sh = pt(leg_size * 0.65);
-    for (swatch, label) in &legend_items {
-        match swatch {
-            Swatch::Hist => {
-                c.rect(lx, y - 0.5 * sh, swatch_w, sh, "#e6eef7", 1.0, false);
-                c.polyline(
-                    &[
-                        (lx, y - 0.5 * sh),
-                        (lx + swatch_w, y - 0.5 * sh),
-                        (lx + swatch_w, y + 0.5 * sh),
-                        (lx, y + 0.5 * sh),
-                        (lx, y - 0.5 * sh),
-                    ],
-                    &Stroke::solid("#1f4e79", 1.1),
-                );
-            }
-            Swatch::Tail => {
-                c.rect(lx, y - 0.5 * sh, swatch_w, sh, "#5b9bd5", 0.65, false);
-            }
-            Swatch::Obs => {
-                c.line((lx, y), (lx + swatch_w, y), &Stroke::solid("#d62728", 2.2));
-            }
-            Swatch::Chi2 => {
-                c.line((lx, y), (lx + swatch_w, y), &Stroke::dashes("#444444", 1.5));
-            }
-        }
-        c.text(
-            lx + swatch_w + swatch_gap,
-            y,
-            label,
-            &TextStyle::new(leg_size).align(HAlign::Left, VAlign::Center),
-        );
-        y += leg_h;
-    }
+    entries
 }

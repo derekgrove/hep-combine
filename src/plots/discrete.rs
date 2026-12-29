@@ -12,11 +12,14 @@
 use std::f64::consts::PI;
 use std::path::Path;
 
-use super::axes::{auto_ticks, draw_ticks, grid, labelled, xlabel, ylabel, Axes, Scale, Side};
+use super::axes::{header, widest, xlabel, ylabel, Axes, Scale, Ticks};
 use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::scan::{LEVEL_1SIGMA, LEVEL_2SIGMA};
-use super::{cms_ticks, CMS_TEXT};
-use crate::discrete::{BiasCellSummary, BiasStudyResult, EnvelopeScanResult};
+use super::heatmap::color_bar;
+use super::histogram::{steps, Bins};
+use super::legend::{text_lines, Legend, Swatch};
+use super::scan::{draw_levels, LEVEL_1SIGMA, LEVEL_2SIGMA};
+use super::{CMS_TEXT, DELTA_NLL_TITLE};
+use crate::discrete::{BiasCellSummary, BiasStudyResult, EnvelopePoint, EnvelopeScanResult};
 use crate::pyfmt::g;
 
 /// Colorblind-friendly categorical palette for individual candidate PDF curves.
@@ -87,70 +90,33 @@ pub fn plot_envelope_scan(
         ));
     }
 
-    // Sort indices by poi_val ascending.
-    let mut order: Vec<usize> = (0..scan.points.len())
-        .filter(|&i| scan.points[i].poi_val.is_finite() && scan.points[i].delta_2nll.is_finite())
+    let mut points: Vec<&EnvelopePoint> = scan
+        .points
+        .iter()
+        .filter(|p| p.poi_val.is_finite() && p.delta_2nll.is_finite())
         .collect();
-    if order.len() < 2 {
+    if points.len() < 2 {
         return Err("plot_envelope_scan: fewer than 2 finite envelope points".into());
     }
-    order.sort_by(|&a, &b| scan.points[a].poi_val.total_cmp(&scan.points[b].poi_val));
+    points.sort_by(|a, b| a.poi_val.total_cmp(&b.poi_val));
 
-    let auto_x_lo = scan.points[order[0]].poi_val;
-    let auto_x_hi = scan.points[order[order.len() - 1]].poi_val;
-    let (x_lo, x_hi) = opts.x_range.unwrap_or((auto_x_lo, auto_x_hi));
+    let scanned = (points[0].poi_val, points[points.len() - 1].poi_val);
+    let (x_lo, x_hi) = opts.x_range.unwrap_or(scanned);
     if !(x_lo.is_finite() && x_hi.is_finite() && x_hi > x_lo) {
         return Err(format!(
             "plot_envelope_scan: invalid x range [{x_lo}, {x_hi}]"
         ));
     }
-
-    // Choose y_max with clean headroom above 2-sigma (3.8415) and legend box.
-    let mut env_y_max = 0.0_f64;
-    for &i in &order {
-        let p = &scan.points[i];
-        if p.poi_val >= x_lo && p.poi_val <= x_hi && p.delta_2nll.is_finite() {
-            env_y_max = env_y_max.max(p.delta_2nll);
-        }
-    }
+    let in_range = |x: f64| x >= x_lo && x <= x_hi;
     let y_hi = opts.y_max.unwrap_or_else(|| {
-        let base = env_y_max.clamp(5.0, 12.0);
-        (base * 1.38).max(7.5)
+        // headroom above 2-sigma (3.8415) and for the legend box
+        let visible = points.iter().filter(|p| in_range(p.poi_val));
+        let highest = visible.map(|p| p.delta_2nll).fold(0.0, f64::max);
+        (highest.clamp(5.0, 12.0) * 1.38).max(7.5)
     });
     if !(y_hi.is_finite() && y_hi > 0.0) {
         return Err(format!("plot_envelope_scan: invalid y_max {y_hi}"));
     }
-
-    // Determine which individual candidates have finite curves to draw (up to max_candidate_curves).
-    let n_combos = scan.combo_labels.len();
-    let mut cand_indices: Vec<usize> = Vec::new();
-    for ci in 0..n_combos {
-        let n_fin = order
-            .iter()
-            .filter(|&&pi| {
-                scan.points[pi]
-                    .per_combo_delta_2nll
-                    .get(ci)
-                    .copied()
-                    .is_some_and(f64::is_finite)
-            })
-            .count();
-        if n_fin >= 2 {
-            cand_indices.push(ci);
-        }
-    }
-    // Sort by minimum 2dNLL so the most competitive candidates always appear when truncated.
-    cand_indices.sort_by(|&a, &b| {
-        let min_of = |ci: usize| {
-            order
-                .iter()
-                .filter_map(|&pi| scan.points[pi].per_combo_delta_2nll.get(ci).copied())
-                .filter(|v| v.is_finite())
-                .fold(f64::INFINITY, f64::min)
-        };
-        min_of(a).total_cmp(&min_of(b)).then_with(|| a.cmp(&b))
-    });
-    cand_indices.truncate(opts.max_candidate_curves);
 
     let mut c = Canvas::new(7.4, 6.2);
     let ax = Axes::at(
@@ -159,293 +125,180 @@ pub fn plot_envelope_scan(
         Scale::linear(x_lo, x_hi),
         Scale::linear(0.0, y_hi),
     );
-
-    let xticks = auto_ticks(&ax.x, ax.width, 13.0, true);
-    let yticks = auto_ticks(&ax.y, ax.height, 13.0, false);
-
+    let ticks = Ticks::new(&ax, 13.0);
     ax.clip(&mut c);
-    grid(
-        &mut c,
-        &ax,
-        &xticks,
-        &yticks,
-        &Stroke::dotted("#dddddd", 0.7),
-    );
-
-    // 1. Horizontal 1-sigma (1.0) and 2-sigma (3.8415) reference lines.
-    let ref_stroke = Stroke::dashed("#777777", 1.1, &[4.0, 3.0]);
-    for (level, label) in [
+    ticks.grid(&mut c, &ax, &Stroke::dotted("#dddddd", 0.7));
+    let levels = [
         (LEVEL_1SIGMA, r"68% CL ($1\sigma$)"),
         (LEVEL_2SIGMA, r"95% CL ($2\sigma$)"),
-    ] {
-        if level < y_hi {
-            let py = ax.py(level);
-            c.line((ax.left, py), (ax.right(), py), &ref_stroke);
-            c.text(
-                ax.right() - pt(5.0),
-                py - pt(3.0),
-                label,
-                &TextStyle::new(9.5)
-                    .color("#555555")
-                    .align(HAlign::Right, VAlign::Bottom)
-                    .halo(2.0),
-            );
-        }
-    }
+    ];
+    draw_levels(&mut c, &ax, "#777777", levels);
 
-    // 2. Vertical switching-point markers.
     if opts.show_switching_points {
-        let sw_stroke = Stroke::dashed("#999999", 1.0, &[2.5, 2.5]);
-        for &(x_sw, _, _) in &scan.switching_points {
-            if x_sw >= x_lo && x_sw <= x_hi {
-                let px = ax.px(x_sw);
-                c.line((px, ax.bottom()), (px, ax.top), &sw_stroke);
-                c.marker(px, ax.bottom() - pt(3.5), 4.0, "#666666");
-            }
+        let line = Stroke::dashed("#999999", 1.0, &[2.5, 2.5]);
+        let switches = scan.switching_points.iter().map(|s| s.0);
+        for x in switches.filter(|x| in_range(*x)) {
+            let px = ax.px(x);
+            c.line((px, ax.bottom()), (px, ax.top), &line);
+            c.marker(px, ax.bottom() - pt(3.5), 4.0, "#666666");
+        }
+    }
+    let ends = scan.interval_68.map_or(vec![], |(lo, hi)| vec![lo, hi]);
+    for x in ends.into_iter().filter(|x| in_range(*x)) {
+        if LEVEL_1SIGMA <= y_hi {
+            let drop_line = Stroke::dotted("#444444", 1.0);
+            c.line(ax.p(x, 0.0), ax.p(x, LEVEL_1SIGMA), &drop_line);
         }
     }
 
-    // 3. Drop lines for exact 68% envelope interval.
-    if let Some((lo68, hi68)) = scan.interval_68 {
-        let drop_stroke = Stroke::dotted("#444444", 1.0);
-        for xc in [lo68, hi68] {
-            if xc >= x_lo && xc <= x_hi && LEVEL_1SIGMA <= y_hi {
-                c.line(ax.p(xc, 0.0), ax.p(xc, LEVEL_1SIGMA), &drop_stroke);
-            }
-        }
-    }
-
-    // 4. Individual candidate curves (splitting on NaN gaps cleanly).
-    let mut legend_entries: Vec<(Stroke, String)> = Vec::new();
-    for (color_slot, &ci) in cand_indices.iter().enumerate() {
-        let color = CANDIDATE_COLORS[color_slot % CANDIDATE_COLORS.len()];
+    // the candidates' curves, broken where a candidate was not evaluated
+    let mut candidate_entries = Vec::new();
+    let candidates = best_candidates(scan, &points, opts.max_candidate_curves);
+    for (&candidate, color) in candidates.iter().zip(CANDIDATE_COLORS.iter().cycle()) {
         let stroke = Stroke::solid(color, 1.55).alpha(0.82);
-        let mut segment: Vec<(f64, f64)> = Vec::new();
-        for &pi in &order {
-            let p = &scan.points[pi];
-            let yv = p.per_combo_delta_2nll.get(ci).copied().unwrap_or(f64::NAN);
-            if yv.is_finite() {
-                segment.push(ax.p(p.poi_val, yv.max(0.0)));
-            } else if segment.len() >= 2 {
-                c.polyline(&segment, &stroke);
-                segment.clear();
-            } else {
-                segment.clear();
-            }
+        let known = |p: &&EnvelopePoint| candidate_height(p, candidate).is_some();
+        for run in points.chunk_by(|a, b| known(a) && known(b)) {
+            let curve: Vec<(f64, f64)> = run
+                .iter()
+                .filter_map(|p| Some(ax.p(p.poi_val, candidate_height(p, candidate)?.max(0.0))))
+                .collect();
+            c.polyline(&curve, &stroke);
         }
-        if segment.len() >= 2 {
-            c.polyline(&segment, &stroke);
-        }
-        let label = scan
-            .combo_labels
-            .get(ci)
-            .cloned()
-            .unwrap_or_else(|| format!("PDF {ci}"));
-        legend_entries.push((stroke, label));
+        candidate_entries.push((Swatch::Line(stroke), scan.combo_labels[candidate].clone()));
     }
 
-    // 5. Optional dotted Laplace-BMA smooth diagnostic curve.
-    let has_bma = opts.show_bma
-        && order
-            .iter()
-            .filter(|&&pi| scan.points[pi].bma_delta_2nll.is_finite())
-            .count()
-            >= 2;
-    let bma_stroke = Stroke::dotted("#333333", 2.0);
-    if has_bma {
-        let bma_pts: Vec<(f64, f64)> = order
-            .iter()
-            .filter_map(|&pi| {
-                let p = &scan.points[pi];
-                p.bma_delta_2nll
-                    .is_finite()
-                    .then(|| ax.p(p.poi_val, p.bma_delta_2nll.max(0.0)))
-            })
-            .collect();
-        if bma_pts.len() >= 2 {
-            c.polyline(&bma_pts, &bma_stroke);
-        }
-    }
-
-    // 6. Bold black lower envelope curve on top!
-    let env_stroke = Stroke::solid("black", 2.7);
-    let env_pts: Vec<(f64, f64)> = order
+    let averaged: Vec<(f64, f64)> = points
         .iter()
-        .map(|&pi| {
-            let p = &scan.points[pi];
-            ax.p(p.poi_val, p.delta_2nll.max(0.0))
-        })
+        .filter(|p| opts.show_bma && p.bma_delta_2nll.is_finite())
+        .map(|p| ax.p(p.poi_val, p.bma_delta_2nll.max(0.0)))
         .collect();
-    if env_pts.len() >= 2 {
-        c.polyline(&env_pts, &env_stroke);
-    }
+    let average_stroke = Stroke::dotted("#333333", 2.0);
+    c.polyline(&averaged, &average_stroke);
+
+    let envelope: Vec<(f64, f64)> = points
+        .iter()
+        .map(|p| ax.p(p.poi_val, p.delta_2nll.max(0.0)))
+        .collect();
+    let envelope_stroke = Stroke::solid("black", 2.7);
+    c.polyline(&envelope, &envelope_stroke);
     if opts.show_points {
-        for &(px, py) in &env_pts {
+        for &(px, py) in &envelope {
             c.marker(px, py, 4.2, "black");
         }
     }
 
-    // Best-fit minimum marker on the envelope.
-    let best_x = scan
-        .best_fit
-        .best_fit
-        .names
-        .iter()
-        .position(|n| n == &scan.poi)
-        .and_then(|i| scan.best_fit.best_fit.values.get(i).copied());
-    if let Some(bx) = best_x {
-        if bx >= x_lo && bx <= x_hi {
-            c.marker(ax.px(bx), ax.py(0.0), 6.0, "black");
-        }
+    let fit = &scan.best_fit.best_fit;
+    let poi = fit.names.iter().position(|name| name == &scan.poi);
+    let best = poi.and_then(|i| fit.values.get(i).copied());
+    if let Some(x) = best.filter(|x| in_range(*x)) {
+        c.marker(ax.px(x), ax.py(0.0), 6.0, "black");
     }
 
-    // 7. Legend + interval summary card (centered near top inside axes).
-    let mut header_lines = Vec::new();
-    if let Some(title) = &opts.title {
-        header_lines.push(title.clone());
+    let mut results: Vec<String> = opts.title.iter().cloned().collect();
+    results.extend(result_lines(scan, best));
+    let mut entries = vec![(Swatch::Line(envelope_stroke), "Envelope (min)".to_string())];
+    if averaged.len() >= 2 {
+        entries.push((Swatch::Line(average_stroke), "Laplace-BMA".to_string()));
     }
-    if let (Some(bx), Some((lo68, hi68))) = (best_x, scan.interval_68) {
-        let dm = (bx - lo68).max(0.0);
-        let dp = (hi68 - bx).max(0.0);
-        header_lines.push(format!(
-            "${} = {}_{{-{}}}^{{+{}}}$ (68% CL)",
-            scan.poi,
-            g(bx, 3),
-            g(dm, 3),
-            g(dp, 3)
-        ));
-    } else if let Some(bx) = best_x {
-        header_lines.push(format!("${} = {}$", scan.poi, g(bx, 4)));
-    }
-    if !scan.switching_points.is_empty() {
-        header_lines.push(format!(
-            "{} PDF switch{}",
-            scan.switching_points.len(),
-            if scan.switching_points.len() == 1 {
-                ""
-            } else {
-                "es"
-            }
-        ));
-    }
-
-    let mut full_legend: Vec<(Stroke, String)> = Vec::with_capacity(legend_entries.len() + 2);
-    full_legend.push((env_stroke, "Envelope (min)".to_string()));
-    if has_bma {
-        full_legend.push((bma_stroke, "Laplace-BMA".to_string()));
-    }
-    full_legend.extend(legend_entries);
-    draw_envelope_legend(&mut c, &ax, &header_lines, &full_legend);
-
+    entries.extend(candidate_entries);
+    draw_envelope_legend(&mut c, &ax, &results, &entries);
     c.end_clip();
 
-    // Frame, ticks, axis labels, and CMS Preliminary / lumi headers.
-    ax.frame(&mut c);
-    let tick_style = cms_ticks();
-    let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &tick_style);
-    let left = draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &tick_style);
-    let x_title = opts.x_label.as_deref().unwrap_or(&scan.poi);
-    let y_title = opts
-        .y_label
-        .as_deref()
-        .unwrap_or(r"$-2\Delta\mathrm{ln}\,L$");
-    xlabel(&mut c, &ax, x_title, 15.5, below);
-    ylabel(&mut c, &ax, y_title, 15.5, left, false);
-
-    c.text(
-        ax.left,
-        ax.top - pt(7.0),
-        &opts.cms_label,
-        &TextStyle::new(15.0),
-    );
-    if let Some(lumi) = &opts.lumi_label {
-        c.text(
-            ax.right(),
-            ax.top - pt(7.0),
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        );
-    }
-
+    let titles = [
+        opts.x_label.as_deref().unwrap_or(&scan.poi),
+        opts.y_label.as_deref().unwrap_or(DELTA_NLL_TITLE),
+    ];
+    ticks.finish(&mut c, &ax, titles, 15.5);
+    header(&mut c, &ax, &opts.cms_label, opts.lumi_label.as_deref());
     c.save(out_path)
 }
 
+/// `2 delta NLL` of a candidate at a scan point, if it was evaluated there.
+fn candidate_height(point: &EnvelopePoint, candidate: usize) -> Option<f64> {
+    let height = point.per_combo_delta_2nll.get(candidate).copied();
+    height.filter(|v| v.is_finite())
+}
+
+/// The `most` candidates with the lowest minima, lowest first, among those evaluated at two points or more.
+fn best_candidates(
+    scan: &EnvelopeScanResult,
+    points: &[&EnvelopePoint],
+    most: usize,
+) -> Vec<usize> {
+    let mut candidates: Vec<(f64, usize)> = Vec::new();
+    for i in 0..scan.combo_labels.len() {
+        let heights: Vec<f64> = points
+            .iter()
+            .filter_map(|p| candidate_height(p, i))
+            .collect();
+        if heights.len() >= 2 {
+            candidates.push((heights.into_iter().fold(f64::INFINITY, f64::min), i));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates.truncate(most);
+    candidates.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The best fit with its 68% interval, and the number of switches between the PDFs.
+fn result_lines(scan: &EnvelopeScanResult, best: Option<f64>) -> Vec<String> {
+    let poi = &scan.poi;
+    let mut lines = Vec::new();
+    match (best, scan.interval_68) {
+        (Some(x), Some((lo, hi))) => {
+            let (down, up) = (g((x - lo).max(0.0), 3), g((hi - x).max(0.0), 3));
+            let x = g(x, 3);
+            lines.push(format!("${poi} = {x}_{{-{down}}}^{{+{up}}}$ (68% CL)"));
+        }
+        (Some(x), None) => lines.push(format!("${poi} = {}$", g(x, 4))),
+        (None, _) => {}
+    }
+    match scan.switching_points.len() {
+        0 => {}
+        1 => lines.push("1 PDF switch".into()),
+        n => lines.push(format!("{n} PDF switches")),
+    }
+    lines
+}
+
+/// The card with the results and the legend, centred below the top of the axes. Five entries or more are set in two
+/// columns, so that the card stays clear of the minimum.
 fn draw_envelope_legend(
     c: &mut Canvas,
     ax: &Axes,
-    header_lines: &[String],
-    entries: &[(Stroke, String)],
+    results: &[String],
+    entries: &[(Swatch, String)],
 ) {
-    let header_size = 10.0;
-    let leg_size = 9.5;
-    let pad = pt(6.5);
-    let header_h = pt(header_size * 1.42);
-    let leg_h = pt(leg_size * 1.40);
-    let swatch_w = pt(18.0);
-    let gap = pt(5.5);
-
-    // Arrange legend in 2 columns when there are >= 5 entries so it stays compact and never covers the minimum.
-    let n_cols = if entries.len() >= 5 { 2usize } else { 1usize };
-    let n_rows = entries.len().div_ceil(n_cols);
-
-    let max_entry_w = entries
-        .iter()
-        .map(|(_, l)| swatch_w + gap + measure(l, leg_size).0)
-        .fold(0.0_f64, f64::max);
-    let col_gap = if n_cols > 1 { pt(12.0) } else { 0.0 };
-    let leg_w = max_entry_w * n_cols as f64 + col_gap * (n_cols - 1) as f64;
-    let header_w = header_lines
-        .iter()
-        .map(|l| measure(l, header_size).0)
-        .fold(0.0_f64, f64::max);
-
-    let box_w = (leg_w.max(header_w) + 2.0 * pad).min(ax.width - 2.0 * pt(6.0));
-    let sep_gap = if !header_lines.is_empty() && !entries.is_empty() {
-        pt(3.5)
-    } else {
-        0.0
+    let (size, row) = (10.0, pt(10.0 * 1.42));
+    let legend = Legend {
+        size: 9.5,
+        row: pt(9.5 * 1.40),
+        swatch: pt(18.0),
+        gap: pt(5.5),
     };
-    let box_h = 2.0 * pad + header_lines.len() as f64 * header_h + sep_gap + n_rows as f64 * leg_h;
-    let bx = ax.left + (ax.width - box_w) * 0.5;
-    let by = ax.top + pt(7.0);
+    let (columns, column_gap) = if entries.len() >= 5 {
+        (2, pt(12.0))
+    } else {
+        (1, 0.0)
+    };
+    let rows = entries.len().div_ceil(columns);
+    let legend_width = legend.width(entries) * columns as f64 + column_gap * (columns - 1) as f64;
+    let pad = pt(6.5);
+    let content = legend_width.max(widest(results, size));
+    let width = (content + 2.0 * pad).min(ax.width - 2.0 * pt(6.0));
+    let gap = if results.is_empty() { 0.0 } else { pt(3.5) };
+    let height = 2.0 * pad + results.len() as f64 * row + gap + rows as f64 * legend.row;
+    let left = ax.left + (ax.width - width) * 0.5;
+    let top = ax.top + pt(7.0);
+    c.card(left, top, width, height, 0.90, "#cccccc");
 
-    c.rect(bx, by, box_w, box_h, "white", 0.90, false);
-    c.polyline(
-        &[
-            (bx, by),
-            (bx + box_w, by),
-            (bx + box_w, by + box_h),
-            (bx, by + box_h),
-            (bx, by),
-        ],
-        &Stroke::solid("#cccccc", 0.8),
-    );
-
-    let mut y = by + pad + 0.5 * header_h;
-    for line in header_lines {
-        c.text(
-            bx + box_w * 0.5,
-            y,
-            line,
-            &TextStyle::new(header_size).align(HAlign::Center, VAlign::Center),
-        );
-        y += header_h;
-    }
-
-    let leg_top = by + pad + header_lines.len() as f64 * header_h + sep_gap;
-    let col_step = (box_w - 2.0 * pad + col_gap) / n_cols as f64;
-    for (idx, (stroke, label)) in entries.iter().enumerate() {
-        let col = idx / n_rows;
-        let row = idx % n_rows;
-        let lx = bx + pad + col as f64 * col_step;
-        let cy = leg_top + (row as f64 + 0.5) * leg_h;
-        c.line((lx, cy), (lx + swatch_w, cy), stroke);
-        c.text(
-            lx + swatch_w + gap,
-            cy,
-            label,
-            &TextStyle::new(leg_size).align(HAlign::Left, VAlign::Center),
-        );
+    let first = (left + width * 0.5, top + pad + 0.5 * row);
+    text_lines(c, first, HAlign::Center, results, size, row);
+    let first_entry = top + pad + results.len() as f64 * row + gap + 0.5 * legend.row;
+    let step = (width - 2.0 * pad + column_gap) / columns as f64;
+    for (column, entries) in entries.chunks(rows).enumerate() {
+        let x = left + pad + column as f64 * step;
+        legend.draw(c, x, first_entry, entries);
     }
 }
 
@@ -543,7 +396,7 @@ pub fn plot_bias_study(
                 .unwrap_or(selected[0]);
             render_pull_histogram(study, cell, threshold, out_path, opts)
         }
-        BiasPlotMode::Heatmap => render_bias_heatmap(study, &selected, threshold, out_path, opts),
+        BiasPlotMode::Heatmap => render_bias_heatmap(&selected, threshold, out_path, opts),
     }
 }
 
@@ -554,249 +407,134 @@ fn render_pull_histogram(
     out_path: &Path,
     opts: &BiasPlotOptions,
 ) -> Result<(), String> {
-    let finite: Vec<f64> = cell
-        .pulls
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
+    let pulls = cell.pulls.iter().copied();
+    let finite: Vec<f64> = pulls.filter(|v| v.is_finite()).collect();
     if finite.is_empty() {
         return Err(format!(
             "plot_bias_study: cell ({} -> {}) has no finite pulls to histogram",
             cell.truth_label, cell.fit_label
         ));
     }
-
-    let max_abs = finite
-        .iter()
-        .map(|v| v.abs())
-        .fold(3.5_f64, f64::max)
-        .min(6.0);
-    let x_lim = (max_abs * 1.12).ceil().max(4.0);
-    let (x_lo, x_hi) = (-x_lim, x_lim);
-
-    let n_bins = opts
-        .bins
-        .unwrap_or_else(|| ((finite.len() as f64).sqrt().round() as usize).clamp(12, 36))
-        .max(4);
-    let width = (x_hi - x_lo) / n_bins as f64;
-    let edges: Vec<f64> = (0..=n_bins)
-        .map(|i| {
-            if i == n_bins {
-                x_hi
-            } else {
-                x_lo + width * i as f64
-            }
-        })
-        .collect();
-
-    let mut counts = vec![0usize; n_bins];
-    for &p in &finite {
-        if p >= x_lo && p <= x_hi {
-            let b = (((p - x_lo) / width).floor() as usize).min(n_bins - 1);
-            counts[b] += 1;
-        }
+    let largest = finite.iter().map(|v| v.abs()).fold(3.5, f64::max).min(6.0);
+    let limit = (largest * 1.12).ceil().max(4.0);
+    let auto_bins = || ((finite.len() as f64).sqrt().round() as usize).clamp(12, 36);
+    let bins = Bins {
+        lo: -limit,
+        hi: limit,
+        n: opts.bins.unwrap_or_else(auto_bins).max(4),
+    };
+    let mut counts = vec![0usize; bins.n];
+    for bin in finite.iter().filter_map(|&pull| bins.find(pull)) {
+        counts[bin] += 1;
     }
-
-    // Normalize histogram to probability density so unit Gaussian N(0, 1) overlays directly.
-    let norm = (finite.len() as f64) * width;
-    let densities: Vec<f64> = counts.iter().map(|&cnt| cnt as f64 / norm).collect();
-
-    let inv_sqrt_2pi = 1.0 / (2.0 * PI).sqrt();
-    let hist_peak = densities.iter().copied().fold(0.0_f64, f64::max);
-    let y_hi = hist_peak.max(inv_sqrt_2pi) * 1.38;
+    // a probability density, so that the unit Gaussian overlays directly
+    let norm = (finite.len() as f64) * bins.width();
+    let densities: Vec<f64> = counts.iter().map(|&count| count as f64 / norm).collect();
+    let gaussian = |x: f64| 1.0 / (2.0 * PI).sqrt() * (-0.5 * x * x).exp();
+    let y_hi = densities.iter().copied().fold(gaussian(0.0), f64::max) * 1.38;
 
     let mut c = Canvas::new(7.4, 6.0);
     let ax = Axes::at(
         &c,
         [0.14, 0.14, 0.81, 0.77],
-        Scale::linear(x_lo, x_hi),
+        Scale::linear(bins.lo, bins.hi),
         Scale::linear(0.0, y_hi),
     );
-    let xticks = auto_ticks(&ax.x, ax.width, 13.0, true);
-    let yticks = auto_ticks(&ax.y, ax.height, 13.0, false);
-
+    let ticks = Ticks::new(&ax, 13.0);
     ax.clip(&mut c);
-    grid(
+    ticks.grid(&mut c, &ax, &Stroke::dotted("#dddddd", 0.7));
+
+    // the band of medians that pass
+    let (left, right) = (ax.px(-threshold), ax.px(threshold));
+    let width = (right - left).max(1.0);
+    c.rect(left, ax.top, width, ax.height, "#d4edda", 0.55, false);
+
+    let edges = bins.edges();
+    for (edge, &density) in edges.windows(2).zip(&densities) {
+        if density > 0.0 {
+            let (left, top) = ax.p(edge[0], density);
+            let width = (ax.px(edge[1]) - left).max(0.5);
+            let height = (ax.bottom() - top).max(0.0);
+            c.rect(left, top, width, height, "#5b8ec9", 0.52, true);
+        }
+    }
+    steps(
         &mut c,
         &ax,
-        &xticks,
-        &yticks,
-        &Stroke::dotted("#dddddd", 0.7),
+        &edges,
+        &densities,
+        &Stroke::solid("#1f5a99", 1.7),
     );
-
-    // Subtle shaded +/- pull_threshold pass band around 0.
-    let band_x0 = ax.px(-threshold);
-    let band_x1 = ax.px(threshold);
-    c.rect(
-        band_x0,
-        ax.top,
-        (band_x1 - band_x0).max(1.0),
-        ax.height,
-        "#d4edda",
-        0.55,
-        false,
-    );
-
-    // Filled histogram bars + crisp outline.
-    for b in 0..n_bins {
-        let d = densities[b];
-        if d <= 0.0 {
-            continue;
-        }
-        let x0 = ax.px(edges[b]);
-        let x1 = ax.px(edges[b + 1]);
-        let y_top = ax.py(d);
-        let h = (ax.bottom() - y_top).max(0.0);
-        c.rect(x0, y_top, (x1 - x0).max(0.5), h, "#5b8ec9", 0.52, true);
-    }
-    let mut step_pts = Vec::with_capacity(n_bins * 2 + 2);
-    step_pts.push(ax.p(edges[0], 0.0));
-    for b in 0..n_bins {
-        step_pts.push(ax.p(edges[b], densities[b]));
-        step_pts.push(ax.p(edges[b + 1], densities[b]));
-    }
-    step_pts.push(ax.p(edges[n_bins], 0.0));
-    c.polyline(&step_pts, &Stroke::solid("#1f5a99", 1.7));
-
-    // Unit-Gaussian N(0, 1) overlay curve.
-    let n_gauss = 240usize;
-    let gauss_pts: Vec<(f64, f64)> = (0..n_gauss)
-        .map(|i| {
-            let x = x_lo + (x_hi - x_lo) * (i as f64 / (n_gauss - 1) as f64);
-            let y = inv_sqrt_2pi * (-0.5 * x * x).exp();
-            ax.p(x, y)
-        })
+    let gaussian_stroke = Stroke::solid("#d62728", 2.2);
+    let curve: Vec<(f64, f64)> = (0..240)
+        .map(|i| bins.lo + (bins.hi - bins.lo) * (i as f64 / 239.0))
+        .map(|x| ax.p(x, gaussian(x)))
         .collect();
-    c.polyline(&gauss_pts, &Stroke::solid("#d62728", 2.2));
-
-    // Reference x = 0 line and median pull vertical marker.
-    c.line(
-        ax.p(0.0, 0.0),
-        ax.p(0.0, y_hi),
-        &Stroke::dotted("#555555", 1.0),
-    );
-    if cell.median_pull.is_finite() && cell.median_pull >= x_lo && cell.median_pull <= x_hi {
-        let med_color = if cell.passed { "#1e7e34" } else { "#c82333" };
-        c.line(
-            ax.p(cell.median_pull, 0.0),
-            ax.p(cell.median_pull, y_hi * 0.85),
-            &Stroke::dashes(med_color, 2.0),
-        );
+    c.polyline(&curve, &gaussian_stroke);
+    let zero = Stroke::dotted("#555555", 1.0);
+    c.line(ax.p(0.0, 0.0), ax.p(0.0, y_hi), &zero);
+    let median = cell.median_pull;
+    if median >= bins.lo && median <= bins.hi {
+        let color = if cell.passed { "#1e7e34" } else { "#c82333" };
+        let (from, to) = (ax.p(median, 0.0), ax.p(median, y_hi * 0.85));
+        c.line(from, to, &Stroke::dashes(color, 2.0));
     }
 
-    // Summary & legend box in upper right.
-    let status = if cell.passed { "PASS" } else { "FAIL" };
-    let mut lines = Vec::new();
-    if let Some(title) = &opts.title {
-        lines.push(title.clone());
-    }
-    lines.push(format!(
-        "Truth: {} | Fit: {}",
-        cell.truth_label, cell.fit_label
-    ));
-    lines.push(format!(
-        "$\\mu_{{\\mathrm{{inj}}}} = {}$ ({}/{} toys)",
-        g(cell.injected_mu, 3),
-        cell.n_converged,
-        cell.n_toys
-    ));
-    lines.push(format!(
-        "Median pull: ${:+.3}$ (Mean: ${:+.3}$)",
-        cell.median_pull, cell.mean_pull
-    ));
-    lines.push(format!(
-        "Width: {:.3} | Cov68: {:.1}% | {}",
-        cell.pull_width,
-        cell.coverage_68 * 100.0,
-        status
-    ));
-
-    let fsize = 9.5;
+    let mut results: Vec<String> = opts.title.iter().cloned().collect();
+    results.extend([
+        format!("Truth: {} | Fit: {}", cell.truth_label, cell.fit_label),
+        format!(
+            r"$\mu_{{\mathrm{{inj}}}} = {}$ ({}/{} toys)",
+            g(cell.injected_mu, 3),
+            cell.n_converged,
+            cell.n_toys
+        ),
+        format!(
+            "Median pull: ${median:+.3}$ (Mean: ${:+.3}$)",
+            cell.mean_pull
+        ),
+        format!(
+            "Width: {:.3} | Cov68: {:.1}% | {}",
+            cell.pull_width,
+            cell.coverage_68 * 100.0,
+            if cell.passed { "PASS" } else { "FAIL" }
+        ),
+    ]);
+    let legend = Legend {
+        size: 9.5,
+        row: pt(9.5 * 1.48),
+        swatch: pt(16.0),
+        gap: pt(5.0),
+    };
+    let toys = Swatch::Patch {
+        fill: "#5b8ec9",
+        opacity: 0.55,
+        height: pt(8.0),
+        border: None,
+    };
+    let entries = [
+        (toys, "Toy pulls".to_string()),
+        (
+            Swatch::Line(gaussian_stroke),
+            r"Unit Gaussian $\mathcal{N}(0, 1)$".to_string(),
+        ),
+    ];
     let pad = pt(6.5);
-    let row_h = pt(fsize * 1.48);
-    let max_w = lines
-        .iter()
-        .map(|l| measure(l, fsize).0)
-        .fold(pt(140.0), f64::max);
-    let box_w = (max_w + 2.0 * pad).min(ax.width * 0.56);
-    let box_h = 2.0 * pad + (lines.len() + 2) as f64 * row_h;
-    let bx = ax.right() - box_w - pt(7.0);
-    let by = ax.top + pt(7.0);
-
-    c.rect(bx, by, box_w, box_h, "white", 0.90, false);
-    c.polyline(
-        &[
-            (bx, by),
-            (bx + box_w, by),
-            (bx + box_w, by + box_h),
-            (bx, by + box_h),
-            (bx, by),
-        ],
-        &Stroke::solid("#cccccc", 0.8),
-    );
-    let mut y = by + pad + 0.5 * row_h;
-    for line in &lines {
-        c.text(
-            bx + pad,
-            y,
-            line,
-            &TextStyle::new(fsize).align(HAlign::Left, VAlign::Center),
-        );
-        y += row_h;
-    }
-    // Two compact legend rows (Toys histogram + Unit Gaussian).
-    let sw = pt(16.0);
-    c.rect(bx + pad, y - pt(4.0), sw, pt(8.0), "#5b8ec9", 0.55, false);
-    c.text(
-        bx + pad + sw + pt(5.0),
-        y,
-        "Toy pulls",
-        &TextStyle::new(fsize).align(HAlign::Left, VAlign::Center),
-    );
-    y += row_h;
-    c.line(
-        (bx + pad, y),
-        (bx + pad + sw, y),
-        &Stroke::solid("#d62728", 2.2),
-    );
-    c.text(
-        bx + pad + sw + pt(5.0),
-        y,
-        r"Unit Gaussian $\mathcal{N}(0, 1)$",
-        &TextStyle::new(fsize).align(HAlign::Left, VAlign::Center),
-    );
-
+    let content = widest(&results, legend.size).max(pt(140.0));
+    let width = (content + 2.0 * pad).min(ax.width * 0.56);
+    let height = 2.0 * pad + (results.len() + entries.len()) as f64 * legend.row;
+    let left = ax.right() - width - pt(7.0);
+    let top = ax.top + pt(7.0);
+    c.card(left, top, width, height, 0.90, "#cccccc");
+    let first = (left + pad, top + pad + 0.5 * legend.row);
+    let (size, row) = (legend.size, legend.row);
+    let next = text_lines(&mut c, first, HAlign::Left, &results, size, row);
+    legend.draw(&mut c, left + pad, next, &entries);
     c.end_clip();
 
-    ax.frame(&mut c);
-    let tick_style = cms_ticks();
-    let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &tick_style);
-    let left = draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &tick_style);
-    xlabel(
-        &mut c,
-        &ax,
-        &format!(r"Pull $({} - \mu_{{\mathrm{{inj}}}}) / \sigma$", study.poi),
-        15.0,
-        below,
-    );
-    ylabel(&mut c, &ax, "Probability density", 15.0, left, false);
-
-    c.text(
-        ax.left,
-        ax.top - pt(7.0),
-        &opts.cms_label,
-        &TextStyle::new(15.0),
-    );
-    if let Some(lumi) = &opts.lumi_label {
-        c.text(
-            ax.right(),
-            ax.top - pt(7.0),
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        );
-    }
-
+    let x_title = format!(r"Pull $({} - \mu_{{\mathrm{{inj}}}}) / \sigma$", study.poi);
+    ticks.finish(&mut c, &ax, [&x_title, "Probability density"], 15.0);
+    header(&mut c, &ax, &opts.cms_label, opts.lumi_label.as_deref());
     c.save(out_path)
 }
 
@@ -807,12 +545,7 @@ fn bias_severity_color(abs_pull: f64, threshold: f64) -> (String, bool) {
         return ("#e0e0e0".to_string(), false);
     }
     let ratio = (abs_pull / threshold.max(1e-6)).clamp(0.0, 2.5);
-    // Piecewise linear RGB stops:
-    // 0.0 -> (220, 245, 224) soft green
-    // 0.7 -> (168, 221, 181) medium green
-    // 1.0 -> (254, 224, 144) threshold amber
-    // 1.5 -> (244, 109, 67)  coral red
-    // 2.5 -> (165, 0, 38)    deep crimson
+    // Piecewise linear RGB stops: soft green, medium green, amber at the threshold, coral red, deep crimson
     let stops: [(f64, [f64; 3]); 5] = [
         (0.0, [224.0, 245.0, 226.0]),
         (0.7, [168.0, 221.0, 181.0]),
@@ -820,280 +553,164 @@ fn bias_severity_color(abs_pull: f64, threshold: f64) -> (String, bool) {
         (1.5, [244.0, 109.0, 67.0]),
         (2.5, [165.0, 0.0, 38.0]),
     ];
-    let mut rgb = stops[stops.len() - 1].1;
-    for w in stops.windows(2) {
-        if ratio >= w[0].0 && ratio <= w[1].0 {
-            let t = (ratio - w[0].0) / (w[1].0 - w[0].0).max(1e-12);
-            rgb = [
-                w[0].1[0] + t * (w[1].1[0] - w[0].1[0]),
-                w[0].1[1] + t * (w[1].1[1] - w[0].1[1]),
-                w[0].1[2] + t * (w[1].1[2] - w[0].1[2]),
-            ];
-            break;
-        }
-    }
-    let (r, gr, b) = (
-        rgb[0].round().clamp(0.0, 255.0) as u8,
-        rgb[1].round().clamp(0.0, 255.0) as u8,
-        rgb[2].round().clamp(0.0, 255.0) as u8,
-    );
-    let luminance = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+    let right = (1..4).find(|&i| ratio <= stops[i].0).unwrap_or(4);
+    let ((r0, from), (r1, to)) = (stops[right - 1], stops[right]);
+    let t = (ratio - r0) / (r1 - r0);
+    let [red, green, blue] = [0, 1, 2].map(|i| from[i] + t * (to[i] - from[i]));
+    let [r, gr, b] = [red, green, blue].map(|v| v.round() as u8);
+    let luminance = 0.299 * red + 0.587 * green + 0.114 * blue;
     (format!("#{r:02x}{gr:02x}{b:02x}"), luminance < 138.0)
 }
 
 fn render_bias_heatmap(
-    _study: &BiasStudyResult,
     cells: &[&BiasCellSummary],
     threshold: f64,
     out_path: &Path,
     opts: &BiasPlotOptions,
 ) -> Result<(), String> {
-    // Determine distinct injected_mu values among selected cells.
-    let mut mus: Vec<f64> = Vec::new();
-    for c in cells {
-        if !mus.iter().any(|&m| (m - c.injected_mu).abs() <= 1e-9) {
-            mus.push(c.injected_mu);
-        }
-    }
-    let multi_mu = mus.len() > 1;
-
-    // Collect ordered unique row keys `(truth_label, injected_mu)` and column keys `fit_label`.
-    let mut rows: Vec<(String, f64, String)> = Vec::new();
-    let mut cols: Vec<String> = Vec::new();
+    // one row per truth and injected signal, one column per fit, both in the study's order
+    let same_mu = |a: f64, b: f64| (a - b).abs() <= 1e-9;
+    let mut rows: Vec<(&str, f64)> = Vec::new();
+    let mut columns: Vec<&str> = Vec::new();
     for cell in cells {
-        let row_label = if multi_mu {
-            format!("{} (μ={})", cell.truth_label, g(cell.injected_mu, 3))
-        } else {
-            cell.truth_label.clone()
-        };
-        if !rows
-            .iter()
-            .any(|(tl, mu, _)| tl == &cell.truth_label && (*mu - cell.injected_mu).abs() <= 1e-9)
-        {
-            rows.push((cell.truth_label.clone(), cell.injected_mu, row_label));
+        let (truth, mu) = (cell.truth_label.as_str(), cell.injected_mu);
+        if !rows.iter().any(|row| row.0 == truth && same_mu(row.1, mu)) {
+            rows.push((truth, mu));
         }
-        if !cols.iter().any(|fl| fl == &cell.fit_label) {
-            cols.push(cell.fit_label.clone());
+        if !columns.contains(&cell.fit_label.as_str()) {
+            columns.push(&cell.fit_label);
         }
     }
-    // Put "envelope" cleanly as the rightmost summary column if present.
-    if let Some(env_pos) = cols.iter().position(|c| c == "envelope") {
-        let env = cols.remove(env_pos);
-        cols.push(env);
-    }
+    let several_mu = rows.iter().any(|row| !same_mu(row.1, rows[0].1));
+    // the envelope is the summary: the rightmost column
+    columns.sort_by_key(|fit| *fit == "envelope");
 
-    let n_rows = rows.len().max(1);
-    let n_cols = cols.len().max(1);
-
-    let fig_w = (2.8 + 1.35 * n_cols as f64).clamp(6.8, 12.5);
-    let fig_h = (2.3 + 0.95 * n_rows as f64).clamp(5.2, 10.5);
-    let mut c = Canvas::new(fig_w, fig_h);
-
+    let (n_rows, n_columns) = (rows.len(), columns.len());
+    let mut c = Canvas::new(
+        (2.8 + 1.35 * n_columns as f64).clamp(6.8, 12.5),
+        (2.3 + 0.95 * n_rows as f64).clamp(5.2, 10.5),
+    );
     let ax = Axes::at(
         &c,
         [0.23, 0.17, 0.60, 0.72],
-        Scale::linear(0.0, n_cols as f64),
+        Scale::linear(0.0, n_columns as f64),
         Scale::linear(0.0, n_rows as f64),
     );
-    let cax = Axes::at(
-        &c,
-        [0.86, 0.17, 0.032, 0.72],
-        Scale::linear(0.0, 1.0),
-        Scale::linear(0.0, 2.5 * threshold),
-    );
 
-    // Draw annotated heatmap cells (row 0 at top).
-    for (r_idx, (truth_lbl, mu_val, _)) in rows.iter().enumerate() {
-        let y_top = ax.py((n_rows - r_idx) as f64);
-        let y_bot = ax.py((n_rows - r_idx - 1) as f64);
-        let cell_h = (y_bot - y_top).max(1.0);
-        for (c_idx, fit_lbl) in cols.iter().enumerate() {
-            let x_l = ax.px(c_idx as f64);
-            let x_r = ax.px((c_idx + 1) as f64);
-            let cell_w = (x_r - x_l).max(1.0);
-            let cell_opt = cells.iter().copied().find(|cell| {
-                &cell.truth_label == truth_lbl
-                    && &cell.fit_label == fit_lbl
-                    && (cell.injected_mu - *mu_val).abs() <= 1e-9
+    // the cells, the first row at the top
+    for (i, &(truth, mu)) in rows.iter().enumerate() {
+        let (top, bottom) = (ax.py((n_rows - i) as f64), ax.py((n_rows - i - 1) as f64));
+        let height = (bottom - top).max(1.0);
+        for (j, &fit) in columns.iter().enumerate() {
+            let (left, right) = (ax.px(j as f64), ax.px((j + 1) as f64));
+            let width = (right - left).max(1.0);
+            let cell = cells.iter().find(|cell| {
+                cell.truth_label == truth && cell.fit_label == fit && same_mu(cell.injected_mu, mu)
             });
-
-            if let Some(cell) = cell_opt {
+            if let Some(cell) = cell {
                 let (fill, dark) = bias_severity_color(cell.median_pull.abs(), threshold);
-                c.rect(x_l, y_top, cell_w, cell_h, &fill, 1.0, true);
-                let txt_color = if dark { "white" } else { "#111111" };
-                let cx = 0.5 * (x_l + x_r);
-                let cy = 0.5 * (y_top + y_bot);
-                let main_text = if cell.median_pull.is_finite() {
-                    format!("{:+.3}", cell.median_pull)
-                } else {
-                    "N/A".to_string()
-                };
-                let sub_text = if cell.pull_width.is_finite() {
-                    format!(
-                        "w={:.2} | {:.0}%",
-                        cell.pull_width,
-                        cell.coverage_68 * 100.0
-                    )
-                } else {
-                    format!("{}/{}", cell.n_converged, cell.n_toys)
-                };
-                c.text(
-                    cx,
-                    cy - pt(6.5),
-                    &main_text,
-                    &TextStyle::new(11.5)
-                        .color(txt_color)
-                        .align(HAlign::Center, VAlign::Center),
-                );
-                c.text(
-                    cx,
-                    cy + pt(7.5),
-                    &sub_text,
-                    &TextStyle::new(8.2)
-                        .color(txt_color)
-                        .align(HAlign::Center, VAlign::Center),
-                );
+                c.rect(left, top, width, height, &fill, 1.0, true);
+                let color = if dark { "white" } else { "#111111" };
+                let (x, y) = (0.5 * (left + right), 0.5 * (top + bottom));
+                let [median, details] = cell_text(cell);
+                for (text, size, dy) in [(median, 11.5, -6.5), (details, 8.2, 7.5)] {
+                    let style = TextStyle::new(size).color(color);
+                    let style = style.align(HAlign::Center, VAlign::Center);
+                    c.text(x, y + pt(dy), &text, &style);
+                }
             } else {
-                c.rect(x_l, y_top, cell_w, cell_h, "#f2f2f2", 1.0, true);
+                c.rect(left, top, width, height, "#f2f2f2", 1.0, true);
             }
-
-            // Crisp white cell grid separators.
-            c.polyline(
-                &[
-                    (x_l, y_top),
-                    (x_r, y_top),
-                    (x_r, y_bot),
-                    (x_l, y_bot),
-                    (x_l, y_top),
-                ],
-                &Stroke::solid("white", 1.5),
-            );
+            let separator = Stroke::solid("white", 1.5);
+            c.outline(left, top, right - left, bottom - top, &separator);
         }
     }
-
-    // Highlight the "envelope" column boundary slightly if present with other columns.
-    if cols.len() > 1 && cols.last().map(String::as_str) == Some("envelope") {
-        let sep_x = ax.px((cols.len() - 1) as f64);
+    if n_columns > 1 && columns[n_columns - 1] == "envelope" {
+        let x = ax.px((n_columns - 1) as f64);
         c.line(
-            (sep_x, ax.top),
-            (sep_x, ax.bottom()),
+            (x, ax.top),
+            (x, ax.bottom()),
             &Stroke::solid("#222222", 1.8),
         );
     }
-
     ax.frame(&mut c);
 
-    // Column labels along bottom.
-    for (c_idx, fit_lbl) in cols.iter().enumerate() {
-        let cx = ax.px(c_idx as f64 + 0.5);
-        c.text(
-            cx,
-            ax.bottom() + pt(12.0),
-            fit_lbl,
-            &TextStyle::new(10.5).align(HAlign::Center, VAlign::Top),
-        );
+    let style = TextStyle::new(10.5).align(HAlign::Center, VAlign::Top);
+    for (j, fit) in columns.iter().enumerate() {
+        c.text(ax.px(j as f64 + 0.5), ax.bottom() + pt(12.0), fit, &style);
     }
     xlabel(&mut c, &ax, "Fit PDF", 13.5, pt(28.0));
 
-    // Row labels along left.
-    let mut max_row_w = 0.0_f64;
-    for (r_idx, (_, _, row_lbl)) in rows.iter().enumerate() {
-        let cy = ax.py((n_rows - r_idx) as f64 - 0.5);
-        let (w, _, _) = measure(row_lbl, 10.0);
-        max_row_w = max_row_w.max(w);
-        c.text(
-            ax.left - pt(8.0),
-            cy,
-            row_lbl,
-            &TextStyle::new(10.0).align(HAlign::Right, VAlign::Center),
-        );
+    let style = TextStyle::new(10.0).align(HAlign::Right, VAlign::Center);
+    let mut widest_row = 0.0_f64;
+    for (i, (truth, mu)) in rows.iter().enumerate() {
+        let label = if several_mu {
+            format!("{truth} (μ={})", g(*mu, 3))
+        } else {
+            truth.to_string()
+        };
+        widest_row = widest_row.max(measure(&label, 10.0).0);
+        let y = ax.py((n_rows - i) as f64 - 0.5);
+        c.text(ax.left - pt(8.0), y, &label, &style);
     }
-    ylabel(
-        &mut c,
-        &ax,
-        "Truth PDF",
-        13.5,
-        (max_row_w + pt(14.0)).min(ax.left - pt(16.0)).max(pt(24.0)),
-        false,
-    );
+    let reach = (widest_row + pt(14.0)).min(ax.left - pt(16.0));
+    ylabel(&mut c, &ax, "Truth PDF", 13.5, reach.max(pt(24.0)), false);
 
-    // Colorbar on the right showing |median pull| and explicit pass threshold tick.
-    let n_cb = 128usize;
-    let cb_max = 2.5 * threshold;
-    for i in 0..n_cb {
-        let val = cb_max * (i as f64 + 0.5) / n_cb as f64;
-        let (col_hex, _) = bias_severity_color(val, threshold);
-        let y0 = cax.top + cax.height * (1.0 - (i + 1) as f64 / n_cb as f64);
-        let y1 = cax.top + cax.height * (1.0 - i as f64 / n_cb as f64);
-        c.rect(
-            cax.left,
-            y0,
-            cax.width,
-            (y1 - y0).max(0.5),
-            &col_hex,
-            1.0,
-            true,
-        );
-    }
-    cax.frame(&mut c);
-    // Threshold marker line across colorbar.
-    let y_thr = cax.py(threshold);
-    c.line(
-        (cax.left, y_thr),
-        (cax.right(), y_thr),
-        &Stroke::solid("black", 1.8),
-    );
-    let cb_ticks = [
-        (0.0, "0.00".to_string()),
-        (threshold, format!("{threshold:.2} (thr)")),
-        (cb_max, format!("{cb_max:.2}")),
-    ];
-    for (val, lbl) in &cb_ticks {
-        let py = cax.py(*val);
-        c.line(
-            (cax.right(), py),
-            (cax.right() + pt(3.5), py),
-            &Stroke::solid("black", 0.8),
-        );
-        c.text(
-            cax.right() + pt(5.5),
-            py,
-            lbl,
-            &TextStyle::new(9.0).align(HAlign::Left, VAlign::Center),
-        );
-    }
-    ylabel(
-        &mut c,
-        &cax,
-        r"$|\mathrm{median\ pull}|$",
-        12.0,
-        pt(54.0),
-        true,
-    );
+    draw_severity_bar(&mut c, threshold);
 
-    // CMS Preliminary, optional title, and lumi header.
-    c.text(
-        ax.left,
-        ax.top - pt(8.0),
-        &opts.cms_label,
-        &TextStyle::new(14.5),
-    );
+    let cms_style = TextStyle::new(14.5);
+    c.text(ax.left, ax.top - pt(8.0), &opts.cms_label, &cms_style);
     if let Some(title) = &opts.title {
-        c.text(
-            ax.left + ax.width * 0.5,
-            ax.top - pt(24.0),
-            title,
-            &TextStyle::new(12.0).align(HAlign::Center, VAlign::Baseline),
-        );
+        let style = TextStyle::new(12.0).align(HAlign::Center, VAlign::Baseline);
+        c.text(ax.left + ax.width * 0.5, ax.top - pt(24.0), title, &style);
     }
     if let Some(lumi) = &opts.lumi_label {
-        c.text(
-            ax.right(),
-            ax.top - pt(8.0),
-            lumi,
-            &TextStyle::new(12.5).align(HAlign::Right, VAlign::Baseline),
-        );
+        let style = TextStyle::new(12.5).align(HAlign::Right, VAlign::Baseline);
+        c.text(ax.right(), ax.top - pt(8.0), lumi, &style);
     }
-
     c.save(out_path)
+}
+
+/// The two lines in a cell: the median pull, and the width with the coverage (else how many toys converged).
+fn cell_text(cell: &BiasCellSummary) -> [String; 2] {
+    let median = if cell.median_pull.is_finite() {
+        format!("{:+.3}", cell.median_pull)
+    } else {
+        "N/A".to_string()
+    };
+    let details = if cell.pull_width.is_finite() {
+        let coverage = cell.coverage_68 * 100.0;
+        format!("w={:.2} | {coverage:.0}%", cell.pull_width)
+    } else {
+        format!("{}/{}", cell.n_converged, cell.n_toys)
+    };
+    [median, details]
+}
+
+/// The colour bar of |median pull|, with a line at the threshold.
+fn draw_severity_bar(c: &mut Canvas, threshold: f64) {
+    let highest = 2.5 * threshold;
+    let bar = Axes::at(
+        c,
+        [0.86, 0.17, 0.032, 0.72],
+        Scale::linear(0.0, 1.0),
+        Scale::linear(0.0, highest),
+    );
+    color_bar(c, &bar, 128, |i| {
+        let pull = highest * (i as f64 + 0.5) / 128.0;
+        bias_severity_color(pull, threshold).0
+    });
+    bar.horizontal(c, threshold, &Stroke::solid("black", 1.8));
+    let style = TextStyle::new(9.0).align(HAlign::Left, VAlign::Center);
+    for (value, label) in [
+        (0.0, "0.00".to_string()),
+        (threshold, format!("{threshold:.2} (thr)")),
+        (highest, format!("{highest:.2}")),
+    ] {
+        let (x, y) = (bar.right(), bar.py(value));
+        c.line((x, y), (x + pt(3.5), y), &Stroke::solid("black", 0.8));
+        c.text(x + pt(5.5), y, &label, &style);
+    }
+    let title = r"$|\mathrm{median\ pull}|$";
+    ylabel(c, &bar, title, 12.0, pt(54.0), true);
 }

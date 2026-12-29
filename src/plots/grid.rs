@@ -6,6 +6,32 @@
 //!   the segments joined into lines.
 
 use std::collections::HashMap;
+use std::ops::Range;
+
+use super::canvas::min_max;
+
+/// The indices of the axis values within `pad` of [lo, hi]; all of them if the axis does not ascend.
+fn near(axis: &[f64], (lo, hi): (f64, f64), pad: f64) -> Range<usize> {
+    if !axis.is_sorted() {
+        return 0..axis.len();
+    }
+    let start = axis.partition_point(|&v| v < lo - pad);
+    start..axis.partition_point(|&v| v <= hi + pad)
+}
+
+/// Whether the points lie on one line (the rank of their scatter matrix is below 2).
+pub fn collinear(points: &[(f64, f64)]) -> bool {
+    let n = points.len() as f64;
+    let mx = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let my = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
+    for (x, y) in points {
+        sxx += (x - mx) * (x - mx);
+        syy += (y - my) * (y - my);
+        sxy += (x - mx) * (y - my);
+    }
+    sxx * syy - sxy * sxy <= 1e-12 * (sxx + syy).powi(2)
+}
 
 /// A Delaunay triangulation of points, located once for every point of a grid.
 pub struct TriGrid {
@@ -26,81 +52,34 @@ impl TriGrid {
             .chunks(3)
             .map(|t| [t[0], t[1], t[2]])
             .collect();
-        // `VAL-23`: O(n) min/max span instead of O(n^2) pairwise loop.
-        let span = if points.is_empty() {
-            1.0
-        } else {
-            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &(x, y) in points {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-            (max_x - min_x).max(max_y - min_y).max(1.0)
-        };
+        let (min_x, max_x) = min_max(points.iter().map(|p| p.0));
+        let (min_y, max_y) = min_max(points.iter().map(|p| p.1));
+        let span = (max_x - min_x).max(max_y - min_y).max(1.0);
         let eps = 1e-10 * span * span; // tolerance on twice the signed areas
+        let pad = 1e-9 * span;
         let nx = gx.len();
-        let ny = gy.len();
-        let mut cells: Vec<Option<([usize; 3], [f64; 3])>> = vec![None; nx * ny];
-        if nx == 0 || ny == 0 {
-            return TriGrid { cells };
-        }
-        // `VAL-17`: per-triangle bounding-box rasterization for sorted axes (O(sum bbox_area)
-        // instead of O(nx * ny * n_triangles)).
-        let gx_sorted = gx.windows(2).all(|w| w[0] <= w[1]);
-        let gy_sorted = gy.windows(2).all(|w| w[0] <= w[1]);
-        if gx_sorted && gy_sorted {
-            let pad = 1e-9 * span;
-            for t in &triangles {
-                let [a, b, c] = t.map(|i| points[i]);
-                let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
-                if area.abs() <= eps {
-                    continue;
-                }
-                let tol = eps / area.abs();
-                let bx_lo = a.0.min(b.0).min(c.0);
-                let bx_hi = a.0.max(b.0).max(c.0);
-                let by_lo = a.1.min(b.1).min(c.1);
-                let by_hi = a.1.max(b.1).max(c.1);
-                let i_start = gx.partition_point(|&x| x < bx_lo - pad);
-                let i_end = gx.partition_point(|&x| x <= bx_hi + pad);
-                let j_start = gy.partition_point(|&y| y < by_lo - pad);
-                let j_end = gy.partition_point(|&y| y <= by_hi + pad);
-                for (j, &y) in gy.iter().enumerate().take(j_end).skip(j_start) {
-                    let row = j * nx;
-                    for (i, &x) in gx.iter().enumerate().take(i_end).skip(i_start) {
-                        if cells[row + i].is_some() {
-                            continue;
-                        }
-                        let wa = ((b.0 - x) * (c.1 - y) - (c.0 - x) * (b.1 - y)) / area;
-                        let wb = ((c.0 - x) * (a.1 - y) - (a.0 - x) * (c.1 - y)) / area;
-                        let wc = 1.0 - wa - wb;
-                        if wa >= -tol && wb >= -tol && wc >= -tol {
-                            cells[row + i] = Some((*t, [wa, wb, wc]));
-                        }
-                    }
-                }
+        let mut cells: Vec<Option<([usize; 3], [f64; 3])>> = vec![None; nx * gy.len()];
+        for t in &triangles {
+            let [a, b, c] = t.map(|i| points[i]);
+            let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
+            if area.abs() <= eps {
+                continue;
             }
-        } else {
-            for (j, &y) in gy.iter().enumerate() {
-                let row = j * nx;
-                for (i, &x) in gx.iter().enumerate() {
-                    for t in &triangles {
-                        let [a, b, c] = t.map(|idx| points[idx]);
-                        let area = (b.0 - a.0) * (c.1 - a.1) - (c.0 - a.0) * (b.1 - a.1);
-                        if area.abs() <= eps {
-                            continue;
-                        }
-                        let wa = ((b.0 - x) * (c.1 - y) - (c.0 - x) * (b.1 - y)) / area;
-                        let wb = ((c.0 - x) * (a.1 - y) - (a.0 - x) * (c.1 - y)) / area;
-                        let wc = 1.0 - wa - wb;
-                        let tol = eps / area.abs();
-                        if wa >= -tol && wb >= -tol && wc >= -tol {
-                            cells[row + i] = Some((*t, [wa, wb, wc]));
-                            break;
-                        }
+            let tol = eps / area.abs();
+            // `VAL-17`: only the grid points around the triangle
+            let columns = near(gx, min_max([a.0, b.0, c.0]), pad);
+            for j in near(gy, min_max([a.1, b.1, c.1]), pad) {
+                for i in columns.clone() {
+                    let cell = &mut cells[j * nx + i];
+                    if cell.is_some() {
+                        continue;
+                    }
+                    let (x, y) = (gx[i], gy[j]);
+                    let wa = ((b.0 - x) * (c.1 - y) - (c.0 - x) * (b.1 - y)) / area;
+                    let wb = ((c.0 - x) * (a.1 - y) - (a.0 - x) * (c.1 - y)) / area;
+                    let wc = 1.0 - wa - wb;
+                    if wa >= -tol && wb >= -tol && wc >= -tol {
+                        *cell = Some((*t, [wa, wb, wc]));
                     }
                 }
             }

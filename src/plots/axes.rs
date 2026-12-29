@@ -2,7 +2,7 @@
 //! `LogLocator` (log) place them, labelled as `ScalarFormatter` and `LogFormatterSciNotation` label them, grids and
 //! axis labels.
 
-use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
+use super::canvas::{measure, pt, Bounds, Canvas, HAlign, Stroke, TextStyle, VAlign};
 
 /// One axis' range and scale.
 #[derive(Debug, Clone, Copy)]
@@ -103,6 +103,18 @@ impl Axes {
         self.left + self.width
     }
 
+    /// A line across the axes at data `y`.
+    pub fn horizontal(&self, canvas: &mut Canvas, y: f64, stroke: &Stroke) {
+        let y = self.py(y);
+        canvas.line((self.left, y), (self.right(), y), stroke);
+    }
+
+    /// A line up the axes at data `x`.
+    pub fn vertical(&self, canvas: &mut Canvas, x: f64, stroke: &Stroke) {
+        let x = self.px(x);
+        canvas.line((x, self.top), (x, self.bottom()), stroke);
+    }
+
     /// Clip drawing to these axes until `canvas.end_clip()`.
     pub fn clip(&self, canvas: &mut Canvas) {
         canvas.begin_clip(self.left, self.top, self.width, self.height);
@@ -110,9 +122,8 @@ impl Axes {
 
     /// The four spines.
     pub fn frame(&self, canvas: &mut Canvas) {
-        let s = Stroke::solid("black", 0.8);
-        let (l, t, r, b) = (self.left, self.top, self.right(), self.bottom());
-        canvas.polyline(&[(l, t), (r, t), (r, b), (l, b), (l, t)], &s);
+        let spine = Stroke::solid("black", 0.8);
+        canvas.outline(self.left, self.top, self.width, self.height, &spine);
     }
 }
 
@@ -384,18 +395,107 @@ pub fn labelled(ticks: &[f64]) -> Vec<(f64, Option<String>, bool)> {
         .collect()
 }
 
-/// Grid lines at `xs` (vertical) and `ys` (horizontal).
-pub fn grid(canvas: &mut Canvas, ax: &Axes, xs: &[f64], ys: &[f64], stroke: &Stroke) {
-    for &x in xs {
-        if x >= ax.x.lo.min(ax.x.hi) && x <= ax.x.lo.max(ax.x.hi) {
-            canvas.line((ax.px(x), ax.top), (ax.px(x), ax.bottom()), stroke);
+/// One major tick per name, at 0, 1, 2, ...
+pub fn name_ticks(names: &[String]) -> Vec<(f64, Option<String>, bool)> {
+    let names = names.iter().enumerate();
+    names
+        .map(|(i, name)| (i as f64, Some(name.clone()), true))
+        .collect()
+}
+
+/// matplotlib's tick look of these plots: ticks in, on all four sides, 13-point labels.
+pub fn cms_ticks() -> TickStyle {
+    TickStyle {
+        inward: true,
+        mirror: true,
+        ..TickStyle::new(13.0)
+    }
+}
+
+/// The ticks of both axes. A logarithmic y axis has none here: it has no grid, and `finish` places its ticks.
+pub struct Ticks {
+    /// On the x axis.
+    pub x: Vec<f64>,
+    /// On the y axis.
+    pub y: Vec<f64>,
+}
+
+impl Ticks {
+    /// The ticks of `ax` for labels of `size` points.
+    pub fn new(ax: &Axes, size: f64) -> Self {
+        let y = if ax.y.log {
+            Vec::new()
+        } else {
+            auto_ticks(&ax.y, ax.height, size, false)
+        };
+        Ticks {
+            x: auto_ticks(&ax.x, ax.width, size, true),
+            y,
         }
     }
-    for &y in ys {
-        if y >= ax.y.lo.min(ax.y.hi) && y <= ax.y.lo.max(ax.y.hi) {
-            canvas.line((ax.left, ax.py(y)), (ax.right(), ax.py(y)), stroke);
+
+    /// Grid lines at the ticks, unless the y axis is logarithmic.
+    pub fn grid(&self, canvas: &mut Canvas, ax: &Axes, stroke: &Stroke) {
+        if ax.y.log {
+            return;
+        }
+        for &x in &self.x {
+            if x >= ax.x.lo.min(ax.x.hi) && x <= ax.x.lo.max(ax.x.hi) {
+                canvas.line((ax.px(x), ax.top), (ax.px(x), ax.bottom()), stroke);
+            }
+        }
+        for &y in &self.y {
+            if y >= ax.y.lo.min(ax.y.hi) && y <= ax.y.lo.max(ax.y.hi) {
+                ax.horizontal(canvas, y, stroke);
+            }
         }
     }
+
+    /// The labelled ticks of the y axis.
+    pub fn labelled_y(&self, ax: &Axes) -> Vec<(f64, Option<String>, bool)> {
+        if ax.y.log {
+            log_ticks(ax.y.lo, ax.y.hi)
+        } else {
+            labelled(&self.y)
+        }
+    }
+
+    /// The frame, the ticks and the axis titles (of `size` points).
+    pub fn finish(&self, canvas: &mut Canvas, ax: &Axes, titles: [&str; 2], size: f64) {
+        ax.frame(canvas);
+        let style = cms_ticks();
+        let below = draw_ticks(canvas, ax, Side::Bottom, &labelled(&self.x), &style);
+        let left = draw_ticks(canvas, ax, Side::Left, &self.labelled_y(ax), &style);
+        xlabel(canvas, ax, titles[0], size, below);
+        ylabel(canvas, ax, titles[1], size, left, false);
+    }
+}
+
+/// The CMS label (none if empty) above the left end of `ax`, the luminosity above the right one. Returns their bounds.
+pub fn header(
+    canvas: &mut Canvas,
+    ax: &Axes,
+    cms: &str,
+    lumi: Option<&str>,
+) -> [Option<Bounds>; 2] {
+    let y = ax.top - pt(7.0);
+    let right = TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline);
+    [
+        (!cms.is_empty()).then(|| canvas.text(ax.left, y, cms, &TextStyle::new(15.0))),
+        lumi.map(|lumi| canvas.text(ax.right(), y, lumi, &right)),
+    ]
+}
+
+/// `n` points from `lo` to `hi`, both included (their middle if `n` is 1).
+pub fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
+    if n <= 1 {
+        return vec![0.5 * (lo + hi)];
+    }
+    let mut points: Vec<f64> = (0..n)
+        .map(|i| lo + (hi - lo) * (i as f64 / (n - 1) as f64))
+        .collect();
+    points[n - 1] = hi;
+    points
 }
 
 /// The x-axis label, 4 points below the tick labels (which reach `reach` pixels below the spine).

@@ -8,13 +8,14 @@
 use std::path::Path;
 
 use super::axes::{
-    auto_ticks, draw_ticks, grid, labelled, xlabel, ylabel, Axes, Scale, Side, TickStyle,
+    auto_ticks, draw_ticks, header, labelled, linspace, ylabel, Axes, Scale, Side, TickStyle, Ticks,
 };
-use super::canvas::{measure, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::grid::{contour as marching_contour, TriGrid};
-use super::viridis;
-use super::{cms_ticks, CMS_TEXT};
-use crate::multidim::MultiDimResult;
+use super::canvas::{measure, min_max, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
+use super::grid::{collinear, contour as marching_contour, TriGrid};
+use super::heatmap::{color_bar, heat_map};
+use super::spline::CubicSpline;
+use super::{viridis, CMS_TEXT, DELTA_NLL_TITLE};
+use crate::multidim::{MultiDimPoint, MultiDimResult};
 use crate::pyfmt::g;
 
 /// Configuration for [`plot_contour_2d`].
@@ -167,120 +168,11 @@ fn bilinear_resample(
     out
 }
 
-/// Build uniform 1D axis samples of length `n` spanning `[lo, hi]`.
-fn linspace(lo: f64, hi: f64, n: usize) -> Vec<f64> {
-    if n <= 1 {
-        return vec![0.5 * (lo + hi)];
-    }
-    (0..n)
-        .map(|i| {
-            if i + 1 == n {
-                hi
-            } else {
-                lo + (hi - lo) * (i as f64 / (n - 1) as f64)
-            }
-        })
-        .collect()
-}
-
-/// Evaluate a 1D not-a-knot cubic spline through `(xs, ys)` at every point in `targets`.
-fn eval_not_a_knot_1d(xs: &[f64], ys: &[f64], targets: &[f64]) -> Option<Vec<f64>> {
-    let n = xs.len();
-    if n < 2 || ys.len() != n {
-        return None;
-    }
-    let h: Vec<f64> = xs.windows(2).map(|w| w[1] - w[0]).collect();
-    if h.iter().any(|&hi| hi <= 0.0 || !hi.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let delta: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
-
-    let (a, b, c, d): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = if n == 2 {
-        (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
-    } else if n == 3 {
-        let c0 = (delta[1] - delta[0]) / (h[0] + h[1]);
-        (
-            vec![ys[0], ys[1]],
-            vec![delta[0] - c0 * h[0], delta[0] + c0 * h[0]],
-            vec![c0, c0],
-            vec![0.0, 0.0],
-        )
-    } else {
-        let k = n - 2;
-        let mut lower = vec![0.0; k];
-        let mut diag = vec![0.0; k];
-        let mut upper = vec![0.0; k];
-        let mut rhs = vec![0.0; k];
-        for j in 0..k {
-            let i = j + 1;
-            rhs[j] = 6.0 * (delta[i] - delta[i - 1]);
-            if j == 0 {
-                diag[0] = (h[0] + h[1]) * (h[0] + 2.0 * h[1]) / h[1];
-                upper[0] = (h[1] * h[1] - h[0] * h[0]) / h[1];
-            } else if j == k - 1 {
-                lower[j] = (h[n - 3] * h[n - 3] - h[n - 2] * h[n - 2]) / h[n - 3];
-                diag[j] = (h[n - 3] + h[n - 2]) * (2.0 * h[n - 3] + h[n - 2]) / h[n - 3];
-            } else {
-                lower[j] = h[i - 1];
-                diag[j] = 2.0 * (h[i - 1] + h[i]);
-                upper[j] = h[i];
-            }
-        }
-        // Thomas tridiagonal solve
-        let mut cp = vec![0.0; k];
-        let mut dp = vec![0.0; k];
-        if diag[0].abs() < 1e-15 {
-            return None;
-        }
-        cp[0] = upper[0] / diag[0];
-        dp[0] = rhs[0] / diag[0];
-        for i in 1..k {
-            let denom = diag[i] - lower[i] * cp[i - 1];
-            if denom.abs() < 1e-15 || !denom.is_finite() {
-                return None;
-            }
-            cp[i] = if i + 1 < k { upper[i] / denom } else { 0.0 };
-            dp[i] = (rhs[i] - lower[i] * dp[i - 1]) / denom;
-        }
-        let mut inner = vec![0.0; k];
-        inner[k - 1] = dp[k - 1];
-        for i in (0..k - 1).rev() {
-            inner[i] = dp[i] - cp[i] * inner[i + 1];
-        }
-        let mut m = vec![0.0; n];
-        m[1..n - 1].copy_from_slice(&inner);
-        m[0] = ((h[0] + h[1]) * m[1] - h[0] * m[2]) / h[1];
-        m[n - 1] = ((h[n - 3] + h[n - 2]) * m[n - 2] - h[n - 2] * m[n - 3]) / h[n - 3];
-
-        let mut a = Vec::with_capacity(n - 1);
-        let mut b = Vec::with_capacity(n - 1);
-        let mut c = Vec::with_capacity(n - 1);
-        let mut d = Vec::with_capacity(n - 1);
-        for i in 0..n - 1 {
-            a.push(ys[i]);
-            b.push(delta[i] - h[i] * (2.0 * m[i] + m[i + 1]) / 6.0);
-            c.push(0.5 * m[i]);
-            d.push((m[i + 1] - m[i]) / (6.0 * h[i]));
-        }
-        (a, b, c, d)
-    };
-
-    let last = n - 1;
-    let mut out = Vec::with_capacity(targets.len());
-    for &x in targets {
-        let clamped = x.clamp(xs[0], xs[last]);
-        let idx = xs
-            .partition_point(|&xi| xi < clamped)
-            .saturating_sub(1)
-            .min(last - 1);
-        let t = clamped - xs[idx];
-        let v = ((d[idx] * t + c[idx]) * t + b[idx]) * t + a[idx];
-        if !v.is_finite() {
-            return None;
-        }
-        out.push(v);
-    }
-    Some(out)
+/// The not-a-knot cubic spline through `(xs, ys)` at every point in `targets`; `None` if any value is not finite.
+fn spline_values(xs: &[f64], ys: &[f64], targets: &[f64]) -> Option<Vec<f64>> {
+    let spline = CubicSpline::not_a_knot(xs, ys)?;
+    let values: Vec<f64> = targets.iter().map(|&x| spline.eval(x)).collect();
+    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 /// Tensor-product not-a-knot bicubic spline resampling of a complete finite regular grid (`VAL-21`),
@@ -297,29 +189,22 @@ fn bicubic_resample(
     if nx < 3 || ny < 3 || raw_z.iter().any(|v| !v.is_finite()) {
         return None;
     }
-    let min_raw = raw_z.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_raw = raw_z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let mut mid = Vec::with_capacity(ny);
-    for j in 0..ny {
-        let row = &raw_z[j * nx..(j + 1) * nx];
-        mid.push(eval_not_a_knot_1d(raw_xs, row, gx)?);
-    }
-    let fnx = gx.len();
-    let fny = gy.len();
-    let mut out = vec![0.0; fnx * fny];
-    let mut col_in = vec![0.0; ny];
-    for ix in 0..fnx {
-        for j in 0..ny {
-            col_in[j] = mid[j][ix];
-        }
-        let col_out = eval_not_a_knot_1d(raw_ys, &col_in, gy)?;
-        for iy in 0..fny {
-            let v = col_out[iy];
-            // Reject pathological Runge overshoot far outside the raw surface range
-            if v < min_raw - 0.5 * (max_raw - min_raw).max(1.0) - 2.0 {
+    let (lowest, highest) = min_max(raw_z.iter().copied());
+    // Reject pathological Runge overshoot far outside the raw surface range
+    let floor = lowest - 0.5 * (highest - lowest).max(1.0) - 2.0;
+    let rows: Option<Vec<Vec<f64>>> = raw_z
+        .chunks(nx)
+        .map(|row| spline_values(raw_xs, row, gx))
+        .collect();
+    let rows = rows?;
+    let mut out = vec![0.0; gx.len() * gy.len()];
+    for ix in 0..gx.len() {
+        let column: Vec<f64> = rows.iter().map(|row| row[ix]).collect();
+        for (iy, v) in spline_values(raw_ys, &column, gy)?.into_iter().enumerate() {
+            if v < floor {
                 return None;
             }
-            out[iy * fnx + ix] = v.max(0.0);
+            out[iy * gx.len() + ix] = v.max(0.0);
         }
     }
     Some(out)
@@ -338,181 +223,160 @@ struct DisplayField {
 
 /// Build the regular 2D $-2\Delta\ln L$ display field from `result`.
 fn build_display_field(result: &MultiDimResult) -> Result<DisplayField, String> {
-    // Path A: Complete regular 2D grid directly from MultiDimAlgo::Grid or MultiDimAlgo::Contour2D
-    if let Some(grid_meta) = &result.grid {
-        if grid_meta.complete && grid_meta.axes.len() == 2 {
-            let raw_xs = &grid_meta.axes[0];
-            let raw_ys = &grid_meta.axes[1];
-            let (nx, ny) = (raw_xs.len(), raw_ys.len());
-            if nx >= 2 && ny >= 2 && result.points.len() == 1 + nx * ny {
-                let mut raw_z = vec![f64::NAN; nx * ny];
-                // Grid points are stored dim-0 (x) outer, dim-1 (y) inner
-                for (flat, pt) in result.points[1..].iter().enumerate() {
-                    let ix = flat / ny;
-                    let iy = flat % ny;
-                    if pt.converged && pt.delta_nll.is_finite() {
-                        raw_z[iy * nx + ix] = (2.0 * pt.delta_nll).max(0.0);
-                    }
-                }
-                let x_range = (raw_xs[0], raw_xs[nx - 1]);
-                let y_range = (raw_ys[0], raw_ys[ny - 1]);
-                let raw_dx = ((x_range.1 - x_range.0) / (nx - 1) as f64).abs();
-                let raw_dy = ((y_range.1 - y_range.0) / (ny - 1) as f64).abs();
+    // a complete regular grid, from MultiDimAlgo::Grid or MultiDimAlgo::Contour2D
+    if let Some(grid) = result.grid.as_ref().filter(|grid| grid.complete) {
+        if let [xs, ys] = grid.axes.as_slice() {
+            let complete = result.points.len() == 1 + xs.len() * ys.len();
+            if xs.len() >= 2 && ys.len() >= 2 && complete {
+                return Ok(field_of_grid(xs, ys, &result.points));
+            }
+        }
+    }
+    // scattered points: Random, FromFile, or a part of a grid
+    field_of_points(&result.points)
+}
 
-                // `VAL-21`: incorporate `result.points[0]` (the global best-fit point with z = 0).
-                let best_pt = result.points.first().and_then(|p| {
-                    if p.converged && p.delta_nll.is_finite() && p.poi_values.len() >= 2 {
-                        let (bx, by) = (p.poi_values[0], p.poi_values[1]);
-                        if bx.is_finite()
-                            && by.is_finite()
-                            && bx >= x_range.0
-                            && bx <= x_range.1
-                            && by >= y_range.0
-                            && by <= y_range.1
-                        {
-                            return Some((bx, by, (2.0 * p.delta_nll).max(0.0)));
-                        }
-                    }
-                    None
-                });
-                if let Some((bx, by, z0)) = best_pt {
-                    for (iy, &ry) in raw_ys.iter().enumerate() {
-                        for (ix, &rx) in raw_xs.iter().enumerate() {
-                            if (rx - bx).abs() <= 1e-9 * raw_dx.max(1.0)
-                                && (ry - by).abs() <= 1e-9 * raw_dy.max(1.0)
-                            {
-                                let slot = &mut raw_z[iy * nx + ix];
-                                *slot = if slot.is_finite() { slot.min(z0) } else { z0 };
-                            }
-                        }
-                    }
-                }
+/// `-2 delta ln L` of a scan point, never negative; `None` if its fit failed.
+fn height(point: &MultiDimPoint) -> Option<f64> {
+    let known = point.converged && point.delta_nll.is_finite();
+    known.then(|| (2.0 * point.delta_nll).max(0.0))
+}
 
-                let (gx, gy, mut z) = if nx >= 100 && ny >= 100 {
-                    (raw_xs.clone(), raw_ys.clone(), raw_z)
-                } else {
-                    let target_n = 120usize;
-                    let gx = linspace(x_range.0, x_range.1, target_n);
-                    let gy = linspace(y_range.0, y_range.1, target_n);
-                    let z = bicubic_resample(raw_xs, raw_ys, &raw_z, &gx, &gy)
-                        .unwrap_or_else(|| bilinear_resample(raw_xs, raw_ys, &raw_z, &gx, &gy));
-                    (gx, gy, z)
-                };
+/// The spacing of the scan along both axes, if it has one.
+fn positive_step(dx: f64, dy: f64) -> Option<(f64, f64)> {
+    (dx > 0.0 && dy > 0.0).then_some((dx, dy))
+}
 
-                // Anchor the resampled display surface at `points[0]` if the interpolated surface
-                // still overestimates the best-fit minimum inside a coarse cell (`VAL-21`).
-                if let Some((bx, by, z0)) = best_pt {
-                    if raw_dx > 0.0 && raw_dy > 0.0 {
-                        let z_bf = bilinear_resample(&gx, &gy, &z, &[bx], &[by])[0];
-                        if z_bf.is_finite() && z0 < z_bf - 1e-9 {
-                            let mut r_min = f64::INFINITY;
-                            for &ry in raw_ys {
-                                for &rx in raw_xs {
-                                    let d = (((rx - bx) / raw_dx).powi(2)
-                                        + ((ry - by) / raw_dy).powi(2))
-                                    .sqrt();
-                                    if d < r_min {
-                                        r_min = d;
-                                    }
-                                }
-                            }
-                            if r_min > 1e-6 {
-                                let radius = r_min.clamp(0.15, 0.95);
-                                let diff = z0 - z_bf;
-                                let fnx = gx.len();
-                                for (iy, &y) in gy.iter().enumerate() {
-                                    for (ix, &x) in gx.iter().enumerate() {
-                                        let u = (((x - bx) / raw_dx).powi(2)
-                                            + ((y - by) / raw_dy).powi(2))
-                                        .sqrt()
-                                            / radius;
-                                        if u < 1.0 && z[iy * fnx + ix].is_finite() {
-                                            let w = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
-                                            z[iy * fnx + ix] =
-                                                (z[iy * fnx + ix] + diff * w).max(0.0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+/// The field of a complete grid: `points` holds the best fit, then the grid points, x outer and y inner.
+fn field_of_grid(xs: &[f64], ys: &[f64], points: &[MultiDimPoint]) -> DisplayField {
+    let (nx, ny) = (xs.len(), ys.len());
+    let mut raw = vec![f64::NAN; nx * ny];
+    for (flat, point) in points[1..].iter().enumerate() {
+        if let Some(z) = height(point) {
+            raw[(flat % ny) * nx + flat / ny] = z;
+        }
+    }
+    let x_range = (xs[0], xs[nx - 1]);
+    let y_range = (ys[0], ys[ny - 1]);
+    let dx = ((x_range.1 - x_range.0) / (nx - 1) as f64).abs();
+    let dy = ((y_range.1 - y_range.0) / (ny - 1) as f64).abs();
 
-                return Ok(DisplayField {
-                    gx,
-                    gy,
-                    z,
-                    x_range,
-                    y_range,
-                    raw_step: (raw_dx > 0.0 && raw_dy > 0.0).then_some((raw_dx, raw_dy)),
-                });
+    // `VAL-21`: incorporate the global best-fit point
+    let inside = |v: f64, (lo, hi): (f64, f64)| v >= lo && v <= hi;
+    let best = height(&points[0]).and_then(|z| match points[0].poi_values[..] {
+        [x, y, ..] if inside(x, x_range) && inside(y, y_range) => Some((x, y, z)),
+        _ => None,
+    });
+    if let Some((bx, by, z)) = best {
+        let same = |a: f64, b: f64, step: f64| (a - b).abs() <= 1e-9 * step.max(1.0);
+        for iy in (0..ny).filter(|&iy| same(ys[iy], by, dy)) {
+            for ix in (0..nx).filter(|&ix| same(xs[ix], bx, dx)) {
+                let node = &mut raw[iy * nx + ix];
+                *node = node.min(z);
             }
         }
     }
 
-    // Path B: Scattered 2D points (Random, FromFile, partial Grid slice) -> Delaunay TriGrid
-    let mut sites: Vec<(f64, f64)> = Vec::new();
-    let mut vals: Vec<f64> = Vec::new();
-    for pt in &result.points {
-        if pt.poi_values.len() < 2 || !pt.converged || !pt.delta_nll.is_finite() {
-            continue;
+    let (gx, gy, mut z) = if nx >= 100 && ny >= 100 {
+        (xs.to_vec(), ys.to_vec(), raw)
+    } else {
+        const FINE: usize = 120;
+        let gx = linspace(x_range.0, x_range.1, FINE);
+        let gy = linspace(y_range.0, y_range.1, FINE);
+        let z = bicubic_resample(xs, ys, &raw, &gx, &gy)
+            .unwrap_or_else(|| bilinear_resample(xs, ys, &raw, &gx, &gy));
+        (gx, gy, z)
+    };
+    if let Some(best) = best.filter(|_| dx > 0.0 && dy > 0.0) {
+        anchor_minimum(&gx, &gy, &mut z, best, (xs, ys), (dx, dy));
+    }
+    DisplayField {
+        gx,
+        gy,
+        z,
+        x_range,
+        y_range,
+        raw_step: positive_step(dx, dy),
+    }
+}
+
+/// Lower the resampled surface `z` smoothly to the best fit `(bx, by, minimum)` if it still overestimates it inside
+/// a coarse cell of the grid `(xs, ys)` with spacing `(dx, dy)` (`VAL-21`).
+fn anchor_minimum(
+    gx: &[f64],
+    gy: &[f64],
+    z: &mut [f64],
+    (bx, by, minimum): (f64, f64, f64),
+    (xs, ys): (&[f64], &[f64]),
+    (dx, dy): (f64, f64),
+) {
+    let at_best = bilinear_resample(gx, gy, z, &[bx], &[by])[0];
+    if !at_best.is_finite() || minimum >= at_best - 1e-9 {
+        return;
+    }
+    let distance = |x: f64, y: f64| (((x - bx) / dx).powi(2) + ((y - by) / dy).powi(2)).sqrt();
+    let nodes = ys.iter().flat_map(|&y| xs.iter().map(move |&x| (x, y)));
+    let nearest = nodes
+        .map(|(x, y)| distance(x, y))
+        .fold(f64::INFINITY, f64::min);
+    if nearest <= 1e-6 {
+        return;
+    }
+    let radius = nearest.clamp(0.15, 0.95);
+    for (row, &y) in z.chunks_mut(gx.len()).zip(gy) {
+        for (value, &x) in row.iter_mut().zip(gx) {
+            let u = distance(x, y) / radius;
+            if u < 1.0 && value.is_finite() {
+                let weight = 0.5 * (1.0 + (std::f64::consts::PI * u).cos());
+                *value = (*value + (minimum - at_best) * weight).max(0.0);
+            }
         }
-        let (x, y) = (pt.poi_values[0], pt.poi_values[1]);
+    }
+}
+
+/// The field of scattered points, interpolated over their Delaunay triangulation.
+fn field_of_points(points: &[MultiDimPoint]) -> Result<DisplayField, String> {
+    let mut sites: Vec<(f64, f64)> = Vec::new();
+    let mut heights: Vec<f64> = Vec::new();
+    for point in points {
+        let (&[x, y, ..], Some(z)) = (&point.poi_values[..], height(point)) else {
+            continue;
+        };
         if !x.is_finite() || !y.is_finite() {
             continue;
         }
-        let z = (2.0 * pt.delta_nll).max(0.0);
-        if let Some(pos) = sites
-            .iter()
-            .position(|&(sx, sy)| (sx - x).abs() <= 1e-12 && (sy - y).abs() <= 1e-12)
-        {
-            vals[pos] = vals[pos].min(z);
+        let same = |site: &(f64, f64)| (site.0 - x).abs() <= 1e-12 && (site.1 - y).abs() <= 1e-12;
+        if let Some(i) = sites.iter().position(same) {
+            heights[i] = heights[i].min(z);
         } else {
             sites.push((x, y));
-            vals.push(z);
+            heights.push(z);
         }
     }
-
     if sites.len() < 3 {
         return Err(format!(
             "plot_contour_2d: need at least 3 finite 2D points to build a contour map (found {})",
             sites.len()
         ));
     }
-
-    // Check non-collinearity (rank-2 scatter matrix)
-    let n = sites.len() as f64;
-    let mx = sites.iter().map(|p| p.0).sum::<f64>() / n;
-    let my = sites.iter().map(|p| p.1).sum::<f64>() / n;
-    let (mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0);
-    for &(x, y) in &sites {
-        sxx += (x - mx) * (x - mx);
-        syy += (y - my) * (y - my);
-        sxy += (x - mx) * (y - my);
-    }
-    if sxx * syy - sxy * sxy <= 1e-12 * (sxx + syy).powi(2) {
+    if collinear(&sites) {
         return Err("plot_contour_2d: 2D scan points are collinear; cannot triangulate".into());
     }
-
-    let x_lo = sites.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-    let x_hi = sites.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-    let y_lo = sites.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-    let y_hi = sites.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-
-    let gx = linspace(x_lo, x_hi, 100);
-    let gy = linspace(y_lo, y_hi, 100);
-    let tri = TriGrid::new(&sites, &gx, &gy);
-    let z = tri.interpolate(&vals);
-    let approx_n = (sites.len() as f64).sqrt().max(2.0) - 1.0;
-    let approx_dx = (x_hi - x_lo) / approx_n;
-    let approx_dy = (y_hi - y_lo) / approx_n;
+    let x_range = min_max(sites.iter().map(|p| p.0));
+    let y_range = min_max(sites.iter().map(|p| p.1));
+    let gx = linspace(x_range.0, x_range.1, 100);
+    let gy = linspace(y_range.0, y_range.1, 100);
+    let z = TriGrid::new(&sites, &gx, &gy).interpolate(&heights);
+    let steps = (sites.len() as f64).sqrt().max(2.0) - 1.0;
+    let dx = (x_range.1 - x_range.0) / steps;
+    let dy = (y_range.1 - y_range.0) / steps;
     Ok(DisplayField {
         gx,
         gy,
         z,
-        x_range: (x_lo, x_hi),
-        y_range: (y_lo, y_hi),
-        raw_step: (approx_dx > 0.0 && approx_dy > 0.0).then_some((approx_dx, approx_dy)),
+        x_range,
+        y_range,
+        raw_step: positive_step(dx, dy),
     })
 }
 
@@ -527,30 +391,32 @@ fn star_polygon(cx: f64, cy: f64, r_outer: f64, r_inner: f64) -> Vec<(f64, f64)>
     pts
 }
 
-/// Draw a bold best-fit `+` crosshair with contrasting halo at pixel `(px, py)`.
-fn draw_best_fit_cross(c: &mut Canvas, px: f64, py: f64, half_len: f64, on_heatmap: bool) {
-    let (halo_col, fg_col) = if on_heatmap {
+/// A `+` with arms of length `arm`.
+fn cross(c: &mut Canvas, (x, y): (f64, f64), arm: f64, stroke: &Stroke) {
+    c.line((x - arm, y), (x + arm, y), stroke);
+    c.line((x, y - arm), (x, y + arm), stroke);
+}
+
+/// Draw a bold best-fit `+` crosshair with contrasting halo.
+fn draw_best_fit_cross(c: &mut Canvas, center: (f64, f64), arm: f64, on_heatmap: bool) {
+    let (halo, line) = if on_heatmap {
         ("black", "white")
     } else {
         ("white", "black")
     };
-    let halo = Stroke::solid(halo_col, 3.8).alpha(0.85);
-    let fg = Stroke::solid(fg_col, 2.0);
-    c.line((px - half_len, py), (px + half_len, py), &halo);
-    c.line((px, py - half_len), (px, py + half_len), &halo);
-    c.line((px - half_len, py), (px + half_len, py), &fg);
-    c.line((px, py - half_len), (px, py + half_len), &fg);
+    cross(c, center, arm, &Stroke::solid(halo, 3.8).alpha(0.85));
+    cross(c, center, arm, &Stroke::solid(line, 2.0));
 }
 
-/// Draw a crisp 5-pointed SM star marker at pixel `(px, py)`.
-fn draw_sm_star(c: &mut Canvas, px: f64, py: f64, r_outer: f64, on_heatmap: bool) {
-    let pts = star_polygon(px, py, r_outer, r_outer * 0.43);
+/// Draw a crisp 5-pointed SM star marker.
+fn draw_sm_star(c: &mut Canvas, (x, y): (f64, f64), r_outer: f64, on_heatmap: bool) {
+    let points = star_polygon(x, y, r_outer, r_outer * 0.43);
     let outline = if on_heatmap {
         Stroke::solid("white", 1.1)
     } else {
         Stroke::solid("#7a0010", 0.9)
     };
-    c.polygon(&pts, "#e63946", 1.0, Some(&outline));
+    c.polygon(&points, "#e63946", 1.0, Some(&outline));
 }
 
 /// Legend entry handle style.
@@ -560,39 +426,24 @@ enum LegendHandle {
     Contour(Stroke),
 }
 
-/// Choose the corner of `ax` with fewest colliding plotted features for a box of size `(box_w, box_h)`.
-/// Returns `(box_left, box_top, corner_index)` where `0 = upper-right, 1 = upper-left, 2 = lower-right, 3 = lower-left`.
-fn choose_corner(
-    ax: &Axes,
-    box_w: f64,
-    box_h: f64,
-    margin: f64,
-    obstacles: &[(f64, f64)],
-) -> (f64, f64, usize) {
-    let candidates = [
-        (ax.right() - margin - box_w, ax.top + margin), // 0: upper-right
-        (ax.left + margin, ax.top + margin),            // 1: upper-left
-        (ax.right() - margin - box_w, ax.bottom() - margin - box_h), // 2: lower-right
-        (ax.left + margin, ax.bottom() - margin - box_h), // 3: lower-left
-    ];
+/// The top left points of a `w` x `h` box in each corner of `ax`: upper right, upper left, lower right, lower left.
+fn corners(ax: &Axes, w: f64, h: f64) -> [(f64, f64); 4] {
+    let margin = pt(8.0);
+    let (left, right) = (ax.left + margin, ax.right() - margin - w);
+    let (top, bottom) = (ax.top + margin, ax.bottom() - margin - h);
+    [(right, top), (left, top), (right, bottom), (left, bottom)]
+}
+
+/// The corner of `ax` where a `w` x `h` box hides the fewest `obstacles` (points in pixels).
+fn emptiest_corner(ax: &Axes, w: f64, h: f64, obstacles: &[(f64, f64)]) -> usize {
     let pad = 8.0;
-    let mut best_idx = 0usize;
-    let mut best_score = usize::MAX;
-    for (idx, &(lx, ly)) in candidates.iter().enumerate() {
-        let mut score = 0usize;
-        for &(ox, oy) in obstacles {
-            if ox >= lx - pad && ox <= lx + box_w + pad && oy >= ly - pad && oy <= ly + box_h + pad
-            {
-                score += 1;
-            }
-        }
-        if score < best_score {
-            best_score = score;
-            best_idx = idx;
-        }
-    }
-    let (lx, ly) = candidates[best_idx];
-    (lx, ly, best_idx)
+    let hidden = corners(ax, w, h).map(|(left, top)| {
+        let inside = |&&(x, y): &&(f64, f64)| {
+            x >= left - pad && x <= left + w + pad && y >= top - pad && y <= top + h + pad
+        };
+        obstacles.iter().filter(inside).count()
+    });
+    (0..4).min_by_key(|&i| hidden[i]).unwrap_or(0)
 }
 
 /// Render a 2D profile-likelihood contour plot (PNG, SVG, or PDF by file extension) from a 2-POI
@@ -630,52 +481,22 @@ pub fn plot_contour_2d(
     let x_name = result.poi_names[0].clone();
     let y_name = result.poi_names[1].clone();
 
-    // Extract contour polylines for each requested level (preferring exact precomputed radial contours
-    // from Contour2D when the threshold matches, else marching squares via grid::contour).
+    // Prefer the exact radial contours of Contour2D when the threshold matches, else march over the grid.
     let mut plotted_contours = Vec::with_capacity(opts.levels.len());
     let mut warnings = Vec::new();
     for (level, label, dashed) in &opts.levels {
-        let precomputed = result
-            .contours
-            .iter()
-            .find(|c| (c.level - *level).abs() <= 0.03 && !c.loops.is_empty());
-        let (loops, from_grid) = match precomputed {
-            Some(c) => (c.loops.clone(), false),
-            None => (marching_contour(&z_fine, &gx, &gy, *level), true),
-        };
-        if from_grid {
-            if let Some((raw_dx, raw_dy)) = raw_step {
-                let mut cx_lo = f64::INFINITY;
-                let mut cx_hi = f64::NEG_INFINITY;
-                let mut cy_lo = f64::INFINITY;
-                let mut cy_hi = f64::NEG_INFINITY;
-                for poly in &loops {
-                    for &(x, y) in poly {
-                        cx_lo = cx_lo.min(x);
-                        cx_hi = cx_hi.max(x);
-                        cy_lo = cy_lo.min(y);
-                        cy_hi = cy_hi.max(y);
-                    }
-                }
-                if loops.is_empty() || !cx_lo.is_finite() {
-                    warnings.push(format!(
-                        "contour '{label}' (2*dNLL = {}): no contour crossing found on grid (grid may be too coarse or range too narrow)",
-                        g(*level, 4)
-                    ));
-                } else {
-                    let cells_x = (cx_hi - cx_lo) / raw_dx;
-                    let cells_y = (cy_hi - cy_lo) / raw_dy;
-                    if cells_x < 5.0 || cells_y < 5.0 {
-                        warnings.push(format!(
-                            "contour '{label}' (2*dNLL = {}) spans only {:.1} x {:.1} scan grid cells (< 5 cells/axis); consider a finer --points grid or --algo contour2d",
-                            g(*level, 4),
-                            cells_x,
-                            cells_y
-                        ));
-                    }
-                }
+        let mut precomputed = result.contours.iter();
+        let loops = match precomputed
+            .find(|c| (c.level - *level).abs() <= 0.03 && !c.loops.is_empty())
+        {
+            Some(contour) => contour.loops.clone(),
+            None => {
+                let loops = marching_contour(&z_fine, &gx, &gy, *level);
+                warnings
+                    .extend(raw_step.and_then(|step| coarse_warning(&loops, step, *level, label)));
+                loops
             }
-        }
+        };
         plotted_contours.push(PlottedContour {
             level: *level,
             label: label.clone(),
@@ -684,311 +505,126 @@ pub fn plot_contour_2d(
         });
     }
 
-    // Set up canvas & axes geometry
-    let (fig_w, fig_h) = if opts.show_heatmap {
-        (7.6, 6.2)
+    let (figure_width, axes_width) = if opts.show_heatmap {
+        (7.6, 0.62)
     } else {
-        (7.0, 6.2)
+        (7.0, 0.80)
     };
-    let mut c = Canvas::new(fig_w, fig_h);
-    let ax_rect = if opts.show_heatmap {
-        [0.14, 0.14, 0.62, 0.74]
-    } else {
-        [0.14, 0.14, 0.80, 0.74]
-    };
+    let mut c = Canvas::new(figure_width, 6.2);
     let ax = Axes::at(
         &c,
-        ax_rect,
+        [0.14, 0.14, axes_width, 0.74],
         Scale::linear(x_range.0, x_range.1),
         Scale::linear(y_range.0, y_range.1),
-    );
-    let cax = Axes::at(
-        &c,
-        [0.785, 0.14, 0.032, 0.74],
-        Scale::linear(0.0, 1.0),
-        Scale::linear(0.0, opts.zmax),
     );
 
     // 1. Clipped plot interior: heatmap, subtle grid, contours, best-fit & SM markers
     ax.clip(&mut c);
-    if opts.show_heatmap {
-        let edges = |g: &[f64]| -> Vec<f64> {
-            let mut e = vec![g[0] - 0.5 * (g[1] - g[0])];
-            e.extend(g.windows(2).map(|w| 0.5 * (w[0] + w[1])));
-            e.push(g[g.len() - 1] + 0.5 * (g[g.len() - 1] - g[g.len() - 2]));
-            e
-        };
-        let (ex, ey) = (edges(&gx), edges(&gy));
-        let nx = gx.len();
-        let norm = |v: f64| (v / opts.zmax).clamp(0.0, 1.0);
-        for j in 0..gy.len() {
-            let (top, bottom) = (ax.py(ey[j + 1]), ax.py(ey[j]));
-            let mut i = 0;
-            while i < nx {
-                let v = z_fine[j * nx + i];
-                if !v.is_finite() {
-                    i += 1;
-                    continue;
-                }
-                let color = viridis::color(norm(v));
-                let mut end = i + 1;
-                while end < nx
-                    && z_fine[j * nx + end].is_finite()
-                    && viridis::color(norm(z_fine[j * nx + end])) == color
-                {
-                    end += 1;
-                }
-                let (left, right) = (ax.px(ex[i]), ax.px(ex[end]));
-                c.rect(left, top, right - left, bottom - top, &color, 1.0, true);
-                i = end;
-            }
-        }
-    }
-
-    let xticks = auto_ticks(&ax.x, ax.width, 12.5, true);
-    let yticks = auto_ticks(&ax.y, ax.height, 12.5, false);
     let grid_stroke = if opts.show_heatmap {
+        let norm = |v: f64| (v / opts.zmax).clamp(0.0, 1.0);
+        heat_map(&mut c, &ax, (&gx, &gy), &z_fine, norm);
         Stroke::dotted("white", 0.6).alpha(0.30)
     } else {
         Stroke::dotted("#888888", 0.6).alpha(0.45)
     };
-    grid(&mut c, &ax, &xticks, &yticks, &grid_stroke);
+    let ticks = Ticks::new(&ax, 12.5);
+    ticks.grid(&mut c, &ax, &grid_stroke);
 
-    // Draw contour curves (highest levels first so 68% CL sits crisply on top)
-    let heatmap_colors = ["white", "white", "#ffe066", "#ff8787"];
-    let plain_colors = ["black", "#1f77b4", "#d62728", "#2ca02c"];
-    let mut contour_strokes: Vec<Stroke> = Vec::with_capacity(plotted_contours.len());
-    for (idx, pc) in plotted_contours.iter().enumerate() {
-        let color = if opts.show_heatmap {
-            heatmap_colors[idx % heatmap_colors.len()]
-        } else {
-            plain_colors[idx % plain_colors.len()]
-        };
-        let width = if pc.dashed { 2.1 } else { 2.5 };
-        let stroke = if pc.dashed {
-            Stroke::dashed(color, width, &[4.2, 2.4])
-        } else {
-            Stroke::solid(color, width)
-        };
-        contour_strokes.push(stroke);
-    }
-
-    for (idx, pc) in plotted_contours.iter().enumerate().rev() {
-        let fg_stroke = &contour_strokes[idx];
-        let under_stroke = if opts.show_heatmap {
-            let mut s = if pc.dashed {
-                Stroke::dashed("black", fg_stroke.width + 1.4, &[4.2, 2.4])
-            } else {
-                Stroke::solid("black", fg_stroke.width + 1.4)
-            };
-            s = s.alpha(0.45);
-            Some(s)
-        } else {
-            None
-        };
-        for poly in &pc.loops {
-            let px: Vec<(f64, f64)> = poly.iter().map(|&(x, y)| ax.p(x, y)).collect();
-            if let Some(ref us) = under_stroke {
-                c.polyline(&px, us);
+    let colors = if opts.show_heatmap {
+        ["white", "white", "#ffe066", "#ff8787"]
+    } else {
+        ["black", "#1f77b4", "#d62728", "#2ca02c"]
+    };
+    // highest levels first so that the 68% CL contour sits on top
+    for (i, contour) in plotted_contours.iter().enumerate().rev() {
+        let color = colors[i % colors.len()];
+        let line = contour_stroke(contour.dashed, color, [2.5, 2.1]);
+        let shadow = contour_stroke(contour.dashed, "black", [2.5 + 1.4, 2.1 + 1.4]).alpha(0.45);
+        for points in &contour.loops {
+            let points: Vec<(f64, f64)> = points.iter().map(|&(x, y)| ax.p(x, y)).collect();
+            if opts.show_heatmap {
+                c.polyline(&points, &shadow);
             }
-            c.polyline(&px, fg_stroke);
+            c.polyline(&points, &line);
         }
     }
 
-    // Best-fit crosshair and optional SM 5-pointed star
-    let (bx_px, by_px) = ax.p(best_fit.0, best_fit.1);
-    draw_best_fit_cross(&mut c, bx_px, by_px, pt(5.5), opts.show_heatmap);
-    if let Some((sx, sy)) = opts.sm_point {
-        let (sx_px, sy_px) = ax.p(sx, sy);
-        draw_sm_star(&mut c, sx_px, sy_px, pt(6.5), opts.show_heatmap);
+    let best_pixel = ax.p(best_fit.0, best_fit.1);
+    draw_best_fit_cross(&mut c, best_pixel, pt(5.5), opts.show_heatmap);
+    let sm_pixel = opts.sm_point.map(|(x, y)| ax.p(x, y));
+    if let Some(center) = sm_pixel {
+        draw_sm_star(&mut c, center, pt(6.5), opts.show_heatmap);
     }
     c.end_clip();
 
     // 2. Axes frame, ticks, and axis labels
-    ax.frame(&mut c);
-    let tstyle = cms_ticks();
-    let below = draw_ticks(&mut c, &ax, Side::Bottom, &labelled(&xticks), &tstyle);
-    let left = draw_ticks(&mut c, &ax, Side::Left, &labelled(&yticks), &tstyle);
-    let x_label = opts.xlabel.as_deref().unwrap_or(&x_name);
-    let y_label = opts.ylabel.as_deref().unwrap_or(&y_name);
-    xlabel(&mut c, &ax, x_label, 15.0, below);
-    ylabel(&mut c, &ax, y_label, 15.0, left, false);
+    let titles = [
+        opts.xlabel.as_deref().unwrap_or(&x_name),
+        opts.ylabel.as_deref().unwrap_or(&y_name),
+    ];
+    ticks.finish(&mut c, &ax, titles, 15.0);
 
-    // 3. Viridis colorbar (when show_heatmap is enabled)
+    // 3. Viridis colorbar
     if opts.show_heatmap {
-        for i in 0..256 {
-            let y0 = cax.top + cax.height * (1.0 - (i + 1) as f64 / 256.0);
-            let y1 = cax.top + cax.height * (1.0 - i as f64 / 256.0);
-            let [r, g_col, b] = viridis::VIRIDIS[i];
-            c.rect(
-                cax.left,
-                y0,
-                cax.width,
-                y1 - y0,
-                &format!("#{r:02x}{g_col:02x}{b:02x}"),
-                1.0,
-                true,
-            );
-        }
-        cax.frame(&mut c);
-        let cticks = auto_ticks(&cax.y, cax.height, 12.0, false);
-        let reach = draw_ticks(
-            &mut c,
-            &cax,
-            Side::Right,
-            &labelled(&cticks),
-            &TickStyle::new(12.0),
+        let bar = Axes::at(
+            &c,
+            [0.785, 0.14, 0.032, 0.74],
+            Scale::linear(0.0, 1.0),
+            Scale::linear(0.0, opts.zmax),
         );
-        ylabel(&mut c, &cax, r"$-2\Delta\mathrm{ln}\,L$", 14.5, reach, true);
+        color_bar(&mut c, &bar, 256, viridis::color);
+        let bar_ticks = labelled(&auto_ticks(&bar.y, bar.height, 12.0, false));
+        let style = TickStyle::new(12.0);
+        let reach = draw_ticks(&mut c, &bar, Side::Right, &bar_ticks, &style);
+        ylabel(&mut c, &bar, DELTA_NLL_TITLE, 14.5, reach, true);
     }
 
-    // 4. Headers: CMS label, optional lumi, and non-overlapping title
-    let header_y = ax.top - pt(7.0);
+    // 4. Headers: CMS label, optional lumi, and the title between them if it fits, else above them
     let cms = opts.cms_label.as_deref().unwrap_or(CMS_TEXT);
-    let cms_bounds = if !cms.is_empty() {
-        Some(c.text(ax.left, header_y, cms, &TextStyle::new(15.0)))
-    } else {
-        None
-    };
-    let lumi_bounds = opts.lumi.as_deref().map(|lumi| {
-        c.text(
-            ax.right(),
-            header_y,
-            lumi,
-            &TextStyle::new(13.0).align(HAlign::Right, VAlign::Baseline),
-        )
-    });
+    let [cms_bounds, lumi_bounds] = header(&mut c, &ax, cms, opts.lumi.as_deref());
     if let Some(title) = opts.title.as_deref() {
-        let title_size = 12.5;
-        let (tw, _, _) = measure(title, title_size);
-        let center_x = ax.left + 0.5 * ax.width;
-        let left_limit = cms_bounds.map(|b| b.2 + pt(10.0)).unwrap_or(ax.left);
-        let right_limit = lumi_bounds.map(|b| b.0 - pt(10.0)).unwrap_or(ax.right());
-        let fits_inline = center_x - 0.5 * tw >= left_limit && center_x + 0.5 * tw <= right_limit;
-        let ty = if fits_inline {
-            header_y
-        } else {
-            ax.top - pt(26.0)
-        };
-        c.text(
-            center_x,
-            ty,
-            title,
-            &TextStyle::new(title_size).align(HAlign::Center, VAlign::Baseline),
-        );
+        let half = 0.5 * measure(title, 12.5).0;
+        let center = ax.left + 0.5 * ax.width;
+        let from = cms_bounds.map_or(ax.left, |b| b.2 + pt(10.0));
+        let to = lumi_bounds.map_or(ax.right(), |b| b.0 - pt(10.0));
+        let fits = center - half >= from && center + half <= to;
+        let above = if fits { pt(7.0) } else { pt(26.0) };
+        let style = TextStyle::new(12.5).align(HAlign::Center, VAlign::Baseline);
+        c.text(center, ax.top - above, title, &style);
     }
 
     // 5. Collision-avoiding legend box inside `ax`
-    let mut entries: Vec<(LegendHandle, String)> = Vec::new();
-    entries.push((
-        LegendHandle::Cross,
-        format!("Best fit ({}, {})", g(best_fit.0, 3), g(best_fit.1, 3)),
-    ));
-    for (idx, pc) in plotted_contours.iter().enumerate() {
-        // Inside the white legend box, white heatmap contours render in crisp dark slate so they're clearly visible
-        let legend_stroke = if opts.show_heatmap && contour_strokes[idx].color == "white" {
-            if pc.dashed {
-                Stroke::dashed("#222222", 2.0, &[4.2, 2.4])
-            } else {
-                Stroke::solid("#222222", 2.3)
-            }
+    let best_label = format!("Best fit ({}, {})", g(best_fit.0, 3), g(best_fit.1, 3));
+    let mut entries = vec![(LegendHandle::Cross, best_label)];
+    for (contour, color) in plotted_contours.iter().zip(colors.iter().cycle()) {
+        // white contours are drawn in dark slate on the white legend box
+        let stroke = if *color == "white" {
+            contour_stroke(contour.dashed, "#222222", [2.3, 2.0])
         } else {
-            contour_strokes[idx].clone()
+            contour_stroke(contour.dashed, color, [2.5, 2.1])
         };
-        entries.push((LegendHandle::Contour(legend_stroke), pc.label.clone()));
+        entries.push((LegendHandle::Contour(stroke), contour.label.clone()));
     }
     if opts.sm_point.is_some() {
         entries.push((LegendHandle::Star, "SM".into()));
     }
+    let mut obstacles = vec![best_pixel];
+    obstacles.extend(sm_pixel);
+    let points = plotted_contours.iter().flat_map(|c| &c.loops).flatten();
+    obstacles.extend(points.map(|&(x, y)| ax.p(x, y)));
+    let corner = draw_legend(&mut c, &ax, &entries, &obstacles);
 
-    let leg_font = 10.5;
-    let em = pt(leg_font);
-    let pad = 0.65 * em;
-    let handle_w = 2.0 * em;
-    let gap_w = 0.65 * em;
-    let row_h = 1.45 * em;
-    let max_label_w = entries
-        .iter()
-        .map(|(_, lbl)| measure(lbl, leg_font).0)
-        .fold(0.0_f64, f64::max);
-    let box_w = 2.0 * pad + handle_w + gap_w + max_label_w;
-    let box_h = 2.0 * pad + (entries.len() as f64) * row_h - 0.35 * em;
-
-    let mut obstacles: Vec<(f64, f64)> = vec![(bx_px, by_px)];
-    if let Some((sx, sy)) = opts.sm_point {
-        obstacles.push(ax.p(sx, sy));
-    }
-    for pc in &plotted_contours {
-        for poly in &pc.loops {
-            for &(x, y) in poly {
-                obstacles.push(ax.p(x, y));
-            }
-        }
-    }
-
-    let (leg_x, leg_y, leg_corner) = choose_corner(&ax, box_w, box_h, pt(8.0), &obstacles);
-    c.rect(leg_x, leg_y, box_w, box_h, "white", 0.90, false);
-    c.polyline(
-        &[
-            (leg_x, leg_y),
-            (leg_x + box_w, leg_y),
-            (leg_x + box_w, leg_y + box_h),
-            (leg_x, leg_y + box_h),
-            (leg_x, leg_y),
-        ],
-        &Stroke::solid("#555555", 0.7),
-    );
-
-    for (i, (handle, label)) in entries.iter().enumerate() {
-        let cy = leg_y + pad + 0.55 * em + (i as f64) * row_h;
-        let hx = leg_x + pad;
-        match handle {
-            LegendHandle::Cross => {
-                let cx = hx + 0.5 * handle_w;
-                let r = 0.42 * em;
-                let s = Stroke::solid("black", 1.8);
-                c.line((cx - r, cy), (cx + r, cy), &s);
-                c.line((cx, cy - r), (cx, cy + r), &s);
-            }
-            LegendHandle::Star => {
-                let cx = hx + 0.5 * handle_w;
-                draw_sm_star(&mut c, cx, cy, 0.52 * em, false);
-            }
-            LegendHandle::Contour(stroke) => {
-                c.line((hx, cy), (hx + handle_w, cy), stroke);
-            }
-        }
-        c.text(
-            hx + handle_w + gap_w,
-            cy,
-            label,
-            &TextStyle::new(leg_font).align(HAlign::Left, VAlign::Center),
-        );
-    }
-
-    // 6. Optional note badge placed in the horizontally opposite top/bottom corner from the legend
+    // 6. Optional note badge, in the corner diagonally opposite the legend
     if let Some(note) = opts.note.as_deref() {
-        let note_size = 9.5;
-        let (nw, na, nd) = measure(note, note_size);
-        let npad = pt(4.0);
-        let nbw = nw + 2.0 * npad;
-        let nbh = na + nd + 2.0 * npad;
-        let margin = pt(8.0);
-        let (nx_box, ny_box) = match leg_corner {
-            0 => (ax.left + margin, ax.bottom() - margin - nbh), // legend UR -> note LL
-            1 => (ax.right() - margin - nbw, ax.bottom() - margin - nbh), // legend UL -> note LR
-            2 => (ax.left + margin, ax.top + margin),            // legend LR -> note UL
-            _ => (ax.right() - margin - nbw, ax.top + margin),   // legend LL -> note UR
-        };
-        c.rect(nx_box, ny_box, nbw, nbh, "white", 0.88, false);
-        c.text(
-            nx_box + npad,
-            ny_box + npad,
-            note,
-            &TextStyle::new(note_size)
-                .color("#222222")
-                .align(HAlign::Left, VAlign::Top),
-        );
+        let (width, ascent, descent) = measure(note, 9.5);
+        let pad = pt(4.0);
+        let (w, h) = (width + 2.0 * pad, ascent + descent + 2.0 * pad);
+        let (left, top) = corners(&ax, w, h)[3 - corner];
+        c.rect(left, top, w, h, "white", 0.88, false);
+        let style = TextStyle::new(9.5)
+            .color("#222222")
+            .align(HAlign::Left, VAlign::Top);
+        c.text(left + pad, top + pad, note, &style);
     }
 
     c.tight(0.12);
@@ -1004,4 +640,64 @@ pub fn plot_contour_2d(
         contours: plotted_contours,
         warnings,
     })
+}
+
+/// What to say about a contour marched over a grid too coarse for it, or that is not there.
+fn coarse_warning(
+    loops: &[Vec<(f64, f64)>],
+    (dx, dy): (f64, f64),
+    level: f64,
+    label: &str,
+) -> Option<String> {
+    let name = format!("contour '{label}' (2*dNLL = {})", g(level, 4));
+    let (x_lo, x_hi) = min_max(loops.iter().flatten().map(|p| p.0));
+    let (y_lo, y_hi) = min_max(loops.iter().flatten().map(|p| p.1));
+    if !x_lo.is_finite() {
+        return Some(format!("{name}: no contour crossing found on grid (grid may be too coarse or range too narrow)"));
+    }
+    let (cells_x, cells_y) = ((x_hi - x_lo) / dx, (y_hi - y_lo) / dy);
+    (cells_x < 5.0 || cells_y < 5.0).then(|| {
+        format!("{name} spans only {cells_x:.1} x {cells_y:.1} scan grid cells (< 5 cells/axis); consider a finer --points grid or --algo contour2d")
+    })
+}
+
+/// The line of a contour; `widths` are those of a solid and of a dashed one.
+fn contour_stroke(dashed: bool, color: &str, widths: [f64; 2]) -> Stroke {
+    if dashed {
+        Stroke::dashed(color, widths[1], &[4.2, 2.4])
+    } else {
+        Stroke::solid(color, widths[0])
+    }
+}
+
+/// Draw the legend in the corner of `ax` that hides the fewest `obstacles`; returns the corner's index in `corners`.
+fn draw_legend(
+    c: &mut Canvas,
+    ax: &Axes,
+    entries: &[(LegendHandle, String)],
+    obstacles: &[(f64, f64)],
+) -> usize {
+    let size = 10.5;
+    let em = pt(size);
+    let (pad, handle, gap, row) = (0.65 * em, 2.0 * em, 0.65 * em, 1.45 * em);
+    let labels = entries.iter().map(|(_, label)| measure(label, size).0);
+    let width = 2.0 * pad + handle + gap + labels.fold(0.0, f64::max);
+    let height = 2.0 * pad + (entries.len() as f64) * row - 0.35 * em;
+    let corner = emptiest_corner(ax, width, height, obstacles);
+    let (left, top) = corners(ax, width, height)[corner];
+    c.rect(left, top, width, height, "white", 0.90, false);
+    c.outline(left, top, width, height, &Stroke::solid("#555555", 0.7));
+    let style = TextStyle::new(size).align(HAlign::Left, VAlign::Center);
+    for (i, (kind, label)) in entries.iter().enumerate() {
+        let y = top + pad + 0.55 * em + (i as f64) * row;
+        let x = left + pad;
+        let middle = (x + 0.5 * handle, y);
+        match kind {
+            LegendHandle::Cross => cross(c, middle, 0.42 * em, &Stroke::solid("black", 1.8)),
+            LegendHandle::Star => draw_sm_star(c, middle, 0.52 * em, false),
+            LegendHandle::Contour(stroke) => c.line((x, y), (x + handle, y), stroke),
+        }
+        c.text(x + handle + gap, y, label, &style);
+    }
+    corner
 }
