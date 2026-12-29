@@ -6,6 +6,7 @@ mod cards;
 mod commands;
 mod declarative;
 mod fits;
+mod graph;
 mod models;
 mod pdfs;
 mod scans;
