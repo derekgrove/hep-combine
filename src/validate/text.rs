@@ -25,18 +25,19 @@ pub fn split(text: &str, line: usize, sep: impl Fn(char) -> bool) -> Vec<Word> {
             inside = false;
             continue;
         }
-        if !inside {
-            inside = true;
-            words.push(Word {
-                text: String::new(),
+        match words.last_mut().filter(|_| inside) {
+            Some(word) => {
+                word.text.push(c);
+                word.last = column;
+            }
+            None => words.push(Word {
+                text: c.to_string(),
                 line,
                 first: column,
                 last: column,
-            });
+            }),
         }
-        let word = words.last_mut().unwrap();
-        word.text.push(c);
-        word.last = column;
+        inside = true;
     }
     words
 }

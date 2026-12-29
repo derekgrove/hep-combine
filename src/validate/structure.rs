@@ -752,9 +752,10 @@ fn check_rate_param(out: &mut Out, card: &Card, processes: &[String], name: &str
     let (b, p) = (&words[2].text, &words[3].text);
     if b.contains('*') || p.contains('*') {
         let mut cells = card.cells.iter();
-        if !cells.any(|c| fnmatch(p, &c.process) && fnmatch(b, &c.bin))
-            && !(processes.iter().any(|x| fnmatch(p, x)) && card.bins.iter().any(|x| fnmatch(b, x)))
-        {
+        let has_cell = cells.any(|c| fnmatch(p, &c.process) && fnmatch(b, &c.bin));
+        let known_process = processes.iter().any(|x| fnmatch(p, x));
+        let known_bin = card.bins.iter().any(|x| fnmatch(b, x));
+        if !(has_cell || known_process && known_bin) {
             out.error(
                 "unknownName",
                 &words[2],

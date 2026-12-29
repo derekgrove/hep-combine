@@ -462,8 +462,8 @@ impl Input<'_> {
                     && datacard::matches(process_pattern, process)
                 {
                     has_cell = true;
-                    let new_bin = new_name(bin).expect("a retained cell is in a retained channel");
-                    extend_new(&mut rewritten, [(new_bin.clone(), process.clone())]);
+                    let target = new_name(bin).map(|bin| (bin.clone(), process.clone()));
+                    extend_new(&mut rewritten, target);
                 }
             }
             // Like combineCards.py, keep a target that names a channel and a process without a cell there.

@@ -254,6 +254,9 @@ pub(crate) fn compile_fullmatch(pattern: &str, is_channel: bool) -> Result<Regex
         .map_err(|e| DatacardError(format!("nuisance edit: invalid regex '{pattern}': {e}")))
 }
 
+/// A channel and a process (or a pattern for each) that a `rateParam` acts on.
+type Target = (String, String);
+
 /// The cells of a card that a directive's process and channel patterns pick out (`None` stands for `*`).
 struct Scope {
     process: Option<Regex>,
@@ -305,11 +308,7 @@ impl Scope {
 
     /// Split `rateParam` targets into those outside and those inside the scope. A target whose cells fall on both
     /// sides is replaced by its cells.
-    fn split_targets(
-        &self,
-        cells: &[(String, String)],
-        targets: &[(String, String)],
-    ) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    fn split_targets(&self, cells: &[Target], targets: &[Target]) -> (Vec<Target>, Vec<Target>) {
         let (mut outside, mut inside) = (Vec::new(), Vec::new());
         for target in targets {
             let (taken, left): (Vec<_>, Vec<_>) = cells
@@ -1244,7 +1243,7 @@ fn rename_everywhere(card: &mut Datacard, old: &str, new: &str) {
 }
 
 /// Add targets to an existing `rateParam`.
-fn add_targets(card: &mut Datacard, name: &str, targets: Vec<(String, String)>) {
+fn add_targets(card: &mut Datacard, name: &str, targets: Vec<Target>) {
     if let Some(rate_param) = card.rate_params.iter_mut().find(|r| r.name == name) {
         extend_new(&mut rate_param.targets, targets);
     }
