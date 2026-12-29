@@ -5,6 +5,7 @@ mod bayes;
 mod cards;
 mod commands;
 mod declarative;
+mod discrete;
 mod fits;
 mod graph;
 mod models;
