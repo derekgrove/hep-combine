@@ -15,6 +15,7 @@
 //! - BSM Higgs models: `twoHiggs`/`twohdm`, `HiggsPlusBSM`/`bsm_higgs`, `twoHiggsUnconstrained`, `singletMixing`
 //! - Declarative zero-Python TOML/JSON specs: [`declarative::DeclarativeModel`] (also invocable via `-P path/to/model.toml`)
 
+mod builder;
 pub mod builtin;
 pub mod declarative;
 

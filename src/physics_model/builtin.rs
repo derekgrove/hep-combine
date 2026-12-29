@@ -15,8 +15,10 @@
 //! 6. Higgs width, trilinear self-coupling & di-Higgs (`HiggsWidth:higgswidth`,
 //!    `FloatingHiggsWidth:floatingHiggsWidth`, `TrilinearCouplingModels:trilinearHiggskVkF`, `HHModel`)
 //! 7. BSM Higgs (`twoHiggs`/`twohdm`, `HiggsPlusBSM`/`bsm_higgs`, `twoHiggsUnconstrained`, `singletMixing`)
-
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::fmt;
+use std::hash::Hash;
 use std::path::Path;
 
 use nalgebra::DMatrix;
@@ -25,11 +27,12 @@ use serde_json::Value;
 
 use crate::formula::{CmpOp, Expr};
 use crate::model::{Model, YieldScale};
+use crate::physics_model::builder::{
+    full_match, name_list, parse_flag, split_list, split_option, Cell, ModelBuilder,
+};
 use crate::physics_model::{
-    compile_named_expr, compile_named_expr_with_ast, count_cell_scales,
-    ensure_constrained_nuisance, ensure_parameter, expr_to_yield_scale, freeze_unused_params,
-    parse_f64_or_inf, parse_range_pair, parse_var_spec, toml_to_json, zero_yield_scale,
-    PhysicsModelSpec, PhysicsModelSummary,
+    compile_named_expr, expr_to_yield_scale, parse_f64_or_inf, parse_range_pair, parse_var_spec,
+    toml_to_json, PhysicsModelSpec, PhysicsModelSummary,
 };
 
 /// Dispatch a built-in CMS physics model by Combine `module:object` path or short alias.
@@ -37,87 +40,74 @@ pub fn apply_builtin(
     model: &mut Model,
     spec: &PhysicsModelSpec,
 ) -> Result<PhysicsModelSummary, String> {
-    let short = spec.short_name();
-    match short.to_ascii_lowercase().as_str() {
+    let short = spec.short_name().to_ascii_lowercase();
+    let options = &spec.options;
+    match short.as_str() {
         "default" | "defaultmodel" | "physicsmodel" | "strictsmlikehiggs" => {
-            apply_default(model, &spec.options)
+            apply_default(model, options)
         }
         "multisignalmodel" | "multisignal" | "multi_signal" => {
-            apply_multi_signal(model, &spec.options)
+            apply_multi_signal(model, options)
         }
         "interferencemodel" | "interference" | "hh_interference" => {
-            apply_interference(model, &spec.options)
+            apply_interference(model, options)
         }
-        "cvcf" | "kvkf" | "k3" | "kappavkappaf" => apply_cvcf(model, &spec.options, spec.mass, false),
-        "cvcfinv" | "kvkfinv" | "k3inv" => apply_cvcf(model, &spec.options, spec.mass, true),
-        "c5" | "k1" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C5),
-        "c7" | "k2" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7),
-        "c7inv" | "k2inv" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7Inv),
-        "k2undet" => apply_kappas(model, &spec.options, spec.mass, KappaVariant::C7Undet),
-        "l1" | "lambda7" | "lambdas" => apply_lambdas_l1(model, &spec.options, spec.mass),
+        "cvcf" | "kvkf" | "k3" | "kappavkappaf" => apply_cvcf(model, options, spec.mass, false),
+        "cvcfinv" | "kvkfinv" | "k3inv" => apply_cvcf(model, options, spec.mass, true),
+        "c5" | "k1" => apply_kappas(model, options, spec.mass, KappaVariant::C5),
+        "c7" | "k2" => apply_kappas(model, options, spec.mass, KappaVariant::C7),
+        "c7inv" | "k2inv" => apply_kappas(model, options, spec.mass, KappaVariant::C7Inv),
+        "k2undet" => apply_kappas(model, options, spec.mass, KappaVariant::C7Undet),
+        "l1" | "lambda7" | "lambdas" => apply_lambdas_l1(model, options, spec.mass),
         "floatinghiggsmass" | "floating_higgs_mass" => {
-            apply_floating_higgs_mass(model, &spec.options, spec.mass)
+            apply_floating_higgs_mass(model, options, spec.mass)
         }
-        "floatingxshiggs" | "floating_xs_higgs" => apply_floating_xs_higgs(model, &spec.options),
-        "floatingbrhiggs" | "floating_br_higgs" => apply_floating_br_higgs(model, &spec.options),
+        "floatingxshiggs" | "floating_xs_higgs" => apply_floating_xs_higgs(model, options),
+        "floatingbrhiggs" | "floating_br_higgs" => apply_floating_br_higgs(model, options),
         "floatingxsbrhiggs" | "floating_xsbr_higgs" => {
-            apply_floating_xsbr_higgs(model, &spec.options)
+            apply_floating_xsbr_higgs(model, options)
         }
         "doubleratiohiggs" | "doublesratiohiggs" | "double_ratio_higgs" => {
-            apply_double_ratio_higgs(model, &spec.options)
+            apply_double_ratio_higgs(model, options)
         }
-        "ratiobrsmhiggs" | "ratio_br_sm_higgs" => apply_ratio_br_sm_higgs(model, &spec.options),
-        "rvfbrhiggs" | "rvf_br_higgs" => apply_rvf_br_higgs(model, &spec.options),
-        "thetavfbrhiggs" | "theta_vf_br_higgs" => apply_theta_vf_br_higgs(model, &spec.options),
-        "rvrf" | "rvrfxshiggs" | "rv_rf" => apply_rvrf(model, &spec.options),
-        "rwzrz" | "rwz" | "rwzhiggs" => {
-            let single_poi_default = short.eq_ignore_ascii_case("rwz")
-                || short.eq_ignore_ascii_case("rwzhiggs");
-            apply_rwzrz(model, &spec.options, single_poi_default)
-        }
+        "ratiobrsmhiggs" | "ratio_br_sm_higgs" => apply_ratio_br_sm_higgs(model, options),
+        "rvfbrhiggs" | "rvf_br_higgs" => apply_vf_br_higgs(model, options, false),
+        "thetavfbrhiggs" | "theta_vf_br_higgs" => apply_vf_br_higgs(model, options, true),
+        "rvrf" | "rvrfxshiggs" | "rv_rf" => apply_rvrf(model, options),
+        "rwzrz" => apply_rwzrz(model, options, false),
+        "rwz" | "rwzhiggs" => apply_rwzrz(model, options, true),
         "stage0" | "stxs_stage0" | "stagezero" => {
-            apply_stxs_stage0(model, &spec.options, Some("WW"))
+            apply_stxs_stage0(model, options, Some("WW"))
         }
-        "stage0zz" | "stxs_stage0zz" => apply_stxs_stage0(model, &spec.options, Some("ZZ")),
+        "stage0zz" | "stxs_stage0zz" => apply_stxs_stage0(model, options, Some("ZZ")),
         "stage0perproc"
         | "stage0_per_proc"
         | "stage0signalstrengths"
         | "stage0_signal_strengths"
-        | "stxs_stage0_mu" => apply_stxs_stage0(model, &spec.options, None),
-        "stage1_2" | "stage12" | "stxs_stage1_2" | "stage1_2_fine" => {
-            let fine = short.eq_ignore_ascii_case("stage1_2_fine");
-            apply_stxs_stage1_2(model, &spec.options, fine)
-        }
-        "higgswidth" | "higgs_width" => apply_higgs_width(model, &spec.options),
+        | "stxs_stage0_mu" => apply_stxs_stage0(model, options, None),
+        "stage1_2" | "stage12" | "stxs_stage1_2" => apply_stxs_stage1_2(model, options, false),
+        "stage1_2_fine" => apply_stxs_stage1_2(model, options, true),
+        "higgswidth" | "higgs_width" => apply_higgs_width(model, options),
         "floatinghiggswidth" | "floating_higgs_width" => {
-            apply_floating_higgs_width(model, &spec.options, spec.mass)
+            apply_floating_higgs_width(model, options, spec.mass)
         }
         "trilinearhiggskvkf" | "trilinearhiggskappavkappaf" | "trilinear_kvkf" => {
-            apply_trilinear_kvkf(model, &spec.options, spec.mass)
+            apply_trilinear_kvkf(model, options, spec.mass)
         }
         "hhmodel" | "hhmodelpinv" | "hh_model" | "hh" | "model_default" => {
-            apply_hh_model(model, &spec.options)
+            apply_hh_model(model, options)
         }
-        "stxs_eft"
-        | "stxstoeftmodel"
-        | "stxstoeft"
-        | "stage0toeft"
-        | "stage1toeft"
-        | "stage1_1toeft"
-        | "allstagestoeft"
-        | "stxstosmeftmodel"
-        | "stxstosmeft"
-        | "smeft" => {
-            let is_hel = short.to_ascii_lowercase().contains("toeft")
-                && !short.to_ascii_lowercase().contains("smeft");
-            apply_stxs_eft(model, &spec.options, is_hel)
+        "stxs_eft" | "stxstosmeftmodel" | "stxstosmeft" | "smeft" => {
+            apply_stxs_eft(model, options, false)
         }
-        "twohiggs" | "twohdm" | "2hdm" => apply_twohdm(model, &spec.options, spec.mass),
+        "stxstoeftmodel" | "stxstoeft" | "stage0toeft" | "stage1toeft" | "stage1_1toeft"
+        | "allstagestoeft" => apply_stxs_eft(model, options, true),
+        "twohiggs" | "twohdm" | "2hdm" => apply_twohdm(model, options, spec.mass),
         "higgsplusbsm" | "bsm_higgs" | "bsmhiggs" => {
-            apply_higgs_plus_bsm(model, &spec.options, false)
+            apply_higgs_plus_bsm(model, options, false)
         }
-        "twohiggsunconstrained" => apply_higgs_plus_bsm(model, &spec.options, true),
-        "singletmixing" => apply_singlet_mixing(model, &spec.options),
+        "twohiggsunconstrained" => apply_higgs_plus_bsm(model, options, true),
+        "singletmixing" => apply_singlet_mixing(model, options),
         other => Err(format!(
             "unknown physics model '{}' (resolved '{}'): expected one of default, multiSignalModel, \
              interferenceModel, cVcF/kVkF/K3, c5/K1, c7/K2, L1, floatingHiggsMass, floatingXSHiggs, \
@@ -137,67 +127,25 @@ pub fn apply_builtin(
 // ===========================================================================
 
 fn apply_default(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
+    let mut b = ModelBuilder::new(model, "defaultModel");
     let mut r_range: Option<(f64, f64)> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-
     for po in options {
-        if let Some(val) = po.strip_prefix("rRange=") {
-            r_range = Some(parse_range_pair(val)?);
-        } else if let Some(val) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(val)?);
-        } else if po == "verbose" {
-            notes.push("defaultModel: scaling all signals by r, backgrounds by 1".into());
-        } else {
-            return Err(format!("defaultModel: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("rRange", Some(v)) => r_range = Some(parse_range_pair(v)?),
+            ("verbose", None) => b
+                .notes
+                .push("defaultModel: scaling all signals by r, backgrounds by 1".into()),
+            _ => b.common_option(po)?,
         }
     }
 
+    // Without `rRange=` an `r` the card already has keeps its value and range
     let bounds = r_range.unwrap_or((0.0, f64::INFINITY));
-    let init = 1.0_f64.clamp(bounds.0, bounds.1);
-    let (r_idx, added_r) = ensure_parameter(model, "r", init, bounds, false, r_range.is_some())?;
-    if added_r {
-        added_params.push("r".into());
-    }
-
-    for i in 0..model.cells.len() {
-        let scale = if model.is_signal[i] {
-            YieldScale::Param(r_idx)
-        } else {
-            YieldScale::One
-        };
-        model.structure_mut().cell_yield_scale[i] = scale;
-    }
-
-    let mut poi_indices = vec![r_idx];
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, added) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if added {
-            added_params.push("MH".into());
-        }
-        poi_indices.push(mh_idx);
-    }
-
-    model.redefine_pois(poi_indices)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "defaultModel".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    let r = b.param("r", 1.0, bounds, false, r_range.is_some())?;
+    b.pois.push(r);
+    b.scale_signals(|_, _| Ok(YieldScale::Param(r)))?;
+    b.mass_poi(125.0)?;
+    b.finish()
 }
 
 // ===========================================================================
@@ -213,342 +161,200 @@ enum MultiTarget {
 }
 
 struct MultiMapRule {
-    patterns: Vec<(String, Regex)>,
+    patterns: Vec<Regex>,
     target: MultiTarget,
+}
+
+/// The value, range and constness of a `name[...]` specification, see [`parse_var_spec`].
+type VarSpec = Option<(f64, (f64, f64), bool)>;
+
+/// Parse the `<patterns>:<target>` of a `map=` option, declaring a POI target in `poi_decls` at its first use.
+fn parse_multi_map(
+    po: &str,
+    rule: &str,
+    poi_decls: &mut Vec<(String, VarSpec)>,
+) -> Result<MultiMapRule, String> {
+    let Some((maplist, target)) = rule.split_once(':') else {
+        return Err(format!(
+            "multiSignalModel: map option '{po}' must have syntax 'map=<ch>/<proc>:<poi>'"
+        ));
+    };
+    let mut patterns = Vec::new();
+    for pat in split_list(maplist, ',') {
+        // Combine uses Python re.match(pat, f"{bin}/{process}") -> start-anchored!
+        let re = Regex::new(&format!("^(?:{pat})"))
+            .map_err(|e| format!("multiSignalModel: invalid regex '{pat}' in '{po}': {e}"))?;
+        patterns.push(re);
+    }
+    if patterns.is_empty() {
+        return Err(format!("multiSignalModel: empty pattern list in '{po}'"));
+    }
+    let target = match target.trim() {
+        "0" => MultiTarget::Zero,
+        "1" => MultiTarget::One,
+        "super" => MultiTarget::Super,
+        target => match target.split_once('=') {
+            Some((name, expr)) => MultiTarget::FactoryExpr {
+                name: name.trim().to_string(),
+                raw_expr: expr.trim().replace(';', ":"),
+            },
+            None => {
+                let (name, spec) = parse_var_spec(target)?;
+                match poi_decls.iter_mut().find(|(n, _)| *n == name) {
+                    // a later rule may supply the bounds an earlier bare name had none of
+                    Some((_, declared)) => *declared = declared.or(spec),
+                    None => poi_decls.push((name.clone(), spec)),
+                }
+                MultiTarget::Param(name)
+            }
+        },
+    };
+    Ok(MultiMapRule { patterns, target })
 }
 
 fn apply_multi_signal(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut verbose = false;
+    let mut b = ModelBuilder::new(model, "multiSignalModel");
     let mut no_default = false;
     let mut nobkg = false;
-    let mut poi_only_flag = false;
+    let mut poi_only = false;
     let mut poi_only_list: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-
-    // Normalize `turnoff=...` into `map=.*/(p1|p2):0`, preserving option order
-    let mut expanded_opts: Vec<String> = Vec::with_capacity(options.len());
-    for po in options {
-        if let Some(rest) = po.strip_prefix("turnoff=") {
-            let procs: Vec<&str> = rest
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if procs.is_empty() {
-                return Err("multiSignalModel: turnoff= requires at least one process".into());
-            }
-            // Anchor with `$` so `turnoff=ggH` does NOT match prefix-sharing processes like `ggH_hgg` (`REV-PHYS-07.7a`).
-            expanded_opts.push(format!("map=.*/({})$:0", procs.join("|")));
-        } else {
-            expanded_opts.push(po.clone());
-        }
-    }
-
-    // Track created POIs in order of first appearance (deduped)
-    type PoiDecl = (String, Option<(f64, (f64, f64), bool)>);
-    let mut poi_decls: Vec<PoiDecl> = Vec::new();
-    let mut poi_seen: HashSet<String> = HashSet::new();
+    // POIs in order of first appearance
+    let mut poi_decls: Vec<(String, VarSpec)> = Vec::new();
     let mut rules: Vec<MultiMapRule> = Vec::new();
 
-    for po in &expanded_opts {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "noDefault" || po == "noDefault=1" || po == "noDefault=true" {
-            no_default = true;
-        } else if po == "noDefault=0" || po == "noDefault=false" {
-            no_default = false;
-        } else if po == "nobkg" {
-            nobkg = true;
-        } else if po == "poiOnly" {
-            poi_only_flag = true;
-        } else if let Some(rest) = po.strip_prefix("poiOnly=") {
-            poi_only_flag = true;
-            let list: Vec<String> = rest
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if list.is_empty() {
-                return Err("multiSignalModel: poiOnly= requires at least one POI name".into());
-            }
-            poi_only_list = Some(list);
-        } else if let Some(rest) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(rest)?);
-        } else if let Some(rest) = po.strip_prefix("map=") {
-            let Some((maplist, target_raw)) = rest.split_once(':') else {
-                return Err(format!(
-                    "multiSignalModel: map option '{po}' must have syntax 'map=<ch>/<proc>:<poi>'"
-                ));
-            };
-            let mut patterns = Vec::new();
-            for pat in maplist.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                // Combine uses Python re.match(pat, f"{bin}/{process}") -> start-anchored!
-                let anchored = format!("^(?:{pat})");
-                let re = Regex::new(&anchored).map_err(|e| {
-                    format!("multiSignalModel: invalid regex '{pat}' in '{po}': {e}")
-                })?;
-                patterns.push((pat.to_string(), re));
-            }
-            if patterns.is_empty() {
-                return Err(format!("multiSignalModel: empty pattern list in '{po}'"));
-            }
-            let target_s = target_raw.trim();
-            let target = if target_s == "0" {
-                MultiTarget::Zero
-            } else if target_s == "1" {
-                MultiTarget::One
-            } else if target_s == "super" {
-                MultiTarget::Super
-            } else if let Some((lhs, rhs)) = target_s.split_once('=') {
-                let expr_name = lhs.trim().to_string();
-                let raw_expr = rhs.trim().replace(';', ":");
-                MultiTarget::FactoryExpr {
-                    name: expr_name,
-                    raw_expr,
+    // `turnoff=p1,p2` is short for `map=.*/(p1|p2)$:0`, at its place among the other rules
+    let mut expanded_options = Vec::with_capacity(options.len());
+    for po in options {
+        let Some(list) = po.strip_prefix("turnoff=") else {
+            expanded_options.push(po.clone());
+            continue;
+        };
+        let procs = name_list(list);
+        if procs.is_empty() {
+            return Err("multiSignalModel: turnoff= requires at least one process".into());
+        }
+        // Anchor with `$` so `turnoff=ggH` does NOT match prefix-sharing processes like `ggH_hgg` (`REV-PHYS-07.7a`).
+        expanded_options.push(format!("map=.*/({})$:0", procs.join("|")));
+    }
+
+    for po in &expanded_options {
+        match split_option(po) {
+            ("noDefault", None | Some("1" | "true")) => no_default = true,
+            ("noDefault", Some("0" | "false")) => no_default = false,
+            ("nobkg", None) => nobkg = true,
+            ("poiOnly", None) => poi_only = true,
+            ("poiOnly", Some(v)) => {
+                poi_only = true;
+                let list = name_list(v);
+                if list.is_empty() {
+                    return Err("multiSignalModel: poiOnly= requires at least one POI name".into());
                 }
-            } else {
-                let (name, spec_opt) = parse_var_spec(target_s)?;
-                if poi_seen.insert(name.clone()) {
-                    poi_decls.push((name.clone(), spec_opt));
-                } else if spec_opt.is_some() {
-                    // If a later rule supplies explicit bounds where an earlier bare name had none
-                    if let Some(entry) = poi_decls.iter_mut().find(|(n, _)| n == &name) {
-                        if entry.1.is_none() {
-                            entry.1 = spec_opt;
-                        }
-                    }
-                }
-                MultiTarget::Param(name)
-            };
-            rules.push(MultiMapRule { patterns, target });
-        } else {
-            return Err(format!("multiSignalModel: unknown physics option '{po}'"));
+                poi_only_list = Some(list);
+            }
+            ("map", Some(v)) => rules.push(parse_multi_map(po, v, &mut poi_decls)?),
+            _ => b.common_option(po)?,
         }
     }
 
     // Create/update declared POIs first so factory expressions can reference them
-    let mut created_poi_indices: Vec<usize> = Vec::new();
-    for (name, spec_opt) in &poi_decls {
-        let (init, bounds, is_const, update) = match *spec_opt {
-            Some((init, bounds, is_const)) => (init, bounds, is_const, true),
-            None => (1.0, (0.0, 20.0), false, false),
-        };
-        let (idx, added) = ensure_parameter(model, name, init, bounds, is_const, update)?;
-        if added {
-            added_params.push(name.clone());
-        }
+    let mut created_pois: Vec<usize> = Vec::new();
+    for (name, spec) in &poi_decls {
+        let (init, bounds, is_const) = spec.unwrap_or((1.0, (0.0, 20.0), false));
+        let idx = b.param(name, init, bounds, is_const, spec.is_some())?;
         if !is_const {
-            created_poi_indices.push(idx);
+            created_pois.push(idx);
         }
-        if verbose {
-            notes.push(format!(
-                "POI {name} = {} [{}, {}]{}",
-                model.initial[idx],
-                model.bounds[idx].0,
-                model.bounds[idx].1,
-                if is_const { " (const)" } else { "" }
-            ));
-        }
+        let (init, (lo, hi)) = (b.model.initial[idx], b.model.bounds[idx]);
+        let constant = if is_const { " (const)" } else { "" };
+        b.trace(|| format!("POI {name} = {init} [{lo}, {hi}]{constant}"));
     }
 
     // Compile any inline factory expressions
-    let mut compiled_exprs: HashMap<String, YieldScale> = HashMap::new();
+    let mut compiled_exprs: HashMap<&str, YieldScale> = HashMap::new();
     for rule in &rules {
         if let MultiTarget::FactoryExpr { name, raw_expr } = &rule.target {
-            let (expr, args) = parse_combine_factory_or_named_expr(raw_expr, model)?;
-            let (scale, _) = expr_to_yield_scale(model, name.clone(), expr, args)?;
-            compiled_exprs.insert(name.clone(), scale);
-            if verbose {
-                notes.push(format!("Expression {name} = {raw_expr}"));
-            }
+            let (expr, args) = parse_combine_factory_or_named_expr(raw_expr, b.model)?;
+            let (scale, _) = expr_to_yield_scale(b.model, name.clone(), expr, args)?;
+            compiled_exprs.insert(name, scale);
+            b.trace(|| format!("Expression {name} = {raw_expr}"));
         }
     }
 
-    // Optional MH parameter
-    let mut mh_poi_idx: Option<usize> = None;
-    if let Some((lo, hi)) = mh_range {
-        let (idx, added) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if added {
-            added_params.push("MH".into());
-        }
-        mh_poi_idx = Some(idx);
-    }
-
-    // Ensure `r` exists if any rule uses `super` or if no rules were given and !no_default
-    let keep_default_signals = rules.is_empty() && !no_default;
-    let default_r_idx = model.names.iter().position(|n| n == "r");
-
-    // Apply mappings to every cell (last matching rule wins, exact Combine semantics)
-    let mut zero_scale_cache: Option<YieldScale> = None;
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        let bin_name = model.cells[i].0.clone();
-        let proc_name = model.cells[i].1.clone();
-        let ch_name = model.channel_of[model.cell_bin[i]].clone();
-        let ch_key = format!("{ch_name}/{proc_name}");
-        let bin_key = format!("{bin_name}/{proc_name}");
-
-        if nobkg && !model.is_signal[i] {
-            let zs = match zero_scale_cache {
-                Some(s) => s,
-                None => {
-                    let (s, _) = zero_yield_scale(model)?;
-                    zero_scale_cache = Some(s);
-                    s
-                }
-            };
-            model.structure_mut().cell_yield_scale[i] = zs;
-            if verbose {
-                notes.push(format!("Will scale {ch_key} by 0 (nobkg)"));
-            }
-            continue;
-        }
-
-        let mut matched: Option<&MultiTarget> = None;
-        for rule in &rules {
-            for (_, re) in &rule.patterns {
-                if re.is_match(&ch_key) || (bin_name != ch_name && re.is_match(&bin_key)) {
-                    matched = Some(&rule.target);
-                }
-            }
-        }
-
-        match matched {
-            Some(MultiTarget::Zero) => {
-                let zs = match zero_scale_cache {
-                    Some(s) => s,
-                    None => {
-                        let (s, _) = zero_yield_scale(model)?;
-                        zero_scale_cache = Some(s);
-                        s
-                    }
-                };
-                model.structure_mut().cell_yield_scale[i] = zs;
-                if verbose {
-                    notes.push(format!("Will scale {ch_key} by 0"));
-                }
-            }
-            Some(MultiTarget::One) => {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                if verbose {
-                    notes.push(format!("Will scale {ch_key} by 1"));
-                }
-            }
-            Some(MultiTarget::Super) => {
-                if model.is_signal[i] {
-                    if let Some(r_idx) = default_r_idx {
-                        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(r_idx);
-                        if verbose {
-                            notes.push(format!("Will scale {ch_key} by r (super)"));
-                        }
-                    } else {
-                        model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                    }
-                } else {
-                    model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                    if verbose {
-                        notes.push(format!("Will scale {ch_key} by 1 (super)"));
-                    }
-                }
-            }
-            Some(MultiTarget::Param(pname)) => {
-                let idx = model
-                    .index(pname)
-                    .ok_or_else(|| format!("multiSignalModel: unknown parameter '{pname}'"))?;
-                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
-                if verbose {
-                    notes.push(format!("Will scale {ch_key} by {pname}"));
-                }
-            }
-            Some(MultiTarget::FactoryExpr { name, .. }) => {
-                let scale = compiled_exprs[name];
-                model.structure_mut().cell_yield_scale[i] = scale;
-                if verbose {
-                    notes.push(format!("Will scale {ch_key} by {name}"));
-                }
-            }
-            None => {
-                if keep_default_signals && model.is_signal[i] {
-                    if let Some(r_idx) = default_r_idx {
-                        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(r_idx);
-                    }
-                } else {
-                    model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                    if verbose {
-                        notes.push(format!("Will scale {ch_key} by 1"));
-                    }
-                }
-            }
-        }
-    }
-
-    // Finalize POI list
-    let mut final_pois: Vec<usize> = if let Some(explicit) = poi_only_list {
-        let mut out = Vec::with_capacity(explicit.len());
-        for name in explicit {
-            let idx =
-                model.names.iter().position(|n| n == &name).ok_or_else(|| {
-                    format!("multiSignalModel: poiOnly parameter '{name}' not found")
-                })?;
-            out.push(idx);
-        }
-        out
-    } else {
-        let mut out = created_poi_indices;
-        if let Some(mh_idx) = mh_poi_idx {
-            if !poi_only_flag && !out.contains(&mh_idx) {
-                out.push(mh_idx);
-            }
-        }
-        if out.is_empty() && !no_default {
-            if let Some(r_idx) = default_r_idx {
-                out.push(r_idx);
-            }
-        }
-        out
+    let mh = match b.mass_range {
+        Some(range) => Some(b.floating("MH", 125.0, range)?),
+        None => None,
     };
 
-    // If any `super` rule kept `r` active and `poiOnly` was not forced, include `r` if no other POIs exist
-    if final_pois.is_empty() {
-        if let Some(r_idx) = default_r_idx {
-            let r_used = model
-                .cell_yield_scale
-                .iter()
-                .any(|s| matches!(s, YieldScale::Param(k) if *k == r_idx));
-            if r_used {
-                final_pois.push(r_idx);
+    // `r` scales the signals of a `super` rule, and all signals when no rules were given and !no_default
+    let keep_default_signals = rules.is_empty() && !no_default;
+    let default_r = b.model.index("r");
+
+    // Apply mappings to every cell (last matching rule wins, exact Combine semantics)
+    b.scale_cells(|b, cell| {
+        if nobkg && !cell.is_signal {
+            b.trace(|| format!("Will scale {cell} by 0 (nobkg)"));
+            return b.zero();
+        }
+        let channel_key = cell.to_string();
+        let bin_key = format!("{}/{}", cell.bin, cell.process);
+        let matches = |re: &Regex| {
+            re.is_match(&channel_key) || (cell.bin != cell.channel && re.is_match(&bin_key))
+        };
+        let rule = rules.iter().rev().find(|r| r.patterns.iter().any(&matches));
+        let (scale, text) = match rule.map(|r| &r.target) {
+            Some(MultiTarget::Zero) => (b.zero()?, "0"),
+            Some(MultiTarget::One) => (YieldScale::One, "1"),
+            Some(MultiTarget::Super) if cell.is_signal => match default_r {
+                Some(r) => (YieldScale::Param(r), "r (super)"),
+                None => return Ok(YieldScale::One),
+            },
+            Some(MultiTarget::Super) => (YieldScale::One, "1 (super)"),
+            Some(MultiTarget::Param(name)) => {
+                let idx = b
+                    .model
+                    .index(name)
+                    .ok_or_else(|| format!("multiSignalModel: unknown parameter '{name}'"))?;
+                (YieldScale::Param(idx), name.as_str())
             }
+            Some(MultiTarget::FactoryExpr { name, .. }) => {
+                (compiled_exprs[name.as_str()], name.as_str())
+            }
+            None if keep_default_signals && cell.is_signal => {
+                return Ok(match default_r {
+                    Some(r) => YieldScale::Param(r),
+                    None => b.model.cell_yield_scale[cell.index],
+                });
+            }
+            None => (YieldScale::One, "1"),
+        };
+        b.trace(|| format!("Will scale {cell} by {text}"));
+        Ok(scale)
+    })?;
+
+    if let Some(names) = poi_only_list {
+        for name in names {
+            let idx = b
+                .model
+                .index(&name)
+                .ok_or_else(|| format!("multiSignalModel: poiOnly parameter '{name}' not found"))?;
+            b.pois.push(idx);
+        }
+    } else {
+        b.pois = created_pois;
+        if !poi_only {
+            b.pois.extend(mh);
+        }
+        // `r` stays the POI when there is no other, unless `noDefault` is given and no rule scales by it
+        let r_scales = |r: usize| b.model.cell_yield_scale.contains(&YieldScale::Param(r));
+        if b.pois.is_empty() {
+            let r = default_r.filter(|&r| !no_default || r_scales(r));
+            b.pois.extend(r);
         }
     }
-
-    if !final_pois.is_empty() {
-        model.redefine_pois(final_pois)?;
-    }
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "multiSignalModel".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.finish_or_keep_pois()
 }
 
 /// Parse either a RooFit factory expression `expr::name("formula", arg0, arg1, ...)` or a plain named expression.
@@ -557,63 +363,44 @@ fn parse_combine_factory_or_named_expr(
     model: &Model,
 ) -> Result<(Expr, Vec<usize>), String> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed
+    let Some(rest) = trimmed
         .strip_prefix("expr::")
         .or_else(|| trimmed.strip_prefix("cexpr::"))
-    {
-        let open = rest
-            .find('(')
-            .ok_or_else(|| format!("malformed RooFit factory expr '{raw}': missing '('"))?;
-        let close = rest
-            .rfind(')')
-            .ok_or_else(|| format!("malformed RooFit factory expr '{raw}': missing ')'"))?;
-        let inner = rest[open + 1..close].trim();
-        let (formula_str, args_str) = split_quoted_formula(inner)?;
-        let arg_names: Vec<&str> = args_str
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut arg_indices = Vec::with_capacity(arg_names.len());
-        for a in &arg_names {
-            let idx =
-                model.names.iter().position(|n| n == a).ok_or_else(|| {
-                    format!("unknown parameter '{a}' in factory expression '{raw}'")
-                })?;
-            arg_indices.push(idx);
-        }
-        let expr = crate::formula::parse(&formula_str)
-            .map_err(|e| format!("failed to parse factory formula '{formula_str}': {e}"))?;
-        expr.check()?;
-        return Ok((expr, arg_indices));
-    }
-    let helpers = HashMap::new();
-    compile_named_expr(trimmed, &helpers, model)
+    else {
+        return compile_named_expr(trimmed, &HashMap::new(), model);
+    };
+    let missing = |c: char| format!("malformed RooFit factory expr '{raw}': missing '{c}'");
+    let open = rest.find('(').ok_or_else(|| missing('('))?;
+    let close = rest.rfind(')').ok_or_else(|| missing(')'))?;
+    let (formula, arg_names) = split_quoted_formula(rest[open + 1..close].trim())?;
+    let args = split_list(&arg_names, ',')
+        .map(|a| {
+            model
+                .index(a)
+                .ok_or_else(|| format!("unknown parameter '{a}' in factory expression '{raw}'"))
+        })
+        .collect::<Result<_, _>>()?;
+    let expr = crate::formula::parse(&formula)
+        .map_err(|e| format!("failed to parse factory formula '{formula}': {e}"))?;
+    expr.check()?;
+    Ok((expr, args))
 }
 
+/// Split `"formula", arg0, arg1` into the formula and the argument list.
 fn split_quoted_formula(inner: &str) -> Result<(String, String), String> {
-    let bytes = inner.as_bytes();
-    if bytes.is_empty() {
+    let Some(quote) = inner.chars().next() else {
         return Err("empty factory expression body".into());
-    }
-    let quote = bytes[0];
-    if quote != b'"' && quote != b'\'' {
-        // Unquoted: split at first comma
-        let (f, a) = inner.split_once(',').unwrap_or((inner, ""));
-        return Ok((f.trim().to_string(), a.trim().to_string()));
-    }
-    let mut i = 1;
-    while i < bytes.len() && bytes[i] != quote {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return Err(format!(
-            "unterminated quote in factory expression '{inner}'"
-        ));
-    }
-    let formula = inner[1..i].to_string();
-    let rest = inner[i + 1..].trim().trim_start_matches(',').trim();
-    Ok((formula, rest.to_string()))
+    };
+    let (formula, args) = if quote == '"' || quote == '\'' {
+        inner[1..]
+            .split_once(quote)
+            .ok_or_else(|| format!("unterminated quote in factory expression '{inner}'"))?
+    } else {
+        let (formula, args) = inner.split_once(',').unwrap_or((inner, ""));
+        (formula.trim(), args)
+    };
+    let args = args.trim().trim_start_matches(',').trim();
+    Ok((formula.to_string(), args.to_string()))
 }
 
 // ===========================================================================
@@ -624,162 +411,71 @@ fn apply_interference(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut scaling_data_path: Option<String> = None;
-    let mut explicit_pois_raw: Option<String> = None;
+    let mut b = ModelBuilder::new(model, "interferenceModel");
+    let mut scaling_data_path: Option<&str> = None;
+    let mut explicit_pois: Option<&str> = None;
     let mut mode: Option<String> = None;
-    let mut verbose = false;
-    let mut kl_range = (-20.0, 20.0);
-    let mut kt_range = (-5.0, 5.0);
-    let mut fix_kt = false;
-    let mut box_pat = ".*box.*".to_string();
-    let mut tri_pat = ".*tri.*".to_string();
-    let mut int_pat = ".*int.*".to_string();
+    let mut hh = HhInterference {
+        kl_range: (-20.0, 20.0),
+        kt_range: (-5.0, 5.0),
+        fix_kt: false,
+    };
+    let (mut box_pat, mut tri_pat, mut int_pat) = (".*box.*", ".*tri.*", ".*int.*");
     let mut hh_samples: Option<Vec<(String, f64)>> = None;
-    let mut s_pat = ".*_s$".to_string();
-    let mut b_pat = ".*_b$".to_string();
-    let mut sbi_pat = ".*_sbi$".to_string();
-    let mut sbi_poi_raw = "r[1,0,20]".to_string();
-    let mut inline_params_raw: Option<String> = None;
+    let (mut s_pat, mut b_pat, mut sbi_pat) = (".*_s$", ".*_b$", ".*_sbi$");
+    let mut sbi_poi = "r[1,0,20]";
+    let mut inline_params: Option<&str> = None;
     let mut inline_maps: Vec<(String, Vec<f64>)> = Vec::new();
 
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("scalingData=") {
-            scaling_data_path = Some(v.to_string());
-        } else if let Some(v) = po
-            .strip_prefix("POIs=")
-            .or_else(|| po.strip_prefix("pois="))
-        {
-            explicit_pois_raw = Some(v.to_string());
-        } else if let Some(v) = po.strip_prefix("mode=") {
-            mode = Some(v.to_ascii_lowercase());
-        } else if let Some(v) = po.strip_prefix("klRange=") {
-            kl_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("ktRange=") {
-            kt_range = parse_range_pair(v)?;
-        } else if po == "fixKt" || po == "fixKt=1" {
-            fix_kt = true;
-        } else if let Some(v) = po.strip_prefix("box=") {
-            box_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("tri=") {
-            tri_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("int=") {
-            int_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("samples=") {
-            let mut parsed = Vec::new();
-            for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let Some((proc_p, kval)) = entry.split_once(':') else {
+        match split_option(po) {
+            ("verbose", None) => b.verbose = true,
+            ("scalingData", Some(v)) => scaling_data_path = Some(v),
+            ("POIs" | "pois", Some(v)) => explicit_pois = Some(v),
+            ("mode", Some(v)) => mode = Some(v.to_ascii_lowercase()),
+            ("klRange", Some(v)) => hh.kl_range = parse_range_pair(v)?,
+            ("ktRange", Some(v)) => hh.kt_range = parse_range_pair(v)?,
+            ("fixKt", None | Some("1")) => hh.fix_kt = true,
+            ("box", Some(v)) => box_pat = v,
+            ("tri", Some(v)) => tri_pat = v,
+            ("int", Some(v)) => int_pat = v,
+            ("samples", Some(v)) => hh_samples = Some(parse_hh_benchmarks(v)?),
+            ("s", Some(v)) => s_pat = v,
+            ("b", Some(v)) => b_pat = v,
+            ("sbi", Some(v)) => sbi_pat = v,
+            ("poi", Some(v)) => sbi_poi = v,
+            ("params", Some(v)) => inline_params = Some(v),
+            ("map", Some(v)) => {
+                let Some((pat, matrix)) = v.split_once(':') else {
                     return Err(format!(
-                        "interferenceModel: samples entry '{entry}' must have syntax '<proc_pattern>:<kl_value>'"
+                        "interferenceModel: map= '{po}' must have syntax 'map=<ch>/<proc>:m00,m10,m11,...'"
                     ));
                 };
-                let k = parse_f64_or_inf(kval)?;
-                parsed.push((proc_p.trim().to_string(), k));
+                let coeffs = split_list(matrix, ',').map(parse_f64_or_inf);
+                inline_maps.push((pat.trim().to_string(), coeffs.collect::<Result<_, _>>()?));
             }
-            if parsed.len() != 3 {
-                return Err(format!(
-                    "interferenceModel: samples= requires exactly 3 benchmark templates, got {}",
-                    parsed.len()
-                ));
-            }
-            hh_samples = Some(parsed);
-        } else if let Some(v) = po.strip_prefix("s=") {
-            s_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("b=") {
-            b_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("sbi=") {
-            sbi_pat = v.to_string();
-        } else if let Some(v) = po.strip_prefix("poi=") {
-            sbi_poi_raw = v.to_string();
-        } else if let Some(v) = po.strip_prefix("params=") {
-            inline_params_raw = Some(v.to_string());
-        } else if let Some(v) = po.strip_prefix("map=") {
-            let Some((pat, mat_s)) = v.split_once(':') else {
-                return Err(format!(
-                    "interferenceModel: map= '{po}' must have syntax 'map=<ch>/<proc>:m00,m10,m11,...'"
-                ));
-            };
-            let coeffs: Result<Vec<f64>, String> = mat_s
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(parse_f64_or_inf)
-                .collect();
-            inline_maps.push((pat.trim().to_string(), coeffs?));
-        } else {
-            return Err(format!("interferenceModel: unknown physics option '{po}'"));
+            _ => return Err(b.unknown_option(po)),
         }
     }
 
     // Dispatch to the chosen interference mode
-    if let Some(path_str) = scaling_data_path {
-        apply_interference_json(
-            model,
-            Path::new(&path_str),
-            explicit_pois_raw.as_deref(),
-            verbose,
-            &mut added_params,
-            &mut notes,
-        )?;
-    } else if let Some(params_raw) = inline_params_raw {
-        apply_interference_inline(
-            model,
-            &params_raw,
-            &inline_maps,
-            verbose,
-            &mut added_params,
-            &mut notes,
-        )?;
+    if let Some(path) = scaling_data_path {
+        apply_interference_json(&mut b, Path::new(path), explicit_pois)?;
+    } else if let Some(params) = inline_params {
+        apply_interference_inline(&mut b, params, &inline_maps)?;
     } else {
         // Infer mode if not explicitly provided
+        let is_sbi = |(_, p): &(String, String)| p.ends_with("_sbi") || p.ends_with("_SBI");
         let effective_mode = match mode.as_deref() {
             Some(m) => m,
             None if hh_samples.is_some() => "hh_samples",
-            None => {
-                let has_sbi = model
-                    .cells
-                    .iter()
-                    .any(|(_, p)| p.ends_with("_sbi") || p.ends_with("_SBI"));
-                if has_sbi {
-                    "sbi"
-                } else {
-                    "hh"
-                }
-            }
+            None if b.model.cells.iter().any(is_sbi) => "sbi",
+            None => "hh",
         };
         match effective_mode {
-            "sbi" => {
-                apply_interference_sbi(
-                    model,
-                    &sbi_poi_raw,
-                    &s_pat,
-                    &b_pat,
-                    &sbi_pat,
-                    verbose,
-                    &mut added_params,
-                    &mut notes,
-                )?;
-            }
+            "sbi" => apply_interference_sbi(&mut b, sbi_poi, s_pat, b_pat, sbi_pat)?,
             "hh" | "diagram" | "diagrams" => {
-                apply_interference_hh_diagrams(
-                    model,
-                    kl_range,
-                    kt_range,
-                    fix_kt,
-                    &box_pat,
-                    &tri_pat,
-                    &int_pat,
-                    verbose,
-                    &mut added_params,
-                    &mut notes,
-                )?;
+                apply_interference_hh_diagrams(&mut b, &hh, box_pat, tri_pat, int_pat)?;
             }
             "hh_samples" | "lagrange" => {
                 let samples = hh_samples.unwrap_or_else(|| {
@@ -789,16 +485,7 @@ fn apply_interference(
                         (".*kl20.*".into(), 20.0),
                     ]
                 });
-                apply_interference_hh_samples(
-                    model,
-                    kl_range,
-                    kt_range,
-                    fix_kt,
-                    &samples,
-                    verbose,
-                    &mut added_params,
-                    &mut notes,
-                )?;
+                apply_interference_hh_samples(&mut b, &hh, &samples)?;
             }
             other => {
                 return Err(format!(
@@ -807,21 +494,27 @@ fn apply_interference(
             }
         }
     }
+    b.finish_or_keep_pois()
+}
 
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "interferenceModel".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+/// Parse the three `<proc_pattern>:<kl_value>` entries of `samples=`.
+fn parse_hh_benchmarks(list: &str) -> Result<Vec<(String, f64)>, String> {
+    let mut parsed = Vec::new();
+    for entry in split_list(list, ',') {
+        let Some((pattern, kl)) = entry.split_once(':') else {
+            return Err(format!(
+                "interferenceModel: samples entry '{entry}' must have syntax '<proc_pattern>:<kl_value>'"
+            ));
+        };
+        parsed.push((pattern.trim().to_string(), parse_f64_or_inf(kl)?));
+    }
+    if parsed.len() != 3 {
+        return Err(format!(
+            "interferenceModel: samples= requires exactly 3 benchmark templates, got {}",
+            parsed.len()
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Build quadratic form `sum_i M_ii a_i^2 + 2 sum_{j<i} M_ij a_i a_j` (exact `CMSInterferenceFunc.cxx`
@@ -835,237 +528,188 @@ fn build_quadratic_form_formula(a_exprs: &[String], lower_tri: &[f64]) -> Result
             lower_tri.len()
         ));
     }
+    let mut entries = lower_tri.iter();
     let mut terms = Vec::new();
-    let mut k = 0;
-    for i in 0..n {
-        for j in 0..=i {
-            let c = lower_tri[k];
-            k += 1;
-            if c == 0.0 {
-                continue;
-            }
-            if i == j {
-                terms.push(format!("({c:.15e})*({})*({})", a_exprs[i], a_exprs[i]));
-            } else {
-                let two_c = 2.0 * c;
-                terms.push(format!("({two_c:.15e})*({})*({})", a_exprs[i], a_exprs[j]));
+    for (i, a_i) in a_exprs.iter().enumerate() {
+        for (j, (a_j, &c)) in a_exprs[..=i].iter().zip(&mut entries).enumerate() {
+            if c != 0.0 {
+                let c = if i == j { c } else { 2.0 * c };
+                terms.push(format!("({c:.15e})*({a_i})*({a_j})"));
             }
         }
     }
     if terms.is_empty() {
-        Ok("0.0".into())
+        return Ok("0.0".into());
+    }
+    Ok(terms.join(" + "))
+}
+
+/// Read a JSON file, or a TOML file by its extension; `context` starts the error messages.
+fn load_json_or_toml(path: &Path, context: &str) -> Result<Value, String> {
+    let shown = path.display();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{context}: failed to read {shown}: {e}"))?;
+    let is_toml = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+    if is_toml {
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e| format!("{context}: invalid TOML in {shown}: {e}"))?;
+        toml_to_json(&toml::Value::Table(table))
     } else {
-        Ok(terms.join(" + "))
+        serde_json::from_str(&text).map_err(|e| format!("{context}: invalid JSON in {shown}: {e}"))
     }
 }
 
-/// Mode A: Combine `CMSInterferenceFunc` JSON / TOML scaling data loader.
+/// Declare the parameter of a `name` or `name[init,lo,hi]` specification (floating in [-20, 20] by default) and
+/// return its name, its index and whether it is constant.
+fn declare_coupling(
+    b: &mut ModelBuilder,
+    spec: &str,
+    update_bare: bool,
+) -> Result<(String, usize, bool), String> {
+    let (name, var) = parse_var_spec(spec)?;
+    let (init, bounds, is_const) = var.unwrap_or((1.0, (-20.0, 20.0), false));
+    let idx = b.param(&name, init, bounds, is_const, var.is_some() || update_bare)?;
+    Ok((name, idx, is_const))
+}
+
+/// Mode A: the per-bin quadratic scalings of a `CMSInterferenceFunc` JSON (or TOML) file.
 fn apply_interference_json(
-    model: &mut Model,
+    b: &mut ModelBuilder,
     path: &Path,
-    explicit_pois_raw: Option<&str>,
-    verbose: bool,
-    added_params: &mut Vec<String>,
-    notes: &mut Vec<String>,
+    explicit_pois: Option<&str>,
 ) -> Result<(), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("interferenceModel: failed to read {}: {e}", path.display()))?;
-    let root: Value = if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-    {
-        let tbl: toml::Table = text
-            .parse()
-            .map_err(|e| format!("interferenceModel: invalid TOML in {}: {e}", path.display()))?;
-        toml_to_json(&toml::Value::Table(tbl))?
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|e| format!("interferenceModel: invalid JSON in {}: {e}", path.display()))?
-    };
+    let root = load_json_or_toml(path, "interferenceModel")?;
+    let items = root
+        .as_array()
+        .or_else(|| root.get("items").and_then(Value::as_array))
+        .ok_or("interferenceModel: scalingData must be a JSON array of scaling items")?;
 
-    let items = if let Some(arr) = root.as_array() {
-        arr.as_slice()
-    } else if let Some(arr) = root.get("items").and_then(Value::as_array) {
-        arr.as_slice()
-    } else {
-        return Err("interferenceModel: scalingData must be a JSON array of scaling items".into());
-    };
-
-    let mut poi_indices: Vec<usize> = Vec::new();
-    let explicit_pois = explicit_pois_raw.is_some();
-    if let Some(pois_s) = explicit_pois_raw {
-        for spec_s in pois_s.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-            let (name, spec_opt) = parse_var_spec(spec_s)?;
-            let (init, bounds, is_const) = spec_opt.unwrap_or((1.0, (-20.0, 20.0), false));
-            let (idx, added) = ensure_parameter(model, &name, init, bounds, is_const, true)?;
-            if added {
-                added_params.push(name);
-            }
-            if !poi_indices.contains(&idx) {
-                poi_indices.push(idx);
-            }
-        }
+    for spec in split_list(explicit_pois.unwrap_or_default(), ':') {
+        let (_, idx, _) = declare_coupling(b, spec, true)?;
+        b.pois.push(idx);
     }
 
     // Reset all cell scales to unity unless scaled by JSON
-    for s in &mut model.structure_mut().cell_yield_scale {
-        *s = YieldScale::One;
-    }
+    b.model
+        .structure_mut()
+        .cell_yield_scale
+        .fill(YieldScale::One);
 
-    let helpers: HashMap<String, String> = HashMap::new();
     for item in items {
-        let obj = item.as_object().ok_or_else(|| {
-            "interferenceModel: each scalingData entry must be an object".to_string()
-        })?;
-        let channel = obj
-            .get("channel")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "interferenceModel: missing 'channel'".to_string())?;
-        let process = obj
-            .get("process")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "interferenceModel: missing 'process'".to_string())?;
-        let params_arr = obj
-            .get("parameters")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                format!("interferenceModel: missing 'parameters' for {channel}/{process}")
-            })?;
-        let scaling_arr = obj
-            .get("scaling")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                format!("interferenceModel: missing 'scaling' for {channel}/{process}")
-            })?;
+        let obj = item
+            .as_object()
+            .ok_or("interferenceModel: each scalingData entry must be an object")?;
+        let name_of = |key: &str| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("interferenceModel: missing '{key}'"))
+        };
+        let (channel, process) = (name_of("channel")?, name_of("process")?);
+        let array_of = |key: &str| {
+            obj.get(key).and_then(Value::as_array).ok_or_else(|| {
+                format!("interferenceModel: missing '{key}' for {channel}/{process}")
+            })
+        };
+        let (parameters, scaling) = (array_of("parameters")?, array_of("scaling")?);
 
-        let mut a_exprs = Vec::with_capacity(params_arr.len());
-        for pv in params_arr {
-            let ps = pv
+        let mut a_exprs = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let text = parameter
                 .as_str()
-                .ok_or_else(|| "interferenceModel: parameters entries must be strings".to_string())?
+                .ok_or("interferenceModel: parameters entries must be strings")?
                 .trim();
-            if ps.starts_with("expr::") || ps.starts_with("cexpr::") {
-                // Convert RooFit expr::name("formula", arg0, ...) into named formula string
-                let open = ps.find('(').ok_or_else(|| format!("bad expr '{ps}'"))?;
-                let close = ps.rfind(')').ok_or_else(|| format!("bad expr '{ps}'"))?;
-                let (formula_s, args_s) = split_quoted_formula(&ps[open + 1..close])?;
-                let arg_names: Vec<&str> = args_s
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let mut named = formula_s;
-                for (slot, aname) in arg_names.iter().enumerate().rev() {
-                    named = named.replace(&format!("@{slot}"), aname);
-                }
-                a_exprs.push(named);
-            } else if !ps.contains('[')
-                && (ps.contains('*')
-                    || ps.contains('+')
-                    || ps.contains('-')
-                    || ps.contains('/')
-                    || ps.contains('^'))
-            {
-                a_exprs.push(ps.to_string());
+            if text.starts_with("expr::") || text.starts_with("cexpr::") {
+                a_exprs.push(named_formula_of_factory(text)?);
+            } else if !text.contains('[') && text.contains(['*', '+', '-', '/', '^']) {
+                a_exprs.push(text.to_string());
             } else {
-                let (name, spec_opt) = parse_var_spec(ps)?;
-                let (init, bounds, is_const, update) = match spec_opt {
-                    Some((i, b, c)) => (i, b, c, true),
-                    None => (1.0, (-20.0, 20.0), false, false),
-                };
-                let (idx, added) = ensure_parameter(model, &name, init, bounds, is_const, update)?;
-                if added {
-                    added_params.push(name.clone());
-                }
-                if !explicit_pois && !is_const && !poi_indices.contains(&idx) {
-                    poi_indices.push(idx);
+                let (name, idx, is_const) = declare_coupling(b, text, false)?;
+                if explicit_pois.is_none() && !is_const {
+                    b.pois.push(idx);
                 }
                 a_exprs.push(name);
             }
         }
 
         // Find matching cells in order (one per bin of channel for this process)
+        let model = &*b.model;
         let matching_cells: Vec<usize> = (0..model.cells.len())
             .filter(|&c| {
+                let (bin, p) = &model.cells[c];
                 let ch = &model.channel_of[model.cell_bin[c]];
-                let bin = &model.cells[c].0;
-                (ch == channel || bin == channel) && model.cells[c].1 == process
+                (ch == channel || bin == channel) && p == process
             })
             .collect();
         if matching_cells.is_empty() {
-            if verbose {
-                notes.push(format!(
-                    "interferenceModel: {channel}/{process} not present in model, skipping"
-                ));
-            }
+            b.trace(|| {
+                format!("interferenceModel: {channel}/{process} not present in model, skipping")
+            });
             continue;
         }
-        if scaling_arr.len() != matching_cells.len() {
+        if scaling.len() != matching_cells.len() {
             return Err(format!(
                 "interferenceModel: {channel}/{process} has {} bins in model, but scalingData has {} rows",
                 matching_cells.len(),
-                scaling_arr.len()
+                scaling.len()
             ));
         }
-        for (bin_idx, (&cell_idx, row_val)) in
-            matching_cells.iter().zip(scaling_arr.iter()).enumerate()
-        {
-            let row = row_val.as_array().ok_or_else(|| {
-                format!("interferenceModel: scaling[{bin_idx}] for {channel}/{process} must be an array")
+        for (bin, (&cell, row)) in matching_cells.iter().zip(scaling).enumerate() {
+            let row = row.as_array().ok_or_else(|| {
+                format!(
+                    "interferenceModel: scaling[{bin}] for {channel}/{process} must be an array"
+                )
             })?;
-            let coeffs: Result<Vec<f64>, String> = row
+            let coeffs = row
                 .iter()
                 .map(|v| {
                     v.as_f64()
                         .ok_or_else(|| format!("non-numeric matrix entry in {channel}/{process}"))
                 })
-                .collect();
-            let q_formula = build_quadratic_form_formula(&a_exprs, &coeffs?)?;
-            let (expr, args) = compile_named_expr(&q_formula, &helpers, model)?;
-            let (scale, _) = expr_to_yield_scale(
-                model,
-                format!("interf_{channel}_{process}_b{bin_idx}"),
-                expr,
-                args,
-            )?;
-            model.structure_mut().cell_yield_scale[cell_idx] = scale;
+                .collect::<Result<Vec<f64>, _>>()?;
+            let formula = build_quadratic_form_formula(&a_exprs, &coeffs)?;
+            let scale = b.scale(format!("interf_{channel}_{process}_b{bin}"), &formula)?;
+            b.model.structure_mut().cell_yield_scale[cell] = scale;
         }
-        if verbose {
-            notes.push(format!(
+        b.trace(|| {
+            format!(
                 "interferenceModel: scaled {channel}/{process} ({} bin(s)) via quadratic form in [{}]",
                 matching_cells.len(),
                 a_exprs.join(", ")
-            ));
-        }
-    }
-
-    if !poi_indices.is_empty() {
-        model.redefine_pois(poi_indices)?;
+            )
+        });
     }
     Ok(())
 }
 
+/// Convert RooFit's `expr::name("formula", arg0, ...)` into the formula with the arguments' names for its `@i`.
+fn named_formula_of_factory(text: &str) -> Result<String, String> {
+    let bad = || format!("bad expr '{text}'");
+    let open = text.find('(').ok_or_else(bad)?;
+    let close = text.rfind(')').ok_or_else(bad)?;
+    let (mut formula, args) = split_quoted_formula(&text[open + 1..close])?;
+    let names: Vec<&str> = split_list(&args, ',').collect();
+    // from the last, so that `@1` does not replace part of `@10`
+    for (slot, name) in names.iter().enumerate().rev() {
+        formula = formula.replace(&format!("@{slot}"), name);
+    }
+    Ok(formula)
+}
+
 /// Mode D: Inline quadratic coupling scaling (`--PO params=a0[1,-5,5],a1[1,-5,5] --PO map=ch/proc:m00,m10,m11`).
 fn apply_interference_inline(
-    model: &mut Model,
-    params_raw: &str,
-    inline_maps: &[(String, Vec<f64>)],
-    verbose: bool,
-    added_params: &mut Vec<String>,
-    notes: &mut Vec<String>,
+    b: &mut ModelBuilder,
+    params: &str,
+    maps: &[(String, Vec<f64>)],
 ) -> Result<(), String> {
     let mut a_names = Vec::new();
-    let mut poi_indices = Vec::new();
     // Split params respecting `[init,lo,hi]` brackets
-    for part in split_top_level_commas(params_raw) {
-        let (name, spec_opt) = parse_var_spec(part.trim())?;
-        let (init, bounds, is_const) = spec_opt.unwrap_or((1.0, (-20.0, 20.0), false));
-        let (idx, added) = ensure_parameter(model, &name, init, bounds, is_const, true)?;
-        if added {
-            added_params.push(name.clone());
-        }
-        if !is_const && !poi_indices.contains(&idx) {
-            poi_indices.push(idx);
+    for spec in split_top_level_commas(params) {
+        let (name, idx, is_const) = declare_coupling(b, spec, true)?;
+        if !is_const {
+            b.pois.push(idx);
         }
         a_names.push(name);
     }
@@ -1073,316 +717,148 @@ fn apply_interference_inline(
         return Err("interferenceModel: params= requires at least one parameter".into());
     }
 
-    let helpers: HashMap<String, String> = HashMap::new();
-    let mut compiled_maps = Vec::with_capacity(inline_maps.len());
-    for (m_idx, (pat, coeffs)) in inline_maps.iter().enumerate() {
+    let mut rules = Vec::with_capacity(maps.len());
+    for (m_idx, (pat, coeffs)) in maps.iter().enumerate() {
         let re = Regex::new(&format!("^(?:{pat})"))
             .map_err(|e| format!("interferenceModel: invalid regex '{pat}': {e}"))?;
         let formula = build_quadratic_form_formula(&a_names, coeffs)?;
-        let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(model, format!("interf_inline_{m_idx}"), expr, args)?;
-        compiled_maps.push((pat.clone(), re, scale));
+        rules.push((
+            re,
+            pat,
+            b.scale(format!("interf_inline_{m_idx}"), &formula)?,
+        ));
     }
-
-    for i in 0..model.cells.len() {
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let key = format!("{ch}/{}", model.cells[i].1);
+    // the last matching rule wins
+    b.scale_cells(|b, cell| {
+        let key = cell.to_string();
         let mut assigned = YieldScale::One;
-        for (pat, re, scale) in &compiled_maps {
-            if re.is_match(&key) {
-                assigned = *scale;
-                if verbose {
-                    notes.push(format!("interferenceModel: {key} matched '{pat}'"));
-                }
-            }
+        for (_, pat, scale) in rules.iter().filter(|(re, ..)| re.is_match(&key)) {
+            assigned = *scale;
+            b.trace(|| format!("interferenceModel: {key} matched '{pat}'"));
         }
-        model.structure_mut().cell_yield_scale[i] = assigned;
-    }
-
-    if !poi_indices.is_empty() {
-        model.redefine_pois(poi_indices)?;
-    }
-    Ok(())
+        Ok(assigned)
+    })
 }
 
-/// Mode B1: Classic 3-template $gg\to HH$ diagram decomposition (`box -> kt^4`, `tri -> kt^2 kl^2`, `int -> kt^3 kl`).
-#[allow(clippy::too_many_arguments)]
-fn apply_interference_hh_diagrams(
-    model: &mut Model,
+/// The couplings of the two $HH$ interference modes.
+struct HhInterference {
     kl_range: (f64, f64),
     kt_range: (f64, f64),
     fix_kt: bool,
+}
+
+impl HhInterference {
+    fn declare_pois(&self, b: &mut ModelBuilder) -> Result<(), String> {
+        b.poi("kl", 1.0, self.kl_range)?;
+        let kt = b.param("kt", 1.0, self.kt_range, self.fix_kt, true)?;
+        if !self.fix_kt {
+            b.pois.push(kt);
+        }
+        Ok(())
+    }
+}
+
+/// Mode B1: Classic 3-template $gg\to HH$ diagram decomposition (`box -> kt^4`, `tri -> kt^2 kl^2`, `int -> kt^3 kl`).
+fn apply_interference_hh_diagrams(
+    b: &mut ModelBuilder,
+    hh: &HhInterference,
     box_pat: &str,
     tri_pat: &str,
     int_pat: &str,
-    verbose: bool,
-    added_params: &mut Vec<String>,
-    notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (kl_idx, add_kl) = ensure_parameter(
-        model,
-        "kl",
-        1.0_f64.clamp(kl_range.0, kl_range.1),
-        kl_range,
-        false,
-        true,
-    )?;
-    if add_kl {
-        added_params.push("kl".into());
+    hh.declare_pois(b)?;
+    let mut rules = Vec::with_capacity(3);
+    for (diagram, pattern, formula) in [
+        ("box", box_pat, "kt^4"),
+        ("tri", tri_pat, "kt^2*kl^2"),
+        ("int", int_pat, "kt^3*kl"),
+    ] {
+        let scale = b.scale(format!("hh_{diagram}"), formula)?;
+        let re = full_match(pattern)
+            .map_err(|e| format!("interferenceModel: bad {diagram} regex '{pattern}': {e}"))?;
+        rules.push((re, scale, format!("{formula} ({diagram})")));
     }
-    let (kt_idx, add_kt) = ensure_parameter(
-        model,
-        "kt",
-        1.0_f64.clamp(kt_range.0, kt_range.1),
-        kt_range,
-        fix_kt,
-        true,
-    )?;
-    if add_kt {
-        added_params.push("kt".into());
-    }
-
-    let helpers = HashMap::new();
-    let (e_box, a_box) = compile_named_expr("kt^4", &helpers, model)?;
-    let (e_tri, a_tri) = compile_named_expr("kt^2 * kl^2", &helpers, model)?;
-    let (e_int, a_int) = compile_named_expr("kt^3 * kl", &helpers, model)?;
-    let (s_box, _) = expr_to_yield_scale(model, "hh_box", e_box, a_box)?;
-    let (s_tri, _) = expr_to_yield_scale(model, "hh_tri", e_tri, a_tri)?;
-    let (s_int, _) = expr_to_yield_scale(model, "hh_int", e_int, a_int)?;
-
-    let re_box = Regex::new(&format!("^(?:{box_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad box regex '{box_pat}': {e}"))?;
-    let re_tri = Regex::new(&format!("^(?:{tri_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad tri regex '{tri_pat}': {e}"))?;
-    let re_int = Regex::new(&format!("^(?:{int_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad int regex '{int_pat}': {e}"))?;
-
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            let proc_name = &st.cells[i].1;
-            let ch = &st.channel_of[st.cell_bin[i]];
-            if re_box.is_match(proc_name) {
-                st.cell_yield_scale[i] = s_box;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> kt^4 (box)"));
-                }
-            } else if re_tri.is_match(proc_name) {
-                st.cell_yield_scale[i] = s_tri;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> kt^2*kl^2 (tri)"));
-                }
-            } else if re_int.is_match(proc_name) {
-                st.cell_yield_scale[i] = s_int;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> kt^3*kl (int)"));
-                }
-            } else {
-                st.cell_yield_scale[i] = YieldScale::One;
-            }
-        }
-    }
-
-    let pois = if fix_kt {
-        vec![kl_idx]
-    } else {
-        vec![kl_idx, kt_idx]
-    };
-    model.redefine_pois(pois)?;
-    Ok(())
+    b.scale_by_process(&rules)
 }
 
 /// Mode B2: Positive 3-sample $HH$ Lagrange basis at `(k0, k1, k2)`:
 /// `w_m(kt, kl) = kt^2 * prod_{j != m} (kl - k_j * kt) / (k_m - k_j)`.
-#[allow(clippy::too_many_arguments)]
 fn apply_interference_hh_samples(
-    model: &mut Model,
-    kl_range: (f64, f64),
-    kt_range: (f64, f64),
-    fix_kt: bool,
+    b: &mut ModelBuilder,
+    hh: &HhInterference,
     samples: &[(String, f64)],
-    verbose: bool,
-    added_params: &mut Vec<String>,
-    notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (kl_idx, add_kl) = ensure_parameter(
-        model,
-        "kl",
-        1.0_f64.clamp(kl_range.0, kl_range.1),
-        kl_range,
-        false,
-        true,
-    )?;
-    if add_kl {
-        added_params.push("kl".into());
-    }
-    let (kt_idx, add_kt) = ensure_parameter(
-        model,
-        "kt",
-        1.0_f64.clamp(kt_range.0, kt_range.1),
-        kt_range,
-        fix_kt,
-        true,
-    )?;
-    if add_kt {
-        added_params.push("kt".into());
-    }
-
-    // Verify distinct k_m values
-    for a in 0..3 {
-        for b in (a + 1)..3 {
-            if (samples[a].1 - samples[b].1).abs() < 1e-12 {
-                return Err(format!(
-                    "interferenceModel: duplicate kl sample value {}",
-                    samples[a].1
-                ));
-            }
+    hh.declare_pois(b)?;
+    let mut rules = Vec::with_capacity(3);
+    // the other two samples of each, in order
+    let others = [(1, 2), (0, 2), (0, 1)];
+    for &(i, j) in others.iter().rev() {
+        if (samples[i].1 - samples[j].1).abs() < 1e-12 {
+            return Err(format!(
+                "interferenceModel: duplicate kl sample value {}",
+                samples[i].1
+            ));
         }
     }
-
-    let helpers = HashMap::new();
-    let mut compiled = Vec::with_capacity(3);
-    for m in 0..3 {
-        let km = samples[m].1;
-        let others: Vec<f64> = (0..3).filter(|&j| j != m).map(|j| samples[j].1).collect();
-        let denom = (km - others[0]) * (km - others[1]);
-        let formula = format!(
-            "kt^2 * (kl - ({:.15e})*kt) * (kl - ({:.15e})*kt) / ({:.15e})",
-            others[0], others[1], denom
-        );
-        let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(model, format!("hh_sample_{m}"), expr, args)?;
-        let re = Regex::new(&format!("^(?:{})$", samples[m].0)).map_err(|e| {
-            format!(
-                "interferenceModel: invalid sample regex '{}': {e}",
-                samples[m].0
-            )
-        })?;
-        compiled.push((re, scale, km));
+    for (m, (pattern, km)) in samples.iter().enumerate() {
+        let (k1, k2) = (samples[others[m].0].1, samples[others[m].1].1);
+        let denom = (km - k1) * (km - k2);
+        let formula =
+            format!("kt^2 * (kl - ({k1:.15e})*kt) * (kl - ({k2:.15e})*kt) / ({denom:.15e})");
+        let scale = b.scale(format!("hh_sample_{m}"), &formula)?;
+        let re = full_match(pattern)
+            .map_err(|e| format!("interferenceModel: invalid sample regex '{pattern}': {e}"))?;
+        rules.push((re, scale, format!("Lagrange(kl={km})")));
     }
-
-    for i in 0..model.cells.len() {
-        let proc_name = &model.cells[i].1;
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let mut assigned = YieldScale::One;
-        for (re, scale, km) in &compiled {
-            if re.is_match(proc_name) {
-                assigned = *scale;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> Lagrange(kl={km})"));
-                }
-                break;
-            }
-        }
-        model.structure_mut().cell_yield_scale[i] = assigned;
-    }
-
-    let pois = if fix_kt {
-        vec![kl_idx]
-    } else {
-        vec![kl_idx, kt_idx]
-    };
-    model.redefine_pois(pois)?;
-    Ok(())
+    b.scale_by_process(&rules)
 }
 
 /// Mode C: 3-template positive S/B/SBI interference (`sqrt(r)`, `r - sqrt(r)`, `1 - sqrt(r)`).
-#[allow(clippy::too_many_arguments)]
 fn apply_interference_sbi(
-    model: &mut Model,
-    poi_raw: &str,
+    b: &mut ModelBuilder,
+    poi_spec: &str,
     s_pat: &str,
     b_pat: &str,
     sbi_pat: &str,
-    verbose: bool,
-    added_params: &mut Vec<String>,
-    notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    let (poi_name, spec_opt) = parse_var_spec(poi_raw)?;
-    let (init, bounds, _) = spec_opt.unwrap_or((1.0, (0.0, 20.0), false));
+    let (poi, spec) = parse_var_spec(poi_spec)?;
+    let (init, bounds, _) = spec.unwrap_or((1.0, (0.0, 20.0), false));
     if bounds.0 < 0.0 {
         return Err(format!(
-            "interferenceModel (sbi): POI '{poi_name}' lower bound must be >= 0 (uses sqrt), got {}",
+            "interferenceModel (sbi): POI '{poi}' lower bound must be >= 0 (uses sqrt), got {}",
             bounds.0
         ));
     }
-    let (poi_idx, added) = ensure_parameter(model, &poi_name, init, bounds, false, true)?;
-    if added {
-        added_params.push(poi_name.clone());
+    b.poi(&poi, init, bounds)?;
+
+    let mut rules = Vec::with_capacity(3);
+    for (template, pattern, formula) in [
+        ("sbi", sbi_pat, format!("sqrt({poi})")),
+        ("s", s_pat, format!("{poi} - sqrt({poi})")),
+        ("b", b_pat, format!("1 - sqrt({poi})")),
+    ] {
+        let scale = b.scale(format!("interf_{template}"), &formula)?;
+        let re = full_match(pattern)
+            .map_err(|e| format!("interferenceModel: bad {template} regex '{pattern}': {e}"))?;
+        rules.push((re, scale, formula));
     }
-
-    let helpers = HashMap::new();
-    let (e_sbi, a_sbi) = compile_named_expr(&format!("sqrt({poi_name})"), &helpers, model)?;
-    let (e_s, a_s) =
-        compile_named_expr(&format!("{poi_name} - sqrt({poi_name})"), &helpers, model)?;
-    let (e_b, a_b) = compile_named_expr(&format!("1.0 - sqrt({poi_name})"), &helpers, model)?;
-    let (sc_sbi, _) = expr_to_yield_scale(model, "interf_sbi", e_sbi, a_sbi)?;
-    let (sc_s, _) = expr_to_yield_scale(model, "interf_s", e_s, a_s)?;
-    let (sc_b, _) = expr_to_yield_scale(model, "interf_b", e_b, a_b)?;
-
-    let re_sbi = Regex::new(&format!("^(?:{sbi_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad sbi regex '{sbi_pat}': {e}"))?;
-    let re_s = Regex::new(&format!("^(?:{s_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad s regex '{s_pat}': {e}"))?;
-    let re_b = Regex::new(&format!("^(?:{b_pat})$"))
-        .map_err(|e| format!("interferenceModel: bad b regex '{b_pat}': {e}"))?;
-
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            let proc_name = &st.cells[i].1;
-            let ch = &st.channel_of[st.cell_bin[i]];
-            if re_sbi.is_match(proc_name) {
-                st.cell_yield_scale[i] = sc_sbi;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> sqrt({poi_name})"));
-                }
-            } else if re_s.is_match(proc_name) {
-                st.cell_yield_scale[i] = sc_s;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> {poi_name} - sqrt({poi_name})"));
-                }
-            } else if re_b.is_match(proc_name) {
-                st.cell_yield_scale[i] = sc_b;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> 1 - sqrt({poi_name})"));
-                }
-            } else {
-                st.cell_yield_scale[i] = YieldScale::One;
-            }
-        }
-    }
-
-    model.redefine_pois(vec![poi_idx])?;
-    Ok(())
+    b.scale_by_process(&rules)
 }
 
-fn split_top_level_commas(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
+/// Split at the commas outside brackets: `a[1,0,5],b` is `a[1,0,5]` and `b`.
+fn split_top_level_commas(list: &str) -> Vec<&str> {
     let mut depth = 0usize;
-    for ch in s.chars() {
+    list.split(|ch| {
         match ch {
-            '[' | '(' => {
-                depth += 1;
-                cur.push(ch);
-            }
-            ']' | ')' => {
-                depth = depth.saturating_sub(1);
-                cur.push(ch);
-            }
-            ',' if depth == 0 => {
-                if !cur.trim().is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            _ => cur.push(ch),
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            _ => {}
         }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur);
-    }
-    out
+        ch == ',' && depth == 0
+    })
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect()
 }
 
 // ===========================================================================
@@ -1555,93 +1031,58 @@ impl MonotoneCubicSpline {
     /// Build a balanced binary-search [`Expr`] tree evaluating `S(@arg_idx)` with exact lazy
     /// reverse-mode analytic derivative `dS/dx`.
     pub fn to_expr(&self, arg_idx: usize) -> Expr {
-        let n = self.xs.len();
-        let inner = self.build_bst_expr(arg_idx, 0, n - 2);
+        let last = self.xs.len() - 1;
         // Smooth C^1 linear continuation outside [x_0, x_{n-1}]
-        let left_branch = Self::linear_expr(arg_idx, self.xs[0], self.ys[0], self.ms[0]);
-        let right_branch =
-            Self::linear_expr(arg_idx, self.xs[n - 1], self.ys[n - 1], self.ms[n - 1]);
-        let with_right = Expr::Ternary(
-            Box::new(Expr::Compare(
-                CmpOp::Gt,
-                Box::new(Expr::Arg(arg_idx)),
-                Box::new(Expr::Number(self.xs[n - 1])),
-            )),
-            Box::new(right_branch),
-            Box::new(inner),
-        );
-        Expr::Ternary(
-            Box::new(Expr::Compare(
-                CmpOp::Lt,
-                Box::new(Expr::Arg(arg_idx)),
-                Box::new(Expr::Number(self.xs[0])),
-            )),
-            Box::new(left_branch),
-            Box::new(with_right),
-        )
+        let below = self.linear_expr(arg_idx, 0);
+        let above = self.linear_expr(arg_idx, last);
+        let inside = self.search_tree_expr(arg_idx, 0, last - 1);
+        let not_below = if_arg(arg_idx, CmpOp::Gt, self.xs[last], above, inside);
+        if_arg(arg_idx, CmpOp::Lt, self.xs[0], below, not_below)
     }
 
-    fn linear_expr(arg_idx: usize, x0: f64, y0: f64, m0: f64) -> Expr {
-        if m0 == 0.0 {
-            return Expr::Number(y0);
+    /// The line through knot `i` with its slope.
+    fn linear_expr(&self, arg_idx: usize, i: usize) -> Expr {
+        let y = Expr::Number(self.ys[i]);
+        if self.ms[i] == 0.0 {
+            return y;
         }
-        let u = Expr::Binary(
-            '-',
-            Box::new(Expr::Arg(arg_idx)),
-            Box::new(Expr::Number(x0)),
-        );
-        Expr::Binary(
-            '+',
-            Box::new(Expr::Number(y0)),
-            Box::new(Expr::Binary('*', Box::new(Expr::Number(m0)), Box::new(u))),
-        )
+        let u = binary('-', Expr::Arg(arg_idx), Expr::Number(self.xs[i]));
+        binary('+', y, binary('*', Expr::Number(self.ms[i]), u))
     }
 
     fn cubic_expr(&self, arg_idx: usize, i: usize) -> Expr {
         let (c0, c1, c2, c3) = self.interval_coeffs(i);
-        let u = || {
-            Expr::Binary(
-                '-',
-                Box::new(Expr::Arg(arg_idx)),
-                Box::new(Expr::Number(self.xs[i])),
-            )
-        };
+        let u = binary('-', Expr::Arg(arg_idx), Expr::Number(self.xs[i]));
         // Horner form: ((c3 * u + c2) * u + c1) * u + c0
-        let t1 = Expr::Binary(
-            '+',
-            Box::new(Expr::Binary('*', Box::new(Expr::Number(c3)), Box::new(u()))),
-            Box::new(Expr::Number(c2)),
-        );
-        let t2 = Expr::Binary(
-            '+',
-            Box::new(Expr::Binary('*', Box::new(t1), Box::new(u()))),
-            Box::new(Expr::Number(c1)),
-        );
-        Expr::Binary(
-            '+',
-            Box::new(Expr::Binary('*', Box::new(t2), Box::new(u()))),
-            Box::new(Expr::Number(c0)),
-        )
+        [c2, c1, c0].into_iter().fold(Expr::Number(c3), |sum, c| {
+            binary('+', binary('*', sum, u.clone()), Expr::Number(c))
+        })
     }
 
-    fn build_bst_expr(&self, arg_idx: usize, lo: usize, hi: usize) -> Expr {
+    /// Intervals `lo..=hi`, found by bisection.
+    fn search_tree_expr(&self, arg_idx: usize, lo: usize, hi: usize) -> Expr {
         if lo == hi {
             return self.cubic_expr(arg_idx, lo);
         }
         let mid = (lo + hi) / 2;
-        let split_x = self.xs[mid + 1];
-        let left = self.build_bst_expr(arg_idx, lo, mid);
-        let right = self.build_bst_expr(arg_idx, mid + 1, hi);
-        Expr::Ternary(
-            Box::new(Expr::Compare(
-                CmpOp::Lt,
-                Box::new(Expr::Arg(arg_idx)),
-                Box::new(Expr::Number(split_x)),
-            )),
-            Box::new(left),
-            Box::new(right),
-        )
+        let left = self.search_tree_expr(arg_idx, lo, mid);
+        let right = self.search_tree_expr(arg_idx, mid + 1, hi);
+        if_arg(arg_idx, CmpOp::Lt, self.xs[mid + 1], left, right)
     }
+}
+
+fn binary(op: char, left: Expr, right: Expr) -> Expr {
+    Expr::Binary(op, Box::new(left), Box::new(right))
+}
+
+/// `@arg_idx <op> limit ? then : otherwise`
+fn if_arg(arg_idx: usize, op: CmpOp, limit: f64, then: Expr, otherwise: Expr) -> Expr {
+    let condition = Expr::Compare(
+        op,
+        Box::new(Expr::Arg(arg_idx)),
+        Box::new(Expr::Number(limit)),
+    );
+    Expr::Ternary(Box::new(condition), Box::new(then), Box::new(otherwise))
 }
 
 // ---------------------------------------------------------------------------
@@ -2066,7 +1507,7 @@ const YR4_HZG_COEFFS: [[f64; 7]; 10] = [
     ],
 ];
 
-const YR4_SM_BR_ORDER: &[(&str, &[f64; 37])] = &[
+const YR4_SM_BR_ORDER: [(&str, &[f64; 37]); 10] = [
     ("hbb", &YR4_BR_HBB),
     ("htt", &YR4_BR_HTT),
     ("hmm", &YR4_BR_HMM),
@@ -2089,17 +1530,26 @@ fn validate_yr4_mass(mass: f64) -> Result<(), String> {
     Ok(())
 }
 
-fn raw_br_spline(decay: &str) -> Result<MonotoneCubicSpline, String> {
+/// The position of a decay (in any case) in [`YR4_SM_BR_ORDER`].
+fn br_table_index(decay: &str) -> Result<usize, String> {
     let key = decay.to_ascii_lowercase();
-    for &(name, vals) in YR4_SM_BR_ORDER {
-        if name == key {
-            return MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals);
-        }
-    }
-    Err(format!(
-        "SM Higgs BR table: unknown decay '{decay}' \
-         (supported: hbb, htt, hmm, hcc, hss, hgluglu, hgg, hzg, hww, hzz)"
-    ))
+    YR4_SM_BR_ORDER
+        .iter()
+        .position(|&(name, _)| name == key)
+        .ok_or_else(|| {
+            format!(
+                "SM Higgs BR table: unknown decay '{decay}' \
+                 (supported: hbb, htt, hmm, hcc, hss, hgluglu, hgg, hzg, hww, hzz)"
+            )
+        })
+}
+
+/// The unnormalised branching-ratio splines, in the order of [`YR4_SM_BR_ORDER`].
+fn br_splines() -> Result<Vec<MonotoneCubicSpline>, String> {
+    YR4_SM_BR_ORDER
+        .iter()
+        .map(|&(_, vals)| MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals))
+        .collect()
 }
 
 /// Evaluate the normalized LHCHXSWG YR4 SM Higgs branching ratio `BR(decay; MH)` and its exact
@@ -2110,25 +1560,15 @@ fn raw_br_spline(decay: &str) -> Result<MonotoneCubicSpline, String> {
 /// across `[120.0, 130.0]` GeV (matching Combine `LHCHCGModels.py:538,553` `c7_SMBRs` closure).
 pub fn sm_higgs_br_and_deriv(decay: &str, mass: f64) -> Result<(f64, f64), String> {
     validate_yr4_mass(mass)?;
-    let key = decay.to_ascii_lowercase();
-    let mut target: Option<(f64, f64)> = None;
-    let mut sum_v = 0.0;
-    let mut sum_d = 0.0;
-    for &(name, vals) in YR4_SM_BR_ORDER {
-        let sp = MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals)?;
-        let (v, dv) = sp.eval_and_deriv(mass);
-        sum_v += v;
-        sum_d += dv;
-        if name == key {
-            target = Some((v, dv));
-        }
-    }
-    let (v, dv) = target.ok_or_else(|| {
-        format!(
-            "SM Higgs BR table: unknown decay '{decay}' \
-             (supported: hbb, htt, hmm, hcc, hss, hgluglu, hgg, hzg, hww, hzz)"
-        )
-    })?;
+    let target = br_table_index(decay)?;
+    let brs: Vec<(f64, f64)> = br_splines()?
+        .iter()
+        .map(|sp| sp.eval_and_deriv(mass))
+        .collect();
+    let (sum_v, sum_d) = brs
+        .iter()
+        .fold((0.0, 0.0), |(v, d), &(br, dbr)| (v + br, d + dbr));
+    let (v, dv) = brs[target];
     Ok((v / sum_v, (dv * sum_v - v * sum_d) / (sum_v * sum_v)))
 }
 
@@ -2139,22 +1579,17 @@ pub fn sm_higgs_br(decay: &str, mass: f64) -> Result<f64, String> {
 
 /// Build an exact differentiable [`Expr`] for normalized `BR(decay; MH)` referencing `Expr::Arg(mh_arg_idx)`.
 pub fn sm_higgs_br_expr(decay: &str, mh_arg_idx: usize) -> Result<Expr, String> {
-    let target_sp = raw_br_spline(decay)?;
-    let mut sum_expr: Option<Expr> = None;
-    for &(_, vals) in YR4_SM_BR_ORDER {
-        let sp = MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals)?;
-        let e = sp.to_expr(mh_arg_idx);
-        sum_expr = Some(match sum_expr {
-            None => e,
-            Some(acc) => Expr::Binary('+', Box::new(acc), Box::new(e)),
-        });
-    }
-    let denom = sum_expr.ok_or_else(|| "internal error: empty BR table".to_string())?;
-    Ok(Expr::Binary(
-        '/',
-        Box::new(target_sp.to_expr(mh_arg_idx)),
-        Box::new(denom),
-    ))
+    let target = br_table_index(decay)?;
+    let terms: Vec<Expr> = br_splines()?
+        .iter()
+        .map(|sp| sp.to_expr(mh_arg_idx))
+        .collect();
+    let numerator = terms[target].clone();
+    let sum = terms
+        .into_iter()
+        .reduce(|sum, term| binary('+', sum, term))
+        .ok_or("internal error: empty BR table")?;
+    Ok(binary('/', numerator, sum))
 }
 
 /// Evaluate the LHCHXSWG YR4 SM Higgs total decay width `(Gamma_tot [GeV], dGamma_tot/dMH)` across `[120, 130]` GeV.
@@ -2164,74 +1599,81 @@ pub fn sm_higgs_total_width(mass: f64) -> Result<(f64, f64), String> {
     Ok(sp.eval_and_deriv(mass))
 }
 
-fn xs_table_for_energy<'a>(
-    prod_canonical: &str,
-    energy: &str,
-) -> Result<(&'a [f64], &'a [f64]), String> {
-    match (energy, prod_canonical) {
-        ("7TeV", "ggH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_GGH)),
-        ("7TeV", "qqH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_QQH)),
-        ("7TeV", "WH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_WH)),
-        ("7TeV", "ZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_ZH)),
-        ("7TeV", "ggZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_GGZH)),
-        ("7TeV", "ttH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_TTH)),
-        ("7TeV", "bbH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_BBH)),
-        ("7TeV", "tHq") => Ok((&YR4_MASS_KNOTS, &YR4_XS_7TEV_THQ)),
-        ("7TeV", "tHW") => Ok((&YR4_THW_MASS_KNOTS, &YR4_XS_7TEV_THW)),
-
-        ("8TeV", "ggH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_GGH)),
-        ("8TeV", "qqH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_QQH)),
-        ("8TeV", "WH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_WH)),
-        ("8TeV", "ZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_ZH)),
-        ("8TeV", "ggZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_GGZH)),
-        ("8TeV", "ttH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_TTH)),
-        ("8TeV", "bbH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_BBH)),
-        ("8TeV", "tHq") => Ok((&YR4_MASS_KNOTS, &YR4_XS_8TEV_THQ)),
-        ("8TeV", "tHW") => Ok((&YR4_THW_MASS_KNOTS, &YR4_XS_8TEV_THW)),
-
-        ("13TeV", "ggH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_GGH)),
-        ("13TeV", "qqH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_QQH)),
-        ("13TeV", "WH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_WH)),
-        ("13TeV", "ZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_ZH)),
-        ("13TeV", "ggZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_GGZH)),
-        ("13TeV", "ttH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_TTH)),
-        ("13TeV", "bbH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_BBH)),
-        ("13TeV", "tHq") => Ok((&YR4_MASS_KNOTS, &YR4_XS_13TEV_THQ)),
-        ("13TeV", "tHW") => Ok((&YR4_THW_MASS_KNOTS, &YR4_XS_13TEV_THW)),
-
-        ("14TeV", "ggH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_GGH)),
-        ("14TeV", "qqH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_QQH)),
-        ("14TeV", "WH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_WH)),
-        ("14TeV", "ZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_ZH)),
-        ("14TeV", "ggZH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_GGZH)),
-        ("14TeV", "ttH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_TTH)),
-        ("14TeV", "bbH") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_BBH)),
-        ("14TeV", "tHq") => Ok((&YR4_MASS_KNOTS, &YR4_XS_14TEV_THQ)),
-        ("14TeV", "tHW") => Ok((&YR4_THW_MASS_KNOTS, &YR4_XS_14TEV_THW)),
-
-        _ => Err(format!(
-            "SM Higgs XS table: unsupported (production='{prod_canonical}', energy='{energy}')"
-        )),
-    }
+/// The cross-section spline of one production mode (not the merged `VH`) at a tabulated energy.
+fn xs_spline(prod: &str, energy: &str) -> Result<MonotoneCubicSpline, String> {
+    let table: &[f64] = match (energy, prod) {
+        ("7TeV", "ggH") => &YR4_XS_7TEV_GGH,
+        ("7TeV", "qqH") => &YR4_XS_7TEV_QQH,
+        ("7TeV", "WH") => &YR4_XS_7TEV_WH,
+        ("7TeV", "ZH") => &YR4_XS_7TEV_ZH,
+        ("7TeV", "ggZH") => &YR4_XS_7TEV_GGZH,
+        ("7TeV", "ttH") => &YR4_XS_7TEV_TTH,
+        ("7TeV", "bbH") => &YR4_XS_7TEV_BBH,
+        ("7TeV", "tHq") => &YR4_XS_7TEV_THQ,
+        ("7TeV", "tHW") => &YR4_XS_7TEV_THW,
+        ("8TeV", "ggH") => &YR4_XS_8TEV_GGH,
+        ("8TeV", "qqH") => &YR4_XS_8TEV_QQH,
+        ("8TeV", "WH") => &YR4_XS_8TEV_WH,
+        ("8TeV", "ZH") => &YR4_XS_8TEV_ZH,
+        ("8TeV", "ggZH") => &YR4_XS_8TEV_GGZH,
+        ("8TeV", "ttH") => &YR4_XS_8TEV_TTH,
+        ("8TeV", "bbH") => &YR4_XS_8TEV_BBH,
+        ("8TeV", "tHq") => &YR4_XS_8TEV_THQ,
+        ("8TeV", "tHW") => &YR4_XS_8TEV_THW,
+        ("13TeV", "ggH") => &YR4_XS_13TEV_GGH,
+        ("13TeV", "qqH") => &YR4_XS_13TEV_QQH,
+        ("13TeV", "WH") => &YR4_XS_13TEV_WH,
+        ("13TeV", "ZH") => &YR4_XS_13TEV_ZH,
+        ("13TeV", "ggZH") => &YR4_XS_13TEV_GGZH,
+        ("13TeV", "ttH") => &YR4_XS_13TEV_TTH,
+        ("13TeV", "bbH") => &YR4_XS_13TEV_BBH,
+        ("13TeV", "tHq") => &YR4_XS_13TEV_THQ,
+        ("13TeV", "tHW") => &YR4_XS_13TEV_THW,
+        ("14TeV", "ggH") => &YR4_XS_14TEV_GGH,
+        ("14TeV", "qqH") => &YR4_XS_14TEV_QQH,
+        ("14TeV", "WH") => &YR4_XS_14TEV_WH,
+        ("14TeV", "ZH") => &YR4_XS_14TEV_ZH,
+        ("14TeV", "ggZH") => &YR4_XS_14TEV_GGZH,
+        ("14TeV", "ttH") => &YR4_XS_14TEV_TTH,
+        ("14TeV", "bbH") => &YR4_XS_14TEV_BBH,
+        ("14TeV", "tHq") => &YR4_XS_14TEV_THQ,
+        ("14TeV", "tHW") => &YR4_XS_14TEV_THW,
+        _ => {
+            return Err(format!(
+                "SM Higgs XS table: unsupported (production='{prod}', energy='{energy}')"
+            ))
+        }
+    };
+    let knots: &[f64] = if prod == "tHW" {
+        &YR4_THW_MASS_KNOTS
+    } else {
+        &YR4_MASS_KNOTS
+    };
+    MonotoneCubicSpline::new(knots, table)
 }
 
-fn canonical_xs_prod(production: &str) -> Result<&'static str, String> {
+/// The table name of a production mode given by one of its usual names.
+fn canonical_xs_prod(production: &str) -> Result<&str, String> {
     match production {
-        "ggH" | "ggF" => Ok("ggH"),
-        "qqH" | "VBF" | "vbfH" => Ok("qqH"),
-        "WH" | "WPlusH" | "WMinusH" => Ok("WH"),
-        "ZH" | "qqZH" => Ok("ZH"),
-        "VH" => Ok("VH"),
-        "ggZH" => Ok("ggZH"),
-        "ttH" => Ok("ttH"),
-        "bbH" => Ok("bbH"),
-        "tHq" => Ok("tHq"),
-        "tHW" => Ok("tHW"),
+        "ggF" => Ok("ggH"),
+        "VBF" | "vbfH" => Ok("qqH"),
+        "WPlusH" | "WMinusH" => Ok("WH"),
+        "qqZH" => Ok("ZH"),
+        "ggH" | "qqH" | "WH" | "ZH" | "VH" | "ggZH" | "ttH" | "bbH" | "tHq" | "tHW" => {
+            Ok(production)
+        }
         other => Err(format!(
             "SM Higgs XS table: unknown production mode '{other}' \
              (supported: ggH, qqH/VBF, WH, ZH, VH, ggZH, ttH, bbH, tHq, tHW)"
         )),
     }
+}
+
+/// 13.6 TeV is not tabulated: values are `XS(13) + 0.6 (XS(14) - XS(13))`.
+const WEIGHT_14TEV_AT_13P6TEV: f64 = 0.6;
+
+fn is_13p6tev(energy: &str) -> bool {
+    matches!(energy, "13p6TeV" | "13.6TeV")
 }
 
 /// Evaluate the LHCHXSWG YR4 SM Higgs production cross section `(XS [pb], dXS/dMH [pb/GeV])`
@@ -2248,15 +1690,13 @@ pub fn sm_higgs_xs_and_deriv(
         let (z, dz) = sm_higgs_xs_and_deriv("ZH", energy, mass)?;
         return Ok((w + z, dw + dz));
     }
-    if energy == "13p6TeV" || energy == "13.6TeV" {
+    if is_13p6tev(energy) {
         let (v13, d13) = sm_higgs_xs_and_deriv(prod, "13TeV", mass)?;
         let (v14, d14) = sm_higgs_xs_and_deriv(prod, "14TeV", mass)?;
-        let w = 0.6;
+        let w = WEIGHT_14TEV_AT_13P6TEV;
         return Ok((v13 + w * (v14 - v13), d13 + w * (d14 - d13)));
     }
-    let (xs, ys) = xs_table_for_energy(prod, energy)?;
-    let sp = MonotoneCubicSpline::new(xs, ys)?;
-    Ok(sp.eval_and_deriv(mass))
+    Ok(xs_spline(prod, energy)?.eval_and_deriv(mass))
 }
 
 /// Evaluate the LHCHXSWG YR4 SM Higgs production cross section `XS(production, energy; MH)` (pb).
@@ -2266,32 +1706,19 @@ pub fn sm_higgs_xs(production: &str, energy: &str, mass: f64) -> Result<f64, Str
 
 /// Build an exact differentiable [`Expr`] for `XS(production, energy; MH)` (pb) referencing `Expr::Arg(mh_arg_idx)`.
 pub fn sm_higgs_xs_expr(production: &str, energy: &str, mh_arg_idx: usize) -> Result<Expr, String> {
+    let xs = |prod: &str, energy: &str| sm_higgs_xs_expr(prod, energy, mh_arg_idx);
     let prod = canonical_xs_prod(production)?;
     if prod == "VH" {
-        let w = sm_higgs_xs_expr("WH", energy, mh_arg_idx)?;
-        let z = sm_higgs_xs_expr("ZH", energy, mh_arg_idx)?;
-        return Ok(Expr::Binary('+', Box::new(w), Box::new(z)));
+        return Ok(binary('+', xs("WH", energy)?, xs("ZH", energy)?));
     }
-    if energy == "13p6TeV" || energy == "13.6TeV" {
-        let e13 = sm_higgs_xs_expr(prod, "13TeV", mh_arg_idx)?;
-        let e14 = sm_higgs_xs_expr(prod, "14TeV", mh_arg_idx)?;
-        return Ok(Expr::Binary(
+    if is_13p6tev(energy) {
+        return Ok(binary(
             '+',
-            Box::new(Expr::Binary(
-                '*',
-                Box::new(Expr::Number(0.4)),
-                Box::new(e13),
-            )),
-            Box::new(Expr::Binary(
-                '*',
-                Box::new(Expr::Number(0.6)),
-                Box::new(e14),
-            )),
+            binary('*', Expr::Number(0.4), xs(prod, "13TeV")?),
+            binary('*', Expr::Number(0.6), xs(prod, "14TeV")?),
         ));
     }
-    let (xs, ys) = xs_table_for_energy(prod, energy)?;
-    let sp = MonotoneCubicSpline::new(xs, ys)?;
-    Ok(sp.to_expr(mh_arg_idx))
+    Ok(xs_spline(prod, energy)?.to_expr(mh_arg_idx))
 }
 
 // ---------------------------------------------------------------------------
@@ -2313,36 +1740,47 @@ pub const YR4_BRU_THU_GROUPS: &[(&str, &[&str])] = &[
 /// YR4 parametric partial-width uncertainty nuisance names matching Combine `SMHiggsBuilder.py:294-295`.
 pub const YR4_BRU_PARAM_NAMES: &[&str] = &["param_alphaS", "param_mB", "param_mC", "param_mt"];
 
-/// Parse a `BRU=` or `doBRU=` physics option (`true/1/yes` or `false/0/no`).
-fn parse_bru_option(po: &str) -> Option<Result<bool, String>> {
-    let val = po
-        .strip_prefix("BRU=")
-        .or_else(|| po.strip_prefix("doBRU="))?;
-    match val {
-        "1" | "true" | "True" | "yes" | "Yes" => Some(Ok(true)),
-        "0" | "false" | "False" | "no" | "No" => Some(Ok(false)),
-        _ => Some(Err(format!(
-            "unsupported BRU option '{po}' (expected BRU=0|1|true|false|yes|no)"
-        ))),
-    }
+/// The names the parametric nuisances of [`YR4_BRU_PARAM_NAMES`] may have in a datacard instead.
+const YR4_BRU_PARAM_ALIASES: [&str; 4] = [
+    "HiggsDecayWidth_alphaS",
+    "HiggsDecayWidth_mb",
+    "HiggsDecayWidth_mc",
+    "HiggsDecayWidth_mt",
+];
+
+/// The partial-width uncertainty factor of every SM decay, as an expression in the BRU nuisances.
+type BruFactors = HashMap<&'static str, String>;
+
+/// The value of a `BRU=` or `doBRU=` physics option.
+fn parse_bru(label: &str, po: &str, value: &str) -> Result<bool, String> {
+    parse_flag(po, Some(value)).map_err(|_| {
+        format!("{label}: unsupported BRU option '{po}' (expected BRU=0|1|true|false|yes|no)")
+    })
 }
 
-/// Detect whether the input datacard already declares any YR4 BRU nuisance parameter.
-fn model_has_bru_nuisances(model: &Model) -> bool {
-    model.names.iter().any(|n| {
-        n.starts_with("HiggsDecayWidthTHU_")
-            || matches!(
-                n.as_str(),
-                "param_alphaS"
-                    | "param_mB"
-                    | "param_mC"
-                    | "param_mt"
-                    | "HiggsDecayWidth_alphaS"
-                    | "HiggsDecayWidth_mb"
-                    | "HiggsDecayWidth_mc"
-                    | "HiggsDecayWidth_mt"
-            )
-    })
+/// The partial-width uncertainties of a model, if it has any: as `BRU=` asks, or by default when the datacard
+/// declares one of their nuisances.
+fn bru_factors(
+    b: &mut ModelBuilder,
+    label: &str,
+    requested: Option<bool>,
+) -> Result<Option<BruFactors>, String> {
+    let enabled = requested.unwrap_or_else(|| {
+        let declared = b.model.names.iter().any(|n| {
+            n.starts_with("HiggsDecayWidthTHU_")
+                || YR4_BRU_PARAM_NAMES.contains(&n.as_str())
+                || YR4_BRU_PARAM_ALIASES.contains(&n.as_str())
+        });
+        if !declared {
+            b.notes.push(format!(
+                "WARNING: {label}: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
+                 are not enabled because the card declares no BRU nuisances; running with BRU=0 \
+                 (pass BRU=1 to create/enable YR4 BRU nuisances or BRU=0 to silence)"
+            ));
+        }
+        declared
+    });
+    enabled.then(|| setup_yr4_bru_nuisances(b)).transpose()
 }
 
 /// Register the 10 LHCHXSWG YR4 partial-width uncertainty nuisances (6 THU + 4 parametric) with
@@ -2361,673 +1799,657 @@ fn model_has_bru_nuisances(model: &Model) -> bool {
 /// - `hww`:     THU_hvv = +0.5%
 /// - `hzz`:     THU_hvv = +0.5%
 /// - `hss`:     1.0 (unlisted in `WidthUncertainties_125GeV_YR4.txt`, matching `SMHiggsBuilder.py:300`)
-fn setup_yr4_bru_nuisances(
-    model: &mut Model,
-    added_params: &mut Vec<String>,
-) -> Result<HashMap<&'static str, String>, String> {
-    let resolve_param = |model: &mut Model,
-                         added_params: &mut Vec<String>,
-                         canonical: &str,
-                         alias: &str|
-     -> Result<String, String> {
-        let chosen = if model.names.iter().any(|n| n == canonical) {
-            canonical
-        } else if model.names.iter().any(|n| n == alias) {
-            alias
-        } else {
-            canonical
-        };
-        let (_idx, added) = ensure_constrained_nuisance(model, chosen, 0.0, (-7.0, 7.0), 0.0, 1.0)?;
-        if added {
-            added_params.push(chosen.to_string());
-        }
-        Ok(chosen.to_string())
-    };
-
-    let p_as = resolve_param(
-        model,
-        added_params,
-        "param_alphaS",
-        "HiggsDecayWidth_alphaS",
-    )?;
-    let p_mb = resolve_param(model, added_params, "param_mB", "HiggsDecayWidth_mb")?;
-    let p_mc = resolve_param(model, added_params, "param_mC", "HiggsDecayWidth_mc")?;
-    let p_mt = resolve_param(model, added_params, "param_mt", "HiggsDecayWidth_mt")?;
-
-    for &(thu_name, _) in YR4_BRU_THU_GROUPS {
-        let (_idx, added) =
-            ensure_constrained_nuisance(model, thu_name, 0.0, (-7.0, 7.0), 0.0, 1.0)?;
-        if added {
-            added_params.push(thu_name.to_string());
-        }
+fn setup_yr4_bru_nuisances(b: &mut ModelBuilder) -> Result<BruFactors, String> {
+    let mut parametric = [""; 4];
+    for (i, name) in parametric.iter_mut().enumerate() {
+        let (canonical, alias) = (YR4_BRU_PARAM_NAMES[i], YR4_BRU_PARAM_ALIASES[i]);
+        let use_alias = b.model.index(canonical).is_none() && b.model.index(alias).is_some();
+        *name = if use_alias { alias } else { canonical };
+        b.unit_gaussian(name)?;
+    }
+    for &(theory, _) in YR4_BRU_THU_GROUPS {
+        b.unit_gaussian(theory)?;
     }
 
-    let mut u = HashMap::new();
-    u.insert(
-        "hbb",
-        format!("exp((-0.014)*{p_as} + (0.017)*{p_mb} + (0.005)*HiggsDecayWidthTHU_hqq)"),
-    );
-    u.insert("htt", "exp((0.005)*HiggsDecayWidthTHU_hll)".to_string());
-    u.insert("hmm", "exp((0.005)*HiggsDecayWidthTHU_hll)".to_string());
-    u.insert(
-        "hcc",
-        format!("exp((-0.019)*{p_as} + (0.053)*{p_mc} + (0.005)*HiggsDecayWidthTHU_hqq)"),
-    );
-    u.insert(
-        "hgluglu",
-        format!("exp((0.030)*{p_as} + (-0.001)*{p_mt} + (0.032)*HiggsDecayWidthTHU_hgluglu)"),
-    );
-    u.insert("hgg", "exp((0.010)*HiggsDecayWidthTHU_hgg)".to_string());
-    u.insert("hzg", "exp((0.050)*HiggsDecayWidthTHU_hzg)".to_string());
-    u.insert("hww", "exp((0.005)*HiggsDecayWidthTHU_hvv)".to_string());
-    u.insert("hzz", "exp((0.005)*HiggsDecayWidthTHU_hvv)".to_string());
-    u.insert("hss", "1.0".to_string());
-    Ok(u)
+    let [alpha_s, mb, mc, mt] = parametric;
+    let theory = |shift: &str, group: &str| format!("({shift})*HiggsDecayWidthTHU_{group}");
+    let factors = [
+        (
+            "hbb",
+            format!(
+                "(-0.014)*{alpha_s} + (0.017)*{mb} + {}",
+                theory("0.005", "hqq")
+            ),
+        ),
+        ("htt", theory("0.005", "hll")),
+        ("hmm", theory("0.005", "hll")),
+        (
+            "hcc",
+            format!(
+                "(-0.019)*{alpha_s} + (0.053)*{mc} + {}",
+                theory("0.005", "hqq")
+            ),
+        ),
+        (
+            "hgluglu",
+            format!(
+                "(0.030)*{alpha_s} + (-0.001)*{mt} + {}",
+                theory("0.032", "hgluglu")
+            ),
+        ),
+        ("hgg", theory("0.010", "hgg")),
+        ("hzg", theory("0.050", "hzg")),
+        ("hww", theory("0.005", "hvv")),
+        ("hzz", theory("0.005", "hvv")),
+    ];
+    let mut factors: BruFactors = factors
+        .into_iter()
+        .map(|(decay, sum)| (decay, format!("exp({sum})")))
+        .collect();
+    factors.insert("hss", "1.0".to_string());
+    Ok(factors)
 }
 
-/// Build AST helpers mapping `sm_br_<decay>` to raw YR4 Fritsch–Carlson cubic Hermite splines in `MH`.
-fn build_mh_br_ast_helpers(mh_param_idx: usize) -> Result<HashMap<String, (Expr, usize)>, String> {
-    let mut ast = HashMap::with_capacity(YR4_SM_BR_ORDER.len());
-    for &(name, vals) in YR4_SM_BR_ORDER {
-        let sp = MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals)?;
-        ast.insert(format!("sm_br_{name}"), (sp.to_expr(0), mh_param_idx));
-    }
-    Ok(ast)
+/// The loop and interference coefficients tabulated for one centre-of-mass energy.
+struct EnergyTable {
+    /// `R_VBF = sigma_ZZH / sigma_WWH` at 120, 125 and 130 GeV
+    r_vbf: [f64; 3],
+    /// ggH: (kt^2, kb^2, kt*kb, kt*kc, kb*kc, kc^2)
+    ggh: [f64; 6],
+    /// ggZH: (kt^2, kb^2, kZ^2, kt*kb, kt*kZ, kb*kZ)
+    ggzh: [f64; 6],
+    /// tHq: (kt^2, kW^2, kt*kW), at m_H = 125 GeV
+    thq: [f64; 3],
+    /// tHW: (kt^2, kW^2, kt*kW), at m_H = 125 GeV
+    thw: [f64; 3],
+}
+
+/// The tables at 7, 8, 13 and 14 TeV. Provenance for tHq / tHW: exact tables from Combine
+/// `SMHiggsBuilder.py:245-265`.
+fn energy_table(energy: &str) -> Option<EnergyTable> {
+    Some(match energy {
+        "7TeV" => EnergyTable {
+            r_vbf: YR4_RVBF_7TEV,
+            ggh: [1.043, 0.002, -0.041, -0.005, 0.0006, 0.00002],
+            ggzh: [0.349, 0.0005, 2.256, 0.004, -1.595, -0.015],
+            thq: [3.099, 3.980, -6.078], // SMHiggsBuilder.py:246
+            thw: [2.306, 1.697, -3.003], // SMHiggsBuilder.py:261
+        },
+        "8TeV" => EnergyTable {
+            r_vbf: YR4_RVBF_8TEV,
+            ggh: [1.042, 0.002, -0.040, -0.005, 0.0005, 0.00002],
+            ggzh: [0.372, 0.0004, 2.302, 0.003, -1.663, -0.013],
+            thq: [2.984, 3.886, -5.870], // SMHiggsBuilder.py:247
+            thw: [2.426, 1.818, -3.244], // SMHiggsBuilder.py:262
+        },
+        "13TeV" => EnergyTable {
+            r_vbf: YR4_RVBF_13TEV,
+            ggh: [1.04, 0.002, -0.038, -0.005, 0.0004, 0.00002],
+            ggzh: [0.456, 0.0004, 2.455, 0.003, -1.902, -0.011],
+            thq: [2.633, 3.578, -5.211], // SMHiggsBuilder.py:248
+            thw: [2.909, 2.310, -4.220], // SMHiggsBuilder.py:263
+        },
+        "14TeV" => EnergyTable {
+            r_vbf: YR4_RVBF_14TEV,
+            ggh: [1.039, 0.002, -0.037, -0.005, 0.0004, 0.00002],
+            ggzh: [0.468, 0.0004, 2.475, 0.003, -1.935, -0.010],
+            thq: [2.582, 3.538, -5.120], // SMHiggsBuilder.py:249
+            thw: [2.988, 2.397, -4.385], // SMHiggsBuilder.py:264
+        },
+        _ => return None,
+    })
 }
 
 /// LHCHXSWG SM Higgs branching ratios and loop-scaling coefficients at a chosen `(mass, sqrts)`.
-#[derive(Debug, Clone, Copy)]
 struct SmHiggsParams {
-    // SM branching ratios (raw YR4 spline values; normalized by sum_sm_br in kappa_H2)
-    br_hbb: f64,
-    br_htt: f64,
-    br_hmm: f64,
-    br_hcc: f64,
-    br_hss: f64,
-    br_hgluglu: f64,
-    br_hgg: f64,
-    br_hzg: f64,
-    br_hww: f64,
-    br_hzz: f64,
-    // VBF R_VBF = sigma_ZZH / sigma_WWH
+    /// SM branching ratios in the order of [`YR4_SM_BR_ORDER`] (raw YR4 spline values; normalized by their
+    /// sum in `kappa_H2`)
+    br: Vec<f64>,
+    /// The coefficients of [`EnergyTable`], with VBF's `R_VBF` at this mass
     r_vbf: f64,
-    // VH R_VH = sigma_ZH / sigma_WH at mH = 125 GeV (LHCHXSWG 13 TeV: 0.888 / 1.383 = 0.642;
-    // documented extension for merged `VH_*` processes, which Combine's kappa models reject).
-    r_vh: f64,
-    // ggH: (kt^2, kb^2, kt*kb, kt*kc, kb*kc, kc^2)
     ggh: [f64; 6],
-    // ggZH: (kt^2, kb^2, kZ^2, kt*kb, kt*kZ, kb*kZ)
     ggzh: [f64; 6],
-    // tHq: (kt^2, kW^2, kt*kW)
     thq: [f64; 3],
-    // tHW: (kt^2, kW^2, kt*kW)
     thw: [f64; 3],
-    // hgluglu: (kt^2, kb^2, kt*kb)
-    hgluglu: [f64; 3],
-    // hgg: (tt, bb, WW, tb, tW, bW, ll, tl, bl, lW)
-    hgg: [f64; 10],
-    // hzg: (tt, bb, WW, tb, tW, bW, ll, tl, bl, lW)
-    hzg: [f64; 10],
+    /// hgluglu: (kt^2, kb^2, kt*kb)
+    hgluglu: Vec<f64>,
+    /// hgg: (tt, bb, WW, tb, tW, bW, ll, tl, bl, lW)
+    hgg: Vec<f64>,
+    /// hzg: (tt, bb, WW, tb, tW, bW, ll, tl, bl, lW)
+    hzg: Vec<f64>,
 }
+
+/// VH `R_VH = sigma_ZH / sigma_WH` at mH = 125 GeV (LHCHXSWG 13 TeV: 0.888 / 1.383 = 0.642;
+/// documented extension for merged `VH_*` processes, which Combine's kappa models reject).
+const R_VH: f64 = 0.642;
 
 impl SmHiggsParams {
     /// LHCHXSWG YR4 tables matching Combine `data/lhc-hxswg/sm/br/BR4.txt` and
     /// `data/lhc-hxswg/couplings/*.txt` across $m_H \in [120.00, 130.00]$ GeV and
     /// 7/8/13/14 TeV (plus linear interpolation for approximate 13.6 TeV) via Fritsch–Carlson
-    /// monotone cubic Hermite splines (`PHYS-08`).
+    /// monotone cubic Hermite splines (`PHYS-08`). Returns the warning that goes with an approximate energy.
     ///
     /// Exact knot interpolation at `125.00` and `125.09` GeV guarantees bit-for-bit agreement with
     /// YR4 `BR4.txt` and all existing 125.00 / 125.09 GeV tests.
-    fn for_mass_energy(mass: f64, energy: &str) -> Result<(Self, Vec<String>), String> {
+    fn for_mass_energy(mass: f64, energy: &str) -> Result<(Self, Option<String>), String> {
         validate_yr4_mass(mass)?;
-        let mut warnings = Vec::new();
-
-        let eval_br = |vals: &[f64; 37]| -> Result<f64, String> {
-            Ok(MonotoneCubicSpline::new(&YR4_MASS_KNOTS, vals)?.eval(mass))
+        let br: Vec<f64> = br_splines()?.iter().map(|sp| sp.eval(mass)).collect();
+        let unsupported = || {
+            format!(
+                "SM Higgs tables: unsupported center-of-mass energy '{energy}' \
+                 (supported: 7TeV, 8TeV, 13TeV, 14TeV, and approximate 13p6TeV)"
+            )
         };
-        let br_hbb = eval_br(&YR4_BR_HBB)?;
-        let br_htt = eval_br(&YR4_BR_HTT)?;
-        let br_hmm = eval_br(&YR4_BR_HMM)?;
-        let br_hcc = eval_br(&YR4_BR_HCC)?;
-        let br_hss = eval_br(&YR4_BR_HSS)?;
-        let br_hgluglu = eval_br(&YR4_BR_HGLUGLU)?;
-        let br_hgg = eval_br(&YR4_BR_HGG)?;
-        let br_hzg = eval_br(&YR4_BR_HZG)?;
-        let br_hww = eval_br(&YR4_BR_HWW)?;
-        let br_hzz = eval_br(&YR4_BR_HZZ)?;
-
-        let eval_rvbf = |vals: &[f64; 3]| -> Result<f64, String> {
+        let r_vbf_at = |vals: &[f64; 3]| -> Result<f64, String> {
             Ok(MonotoneCubicSpline::new(&YR4_THW_MASS_KNOTS, vals)?.eval(mass))
         };
 
-        // Provenance for tHq / tHW: exact tables from Combine SMHiggsBuilder.py:245-265
-        // (coefficients for kt^2, kW^2, kt*kW at m_H = 125 GeV).
-        let (r_vbf, ggh, ggzh, thq, thw) = match energy {
-            "7TeV" => (
-                eval_rvbf(&YR4_RVBF_7TEV)?,
-                [1.043, 0.002, -0.041, -0.005, 0.0006, 0.00002],
-                [0.349, 0.0005, 2.256, 0.004, -1.595, -0.015],
-                [3.099, 3.980, -6.078], // SMHiggsBuilder.py:246
-                [2.306, 1.697, -3.003], // SMHiggsBuilder.py:261
-            ),
-            "8TeV" => (
-                eval_rvbf(&YR4_RVBF_8TEV)?,
-                [1.042, 0.002, -0.040, -0.005, 0.0005, 0.00002],
-                [0.372, 0.0004, 2.302, 0.003, -1.663, -0.013],
-                [2.984, 3.886, -5.870], // SMHiggsBuilder.py:247
-                [2.426, 1.818, -3.244], // SMHiggsBuilder.py:262
-            ),
-            "13TeV" => (
-                eval_rvbf(&YR4_RVBF_13TEV)?,
-                [1.04, 0.002, -0.038, -0.005, 0.0004, 0.00002],
-                [0.456, 0.0004, 2.455, 0.003, -1.902, -0.011],
-                [2.633, 3.578, -5.211], // SMHiggsBuilder.py:248
-                [2.909, 2.310, -4.220], // SMHiggsBuilder.py:263
-            ),
-            "14TeV" => (
-                eval_rvbf(&YR4_RVBF_14TEV)?,
-                [1.039, 0.002, -0.037, -0.005, 0.0004, 0.00002],
-                [0.468, 0.0004, 2.475, 0.003, -1.935, -0.010],
-                [2.582, 3.538, -5.120], // SMHiggsBuilder.py:249
-                [2.988, 2.397, -4.385], // SMHiggsBuilder.py:264
-            ),
-            "13p6TeV" | "13.6TeV" => {
-                warnings.push(
-                    "WARNING: SM Higgs coupling table at 13.6 TeV is not tabulated in Combine/YR4; \
-                     approximating via 60% linear interpolation between 13 TeV and 14 TeV tables"
-                        .into(),
-                );
-                let w = 0.6;
-                let mix = |a: f64, b: f64| a + w * (b - a);
-                let rv13 = eval_rvbf(&YR4_RVBF_13TEV)?;
-                let rv14 = eval_rvbf(&YR4_RVBF_14TEV)?;
-                (
-                    mix(rv13, rv14),
-                    [
-                        mix(1.04, 1.039),
-                        0.002,
-                        mix(-0.038, -0.037),
-                        -0.005,
-                        0.0004,
-                        0.00002,
-                    ],
-                    [
-                        mix(0.456, 0.468),
-                        0.0004,
-                        mix(2.455, 2.475),
-                        0.003,
-                        mix(-1.902, -1.935),
-                        mix(-0.011, -0.010),
-                    ],
-                    [mix(2.633, 2.582), mix(3.578, 3.538), mix(-5.211, -5.120)],
-                    [mix(2.909, 2.988), mix(2.310, 2.397), mix(-4.220, -4.385)],
-                )
+        let tabulated = if is_13p6tev(energy) { "13TeV" } else { energy };
+        let mut table = energy_table(tabulated).ok_or_else(unsupported)?;
+        let mut r_vbf = r_vbf_at(&table.r_vbf)?;
+        let mut warning = None;
+        if is_13p6tev(energy) {
+            let table_14 = energy_table("14TeV").ok_or_else(unsupported)?;
+            let mix = |a: &mut f64, b: f64| *a += WEIGHT_14TEV_AT_13P6TEV * (b - *a);
+            mix(&mut r_vbf, r_vbf_at(&table_14.r_vbf)?);
+            for (coeffs, coeffs_14) in [
+                (&mut table.ggh[..], &table_14.ggh[..]),
+                (&mut table.ggzh, &table_14.ggzh),
+                (&mut table.thq, &table_14.thq),
+                (&mut table.thw, &table_14.thw),
+            ] {
+                for (a, &b) in coeffs.iter_mut().zip(coeffs_14) {
+                    mix(a, b);
+                }
             }
-            other => {
+            warning = Some(
+                "WARNING: SM Higgs coupling table at 13.6 TeV is not tabulated in Combine/YR4; \
+                 approximating via 60% linear interpolation between 13 TeV and 14 TeV tables"
+                    .into(),
+            );
+        }
+
+        let loop_coeffs = |rows: &[[f64; 7]]| -> Result<Vec<f64>, String> {
+            rows.iter()
+                .map(|row| Ok(MonotoneCubicSpline::new(&YR4_LOOP_MASS_KNOTS, row)?.eval(mass)))
+                .collect()
+        };
+        let params = Self {
+            br,
+            r_vbf,
+            ggh: table.ggh,
+            ggzh: table.ggzh,
+            thq: table.thq,
+            thw: table.thw,
+            hgluglu: loop_coeffs(&YR4_HGLUGLU_COEFFS)?,
+            hgg: loop_coeffs(&YR4_HGG_COEFFS)?,
+            hzg: loop_coeffs(&YR4_HZG_COEFFS)?,
+        };
+        Ok((params, warning))
+    }
+}
+
+/// Named sub-expressions of a scaling formula, see [`compile_named_expr_with_ast`].
+type Helpers = HashMap<String, String>;
+
+const KNOWN_PROD: [&str; 12] = [
+    "ggH", "qqH", "VH", "WH", "ZH", "ttH", "tHq", "tHW", "ggZH", "bbH", "WPlusH", "WMinusH",
+];
+
+/// The decay tags process and channel names may carry.
+const KNOWN_DECAYS: [&str; 11] = [
+    "hgluglu", "hww", "hzz", "hgg", "htt", "hbb", "hzg", "hcc", "hmm", "hss", "hinv",
+];
+
+/// The decays of the ratio and signal-strength models when the signals carry no tag.
+const MAIN_DECAYS: [&str; 5] = ["hbb", "htt", "hgg", "hww", "hzz"];
+
+/// `MH` of the LHC Run-1 combination, where the models since [`apply_lambdas_l1`] have their SM reference.
+const REFERENCE_MASS: f64 = 125.09;
+
+/// What the names of a signal's process and channel say about it.
+struct HiggsMode<'e> {
+    /// One of [`KNOWN_PROD`], with `WH` for both charges
+    prod: &'static str,
+    decay: Option<&'static str>,
+    energy: &'e str,
+}
+
+impl<'e> HiggsMode<'e> {
+    /// Extract the production mode, the optional decay and the energy following Combine's
+    /// `getHiggsProdDecMode` without depending on datacard filenames!
+    fn of(cell: &Cell, default_energy: &'e str) -> Result<Self, String> {
+        let process = &cell.process;
+        let prod_raw = process.split('_').next().unwrap_or(process);
+        let known = KNOWN_PROD.into_iter().find(|&p| p == prod_raw);
+        let prod = match known {
+            Some("WPlusH" | "WMinusH") => "WH",
+            Some(prod) => prod,
+            None => {
                 return Err(format!(
-                    "SM Higgs tables: unsupported center-of-mass energy '{other}' \
-                     (supported: 7TeV, 8TeV, 13TeV, 14TeV, and approximate 13p6TeV)"
+                    "Higgs model: unrecognized production mode '{prod_raw}' in {cell} \
+                     (expected one of {})",
+                    KNOWN_PROD.join(", ")
                 ));
             }
         };
 
-        let mut hgluglu = [0.0; 3];
-        for (slot, row) in hgluglu.iter_mut().zip(YR4_HGLUGLU_COEFFS.iter()) {
-            *slot = MonotoneCubicSpline::new(&YR4_LOOP_MASS_KNOTS, row)?.eval(mass);
-        }
-        let mut hgg = [0.0; 10];
-        for (slot, row) in hgg.iter_mut().zip(YR4_HGG_COEFFS.iter()) {
-            *slot = MonotoneCubicSpline::new(&YR4_LOOP_MASS_KNOTS, row)?.eval(mass);
-        }
-        let mut hzg = [0.0; 10];
-        for (slot, row) in hzg.iter_mut().zip(YR4_HZG_COEFFS.iter()) {
-            *slot = MonotoneCubicSpline::new(&YR4_LOOP_MASS_KNOTS, row)?.eval(mass);
-        }
-
-        Ok((
-            Self {
-                br_hbb,
-                br_htt,
-                br_hmm,
-                br_hcc,
-                br_hss,
-                br_hgluglu,
-                br_hgg,
-                br_hzg,
-                br_hww,
-                br_hzz,
-                r_vbf,
-                r_vh: 0.642,
-                ggh,
-                ggzh,
-                thq,
-                thw,
-                hgluglu,
-                hgg,
-                hzg,
-            },
-            warnings,
-        ))
-    }
-
-    fn sum_sm_br(&self) -> f64 {
-        self.br_hbb
-            + self.br_htt
-            + self.br_hmm
-            + self.br_hcc
-            + self.br_hss
-            + self.br_hgluglu
-            + self.br_hgg
-            + self.br_hzg
-            + self.br_hww
-            + self.br_hzz
-    }
-}
-
-const KNOWN_PROD: &[&str] = &[
-    "ggH", "qqH", "VH", "WH", "ZH", "ttH", "tHq", "tHW", "ggZH", "bbH", "WPlusH", "WMinusH",
-];
-
-const KNOWN_DECAYS: &[&str] = &[
-    "hgluglu", "hww", "hzz", "hgg", "htt", "hbb", "hzg", "hcc", "hmm", "hss", "hinv",
-];
-
-/// Extract `(production, optional_decay, energy)` from `(channel, process)` following Combine's
-/// `getHiggsProdDecMode` without depending on datacard filenames!
-fn parse_higgs_prod_dec(
-    channel: &str,
-    process: &str,
-    default_energy: &str,
-) -> Result<(String, Option<String>, String), String> {
-    let prod_raw = process.split('_').next().unwrap_or(process);
-    let prod = match prod_raw {
-        "WPlusH" | "WMinusH" => "WH".to_string(),
-        p if KNOWN_PROD.contains(&p) => p.to_string(),
-        other => {
-            return Err(format!(
-                "Higgs model: unrecognized production mode '{other}' in {channel}/{process} \
-                 (expected one of {})",
-                KNOWN_PROD.join(", ")
-            ));
-        }
-    };
-
-    // Decay mode matching Combine `PhysicsModel.py:300-322`:
-    // - If `process` contains `_`, extract decay ONLY from the trailing `_<suffix>` (never silently
-    //   falling back to `channel` when `process` carries a non-decay postfix);
-    // - Otherwise inspect `channel`;
-    // - Return an error whenever multiple known Higgs decay modes match ambiguously.
-    let decay_source = if let Some((_, suffix)) = process.rsplit_once('_') {
-        suffix
-    } else {
-        channel
-    };
-    let lower = decay_source.to_ascii_lowercase();
-    let matches: Vec<&str> = KNOWN_DECAYS
-        .iter()
-        .copied()
-        .filter(|&d| lower.contains(d))
-        .collect();
-    if matches.len() > 1 {
-        return Err(format!(
-            "Higgs model: ambiguous decay mode in {channel}/{process}: '{decay_source}' matches multiple decays [{}]",
-            matches.join(", ")
-        ));
-    }
-    let found_decay = matches.first().map(|&d| d.to_string());
-
-    let combined = format!("{process}:{channel}");
-    let energy = if combined.contains("13p6TeV") || combined.contains("13.6TeV") {
-        "13p6TeV"
-    } else if combined.contains("14TeV") {
-        "14TeV"
-    } else if combined.contains("13TeV") {
-        "13TeV"
-    } else if combined.contains("8TeV") {
-        "8TeV"
-    } else if combined.contains("7TeV") {
-        "7TeV"
-    } else {
-        default_energy
-    };
-
-    Ok((prod, found_decay, energy.to_string()))
-}
-
-/// Build the exact resolved-loop + total-width scaling expressions for any set of symbolic
-/// couplings `(kW, kZ, kt, kb, ktau, kmu, kc, kg_eff, kgam_eff, kzgam_eff, br_inv, br_undet)`,
-/// optional YR4 `BRU` partial-width uncertainty factors (`PHYS-05`), and optional floating-`MH`
-/// symbolic `sm_br_*` spline placeholders (`PHYS-08`).
-#[allow(clippy::too_many_arguments)]
-fn build_kappa_helpers(
-    tbl: &SmHiggsParams,
-    kw: &str,
-    kz: &str,
-    kt: &str,
-    kb: &str,
-    ktau: &str,
-    kmu: &str,
-    kc: &str,
-    kg_eff: Option<&str>,
-    kgam_eff: Option<&str>,
-    kzgam_eff: Option<&str>,
-    br_inv: Option<&str>,
-    br_undet: Option<&str>,
-    bru: Option<&HashMap<&'static str, String>>,
-    floating_mh: bool,
-) -> HashMap<String, String> {
-    let mut h = HashMap::new();
-
-    // Production scalings
-    let vbf_den = 1.0 + tbl.r_vbf;
-    h.insert(
-        "xs_qqH".into(),
-        format!(
-            "(({kw})^2 + ({:.15e})*({kz})^2) / ({:.15e})",
-            tbl.r_vbf, vbf_den
-        ),
-    );
-    h.insert("xs_WH".into(), format!("({kw})^2"));
-    h.insert("xs_ZH".into(), format!("({kz})^2"));
-    // Merged VH cross-section weighting using sigma_ZH / sigma_WH = 0.642 (LHCHXSWG 13 TeV:
-    // 0.888 pb / 1.383 pb), instead of VBF's sigma_ZZH / sigma_WWH = 0.364 (`REV-PHYS-05`).
-    let vh_den = 1.0 + tbl.r_vh;
-    h.insert(
-        "xs_VH".into(),
-        format!(
-            "(({kw})^2 + ({:.15e})*({kz})^2) / ({:.15e})",
-            tbl.r_vh, vh_den
-        ),
-    );
-    h.insert("xs_ttH".into(), format!("({kt})^2"));
-    h.insert("xs_bbH".into(), format!("({kb})^2"));
-
-    let ggh_expr = if let Some(kg) = kg_eff {
-        format!("({kg})^2")
-    } else {
-        let c = tbl.ggh;
-        let sum: f64 = c.iter().sum();
-        format!(
-            "(({:.15e})*({kt})^2 + ({:.15e})*({kb})^2 + ({:.15e})*({kt})*({kb}) \
-             + ({:.15e})*({kt})*({kc}) + ({:.15e})*({kb})*({kc}) + ({:.15e})*({kc})^2) / ({:.15e})",
-            c[0], c[1], c[2], c[3], c[4], c[5], sum
-        )
-    };
-    h.insert("xs_ggH".into(), ggh_expr);
-
-    {
-        let c = tbl.ggzh;
-        let sum: f64 = c.iter().sum();
-        h.insert(
-            "xs_ggZH".into(),
-            format!(
-                "(({:.15e})*({kt})^2 + ({:.15e})*({kb})^2 + ({:.15e})*({kz})^2 \
-                 + ({:.15e})*({kt})*({kb}) + ({:.15e})*({kt})*({kz}) + ({:.15e})*({kb})*({kz})) / ({:.15e})",
-                c[0], c[1], c[2], c[3], c[4], c[5], sum
-            ),
-        );
-    }
-    {
-        let c = tbl.thq;
-        let sum: f64 = c.iter().sum();
-        h.insert(
-            "xs_tHq".into(),
-            format!(
-                "(({:.15e})*({kt})^2 + ({:.15e})*({kw})^2 + ({:.15e})*({kt})*({kw})) / ({:.15e})",
-                c[0], c[1], c[2], sum
-            ),
-        );
-    }
-    {
-        let c = tbl.thw;
-        let sum: f64 = c.iter().sum();
-        h.insert(
-            "xs_tHW".into(),
-            format!(
-                "(({:.15e})*({kt})^2 + ({:.15e})*({kw})^2 + ({:.15e})*({kt})*({kw})) / ({:.15e})",
-                c[0], c[1], c[2], sum
-            ),
-        );
-    }
-
-    // Partial-width scalings
-    h.insert("pw_hww".into(), format!("({kw})^2"));
-    h.insert("pw_hzz".into(), format!("({kz})^2"));
-    h.insert("pw_hbb".into(), format!("({kb})^2"));
-    h.insert("pw_hss".into(), format!("({kb})^2"));
-    h.insert("pw_hcc".into(), format!("({kc})^2"));
-    h.insert("pw_htt".into(), format!("({ktau})^2"));
-    h.insert("pw_hmm".into(), format!("({kmu})^2"));
-
-    let hgluglu_expr = if let Some(kg) = kg_eff {
-        format!("({kg})^2")
-    } else {
-        let c = tbl.hgluglu;
-        let sum: f64 = c.iter().sum();
-        format!(
-            "(({:.15e})*({kt})^2 + ({:.15e})*({kb})^2 + ({:.15e})*({kt})*({kb})) / ({:.15e})",
-            c[0], c[1], c[2], sum
-        )
-    };
-    h.insert("pw_hgluglu".into(), hgluglu_expr);
-
-    let hgg_expr = if let Some(kgam) = kgam_eff {
-        format!("({kgam})^2")
-    } else {
-        let c = tbl.hgg;
-        let sum: f64 = c.iter().sum();
-        format!(
-            "(({:.15e})*({kt})^2 + ({:.15e})*({kb})^2 + ({:.15e})*({kw})^2 \
-             + ({:.15e})*({kt})*({kb}) + ({:.15e})*({kt})*({kw}) + ({:.15e})*({kb})*({kw}) \
-             + ({:.15e})*({ktau})^2 + ({:.15e})*({kt})*({ktau}) + ({:.15e})*({kb})*({ktau}) \
-             + ({:.15e})*({kw})*({ktau})) / ({:.15e})",
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], sum
-        )
-    };
-    h.insert("pw_hgg".into(), hgg_expr);
-
-    let hzg_expr = if let Some(kzgam) = kzgam_eff {
-        format!("({kzgam})^2")
-    } else {
-        let c = tbl.hzg;
-        let sum: f64 = c.iter().sum();
-        format!(
-            "(({:.15e})*({kt})^2 + ({:.15e})*({kb})^2 + ({:.15e})*({kw})^2 \
-             + ({:.15e})*({kt})*({kb}) + ({:.15e})*({kt})*({kw}) + ({:.15e})*({kb})*({kw}) \
-             + ({:.15e})*({ktau})^2 + ({:.15e})*({kt})*({ktau}) + ({:.15e})*({kb})*({ktau}) \
-             + ({:.15e})*({kw})*({ktau})) / ({:.15e})",
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], sum
-        )
-    };
-    h.insert("pw_hzg".into(), hzg_expr);
-
-    // YR4 partial-width uncertainty scalings (`PHYS-05`): `U_d = exp(sum w_{d,k} theta_k)` or `1.0`
-    for &(dec, _) in YR4_SM_BR_ORDER {
-        let u_expr = bru
-            .and_then(|m| m.get(dec))
-            .cloned()
-            .unwrap_or_else(|| "1.0".to_string());
-        h.insert(format!("bru_{dec}"), u_expr);
-    }
-
-    // Total width closure kappa_H^2
-    let (br_sum_sym, num) = if floating_mh {
-        (
-            "(sm_br_hbb + sm_br_htt + sm_br_hmm + sm_br_hcc + sm_br_hss \
-              + sm_br_hgluglu + sm_br_hgg + sm_br_hzg + sm_br_hww + sm_br_hzz)"
-                .to_string(),
-            "sm_br_hbb*pw_hbb*bru_hbb + sm_br_htt*pw_htt*bru_htt + sm_br_hmm*pw_hmm*bru_hmm \
-             + sm_br_hcc*pw_hcc*bru_hcc + sm_br_hss*pw_hss*bru_hss \
-             + sm_br_hgluglu*pw_hgluglu*bru_hgluglu + sm_br_hgg*pw_hgg*bru_hgg \
-             + sm_br_hzg*pw_hzg*bru_hzg + sm_br_hww*pw_hww*bru_hww + sm_br_hzz*pw_hzz*bru_hzz"
-                .to_string(),
-        )
-    } else {
-        let br_sum = tbl.sum_sm_br();
-        let num = format!(
-            "({:.15e})*pw_hbb*bru_hbb + ({:.15e})*pw_htt*bru_htt + ({:.15e})*pw_hmm*bru_hmm \
-             + ({:.15e})*pw_hcc*bru_hcc + ({:.15e})*pw_hss*bru_hss \
-             + ({:.15e})*pw_hgluglu*bru_hgluglu + ({:.15e})*pw_hgg*bru_hgg \
-             + ({:.15e})*pw_hzg*bru_hzg + ({:.15e})*pw_hww*bru_hww + ({:.15e})*pw_hzz*bru_hzz",
-            tbl.br_hbb,
-            tbl.br_htt,
-            tbl.br_hmm,
-            tbl.br_hcc,
-            tbl.br_hss,
-            tbl.br_hgluglu,
-            tbl.br_hgg,
-            tbl.br_hzg,
-            tbl.br_hww,
-            tbl.br_hzz
-        );
-        (format!("({br_sum:.15e})"), num)
-    };
-    // Guard BSM denominator `1 - BRinv - BRundet > 0` so unphysical points inside the POI box
-    // evaluate as non-finite (NLL = +inf) instead of yielding 0 or negative partial/total widths
-    // (`PHYS-18`), while preserving Combine's exact `BRundet` POI parameterization.
-    let denom_expr = match (br_inv, br_undet) {
-        (Some(bi), Some(bu)) => {
-            let f = format!("1.0 - ({bi}) - ({bu})");
-            format!("(({f}) > 0.0 ? ({br_sum_sym} * ({f})) : (0.0 / 0.0))")
-        }
-        (Some(bi), None) => {
-            let f = format!("1.0 - ({bi})");
-            format!("(({f}) > 0.0 ? ({br_sum_sym} * ({f})) : (0.0 / 0.0))")
-        }
-        (None, Some(bu)) => {
-            let f = format!("1.0 - ({bu})");
-            format!("(({f}) > 0.0 ? ({br_sum_sym} * ({f})) : (0.0 / 0.0))")
-        }
-        (None, None) => br_sum_sym,
-    };
-    h.insert("kappa_H2".into(), format!("({num}) / ({denom_expr})"));
-    h
-}
-
-/// Bind SM Higgs scaling formulas onto all signal cells of `model`.
-#[allow(clippy::too_many_arguments)]
-fn bind_higgs_cells(
-    model: &mut Model,
-    mass: f64,
-    default_energy: &str,
-    helpers_for_energy: &dyn Fn(&SmHiggsParams) -> HashMap<String, String>,
-    ast_helpers: &HashMap<String, (Expr, usize)>,
-    br_inv_var: Option<&str>,
-    prefix: &str,
-    verbose: bool,
-    notes: &mut Vec<String>,
-) -> Result<(), String> {
-    // Validate default mass/energy eagerly even if card has 0 signal cells
-    let (_, default_warns) = SmHiggsParams::for_mass_energy(mass, default_energy)?;
-    for w in default_warns {
-        if !notes.contains(&w) {
-            eprintln!("{w}");
-            notes.push(w);
-        }
-    }
-    let mut cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let mut warned_vh_energy = false;
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, energy) = parse_higgs_prod_dec(&ch, &proc_name, default_energy)?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!(
-                "{prefix}: could not determine Higgs decay mode for signal {ch}/{proc_name} \
-                 (include one of _hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv)"
-            )
-        })?;
-        if prod == "VH" && energy != "13TeV" && !warned_vh_energy {
-            warned_vh_energy = true;
-            let w = format!(
-                "WARNING: {prefix}: merged VH production at {energy} uses 13 TeV sigma_ZH/sigma_WH = 0.642 \
-                 (split WH and ZH processes for exact {energy} weighting)"
-            );
-            eprintln!("{w}");
-            notes.push(w);
-        }
-        if !cache.contains_key(&energy) {
-            let (tbl, warns) = SmHiggsParams::for_mass_energy(mass, &energy)?;
-            for w in warns {
-                if !notes.contains(&w) {
-                    eprintln!("{w}");
-                    notes.push(w);
-                }
-            }
-            cache.insert(energy.clone(), helpers_for_energy(&tbl));
-        }
-        let helpers = &cache[&energy];
-
-        let formula = if decay == "hinv" {
-            if let Some(bi) = br_inv_var {
-                format!("xs_{prod} * ({bi})")
-            } else {
-                "0.0".to_string()
-            }
-        } else {
-            format!("xs_{prod} * pw_{decay} * bru_{decay} / kappa_H2")
+        // Decay mode matching Combine `PhysicsModel.py:300-322`:
+        // - If `process` contains `_`, extract decay ONLY from the trailing `_<suffix>` (never silently
+        //   falling back to `channel` when `process` carries a non-decay postfix);
+        // - Otherwise inspect `channel`;
+        // - Return an error whenever multiple known Higgs decay modes match ambiguously.
+        let decay_source = match process.rsplit_once('_') {
+            Some((_, suffix)) => suffix,
+            None => &cell.channel,
         };
-        let (expr, args) = compile_named_expr_with_ast(&formula, helpers, ast_helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(
-            model,
-            format!("{prefix}_{prod}_{decay}_{energy}"),
-            expr,
-            args,
-        )?;
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!(
-                "{ch}/{proc_name} ({prod}, {decay}, {energy}) -> {formula}"
+        let lower = decay_source.to_ascii_lowercase();
+        let matches: Vec<&str> = KNOWN_DECAYS
+            .into_iter()
+            .filter(|&d| lower.contains(d))
+            .collect();
+        if matches.len() > 1 {
+            return Err(format!(
+                "Higgs model: ambiguous decay mode in {cell}: '{decay_source}' matches multiple decays [{}]",
+                matches.join(", ")
             ));
         }
+
+        let tags = ["13p6TeV", "13.6TeV", "14TeV", "13TeV", "8TeV", "7TeV"];
+        let tagged = tags
+            .into_iter()
+            .find(|tag| process.contains(tag) || cell.channel.contains(tag));
+        Ok(Self {
+            prod,
+            decay: matches.first().copied(),
+            energy: match tagged {
+                Some("13.6TeV") => "13p6TeV",
+                Some(energy) => energy,
+                None => default_energy,
+            },
+        })
     }
-    Ok(())
+
+    /// The decay of `cell` for a model that needs it.
+    fn require_decay(&self, label: &str, cell: impl fmt::Display) -> Result<&'static str, String> {
+        self.decay
+            .ok_or_else(|| format!("{label}: could not determine Higgs decay mode for {cell}"))
+    }
+
+    /// Whether production is fermion-associated (`F`: ggH, ttH, bbH, tH) and not vector-boson-associated
+    /// (`V`), matching Combine `PhysicsModel.py`.
+    fn is_fermionic(&self) -> bool {
+        matches!(self.prod, "ggH" | "ttH" | "bbH" | "tHq" | "tHW")
+    }
 }
 
-/// Emit a clear warning (in both `notes` and `stderr`) when `higgsMassRange=` requests `MH` as a
-/// floating POI while no active cell yield, formula, or constraint depends on `MH` (`REV-PHYS-05`).
-fn warn_if_dead_mh(
-    model: &Model,
-    mh_idx: usize,
-    model_label: &str,
-    lo: f64,
-    hi: f64,
-    notes: &mut Vec<String>,
-) {
-    let used_in_scale = model.cell_yield_scale.iter().any(|s| match s {
-        YieldScale::Param(k) => *k == mh_idx,
-        YieldScale::Expr(ei) => model
-            .yield_exprs
-            .get(*ei)
-            .is_some_and(|ye| ye.args.contains(&mh_idx)),
-        YieldScale::One => false,
-    });
-    let used_in_rp = model
-        .cell_rate_params
+/// The distinct decay modes of the signals, the main ones first.
+fn detect_signal_decays(model: &Model) -> Result<Vec<String>, String> {
+    let mut found = HashSet::new();
+    for i in (0..model.cells.len()).filter(|&i| model.is_signal[i]) {
+        found.extend(HiggsMode::of(&Cell::of(model, i), "13TeV")?.decay);
+    }
+    let rare = ["hmm", "hzg", "hcc", "hgluglu", "hss", "hinv"];
+    let ordered = MAIN_DECAYS.into_iter().chain(rare);
+    Ok(ordered
+        .filter(|d| found.contains(d))
+        .map(str::to_string)
+        .collect())
+}
+
+/// The lower-case decays of a `modes=` option.
+fn decay_list(list: &str) -> Vec<String> {
+    name_list(&list.to_ascii_lowercase())
+}
+
+fn owned(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+/// `(c1*term1 + c2*term2 + ...) / (c1 + c2 + ...)`: a scaling that is 1 at the SM point. A term may be `1`.
+fn normalized_sum(coeffs: &[f64], terms: &[String]) -> String {
+    let sum: f64 = coeffs.iter().sum();
+    let weighted: Vec<String> = coeffs
         .iter()
-        .any(|rps| rps.iter().any(|&j| model.n_lnn + j == mh_idx));
-    let used_in_formula = model
-        .formulas
-        .iter()
-        .any(|f| !f.cells.is_empty() && f.args.contains(&mh_idx));
-    let used_in_constr = model.constraints.iter().any(|c| c.index == mh_idx)
-        || model
-            .formula_constraints
-            .iter()
-            .any(|fc| fc.args.contains(&mh_idx));
-    if !(used_in_scale || used_in_rp || used_in_formula || used_in_constr) {
-        let msg = format!(
-            "{model_label}: floating POI 'MH' in [{lo}, {hi}] has no yield or BR dependence \
-             (dNLL/dMH == 0 identically; built-in SM Higgs tables are evaluated at fixed mass); \
-             fits will report a flat interval over [{lo}, {hi}]"
+        .zip(terms)
+        .map(|(c, term)| match term.as_str() {
+            "1" => format!("({c:.15e})"),
+            _ => format!("({c:.15e})*{term}"),
+        })
+        .collect();
+    format!("({}) / ({sum:.15e})", weighted.join(" + "))
+}
+
+fn squared(k: &str) -> String {
+    format!("({k})^2")
+}
+
+fn product(a: &str, b: &str) -> String {
+    format!("({a})*({b})")
+}
+
+/// The scaling of a process with two couplings in its amplitude, such as tHq and tHW (top and W).
+fn two_coupling_form(coeffs: &[f64], a: &str, b: &str) -> String {
+    normalized_sum(coeffs, &[squared(a), squared(b), product(a, b)])
+}
+
+/// The scaling of the hgg and hzg loops by the top, bottom, W and tau couplings.
+fn photon_loop_form(coeffs: &[f64], t: &str, b: &str, w: &str, l: &str) -> String {
+    let terms = [
+        squared(t),
+        squared(b),
+        squared(w),
+        product(t, b),
+        product(t, w),
+        product(b, w),
+        squared(l),
+        product(t, l),
+        product(b, l),
+        product(w, l),
+    ];
+    normalized_sum(coeffs, &terms)
+}
+
+/// Expressions for the couplings' scale factors.
+struct Kappas<'a> {
+    w: &'a str,
+    z: &'a str,
+    t: &'a str,
+    b: &'a str,
+    tau: &'a str,
+    mu: &'a str,
+    c: &'a str,
+    /// Effective couplings to gluons, photons and Z gamma; without one, the loop is resolved
+    g: Option<&'a str>,
+    gam: Option<&'a str>,
+    zgam: Option<&'a str>,
+    /// Branching ratios to invisible and undetected final states
+    br_inv: Option<&'a str>,
+    br_undet: Option<&'a str>,
+}
+
+impl<'a> Kappas<'a> {
+    /// One coupling to vector bosons and one to fermions, loops resolved.
+    fn universal(v: &'a str, f: &'a str) -> Self {
+        Self {
+            w: v,
+            z: v,
+            t: f,
+            b: f,
+            tau: f,
+            mu: f,
+            c: f,
+            g: None,
+            gam: None,
+            zgam: None,
+            br_inv: None,
+            br_undet: None,
+        }
+    }
+
+    /// Build the exact resolved-loop + total-width scaling expressions `xs_<production>`, `pw_<decay>` and
+    /// `kappa_H2` for these couplings, with the reference's optional YR4 `BRU` partial-width uncertainty
+    /// factors `bru_<decay>` (`PHYS-05`) and floating-`MH` spline placeholders (`PHYS-08`).
+    fn helpers(&self, sm: &SmReference, table: &SmHiggsParams) -> Helpers {
+        let &Self {
+            w,
+            z,
+            t,
+            b,
+            tau,
+            mu,
+            c,
+            ..
+        } = self;
+        let mut h = Helpers::new();
+
+        // Production scalings
+        let vector_mix = |r: f64| format!("(({w})^2 + ({r:.15e})*({z})^2) / ({:.15e})", 1.0 + r);
+        h.insert("xs_qqH".into(), vector_mix(table.r_vbf));
+        h.insert("xs_WH".into(), squared(w));
+        h.insert("xs_ZH".into(), squared(z));
+        // Merged VH cross-section weighting using sigma_ZH / sigma_WH = 0.642 (LHCHXSWG 13 TeV:
+        // 0.888 pb / 1.383 pb), instead of VBF's sigma_ZZH / sigma_WWH = 0.364 (`REV-PHYS-05`).
+        h.insert("xs_VH".into(), vector_mix(R_VH));
+        h.insert("xs_ttH".into(), squared(t));
+        h.insert("xs_bbH".into(), squared(b));
+        let ggh_terms = [
+            squared(t),
+            squared(b),
+            product(t, b),
+            product(t, c),
+            product(b, c),
+            squared(c),
+        ];
+        h.insert(
+            "xs_ggH".into(),
+            self.g
+                .map_or_else(|| normalized_sum(&table.ggh, &ggh_terms), squared),
         );
-        eprintln!("warning: {msg}");
-        notes.push(format!("WARNING: {msg}"));
+        let ggzh_terms = [
+            squared(t),
+            squared(b),
+            squared(z),
+            product(t, b),
+            product(t, z),
+            product(b, z),
+        ];
+        h.insert("xs_ggZH".into(), normalized_sum(&table.ggzh, &ggzh_terms));
+        h.insert("xs_tHq".into(), two_coupling_form(&table.thq, t, w));
+        h.insert("xs_tHW".into(), two_coupling_form(&table.thw, t, w));
+
+        // Partial-width scalings
+        for (decay, coupling) in [
+            ("hww", w),
+            ("hzz", z),
+            ("hbb", b),
+            ("hss", b),
+            ("hcc", c),
+            ("htt", tau),
+            ("hmm", mu),
+        ] {
+            h.insert(format!("pw_{decay}"), squared(coupling));
+        }
+        h.insert(
+            "pw_hgluglu".into(),
+            self.g
+                .map_or_else(|| two_coupling_form(&table.hgluglu, t, b), squared),
+        );
+        for (decay, effective, coeffs) in [
+            ("hgg", self.gam, &table.hgg),
+            ("hzg", self.zgam, &table.hzg),
+        ] {
+            let scaling = effective.map_or_else(|| photon_loop_form(coeffs, t, b, w, tau), squared);
+            h.insert(format!("pw_{decay}"), scaling);
+        }
+        sm.insert_bru_factors(&mut h);
+
+        // Total width closure kappa_H^2
+        let (width, br_sum) = sm.width_sum(table, |d| format!("pw_{d}*bru_{d}"));
+        // Guard BSM denominator `1 - BRinv - BRundet > 0` so unphysical points inside the POI box
+        // evaluate as non-finite (NLL = +inf) instead of yielding 0 or negative partial/total widths
+        // (`PHYS-18`), while preserving Combine's exact `BRundet` POI parameterization.
+        let bsm_brs: Vec<&str> = [self.br_inv, self.br_undet].into_iter().flatten().collect();
+        let denominator = if bsm_brs.is_empty() {
+            br_sum
+        } else {
+            let visible = format!("1.0 - ({})", bsm_brs.join(") - ("));
+            format!("(({visible}) > 0.0 ? ({br_sum} * ({visible})) : (0.0 / 0.0))")
+        };
+        h.insert("kappa_H2".into(), format!("({width}) / ({denominator})"));
+        h
+    }
+}
+
+/// The SM reference of a coupling model: where its tables are read and what varies them.
+struct SmReference {
+    mass: f64,
+    energy: String,
+    /// Partial-width uncertainties, if the model has them
+    bru: Option<BruFactors>,
+    /// The branching ratios `sm_br_<decay>` in a floating `MH`; none at fixed mass
+    br_splines: HashMap<String, (Expr, usize)>,
+}
+
+impl SmReference {
+    fn at_13tev(mass: f64) -> Self {
+        Self {
+            mass,
+            energy: "13TeV".into(),
+            bru: None,
+            br_splines: HashMap::new(),
+        }
+    }
+
+    /// Read `mass=`, `energy=` or an option every Higgs model has.
+    fn option(&mut self, b: &mut ModelBuilder, po: &str) -> Result<(), String> {
+        match split_option(po) {
+            ("mass", Some(v)) => self.mass = parse_f64_or_inf(v)?,
+            ("energy", Some(v)) => self.energy = v.to_string(),
+            _ => b.common_option(po)?,
+        }
+        Ok(())
+    }
+
+    /// Let the branching ratios follow `MH`, declared as a POI if `higgsMassRange=` asks for it.
+    fn float_mass(&mut self, b: &mut ModelBuilder, initial: f64) -> Result<(), String> {
+        if let Some(mh) = b.mass_poi(initial)? {
+            let splines = br_splines()?;
+            self.br_splines = YR4_SM_BR_ORDER
+                .iter()
+                .zip(&splines)
+                .map(|(&(name, _), sp)| (format!("sm_br_{name}"), (sp.to_expr(0), mh)))
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// YR4 partial-width uncertainty scalings (`PHYS-05`): `bru_d = exp(sum w_{d,k} theta_k)` or `1.0`
+    fn insert_bru_factors(&self, h: &mut Helpers) {
+        for &(decay, _) in &YR4_SM_BR_ORDER {
+            let factor = self.bru.as_ref().and_then(|factors| factors.get(decay));
+            let factor = factor.cloned().unwrap_or_else(|| "1.0".into());
+            h.insert(format!("bru_{decay}"), factor);
+        }
+    }
+
+    /// `sum_d BR_d * factor(d)` over all SM decays, and the sum of the branching ratios alone.
+    fn width_sum(
+        &self,
+        table: &SmHiggsParams,
+        factor: impl Fn(&str) -> String,
+    ) -> (String, String) {
+        let floating = !self.br_splines.is_empty();
+        let mut terms = Vec::new();
+        let mut brs = Vec::new();
+        for (&(d, _), br) in YR4_SM_BR_ORDER.iter().zip(&table.br) {
+            let br = if floating {
+                format!("sm_br_{d}")
+            } else {
+                format!("({br:.15e})")
+            };
+            terms.push(format!("{br}*{}", factor(d)));
+            brs.push(br);
+        }
+        let br_sum = if floating {
+            format!("({})", brs.join(" + "))
+        } else {
+            format!("({:.15e})", table.br.iter().sum::<f64>())
+        };
+        (terms.join(" + "), br_sum)
+    }
+
+    /// Scale every signal by a formula in its production and decay mode.
+    ///
+    /// `formula_for` gives the decay and the formula of a cell, `helpers_at` the formula's named sub-expressions
+    /// for the table of an energy (given by name, too). The scaling expressions are named
+    /// `<prefix>_<production>_<decay>_<energy>`. `echo_warnings` prints warnings about the tables on stderr, too.
+    fn scale_signals(
+        &self,
+        b: &mut ModelBuilder,
+        prefix: &str,
+        echo_warnings: bool,
+        helpers_at: impl Fn(&mut ModelBuilder, &SmHiggsParams, &str) -> Helpers,
+        mut formula_for: impl FnMut(
+            &mut ModelBuilder,
+            &Cell,
+            &HiggsMode,
+        ) -> Result<(&'static str, String), String>,
+    ) -> Result<(), String> {
+        let table_at = |b: &mut ModelBuilder, energy: &str| {
+            let (table, warning) = SmHiggsParams::for_mass_energy(self.mass, energy)?;
+            if let Some(warning) = warning {
+                b.warn_once(warning, echo_warnings);
+            }
+            Ok::<_, String>(table)
+        };
+        // Validate default mass/energy eagerly even if card has 0 signal cells
+        table_at(b, &self.energy)?;
+        let mut helpers: HashMap<String, Helpers> = HashMap::new();
+        let mut scales: HashMap<String, YieldScale> = HashMap::new();
+        b.scale_signals(|b, cell| {
+            let mode = HiggsMode::of(cell, &self.energy)?;
+            let (decay, formula) = formula_for(b, cell, &mode)?;
+            let HiggsMode { prod, energy, .. } = mode;
+            if !helpers.contains_key(energy) {
+                let table = table_at(b, energy)?;
+                helpers.insert(energy.to_string(), helpers_at(b, &table, energy));
+            }
+            // The bins of a process share its expression
+            let name = format!("{prefix}_{prod}_{decay}_{energy}");
+            let scale = match scales.get(&name) {
+                Some(&scale) => scale,
+                None => {
+                    let scale =
+                        b.scale_with(&*name, &formula, &helpers[energy], &self.br_splines)?;
+                    scales.insert(name, scale);
+                    scale
+                }
+            };
+            b.trace(|| format!("{cell} ({prod}, {decay}, {energy}) -> {formula}"));
+            Ok(scale)
+        })
+    }
+
+    /// Scale every signal by its production and partial width over the total width, all in `kappas`;
+    /// `definitions` are named expressions the kappas are given in.
+    fn scale_by_kappas(
+        &self,
+        b: &mut ModelBuilder,
+        prefix: &str,
+        kappas: &Kappas,
+        definitions: &[(&str, &str)],
+    ) -> Result<(), String> {
+        let helpers_at = |_: &mut ModelBuilder, table: &SmHiggsParams, _: &str| {
+            let mut h = kappas.helpers(self, table);
+            h.extend(
+                definitions
+                    .iter()
+                    .map(|&(name, text)| (name.into(), text.into())),
+            );
+            h
+        };
+        let mut warned_vh_energy = false;
+        self.scale_signals(b, prefix, true, helpers_at, |b, cell, mode| {
+            let decays = "_hgg, _hzz, _hww, _hbb, _htt, _hmm, _hzg, _hcc, _hgluglu, _hinv";
+            let wanted = format_args!("signal {cell} (include one of {decays})");
+            let decay = mode.require_decay(prefix, wanted)?;
+            let HiggsMode { prod, energy, .. } = *mode;
+            if prod == "VH" && energy != "13TeV" && !warned_vh_energy {
+                warned_vh_energy = true;
+                let warning = format!(
+                    "WARNING: {prefix}: merged VH production at {energy} uses 13 TeV sigma_ZH/sigma_WH = 0.642 \
+                     (split WH and ZH processes for exact {energy} weighting)"
+                );
+                b.warn_once(warning, true);
+            }
+            let formula = match (decay, kappas.br_inv) {
+                ("hinv", Some(br_inv)) => format!("xs_{prod} * ({br_inv})"),
+                ("hinv", None) => "0.0".to_string(),
+                _ => format!("xs_{prod} * pw_{decay} * bru_{decay} / kappa_H2"),
+            };
+            Ok((decay, formula))
+        })
     }
 }
 
@@ -3039,172 +2461,44 @@ fn apply_cvcf(
     default_mass: Option<f64>,
     default_inv: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "cVcF");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(125.0));
+    let mut bru = None;
     let mut add_inv = default_inv;
-    let mut mass = default_mass.unwrap_or(125.0);
-    let mut energy = "13TeV".to_string();
     let mut kv_range = (0.0, 2.0);
     let mut kf_range = (-2.0, 2.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut bru_opt: Option<bool> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(res) = parse_bru_option(po) {
-            bru_opt = Some(res.map_err(|e| format!("cVcF: {e}"))?);
-        } else if po == "doBSM=1" || po == "addInvisible=1" || po == "floatbrinv=1" {
-            add_inv = true;
-        } else if po == "doBSM=0" || po == "addInvisible=0" || po == "floatbrinv=0" {
-            add_inv = false;
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else if let Some(v) = po
-            .strip_prefix("kVRange=")
-            .or_else(|| po.strip_prefix("cVRange="))
-        {
-            kv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("kFRange=")
-            .or_else(|| po.strip_prefix("cFRange="))
-        {
-            kf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if po.starts_with("dohmm=") || po.starts_with("dohzg=") || po.starts_with("dohcc") {
-            return Err(format!(
-                "cVcF: option '{po}' is not supported by cVcF/K3 (all fermions share kappa_F and loops are resolved)"
-            ));
-        } else {
-            return Err(format!("cVcF: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("BRU" | "doBRU", Some(v)) => bru = Some(parse_bru(&b.label, po, v)?),
+            ("doBSM" | "addInvisible" | "floatbrinv", Some("1")) => add_inv = true,
+            ("doBSM" | "addInvisible" | "floatbrinv", Some("0")) => add_inv = false,
+            ("kVRange" | "cVRange", Some(v)) => kv_range = parse_range_pair(v)?,
+            ("kFRange" | "cFRange", Some(v)) => kf_range = parse_range_pair(v)?,
+            ("dohmm" | "dohzg", Some(_)) => return Err(unsupported_by_cvcf(po)),
+            (key, _) if key.starts_with("dohcc") => return Err(unsupported_by_cvcf(po)),
+            _ => sm.option(&mut b, po)?,
         }
     }
 
-    let do_bru = match bru_opt {
-        Some(v) => v,
-        None => {
-            if model_has_bru_nuisances(model) {
-                true
-            } else {
-                notes.push(
-                    "WARNING: cVcF: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
-                     are not enabled because the card declares no BRU nuisances; running with BRU=0 \
-                     (pass BRU=1 to create/enable YR4 BRU nuisances or BRU=0 to silence)"
-                        .into(),
-                );
-                false
-            }
-        }
-    };
-
-    let bru_map = if do_bru {
-        Some(setup_yr4_bru_nuisances(model, &mut added_params)?)
-    } else {
-        None
-    };
-
-    let (kv_idx, a1) = ensure_parameter(model, "kappa_V", 1.0, kv_range, false, true)?;
-    let (kf_idx, a2) = ensure_parameter(model, "kappa_F", 1.0, kf_range, false, true)?;
-    if a1 {
-        added_params.push("kappa_V".into());
+    sm.bru = bru_factors(&mut b, "cVcF", bru)?;
+    b.poi("kappa_V", 1.0, kv_range)?;
+    b.poi("kappa_F", 1.0, kf_range)?;
+    let mut kappas = Kappas::universal("kappa_V", "kappa_F");
+    if add_inv {
+        b.poi("BRinv", 0.0, (0.0, 1.0))?;
+        kappas.br_inv = Some("BRinv");
+        b.label = "cVcFinv".into();
     }
-    if a2 {
-        added_params.push("kappa_F".into());
-    }
-    let mut pois = vec![kv_idx, kf_idx];
-    let br_inv_var = if add_inv {
-        let (bi_idx, a3) = ensure_parameter(model, "BRinv", 0.0, (0.0, 1.0), false, true)?;
-        if a3 {
-            added_params.push("BRinv".into());
-        }
-        pois.push(bi_idx);
-        Some("BRinv")
-    } else {
-        None
-    };
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
+    sm.float_mass(&mut b, sm.mass)?;
+    sm.scale_by_kappas(&mut b, "cVcF", &kappas, &[])?;
+    b.warn_if_dead_mh();
+    b.finish()
+}
 
-    let ast_helpers = if let Some((mh_idx, _, _)) = mh_poi {
-        build_mh_br_ast_helpers(mh_idx)?
-    } else {
-        HashMap::new()
-    };
-    let floating_mh = mh_poi.is_some();
-
-    bind_higgs_cells(
-        model,
-        mass,
-        &energy,
-        &|tbl| {
-            build_kappa_helpers(
-                tbl,
-                "kappa_V",
-                "kappa_V",
-                "kappa_F",
-                "kappa_F",
-                "kappa_F",
-                "kappa_F",
-                "kappa_F",
-                None,
-                None,
-                None,
-                br_inv_var,
-                None,
-                bru_map.as_ref(),
-                floating_mh,
-            )
-        },
-        &ast_helpers,
-        br_inv_var,
-        "cVcF",
-        verbose,
-        &mut notes,
-    )?;
-
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        warn_if_dead_mh(
-            model,
-            mh_idx,
-            if add_inv { "cVcFinv" } else { "cVcF" },
-            lo,
-            hi,
-            &mut notes,
-        );
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: if add_inv { "cVcFinv" } else { "cVcF" }.into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+fn unsupported_by_cvcf(po: &str) -> String {
+    format!(
+        "cVcF: option '{po}' is not supported by cVcF/K3 (all fermions share kappa_F and loops are resolved)"
+    )
 }
 
 // --- 4b. c5 (K1) / c7 (K2) / c7inv (K2Inv) / K2Undet ---
@@ -3223,190 +2517,89 @@ fn apply_kappas(
     default_mass: Option<f64>,
     variant: KappaVariant,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let resolved = variant == KappaVariant::C5;
+    let mut b = ModelBuilder::new(model, "c5/c7");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(125.0));
+    let mut bru = None;
     let mut add_inv = matches!(variant, KappaVariant::C7Inv | KappaVariant::C7Undet);
     let mut add_undet = variant == KappaVariant::C7Undet;
     // Match Combine's `LHCHCGModels.py:51` (`self.promote_hmm = True`) when the card contains
     // an H->mumu signal process (auto-detected via exact decay parsing, matching `L1`), while
     // avoiding an unconstrained flat `kappa_mu` direction on cards with no H->mumu signal.
-    let mut do_hmm_opt: Option<bool> = None;
+    let mut do_hmm: Option<bool> = None;
     let mut do_hzg = false;
     let mut add_kc = false;
-    let mut mass = default_mass.unwrap_or(125.0);
-    let mut energy = "13TeV".to_string();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut bru_opt: Option<bool> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(res) = parse_bru_option(po) {
-            bru_opt = Some(res.map_err(|e| format!("c5/c7: {e}"))?);
-        } else if po == "dohmm" {
-            do_hmm_opt = Some(true);
-        } else if let Some(v) = po.strip_prefix("dohmm=") {
-            do_hmm_opt = Some(parse_bool_val(po, v).map_err(|e| format!("c5/c7: {e}"))?);
-        } else if po == "dohzg" {
-            do_hzg = true;
-        } else if let Some(v) = po.strip_prefix("dohzg=") {
-            do_hzg = parse_bool_val(po, v).map_err(|e| format!("c5/c7: {e}"))?;
-        } else if po == "addInvisible=1" || po == "doBSM=1" {
-            add_inv = true;
-        } else if po == "addInvisible=0" {
-            add_inv = false;
-        } else if po == "addUndetected=1" {
-            add_undet = true;
-        } else if po == "addKappaC=1" {
-            add_kc = true;
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if po.starts_with("dohccgluglu=") {
+        match split_option(po) {
+            ("BRU" | "doBRU", Some(v)) => bru = Some(parse_bru(&b.label, po, v)?),
+            ("dohmm", v) => do_hmm = Some(b.flag(po, v)?),
+            ("dohzg", v) => do_hzg = b.flag(po, v)?,
+            ("addInvisible" | "doBSM", Some("1")) => add_inv = true,
+            ("addInvisible", Some("0")) => add_inv = false,
+            ("addUndetected", Some("1")) => add_undet = true,
+            ("addKappaC", Some("1")) => add_kc = true,
             // Combine no-op on K1/K2 (LHCHCGModels.py:87-98 only affects ratio models)
-        } else {
-            return Err(format!("c5/c7: unknown physics option '{po}'"));
+            ("dohccgluglu", Some(_)) => {}
+            _ => sm.option(&mut b, po)?,
         }
     }
 
-    let do_bru = match bru_opt {
-        Some(v) => v,
-        None => {
-            if model_has_bru_nuisances(model) {
-                true
-            } else {
-                notes.push(
-                    "WARNING: kappa model: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
-                     are not enabled because the card declares no BRU nuisances; running with BRU=0 \
-                     (pass BRU=1 to create/enable YR4 BRU nuisances or BRU=0 to silence)"
-                        .into(),
-                );
-                false
-            }
-        }
-    };
-
-    let bru_map = if do_bru {
-        Some(setup_yr4_bru_nuisances(model, &mut added_params)?)
-    } else {
-        None
-    };
+    sm.bru = bru_factors(&mut b, "kappa model", bru)?;
 
     // Core 5 tree-level couplings (exact Combine LHCHCGModels bounds)
-    let core = [
-        ("kappa_W", (0.0, 2.0)),
-        ("kappa_Z", (0.0, 2.0)),
-        ("kappa_tau", (0.0, 3.0)),
-        ("kappa_t", (0.0, 4.0)),
-        ("kappa_b", (0.0, 3.0)),
-    ];
-    let mut pois = Vec::new();
-    for (name, bounds) in core {
-        let (idx, added) = ensure_parameter(model, name, 1.0, bounds, false, true)?;
-        if added {
-            added_params.push(name.into());
-        }
-        pois.push(idx);
-    }
+    b.poi("kappa_W", 1.0, (0.0, 2.0))?;
+    b.poi("kappa_Z", 1.0, (0.0, 2.0))?;
+    b.poi("kappa_tau", 1.0, (0.0, 3.0))?;
+    b.poi("kappa_t", 1.0, (0.0, 4.0))?;
+    b.poi("kappa_b", 1.0, (0.0, 3.0))?;
+    let mut kappas = Kappas {
+        w: "kappa_W",
+        z: "kappa_Z",
+        t: "kappa_t",
+        b: "kappa_b",
+        tau: "kappa_tau",
+        mu: "kappa_tau",
+        c: "kappa_t",
+        g: None,
+        gam: None,
+        zgam: None,
+        br_inv: None,
+        br_undet: None,
+    };
 
-    let has_hmm_signal = detect_signal_decays(model)?.iter().any(|d| d == "hmm");
-    let do_hmm = do_hmm_opt.unwrap_or(has_hmm_signal);
-
-    let kmu_sym = if do_hmm {
-        let (_idx, added) = ensure_parameter(model, "kappa_mu", 1.0, (0.0, 5.0), false, true)?;
-        if added {
-            added_params.push("kappa_mu".into());
-        }
+    let has_hmm_signal = has_hmm_signal(b.model)?;
+    if do_hmm.unwrap_or(has_hmm_signal) {
         // Match Combine's `LHCHCGModels.py:455,467-481`: `kappa_mu` floats in [0, 5] as a
         // nuisance parameter and is not forced into the POI set.
-        "kappa_mu"
-    } else {
-        "kappa_tau"
-    };
-
-    let kc_sym = if add_kc {
-        let (idx, added) = ensure_parameter(model, "kappa_c", 1.0, (0.0, 10.0), false, true)?;
-        if added {
-            added_params.push("kappa_c".into());
+        b.floating("kappa_mu", 1.0, (0.0, 5.0))?;
+        kappas.mu = "kappa_mu";
+    }
+    if add_kc {
+        b.poi("kappa_c", 1.0, (0.0, 10.0))?;
+        kappas.c = "kappa_c";
+    }
+    if variant != KappaVariant::C5 {
+        b.poi("kappa_g", 1.0, (0.0, 2.0))?;
+        b.poi("kappa_gam", 1.0, (0.0, 2.5))?;
+        kappas.g = Some("kappa_g");
+        kappas.gam = Some("kappa_gam");
+        // Upstream Combine LHCHCGModels.py:512-515: K2 without `dohzg` sets Scaling_hzg = kappa_gam^2.
+        kappas.zgam = Some("kappa_gam");
+        if do_hzg {
+            b.poi("kappa_Zgam", 1.0, (0.0, 5.0))?;
+            kappas.zgam = Some("kappa_Zgam");
         }
-        pois.push(idx);
-        "kappa_c"
-    } else {
-        "kappa_t"
-    };
-
-    let (kg_eff, kgam_eff, kzgam_eff) = if resolved {
-        (None, None, None)
-    } else {
-        let (ig, ag) = ensure_parameter(model, "kappa_g", 1.0, (0.0, 2.0), false, true)?;
-        let (igam, agam) = ensure_parameter(model, "kappa_gam", 1.0, (0.0, 2.5), false, true)?;
-        if ag {
-            added_params.push("kappa_g".into());
-        }
-        if agam {
-            added_params.push("kappa_gam".into());
-        }
-        pois.push(ig);
-        pois.push(igam);
-        let kzgam = if do_hzg {
-            let (izg, azg) = ensure_parameter(model, "kappa_Zgam", 1.0, (0.0, 5.0), false, true)?;
-            if azg {
-                added_params.push("kappa_Zgam".into());
-            }
-            pois.push(izg);
-            Some("kappa_Zgam")
-        } else {
-            // Upstream Combine LHCHCGModels.py:512-515: K2 without `dohzg` sets Scaling_hzg = kappa_gam^2.
-            Some("kappa_gam")
-        };
-        (Some("kappa_g"), Some("kappa_gam"), kzgam)
-    };
-
-    let br_inv_var = if add_inv {
-        let (idx, added) = ensure_parameter(model, "BRinv", 0.0, (0.0, 1.0), false, true)?;
-        if added {
-            added_params.push("BRinv".into());
-        }
-        pois.push(idx);
-        Some("BRinv")
-    } else {
-        None
-    };
-
-    let br_undet_var = if add_undet {
-        let (idx, added) = ensure_parameter(model, "BRundet", 0.0, (0.0, 1.0), false, true)?;
-        if added {
-            added_params.push("BRundet".into());
-        }
-        pois.push(idx);
-        Some("BRundet")
-    } else {
-        None
-    };
-
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
-
+    }
+    if add_inv {
+        b.poi("BRinv", 0.0, (0.0, 1.0))?;
+        kappas.br_inv = Some("BRinv");
+    }
+    if add_undet {
+        b.poi("BRundet", 0.0, (0.0, 1.0))?;
+        kappas.br_undet = Some("BRundet");
+    }
+    sm.float_mass(&mut b, 125.0)?;
     if add_inv && add_undet {
-        notes.push(
+        b.notes.push(
             "NOTE: K2Undet requires physical domain 1 - BRinv - BRundet > 0; points with \
              BRinv + BRundet >= 1 evaluate as non-finite (NLL = +inf)"
                 .into(),
@@ -3419,63 +2612,14 @@ fn apply_kappas(
         KappaVariant::C7Inv => "c7inv",
         KappaVariant::C7Undet => "K2Undet",
     };
+    b.label = label.into();
+    sm.scale_by_kappas(&mut b, label, &kappas, &[])?;
+    b.warn_if_dead_mh();
+    b.finish()
+}
 
-    let ast_helpers = if let Some((mh_idx, _, _)) = mh_poi {
-        build_mh_br_ast_helpers(mh_idx)?
-    } else {
-        HashMap::new()
-    };
-    let floating_mh = mh_poi.is_some();
-
-    bind_higgs_cells(
-        model,
-        mass,
-        &energy,
-        &|tbl| {
-            build_kappa_helpers(
-                tbl,
-                "kappa_W",
-                "kappa_Z",
-                "kappa_t",
-                "kappa_b",
-                "kappa_tau",
-                kmu_sym,
-                kc_sym,
-                kg_eff,
-                kgam_eff,
-                kzgam_eff,
-                br_inv_var,
-                br_undet_var,
-                bru_map.as_ref(),
-                floating_mh,
-            )
-        },
-        &ast_helpers,
-        br_inv_var,
-        label,
-        verbose,
-        &mut notes,
-    )?;
-
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        warn_if_dead_mh(model, mh_idx, label, lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: label.into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+fn has_hmm_signal(model: &Model) -> Result<bool, String> {
+    Ok(detect_signal_decays(model)?.iter().any(|d| d == "hmm"))
 }
 
 // --- 4c. floatingXSHiggs ---
@@ -3484,56 +2628,33 @@ fn apply_floating_xs_higgs(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut modes: Vec<String> = vec!["ggH".into(), "qqH".into(), "VH".into(), "ttH".into()];
+    let mut b = ModelBuilder::new(model, "floatingXSHiggs");
+    let mut modes = owned(&["ggH", "qqH", "VH", "ttH"]);
     let mut tth_as_ggh = false;
     let mut custom_pois: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-    let mut ranges: HashMap<String, (f64, f64)> = HashMap::from([
-        ("ggH".into(), (0.0, 4.0)),
-        ("qqH".into(), (0.0, 10.0)),
-        ("VH".into(), (0.0, 20.0)),
-        ("WH".into(), (0.0, 20.0)),
-        ("ZH".into(), (0.0, 20.0)),
-        ("ttH".into(), (0.0, 20.0)),
+    let mut ranges: HashMap<&str, (f64, f64)> = HashMap::from([
+        ("ggH", (0.0, 4.0)),
+        ("qqH", (0.0, 10.0)),
+        ("VH", (0.0, 20.0)),
+        ("WH", (0.0, 20.0)),
+        ("ZH", (0.0, 20.0)),
+        ("ttH", (0.0, 20.0)),
     ]);
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            modes = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-        } else if po == "ttH=ggH" {
-            tth_as_ggh = true;
-        } else if let Some(v) = po.strip_prefix("poi=") {
-            custom_pois = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if let Some((k, v)) = po.split_once("Range=") {
-            if ranges.contains_key(k) {
-                ranges.insert(k.to_string(), parse_range_pair(v)?);
-            } else {
-                return Err(format!("floatingXSHiggs: unknown mode range '{po}'"));
-            }
-        } else {
-            return Err(format!("floatingXSHiggs: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("modes", Some(v)) => modes = name_list(v),
+            ("ttH", Some("ggH")) => tth_as_ggh = true,
+            ("poi", Some(v)) => custom_pois = Some(name_list(v)),
+            ("higgsMassRange", Some(_)) => b.common_option(po)?,
+            _ => match po.split_once("Range=") {
+                Some((mode, v)) => {
+                    let range = ranges
+                        .get_mut(mode)
+                        .ok_or_else(|| format!("floatingXSHiggs: unknown mode range '{po}'"))?;
+                    *range = parse_range_pair(v)?;
+                }
+                None => b.common_option(po)?,
+            },
         }
     }
 
@@ -3543,227 +2664,68 @@ fn apply_floating_xs_higgs(
         }
         modes.retain(|m| m != "ttH");
     }
-
-    let mut mode_idx: HashMap<String, usize> = HashMap::new();
-    let mut poi_indices = Vec::new();
+    let mut mode_idx: HashMap<&str, usize> = HashMap::new();
     for m in &modes {
-        let pname = format!("r_{m}");
-        let bounds = ranges.get(m).copied().unwrap_or((0.0, 20.0));
-        let (idx, added) = ensure_parameter(
-            model,
-            &pname,
-            1.0_f64.clamp(bounds.0, bounds.1),
-            bounds,
-            false,
-            true,
-        )?;
-        if added {
-            added_params.push(pname);
-        }
-        mode_idx.insert(m.clone(), idx);
-        poi_indices.push(idx);
+        let bounds = ranges.get(m.as_str()).copied().unwrap_or((0.0, 20.0));
+        mode_idx.insert(m, b.poi(&format!("r_{m}"), 1.0, bounds)?);
     }
 
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            if !st.is_signal[i] {
-                st.cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let ch = &st.channel_of[st.cell_bin[i]];
-            let proc_name = &st.cells[i].1;
-            let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-            let target_mode: Option<&str> = match prod.as_str() {
-                "ggH" | "bbH" => mode_idx.contains_key("ggH").then_some("ggH"),
-                "qqH" => mode_idx.contains_key("qqH").then_some("qqH"),
-                "ttH" | "tHq" | "tHW" => {
-                    if mode_idx.contains_key("ttH") {
-                        Some("ttH")
-                    } else if tth_as_ggh {
-                        Some("ggH")
-                    } else {
-                        None
-                    }
+    b.scale_signals(|b, cell| {
+        // The modes a production mode is scaled by, in order of preference
+        let candidates: &[&str] = match HiggsMode::of(cell, "13TeV")?.prod {
+            "ggH" | "bbH" => &["ggH"],
+            "qqH" => &["qqH"],
+            "ttH" | "tHq" | "tHW" if tth_as_ggh => &["ttH", "ggH"],
+            "ttH" | "tHq" | "tHW" => &["ttH"],
+            // Fixes Combine's PhysicsModel.py bug where r_WH and r_ZH were created but never wired!
+            "WH" => &["WH", "VH"],
+            "ZH" | "ggZH" => &["ZH", "VH"],
+            _ => &["VH"],
+        };
+        Ok(
+            match candidates.iter().find(|&m| mode_idx.contains_key(m)) {
+                Some(mode) => {
+                    b.trace(|| format!("{cell} -> r_{mode}"));
+                    YieldScale::Param(mode_idx[mode])
                 }
-                // Fixes Combine's PhysicsModel.py bug where r_WH and r_ZH were created but never wired!
-                "WH" => {
-                    if mode_idx.contains_key("WH") {
-                        Some("WH")
-                    } else if mode_idx.contains_key("VH") {
-                        Some("VH")
-                    } else {
-                        None
-                    }
+                None => {
+                    b.trace(|| format!("{cell} -> 1"));
+                    YieldScale::One
                 }
-                "ZH" | "ggZH" => {
-                    if mode_idx.contains_key("ZH") {
-                        Some("ZH")
-                    } else if mode_idx.contains_key("VH") {
-                        Some("VH")
-                    } else {
-                        None
-                    }
-                }
-                "VH" => mode_idx.contains_key("VH").then_some("VH"),
-                _ => None,
-            };
-            if let Some(tm) = target_mode {
-                st.cell_yield_scale[i] = YieldScale::Param(mode_idx[tm]);
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> r_{tm}"));
-                }
-            } else {
-                st.cell_yield_scale[i] = YieldScale::One;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> 1"));
-                }
-            }
-        }
+            },
+        )
+    })?;
+
+    if let Some(names) = custom_pois {
+        b.pois = b.known_pois(&names)?;
     }
-
-    let mut final_pois = if let Some(explicit) = custom_pois {
-        let mut out = Vec::new();
-        for name in explicit {
-            let idx = model
-                .names
-                .iter()
-                .position(|n| n == &name)
-                .ok_or_else(|| format!("floatingXSHiggs: unknown POI '{name}'"))?;
-            out.push(idx);
-        }
-        out
-    } else {
-        poi_indices
-    };
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        final_pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "floatingXSHiggs", lo, hi, &mut notes);
-    }
-
-    if !final_pois.is_empty() {
-        model.redefine_pois(final_pois)?;
-    }
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "floatingXSHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.unused_mass_poi(125.0)?;
+    b.finish_or_keep_pois()
 }
 
 // --- 4d. rVrF (`rVrFXSHiggs`) ---
 
 fn apply_rvrf(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
+    let mut b = ModelBuilder::new(model, "rVrF");
     let mut rv_range = (-5.0, 15.0);
     let mut rf_range = (-4.0, 8.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po
-            .strip_prefix("RVRange=")
-            .or_else(|| po.strip_prefix("rVRange="))
-        {
-            rv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("RFRange=")
-            .or_else(|| po.strip_prefix("rFRange="))
-        {
-            rf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("rVrF: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("RVRange" | "rVRange", Some(v)) => rv_range = parse_range_pair(v)?,
+            ("RFRange" | "rFRange", Some(v)) => rf_range = parse_range_pair(v)?,
+            _ => b.common_option(po)?,
         }
     }
-
-    let (rv_idx, a1) = ensure_parameter(model, "RV", 1.0, rv_range, false, true)?;
-    let (rf_idx, a2) = ensure_parameter(model, "RF", 1.0, rf_range, false, true)?;
-    if a1 {
-        added_params.push("RV".into());
-    }
-    if a2 {
-        added_params.push("RF".into());
-    }
-
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            if !st.is_signal[i] {
-                st.cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let ch = &st.channel_of[st.cell_bin[i]];
-            let proc_name = &st.cells[i].1;
-            let (prod, _, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-            match prod.as_str() {
-                "ggH" | "ttH" | "bbH" | "tHq" | "tHW" => {
-                    st.cell_yield_scale[i] = YieldScale::Param(rf_idx);
-                    if verbose {
-                        notes.push(format!("{ch}/{proc_name} -> RF"));
-                    }
-                }
-                "qqH" | "WH" | "ZH" | "VH" | "ggZH" => {
-                    st.cell_yield_scale[i] = YieldScale::Param(rv_idx);
-                    if verbose {
-                        notes.push(format!("{ch}/{proc_name} -> RV"));
-                    }
-                }
-                other => {
-                    return Err(format!("rVrF: unknown production mode '{other}'"));
-                }
-            }
-        }
-    }
-
-    let mut pois = vec![rv_idx, rf_idx];
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "rVrF", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "rVrF".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    let rv = b.poi("RV", 1.0, rv_range)?;
+    let rf = b.poi("RF", 1.0, rf_range)?;
+    b.scale_signals(|b, cell| {
+        let fermionic = HiggsMode::of(cell, "13TeV")?.is_fermionic();
+        let (r, name) = if fermionic { (rf, "RF") } else { (rv, "RV") };
+        b.trace(|| format!("{cell} -> {name}"));
+        Ok(YieldScale::Param(r))
+    })?;
+    b.unused_mass_poi(125.0)?;
+    b.finish()
 }
 
 // --- 4e. rWZrZ / rWZ (Custodial W/Z symmetry ratio) ---
@@ -3773,183 +2735,67 @@ fn apply_rwzrz(
     options: &[String],
     single_poi_default: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
+    let mut b = ModelBuilder::new(model, "rWZrZ");
     let mut rwz_range = (0.0, 10.0);
     let mut rz_range = (0.0, 10.0);
     let mut single_poi = single_poi_default;
-    let mut verbose = false;
-    let mut mh_range: Option<(f64, f64)> = None;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po
-            .strip_prefix("RwzRange=")
-            .or_else(|| po.strip_prefix("rWZRange="))
-        {
-            rwz_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("RhzzRange=")
-            .or_else(|| po.strip_prefix("rZRange="))
-        {
-            rz_range = parse_range_pair(v)?;
-        } else if po == "poi=Rwz" {
-            single_poi = true;
-        } else if po == "poi=Rwz,Rhzz" {
-            single_poi = false;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("rWZrZ: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("RwzRange" | "rWZRange", Some(v)) => rwz_range = parse_range_pair(v)?,
+            ("RhzzRange" | "rZRange", Some(v)) => rz_range = parse_range_pair(v)?,
+            ("poi", Some("Rwz")) => single_poi = true,
+            ("poi", Some("Rwz,Rhzz")) => single_poi = false,
+            _ => b.common_option(po)?,
         }
     }
 
-    let (rwz_idx, a1) = ensure_parameter(model, "Rwz", 1.0, rwz_range, false, true)?;
-    let (rz_idx, a2) = ensure_parameter(model, "Rhzz", 1.0, rz_range, false, true)?;
-    if a1 {
-        added_params.push("Rwz".into());
+    b.poi("Rwz", 1.0, rwz_range)?;
+    let r_hzz = b.floating("Rhzz", 1.0, rz_range)?;
+    if !single_poi {
+        b.pois.push(r_hzz);
     }
-    if a2 {
-        added_params.push("Rhzz".into());
-    }
+    let r_hzz = YieldScale::Param(r_hzz);
+    let r_hww = b.scale("Rhww", "Rhzz * Rwz")?;
+    let zero = b.zero()?;
 
-    let helpers = HashMap::new();
-    let (e_hww, a_hww) = compile_named_expr("Rhzz * Rwz", &helpers, model)?;
-    let (s_hww, _) = expr_to_yield_scale(model, "Rhww", e_hww, a_hww)?;
-    let (s_zero, _) = zero_yield_scale(model)?;
-
-    // Check if any signal specifies hww/hzz decay tags
-    let mut has_decay_tags = false;
-    for i in 0..model.cells.len() {
-        if model.is_signal[i] {
-            let ch = &model.channel_of[model.cell_bin[i]];
-            if let Ok((_, Some(_), _)) = parse_higgs_prod_dec(ch, &model.cells[i].1, "13TeV") {
-                has_decay_tags = true;
-                break;
-            }
-        }
-    }
-
-    let (tbl, _) = SmHiggsParams::for_mass_energy(125.0, "13TeV")?;
-    let (e_vbf, a_vbf) = compile_named_expr(
-        &format!(
-            "Rhzz * (Rwz + ({:.15e})) / ({:.15e})",
-            tbl.r_vbf,
-            1.0 + tbl.r_vbf
-        ),
-        &helpers,
-        model,
-    )?;
-    let (e_vh, a_vh) = compile_named_expr(
-        &format!(
-            "Rhzz * (Rwz + ({:.15e})) / ({:.15e})",
-            tbl.r_vh,
-            1.0 + tbl.r_vh
-        ),
-        &helpers,
-        model,
-    )?;
-    let (s_vbf_opt, s_vh_opt) = if !has_decay_tags {
-        (
-            Some(expr_to_yield_scale(model, "RqqH_wz", e_vbf, a_vbf)?.0),
-            Some(expr_to_yield_scale(model, "RVH_wz", e_vh, a_vh)?.0),
-        )
+    // Without hww/hzz tags on any signal, the production mode tells W from Z
+    let has_decay_tags = b.model.is_signal.iter().enumerate().any(|(i, &is_signal)| {
+        let mode = || HiggsMode::of(&Cell::of(b.model, i), "13TeV");
+        is_signal && mode().is_ok_and(|m| m.decay.is_some())
+    });
+    if has_decay_tags {
+        b.scale_signals(|b, cell| {
+            let (scale, text) = match HiggsMode::of(cell, "13TeV")?.decay {
+                Some("hzz") => (r_hzz, "Rhzz"),
+                Some("hww") => (r_hww, "Rhzz * Rwz"),
+                _ => (zero, "0"),
+            };
+            b.trace(|| format!("{cell} -> {text}"));
+            Ok(scale)
+        })?;
     } else {
-        (None, None)
-    };
-
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            if !st.is_signal[i] {
-                st.cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let ch = &st.channel_of[st.cell_bin[i]];
-            let proc_name = &st.cells[i].1;
-            let (prod, decay_opt, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-            if has_decay_tags {
-                match decay_opt.as_deref() {
-                    Some("hzz") => {
-                        st.cell_yield_scale[i] = YieldScale::Param(rz_idx);
-                        if verbose {
-                            notes.push(format!("{ch}/{proc_name} -> Rhzz"));
-                        }
-                    }
-                    Some("hww") => {
-                        st.cell_yield_scale[i] = s_hww;
-                        if verbose {
-                            notes.push(format!("{ch}/{proc_name} -> Rhzz * Rwz"));
-                        }
-                    }
-                    _ => {
-                        st.cell_yield_scale[i] = s_zero;
-                        if verbose {
-                            notes.push(format!("{ch}/{proc_name} -> 0"));
-                        }
-                    }
-                }
-            } else {
-                match prod.as_str() {
-                    "ZH" | "ggZH" => st.cell_yield_scale[i] = YieldScale::Param(rz_idx),
-                    "WH" => st.cell_yield_scale[i] = s_hww,
-                    "qqH" => {
-                        st.cell_yield_scale[i] = s_vbf_opt.ok_or_else(|| {
-                            "rWZrZ: internal error resolving VBF yield scale".to_string()
-                        })?;
-                    }
-                    "VH" => {
-                        st.cell_yield_scale[i] = s_vh_opt.ok_or_else(|| {
-                            "rWZrZ: internal error resolving VH yield scale".to_string()
-                        })?;
-                    }
-                    _ => st.cell_yield_scale[i] = s_zero,
-                }
-            }
-        }
+        let mix = |r: f64| format!("Rhzz * (Rwz + ({r:.15e})) / ({:.15e})", 1.0 + r);
+        let (table, _) = SmHiggsParams::for_mass_energy(125.0, "13TeV")?;
+        let r_vbf = b.scale("RqqH_wz", &mix(table.r_vbf))?;
+        let r_vh = b.scale("RVH_wz", &mix(R_VH))?;
+        b.scale_signals(|_, cell| {
+            Ok(match HiggsMode::of(cell, "13TeV")?.prod {
+                "ZH" | "ggZH" => r_hzz,
+                "WH" => r_hww,
+                "qqH" => r_vbf,
+                "VH" => r_vh,
+                _ => zero,
+            })
+        })?;
     }
-
-    let mut pois = if single_poi {
-        vec![rwz_idx]
-    } else {
-        vec![rwz_idx, rz_idx]
-    };
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "rWZrZ", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "rWZrZ".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.unused_mass_poi(125.0)?;
+    b.finish()
 }
 
 // ===========================================================================
 // 5. STXS-to-EFT / SMEFT Models (`stxs_eft`, `STXStoEFTModel`, `STXStoSMEFTModel`)
 // ===========================================================================
 
-#[derive(Debug, Clone)]
 struct EftPoiSpec {
     name: String,
     initial: f64,
@@ -3958,7 +2804,8 @@ struct EftPoiSpec {
     exponent: i32,
 }
 
-#[derive(Debug, Clone, Default)]
+/// `1 + sum_j A_j c_j + sum_{j <= k} B_jk c_j c_k` in the Wilson coefficients `c`.
+#[derive(Clone, Default)]
 struct EftPoly {
     /// Linear terms `A_j` indexed by Wilson coefficient name.
     linear: Vec<(String, f64)>,
@@ -3966,17 +2813,10 @@ struct EftPoly {
     quadratic: Vec<(String, String, f64)>,
 }
 
-#[derive(Debug, Clone)]
-struct EftBinEntry {
-    pattern: String,
-    poly: EftPoly,
-}
-
-#[derive(Debug, Clone)]
 struct EftParametrization {
     pois: Vec<EftPoiSpec>,
-    /// Direct per-bin scaling entries (`mu_i = 1 + A c + B c c`), matched against `channel/process`.
-    bins: Vec<EftBinEntry>,
+    /// Direct per-bin scaling entries (`mu_i = 1 + A c + B c c`), by a pattern for `channel/process`.
+    bins: Vec<(String, EftPoly)>,
     /// Optional factorized production scaling (`prod_key -> EftPoly`).
     production: HashMap<String, EftPoly>,
     /// Optional factorized decay scaling (`decay_key -> EftPoly`).
@@ -3986,30 +2826,28 @@ struct EftParametrization {
 }
 
 impl EftPoly {
+    /// The polynomial in the POIs, which are `scale_of` times smaller than the Wilson coefficients.
     fn to_formula(
         &self,
         scale_of: &HashMap<String, f64>,
         include_quad: bool,
     ) -> Result<String, String> {
+        let scale = |kind: &str, poi: &str| {
+            scale_of
+                .get(poi)
+                .copied()
+                .ok_or_else(|| format!("STXS/EFT: {kind} term references undeclared POI '{poi}'"))
+        };
         let mut terms = vec!["1.0".to_string()];
         for (p, a) in &self.linear {
-            let s = *scale_of
-                .get(p)
-                .ok_or_else(|| format!("STXS/EFT: linear term references undeclared POI '{p}'"))?;
-            let eff = a * s;
+            let eff = a * scale("linear", p)?;
             if eff != 0.0 {
                 terms.push(format!("({eff:.15e})*{p}"));
             }
         }
         if include_quad {
             for (p1, p2, b) in &self.quadratic {
-                let s1 = *scale_of.get(p1).ok_or_else(|| {
-                    format!("STXS/EFT: quadratic term references undeclared POI '{p1}'")
-                })?;
-                let s2 = *scale_of.get(p2).ok_or_else(|| {
-                    format!("STXS/EFT: quadratic term references undeclared POI '{p2}'")
-                })?;
-                let eff = b * s1 * s2;
+                let eff = b * scale("quadratic", p1)? * scale("quadratic", p2)?;
                 if eff != 0.0 {
                     terms.push(format!("({eff:.15e})*{p1}*{p2}"));
                 }
@@ -4027,328 +2865,238 @@ impl EftPoly {
         poi_names: &[String],
         include_quad: bool,
     ) -> EftPoly {
-        fn lin_map(poly: &EftPoly) -> HashMap<&str, f64> {
-            let mut m = HashMap::new();
-            for (k, v) in &poly.linear {
-                *m.entry(k.as_str()).or_insert(0.0) += *v;
+        fn ordered<'p>(a: &'p str, b: &'p str) -> (&'p str, &'p str) {
+            if a <= b {
+                (a, b)
+            } else {
+                (b, a)
             }
-            m
         }
-        fn quad_map(poly: &EftPoly) -> HashMap<(&str, &str), f64> {
-            let mut m = HashMap::new();
-            for (k1, k2, v) in &poly.quadratic {
-                let key = if k1 <= k2 {
-                    (k1.as_str(), k2.as_str())
-                } else {
-                    (k2.as_str(), k1.as_str())
-                };
-                *m.entry(key).or_insert(0.0) += *v;
+        /// The sum of the coefficients of every key.
+        fn collect<K: Eq + Hash>(terms: impl Iterator<Item = (K, f64)>) -> HashMap<K, f64> {
+            let mut sums = HashMap::new();
+            for (key, coefficient) in terms {
+                *sums.entry(key).or_insert(0.0) += coefficient;
             }
-            m
+            sums
         }
 
-        let ap = lin_map(prod);
-        let ad = lin_map(dec);
-        let at = lin_map(tot);
+        let polys = [prod, dec, tot];
+        let linear_terms = polys.map(|p| collect(p.linear.iter().map(|(k, a)| (k.as_str(), *a))));
+        // `A` of production, decay and total width for every POI
+        let first_order: Vec<[f64; 3]> = poi_names
+            .iter()
+            .map(|p| [0, 1, 2].map(|i| linear_terms[i].get(p.as_str()).copied().unwrap_or(0.0)))
+            .collect();
 
-        let mut linear = Vec::new();
-        for p in poi_names {
-            let ps = p.as_str();
-            let a = ap.get(ps).copied().unwrap_or(0.0) + ad.get(ps).copied().unwrap_or(0.0)
-                - at.get(ps).copied().unwrap_or(0.0);
+        let mut expanded = EftPoly::default();
+        for (name, [ap, ad, at]) in poi_names.iter().zip(&first_order) {
+            let a = ap + ad - at;
             if a.abs() > 1e-15 {
-                linear.push((p.clone(), a));
+                expanded.linear.push((name.clone(), a));
             }
         }
-
-        let mut quadratic = Vec::new();
-        if include_quad {
-            let bp = quad_map(prod);
-            let bd = quad_map(dec);
-            let bt = quad_map(tot);
-            for i in 0..poi_names.len() {
-                let pi = poi_names[i].as_str();
-                let api = ap.get(pi).copied().unwrap_or(0.0);
-                let adi = ad.get(pi).copied().unwrap_or(0.0);
-                let ati = at.get(pi).copied().unwrap_or(0.0);
-                for j in i..poi_names.len() {
-                    let pj = poi_names[j].as_str();
-                    let key = if pi <= pj { (pi, pj) } else { (pj, pi) };
-                    let b_direct = bp.get(&key).copied().unwrap_or(0.0)
-                        + bd.get(&key).copied().unwrap_or(0.0)
-                        - bt.get(&key).copied().unwrap_or(0.0);
-                    let b_cross = if i == j {
-                        api * adi - api * ati - adi * ati + ati * ati
-                    } else {
-                        let apj = ap.get(pj).copied().unwrap_or(0.0);
-                        let adj = ad.get(pj).copied().unwrap_or(0.0);
-                        let atj = at.get(pj).copied().unwrap_or(0.0);
-                        api * adj + apj * adi - api * atj - apj * ati - adi * atj - adj * ati
-                            + 2.0 * ati * atj
-                    };
-                    let b = b_direct + b_cross;
-                    if b.abs() > 1e-15 {
-                        quadratic.push((poi_names[i].clone(), poi_names[j].clone(), b));
-                    }
+        if !include_quad {
+            return expanded;
+        }
+        let quadratic_terms =
+            polys.map(|p| collect(p.quadratic.iter().map(|(k1, k2, b)| (ordered(k1, k2), *b))));
+        for (i, name_i) in poi_names.iter().enumerate() {
+            let [api, adi, ati] = first_order[i];
+            for (j, name_j) in poi_names.iter().enumerate().skip(i) {
+                let key = ordered(name_i, name_j);
+                let [bp, bd, bt] =
+                    [0, 1, 2].map(|i| quadratic_terms[i].get(&key).copied().unwrap_or(0.0));
+                let cross = if i == j {
+                    api * adi - api * ati - adi * ati + ati * ati
+                } else {
+                    let [apj, adj, atj] = first_order[j];
+                    api * adj + apj * adi - api * atj - apj * ati - adi * atj - adj * ati
+                        + 2.0 * ati * atj
+                };
+                let b = (bp + bd - bt) + cross;
+                if b.abs() > 1e-15 {
+                    expanded.quadratic.push((name_i.clone(), name_j.clone(), b));
                 }
             }
         }
-        EftPoly { linear, quadratic }
+        expanded
     }
 }
 
+/// The linear and the quadratic terms of an [`EftPoly`] of the built-in table.
+type PresetPoly<'a> = (&'a [(&'a str, f64)], &'a [(&'a str, &'a str, f64)]);
+
+/// The Warsaw-basis POIs of the built-in table: name, bound on `|c|`, exponent.
+const EFT_PRESET_POIS: [(&str, f64, i32); 6] = [
+    ("cHG", 5.0, 2),
+    ("cHW", 5.0, 1),
+    ("cHB", 5.0, 1),
+    ("cHbox", 10.0, 0),
+    ("cuH", 10.0, 0),
+    ("cdH", 10.0, 0),
+];
+
+const EFT_PRESET_PRODUCTION: [(&str, PresetPoly); 6] = [
+    (
+        "ggH",
+        (
+            &[("cHG", 19.6), ("cHbox", 0.12), ("cuH", -0.125)],
+            &[
+                ("cHG", "cHG", 96.0),
+                ("cHG", "cuH", -1.22),
+                ("cuH", "cuH", 0.004),
+            ],
+        ),
+    ),
+    (
+        "qqH",
+        (
+            &[("cHW", 1.85), ("cHB", 0.42), ("cHbox", 0.12)],
+            &[
+                ("cHW", "cHW", 0.92),
+                ("cHW", "cHB", 0.31),
+                ("cHB", "cHB", 0.08),
+            ],
+        ),
+    ),
+    (
+        "WH",
+        (&[("cHW", 2.90), ("cHbox", 0.12)], &[("cHW", "cHW", 2.15)]),
+    ),
+    (
+        "ZH",
+        (
+            &[("cHW", 2.20), ("cHB", 0.85), ("cHbox", 0.12)],
+            &[
+                ("cHW", "cHW", 1.35),
+                ("cHW", "cHB", 0.72),
+                ("cHB", "cHB", 0.24),
+            ],
+        ),
+    ),
+    (
+        "VH",
+        (
+            &[("cHW", 2.60), ("cHB", 0.35), ("cHbox", 0.12)],
+            &[("cHW", "cHW", 1.75)],
+        ),
+    ),
+    (
+        "ttH",
+        (
+            &[("cuH", -0.122), ("cHG", 1.40), ("cHbox", 0.12)],
+            &[("cuH", "cuH", 0.0038), ("cHG", "cHG", 1.80)],
+        ),
+    ),
+];
+
+const EFT_PRESET_DECAY: [(&str, PresetPoly); 6] = [
+    (
+        "hgg",
+        (
+            &[("cHW", -2.10), ("cHB", -7.05), ("cHbox", 0.12)],
+            &[
+                ("cHW", "cHW", 1.15),
+                ("cHW", "cHB", 7.40),
+                ("cHB", "cHB", 12.5),
+            ],
+        ),
+    ),
+    (
+        "hzz",
+        (
+            &[("cHW", -0.45), ("cHB", -0.18), ("cHbox", 0.12)],
+            &[("cHW", "cHW", 0.09)],
+        ),
+    ),
+    (
+        "hww",
+        (&[("cHW", -0.58), ("cHbox", 0.12)], &[("cHW", "cHW", 0.11)]),
+    ),
+    (
+        "hbb",
+        (&[("cdH", -4.80), ("cHbox", 0.12)], &[("cdH", "cdH", 5.76)]),
+    ),
+    ("htt", (&[("cHbox", 0.12)], &[])),
+    (
+        "hgluglu",
+        (
+            &[("cHG", 19.6), ("cuH", -0.125), ("cHbox", 0.12)],
+            &[("cHG", "cHG", 96.0)],
+        ),
+    ),
+];
+
+const EFT_PRESET_TOTAL_WIDTH: PresetPoly = (
+    &[
+        ("cHG", 1.61),
+        ("cHW", -0.14),
+        ("cHB", -0.02),
+        ("cdH", -2.80),
+        ("cHbox", 0.12),
+    ],
+    &[("cHG", "cHG", 7.86), ("cdH", "cdH", 3.35)],
+);
+
+const EFT_PRESET_STAGE1_2_BINS: [(&str, PresetPoly); 5] = [
+    (
+        ".*/ggH_0J.*",
+        (
+            &[("cHG", 19.6), ("cuH", -0.125), ("cHbox", 0.12)],
+            &[("cHG", "cHG", 96.0)],
+        ),
+    ),
+    (
+        ".*/ggH_1J.*",
+        (
+            &[("cHG", 19.8), ("cuH", -0.122), ("cHbox", 0.12)],
+            &[("cHG", "cHG", 98.0)],
+        ),
+    ),
+    (
+        ".*/ggH_GE2J.*",
+        (
+            &[("cHG", 20.4), ("cuH", -0.118), ("cHbox", 0.12)],
+            &[("cHG", "cHG", 104.0)],
+        ),
+    ),
+    (
+        ".*/ggH_PTH_GT200.*",
+        (
+            &[("cHG", 24.5), ("cuH", -0.105), ("cHbox", 0.12)],
+            &[("cHG", "cHG", 150.0)],
+        ),
+    ),
+    (
+        ".*/qqH_GE2J.*",
+        (
+            &[("cHW", 2.30), ("cHB", 0.55), ("cHbox", 0.12)],
+            &[("cHW", "cHW", 1.45)],
+        ),
+    ),
+];
+
 fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
-    let pois = vec![
-        EftPoiSpec {
-            name: "cHG".into(),
-            initial: 0.0,
-            bounds: (-5.0, 5.0),
-            exponent: 2,
-        },
-        EftPoiSpec {
-            name: "cHW".into(),
-            initial: 0.0,
-            bounds: (-5.0, 5.0),
-            exponent: 1,
-        },
-        EftPoiSpec {
-            name: "cHB".into(),
-            initial: 0.0,
-            bounds: (-5.0, 5.0),
-            exponent: 1,
-        },
-        EftPoiSpec {
-            name: "cHbox".into(),
-            initial: 0.0,
-            bounds: (-10.0, 10.0),
-            exponent: 0,
-        },
-        EftPoiSpec {
-            name: "cuH".into(),
-            initial: 0.0,
-            bounds: (-10.0, 10.0),
-            exponent: 0,
-        },
-        EftPoiSpec {
-            name: "cdH".into(),
-            initial: 0.0,
-            bounds: (-10.0, 10.0),
-            exponent: 0,
-        },
-    ];
-    let mut production = HashMap::new();
-    production.insert(
-        "ggH".into(),
+    fn poly(&(linear, quadratic): &PresetPoly) -> EftPoly {
         EftPoly {
-            linear: vec![
-                ("cHG".into(), 19.6),
-                ("cHbox".into(), 0.12),
-                ("cuH".into(), -0.125),
-            ],
-            quadratic: vec![
-                ("cHG".into(), "cHG".into(), 96.0),
-                ("cHG".into(), "cuH".into(), -1.22),
-                ("cuH".into(), "cuH".into(), 0.004),
-            ],
-        },
-    );
-    production.insert(
-        "qqH".into(),
-        EftPoly {
-            linear: vec![
-                ("cHW".into(), 1.85),
-                ("cHB".into(), 0.42),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![
-                ("cHW".into(), "cHW".into(), 0.92),
-                ("cHW".into(), "cHB".into(), 0.31),
-                ("cHB".into(), "cHB".into(), 0.08),
-            ],
-        },
-    );
-    production.insert(
-        "WH".into(),
-        EftPoly {
-            linear: vec![("cHW".into(), 2.90), ("cHbox".into(), 0.12)],
-            quadratic: vec![("cHW".into(), "cHW".into(), 2.15)],
-        },
-    );
-    production.insert(
-        "ZH".into(),
-        EftPoly {
-            linear: vec![
-                ("cHW".into(), 2.20),
-                ("cHB".into(), 0.85),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![
-                ("cHW".into(), "cHW".into(), 1.35),
-                ("cHW".into(), "cHB".into(), 0.72),
-                ("cHB".into(), "cHB".into(), 0.24),
-            ],
-        },
-    );
-    production.insert(
-        "VH".into(),
-        EftPoly {
-            linear: vec![
-                ("cHW".into(), 2.60),
-                ("cHB".into(), 0.35),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![("cHW".into(), "cHW".into(), 1.75)],
-        },
-    );
-    production.insert(
-        "ttH".into(),
-        EftPoly {
-            linear: vec![
-                ("cuH".into(), -0.122),
-                ("cHG".into(), 1.40),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![
-                ("cuH".into(), "cuH".into(), 0.0038),
-                ("cHG".into(), "cHG".into(), 1.80),
-            ],
-        },
-    );
-
-    let mut decay = HashMap::new();
-    decay.insert(
-        "hgg".into(),
-        EftPoly {
-            linear: vec![
-                ("cHW".into(), -2.10),
-                ("cHB".into(), -7.05),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![
-                ("cHW".into(), "cHW".into(), 1.15),
-                ("cHW".into(), "cHB".into(), 7.40),
-                ("cHB".into(), "cHB".into(), 12.5),
-            ],
-        },
-    );
-    decay.insert(
-        "hzz".into(),
-        EftPoly {
-            linear: vec![
-                ("cHW".into(), -0.45),
-                ("cHB".into(), -0.18),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![("cHW".into(), "cHW".into(), 0.09)],
-        },
-    );
-    decay.insert(
-        "hww".into(),
-        EftPoly {
-            linear: vec![("cHW".into(), -0.58), ("cHbox".into(), 0.12)],
-            quadratic: vec![("cHW".into(), "cHW".into(), 0.11)],
-        },
-    );
-    decay.insert(
-        "hbb".into(),
-        EftPoly {
-            linear: vec![("cdH".into(), -4.80), ("cHbox".into(), 0.12)],
-            quadratic: vec![("cdH".into(), "cdH".into(), 5.76)],
-        },
-    );
-    decay.insert(
-        "htt".into(),
-        EftPoly {
-            linear: vec![("cHbox".into(), 0.12)],
-            quadratic: Vec::new(),
-        },
-    );
-    decay.insert(
-        "hgluglu".into(),
-        EftPoly {
-            linear: vec![
-                ("cHG".into(), 19.6),
-                ("cuH".into(), -0.125),
-                ("cHbox".into(), 0.12),
-            ],
-            quadratic: vec![("cHG".into(), "cHG".into(), 96.0)],
-        },
-    );
-
-    let total_width = Some(EftPoly {
-        linear: vec![
-            ("cHG".into(), 1.61),
-            ("cHW".into(), -0.14),
-            ("cHB".into(), -0.02),
-            ("cdH".into(), -2.80),
-            ("cHbox".into(), 0.12),
-        ],
-        quadratic: vec![
-            ("cHG".into(), "cHG".into(), 7.86),
-            ("cdH".into(), "cdH".into(), 3.35),
-        ],
-    });
-
-    let mut bins = Vec::new();
-    match name.to_ascii_lowercase().as_str() {
-        "illustrative" | "stage0_smeft" | "stage0" => {}
-        "illustrative_stage1_2" | "stage1_2_smeft" | "stage1_2" => {
-            bins.push(EftBinEntry {
-                pattern: ".*/ggH_0J.*".into(),
-                poly: EftPoly {
-                    linear: vec![
-                        ("cHG".into(), 19.6),
-                        ("cuH".into(), -0.125),
-                        ("cHbox".into(), 0.12),
-                    ],
-                    quadratic: vec![("cHG".into(), "cHG".into(), 96.0)],
-                },
-            });
-            bins.push(EftBinEntry {
-                pattern: ".*/ggH_1J.*".into(),
-                poly: EftPoly {
-                    linear: vec![
-                        ("cHG".into(), 19.8),
-                        ("cuH".into(), -0.122),
-                        ("cHbox".into(), 0.12),
-                    ],
-                    quadratic: vec![("cHG".into(), "cHG".into(), 98.0)],
-                },
-            });
-            bins.push(EftBinEntry {
-                pattern: ".*/ggH_GE2J.*".into(),
-                poly: EftPoly {
-                    linear: vec![
-                        ("cHG".into(), 20.4),
-                        ("cuH".into(), -0.118),
-                        ("cHbox".into(), 0.12),
-                    ],
-                    quadratic: vec![("cHG".into(), "cHG".into(), 104.0)],
-                },
-            });
-            bins.push(EftBinEntry {
-                pattern: ".*/ggH_PTH_GT200.*".into(),
-                poly: EftPoly {
-                    linear: vec![
-                        ("cHG".into(), 24.5),
-                        ("cuH".into(), -0.105),
-                        ("cHbox".into(), 0.12),
-                    ],
-                    quadratic: vec![("cHG".into(), "cHG".into(), 150.0)],
-                },
-            });
-            bins.push(EftBinEntry {
-                pattern: ".*/qqH_GE2J.*".into(),
-                poly: EftPoly {
-                    linear: vec![
-                        ("cHW".into(), 2.30),
-                        ("cHB".into(), 0.55),
-                        ("cHbox".into(), 0.12),
-                    ],
-                    quadratic: vec![("cHW".into(), "cHW".into(), 1.45)],
-                },
-            });
+            linear: linear.iter().map(|&(p, a)| (p.into(), a)).collect(),
+            quadratic: quadratic
+                .iter()
+                .map(|&(p1, p2, b)| (p1.into(), p2.into(), b))
+                .collect(),
         }
+    }
+    fn named<C: FromIterator<(String, EftPoly)>>(polys: &[(&str, PresetPoly)]) -> C {
+        polys
+            .iter()
+            .map(|(key, p)| (key.to_string(), poly(p)))
+            .collect()
+    }
+
+    let bins = match name.to_ascii_lowercase().as_str() {
+        "illustrative" | "stage0_smeft" | "stage0" => Vec::new(),
+        "illustrative_stage1_2" | "stage1_2_smeft" | "stage1_2" => named(&EFT_PRESET_STAGE1_2_BINS),
         other => {
             return Err(format!(
                 "STXS/EFT: unknown built-in illustrative SMEFT preset '{other}' \
@@ -4356,190 +3104,153 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
                  SMEFT or HEL-basis STXStoEFTModel supply an explicit paramFile=<file.toml|json>)"
             ));
         }
-    }
-
+    };
+    let pois = EFT_PRESET_POIS.map(|(name, bound, exponent)| EftPoiSpec {
+        name: name.into(),
+        initial: 0.0,
+        bounds: (-bound, bound),
+        exponent,
+    });
     Ok(EftParametrization {
-        pois,
+        pois: pois.into(),
         bins,
-        production,
-        decay,
-        total_width,
+        production: named(&EFT_PRESET_PRODUCTION),
+        decay: named(&EFT_PRESET_DECAY),
+        total_width: Some(poly(&EFT_PRESET_TOTAL_WIDTH)),
+    })
+}
+
+type JsonMap = serde_json::Map<String, Value>;
+
+/// The value of the first of `keys` that is there.
+fn first_of<'v>(obj: &'v JsonMap, keys: [&str; 2]) -> Option<&'v Value> {
+    keys.into_iter().find_map(|key| obj.get(key))
+}
+
+fn parse_eft_poly(obj: &JsonMap) -> Result<EftPoly, String> {
+    let mut poly = EftPoly::default();
+    if let Some(linear) = first_of(obj, ["linear", "A"]) {
+        let terms = linear
+            .as_object()
+            .ok_or("STXS/EFT: 'linear' must be a map of {poi: coeff}")?;
+        for (poi, v) in terms {
+            let a = v
+                .as_f64()
+                .ok_or_else(|| format!("STXS/EFT: non-numeric linear coeff for '{poi}'"))?;
+            poly.linear.push((poi.clone(), a));
+        }
+    }
+    match first_of(obj, ["quadratic", "B"]) {
+        None => {}
+        // `{"p1*p2": coeff}`, with `p` for `p*p`
+        Some(Value::Object(terms)) => {
+            for (key, v) in terms {
+                let b = v
+                    .as_f64()
+                    .ok_or_else(|| format!("STXS/EFT: non-numeric quadratic coeff for '{key}'"))?;
+                let separator = ['*', ':', ','].into_iter().find(|&c| key.contains(c));
+                let (p1, p2) = separator
+                    .and_then(|c| key.split_once(c))
+                    .unwrap_or((key, key));
+                poly.quadratic.push((p1.trim().into(), p2.trim().into(), b));
+            }
+        }
+        // `[["p1", "p2", coeff], ...]`
+        Some(Value::Array(terms)) => {
+            for term in terms {
+                let triple = term
+                    .as_array()
+                    .ok_or("STXS/EFT: quadratic array items must be [p1, p2, coeff]")?;
+                let [p1, p2, b] = triple.as_slice() else {
+                    return Err(
+                        "STXS/EFT: quadratic entry must have 3 elements [p1, p2, coeff]".into(),
+                    );
+                };
+                let p1 = p1.as_str().ok_or("STXS/EFT: quadratic p1 must be string")?;
+                let p2 = p2.as_str().ok_or("STXS/EFT: quadratic p2 must be string")?;
+                let b = b
+                    .as_f64()
+                    .ok_or("STXS/EFT: quadratic coeff must be number")?;
+                poly.quadratic.push((p1.into(), p2.into(), b));
+            }
+        }
+        Some(_) => return Err("STXS/EFT: 'quadratic' must be an object or array".into()),
+    }
+    Ok(poly)
+}
+
+fn parse_eft_poi(idx: usize, value: &Value) -> Result<EftPoiSpec, String> {
+    let p = value
+        .as_object()
+        .ok_or_else(|| format!("STXS/EFT: poi[{idx}] must be an object"))?;
+    let name = p
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("STXS/EFT: poi[{idx}] missing 'name'"))?;
+    let bound = |v: &Value, side: &str| {
+        v.as_f64()
+            .or_else(|| v.as_str().and_then(|s| parse_f64_or_inf(s).ok()))
+            .ok_or_else(|| format!("STXS/EFT: bad {side} bound for {name}"))
+    };
+    let bounds = match p.get("bounds").and_then(Value::as_array).map(Vec::as_slice) {
+        None => (-10.0, 10.0),
+        Some([lo, hi]) => (bound(lo, "lower")?, bound(hi, "upper")?),
+        Some(_) => return Err(format!("STXS/EFT: poi[{idx}] bounds must have 2 entries")),
+    };
+    Ok(EftPoiSpec {
+        name: name.to_string(),
+        initial: p.get("initial").and_then(Value::as_f64).unwrap_or(0.0),
+        bounds,
+        exponent: p.get("exponent").and_then(Value::as_i64).unwrap_or(0) as i32,
     })
 }
 
 fn load_eft_parametrization(path: &Path) -> Result<EftParametrization, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("STXS/EFT: failed to read {}: {e}", path.display()))?;
-    let root: Value = if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
-    {
-        let tbl: toml::Table = text
-            .parse()
-            .map_err(|e| format!("STXS/EFT: invalid TOML in {}: {e}", path.display()))?;
-        toml_to_json(&toml::Value::Table(tbl))?
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|e| format!("STXS/EFT: invalid JSON in {}: {e}", path.display()))?
-    };
-    parse_eft_json(&root)
-}
+    let root = load_json_or_toml(path, "STXS/EFT")?;
+    let obj = root
+        .as_object()
+        .ok_or("STXS/EFT parameterization must be a JSON object / TOML table")?;
 
-fn parse_eft_poly(obj: &serde_json::Map<String, Value>) -> Result<EftPoly, String> {
-    let mut linear = Vec::new();
-    if let Some(lin_v) = obj.get("linear").or_else(|| obj.get("A")) {
-        let m = lin_v
-            .as_object()
-            .ok_or_else(|| "STXS/EFT: 'linear' must be a map of {poi: coeff}".to_string())?;
-        for (k, v) in m {
-            let val = v
-                .as_f64()
-                .ok_or_else(|| format!("STXS/EFT: non-numeric linear coeff for '{k}'"))?;
-            linear.push((k.clone(), val));
-        }
-    }
-    let mut quadratic = Vec::new();
-    if let Some(quad_v) = obj.get("quadratic").or_else(|| obj.get("B")) {
-        if let Some(m) = quad_v.as_object() {
-            for (k, v) in m {
-                let val = v
-                    .as_f64()
-                    .ok_or_else(|| format!("STXS/EFT: non-numeric quadratic coeff for '{k}'"))?;
-                let (p1, p2) = k
-                    .split_once('*')
-                    .or_else(|| k.split_once(':'))
-                    .or_else(|| k.split_once(','))
-                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-                    .unwrap_or_else(|| (k.trim().to_string(), k.trim().to_string()));
-                quadratic.push((p1, p2, val));
-            }
-        } else if let Some(arr) = quad_v.as_array() {
-            for entry in arr {
-                let triple = entry.as_array().ok_or_else(|| {
-                    "STXS/EFT: quadratic array items must be [p1, p2, coeff]".to_string()
-                })?;
-                if triple.len() != 3 {
-                    return Err(
-                        "STXS/EFT: quadratic entry must have 3 elements [p1, p2, coeff]".into(),
-                    );
-                }
-                let p1 = triple[0]
-                    .as_str()
-                    .ok_or_else(|| "STXS/EFT: quadratic p1 must be string".to_string())?;
-                let p2 = triple[1]
-                    .as_str()
-                    .ok_or_else(|| "STXS/EFT: quadratic p2 must be string".to_string())?;
-                let val = triple[2]
-                    .as_f64()
-                    .ok_or_else(|| "STXS/EFT: quadratic coeff must be number".to_string())?;
-                quadratic.push((p1.to_string(), p2.to_string(), val));
-            }
-        } else {
-            return Err("STXS/EFT: 'quadratic' must be an object or array".into());
-        }
-    }
-    Ok(EftPoly { linear, quadratic })
-}
-
-fn parse_eft_json(root: &Value) -> Result<EftParametrization, String> {
-    let obj = root.as_object().ok_or_else(|| {
-        "STXS/EFT parameterization must be a JSON object / TOML table".to_string()
-    })?;
-
-    let mut pois = Vec::new();
-    let poi_arr = obj
-        .get("poi")
-        .or_else(|| obj.get("pois"))
+    let pois = first_of(obj, ["poi", "pois"])
         .and_then(Value::as_array)
-        .ok_or_else(|| "STXS/EFT parameterization requires 'poi' / 'pois' array".to_string())?;
-    for (idx, pv) in poi_arr.iter().enumerate() {
-        let p = pv
-            .as_object()
-            .ok_or_else(|| format!("STXS/EFT: poi[{idx}] must be an object"))?;
-        let name = p
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("STXS/EFT: poi[{idx}] missing 'name'"))?
-            .to_string();
-        let initial = p.get("initial").and_then(Value::as_f64).unwrap_or(0.0);
-        let bounds = if let Some(b) = p.get("bounds").and_then(Value::as_array) {
-            if b.len() != 2 {
-                return Err(format!("STXS/EFT: poi[{idx}] bounds must have 2 entries"));
-            }
-            let lo = b[0]
-                .as_f64()
-                .or_else(|| b[0].as_str().and_then(|s| parse_f64_or_inf(s).ok()))
-                .ok_or_else(|| format!("STXS/EFT: bad lower bound for {name}"))?;
-            let hi = b[1]
-                .as_f64()
-                .or_else(|| b[1].as_str().and_then(|s| parse_f64_or_inf(s).ok()))
-                .ok_or_else(|| format!("STXS/EFT: bad upper bound for {name}"))?;
-            (lo, hi)
-        } else {
-            (-10.0, 10.0)
-        };
-        let exponent = p.get("exponent").and_then(Value::as_i64).unwrap_or(0) as i32;
-        pois.push(EftPoiSpec {
-            name,
-            initial,
-            bounds,
-            exponent,
-        });
-    }
+        .ok_or("STXS/EFT parameterization requires 'poi' / 'pois' array")?
+        .iter()
+        .enumerate()
+        .map(|(idx, value)| parse_eft_poi(idx, value))
+        .collect::<Result<_, _>>()?;
 
     let mut bins = Vec::new();
-    if let Some(arr) = obj
-        .get("bin")
-        .or_else(|| obj.get("bins"))
-        .and_then(Value::as_array)
-    {
-        for (idx, bv) in arr.iter().enumerate() {
-            let b = bv
-                .as_object()
-                .ok_or_else(|| format!("STXS/EFT: bin[{idx}] must be an object"))?;
-            let pattern = b
-                .get("pattern")
-                .or_else(|| b.get("process"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("STXS/EFT: bin[{idx}] missing 'pattern'"))?
-                .to_string();
-            let poly = parse_eft_poly(b)?;
-            bins.push(EftBinEntry { pattern, poly });
-        }
+    let bin_values = first_of(obj, ["bin", "bins"]).and_then(Value::as_array);
+    for (idx, value) in bin_values.into_iter().flatten().enumerate() {
+        let bin = value
+            .as_object()
+            .ok_or_else(|| format!("STXS/EFT: bin[{idx}] must be an object"))?;
+        let pattern = first_of(bin, ["pattern", "process"])
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("STXS/EFT: bin[{idx}] missing 'pattern'"))?;
+        bins.push((pattern.to_string(), parse_eft_poly(bin)?));
     }
 
-    let mut production = HashMap::new();
-    if let Some(pm) = obj.get("production").and_then(Value::as_object) {
-        for (k, v) in pm {
-            let sub = v
-                .as_object()
-                .ok_or_else(|| format!("STXS/EFT: production.{k} must be an object"))?;
-            production.insert(k.clone(), parse_eft_poly(sub)?);
-        }
-    }
-
-    let mut decay = HashMap::new();
-    if let Some(dm) = obj.get("decay").and_then(Value::as_object) {
-        for (k, v) in dm {
-            let sub = v
-                .as_object()
-                .ok_or_else(|| format!("STXS/EFT: decay.{k} must be an object"))?;
-            decay.insert(k.clone(), parse_eft_poly(sub)?);
-        }
-    }
-
-    let total_width = if let Some(tw) = obj.get("total_width").and_then(Value::as_object) {
-        Some(parse_eft_poly(tw)?)
-    } else {
-        None
+    let polys_of = |key: &str| -> Result<HashMap<String, EftPoly>, String> {
+        let polys = obj.get(key).and_then(Value::as_object);
+        polys
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let poly = v
+                    .as_object()
+                    .ok_or_else(|| format!("STXS/EFT: {key}.{k} must be an object"))?;
+                Ok((k.clone(), parse_eft_poly(poly)?))
+            })
+            .collect()
     };
-
+    let total_width = obj.get("total_width").and_then(Value::as_object);
     Ok(EftParametrization {
         pois,
         bins,
-        production,
-        decay,
-        total_width,
+        production: polys_of("production")?,
+        decay: polys_of("decay")?,
+        total_width: total_width.map(parse_eft_poly).transpose()?,
     })
 }
 
@@ -4548,80 +3259,39 @@ fn apply_stxs_eft(
     options: &[String],
     is_hel: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut param_file: Option<String> = None;
-    let mut preset_name: Option<String> = None;
-    let mut linear_only = false;
+    let mut b = ModelBuilder::new(model, "STXS/EFT");
+    let mut param_file: Option<&str> = None;
+    let mut preset: Option<&str> = None;
+    let mut include_quad = true;
     let mut expand_equations = false;
-    let mut active_pois_filter: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
+    let mut selected_pois: Option<Vec<String>> = None;
     let mut do_bru = false;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "linear_only=1"
-            || po == "linear_only=true"
-            || po == "linear_only"
-            || po == "linearOnly=1"
-        {
-            linear_only = true;
-        } else if po == "linear_only=0"
-            || po == "linear_only=false"
-            || po == "linquad_only=1"
-            || po == "linquad_only=true"
-            || po == "linquad_only"
-            || po == "linearOnly=0"
-        {
-            linear_only = false;
-        } else if po == "linquad_only=0" {
-            linear_only = true;
-        } else if po == "expand_equations=1" || po == "expand_equations=true" {
-            expand_equations = true;
-        } else if po == "expand_equations=0" || po == "expand_equations=false" {
-            expand_equations = false;
-        } else if let Some(v) = po
-            .strip_prefix("paramFile=")
-            .or_else(|| po.strip_prefix("parametrisation="))
-            .or_else(|| po.strip_prefix("parameterisation="))
-        {
-            if Path::new(v).exists() || v.ends_with(".json") || v.ends_with(".toml") {
-                param_file = Some(v.to_string());
-            } else {
-                preset_name = Some(v.to_string());
+        match split_option(po) {
+            ("linear_only", None | Some("1" | "true"))
+            | ("linearOnly", Some("1"))
+            | ("linquad_only", Some("0")) => include_quad = false,
+            ("linear_only", Some("0" | "false"))
+            | ("linearOnly", Some("0"))
+            | ("linquad_only", None | Some("1" | "true")) => include_quad = true,
+            ("expand_equations", Some("1" | "true")) => expand_equations = true,
+            ("expand_equations", Some("0" | "false")) => expand_equations = false,
+            ("paramFile" | "parametrisation" | "parameterisation", Some(v)) => {
+                if Path::new(v).exists() || v.ends_with(".json") || v.ends_with(".toml") {
+                    param_file = Some(v);
+                } else {
+                    preset = Some(v);
+                }
             }
-        } else if let Some(v) = po.strip_prefix("preset=") {
-            preset_name = Some(v.to_string());
-        } else if let Some(v) = po
-            .strip_prefix("pois=")
-            .or_else(|| po.strip_prefix("POIs="))
-        {
-            active_pois_filter = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if let Some(res) = parse_bru_option(po) {
-            do_bru = res.map_err(|e| format!("STXS/EFT: {e}"))?;
-        } else if po.starts_with("STXSU=")
-            || po.starts_with("stage0=")
-            || po.starts_with("freezeOtherParameters=")
-        {
-            return Err(format!(
-                "STXS/EFT: Combine option '{po}' is not yet implemented"
-            ));
-        } else {
-            return Err(format!("STXS/EFT: unknown physics option '{po}'"));
+            ("preset", Some(v)) => preset = Some(v),
+            ("pois" | "POIs", Some(v)) => selected_pois = Some(name_list(v)),
+            ("BRU" | "doBRU", Some(v)) => do_bru = parse_bru(&b.label, po, v)?,
+            ("STXSU" | "stage0" | "freezeOtherParameters", Some(_)) => {
+                return Err(format!(
+                    "STXS/EFT: Combine option '{po}' is not yet implemented"
+                ));
+            }
+            _ => b.common_option(po)?,
         }
     }
 
@@ -4639,17 +3309,16 @@ fn apply_stxs_eft(
 
     // `PHYS-04`: Fail closed when neither `paramFile=` nor an explicit `preset=` is provided
     // so Combine-named `STXStoSMEFTModel` never silently runs on the hard-coded 6-operator table.
-    let param = match (&param_file, &preset_name) {
-        (Some(p), _) => load_eft_parametrization(Path::new(p))?,
-        (None, Some(pname)) => {
-            let w = format!(
+    let param = match (param_file, preset) {
+        (Some(path), _) => load_eft_parametrization(Path::new(path))?,
+        (None, Some(preset)) => {
+            let warning = format!(
                 "WARNING: STXStoSMEFTModel: using built-in illustrative 6-operator SMEFT table \
-                 (preset='{pname}'); for publication-grade results supply an explicit \
+                 (preset='{preset}'); for publication-grade results supply an explicit \
                  parameterization via paramFile=<file.json|toml>"
             );
-            eprintln!("{w}");
-            notes.push(w);
-            builtin_eft_preset(pname)?
+            b.warn_once(warning, true);
+            builtin_eft_preset(preset)?
         }
         (None, None) => {
             return Err(
@@ -4662,210 +3331,124 @@ fn apply_stxs_eft(
     };
 
     let mut scale_of: HashMap<String, f64> = HashMap::new();
-    let mut all_poi_names: Vec<String> = Vec::with_capacity(param.pois.len());
-    let mut poi_indices: Vec<usize> = Vec::new();
     for p in &param.pois {
         scale_of.insert(p.name.clone(), 10.0_f64.powi(-p.exponent));
-        all_poi_names.push(p.name.clone());
-        let is_selected = active_pois_filter
+        let selected = selected_pois
             .as_ref()
-            .is_none_or(|list| list.iter().any(|s| s == &p.name));
-        let (idx, added) =
-            ensure_parameter(model, &p.name, p.initial, p.bounds, !is_selected, true)?;
-        if added {
-            added_params.push(p.name.clone());
+            .is_none_or(|names| names.contains(&p.name));
+        let idx = b.param(&p.name, p.initial, p.bounds, !selected, true)?;
+        if selected {
+            b.pois.push(idx);
         }
-        if is_selected {
-            poi_indices.push(idx);
+        // EFT POIs no cell depends on are held constant, like an unused default `r`
+        b.freeze_if_unused.push(idx);
+    }
+    for name in selected_pois.iter().flatten() {
+        if !scale_of.contains_key(name) {
+            return Err(format!(
+                "STXS/EFT: requested POI '{name}' not defined in parameterization"
+            ));
         }
     }
 
-    if let Some(filter) = &active_pois_filter {
-        for f in filter {
-            if !scale_of.contains_key(f) {
-                return Err(format!(
-                    "STXS/EFT: requested POI '{f}' not defined in parameterization"
-                ));
-            }
-        }
+    let mut bins: Vec<(Regex, &EftPoly)> = Vec::with_capacity(param.bins.len());
+    for (pattern, poly) in &param.bins {
+        let channel = if pattern.contains('/') { "" } else { ".*/" };
+        let re = full_match(&format!("{channel}{pattern}"))
+            .map_err(|e| format!("STXS/EFT: invalid bin pattern '{pattern}': {e}"))?;
+        bins.push((re, poly));
     }
 
-    let include_quad = !linear_only;
-    let mut compiled_bins: Vec<(Regex, &EftPoly)> = Vec::with_capacity(param.bins.len());
-    for entry in &param.bins {
-        let re_str = if entry.pattern.contains('/') {
-            format!("^(?:{})$", entry.pattern)
-        } else {
-            format!("^(?:.*/{})$", entry.pattern)
-        };
-        let re = Regex::new(&re_str)
-            .map_err(|e| format!("STXS/EFT: invalid bin pattern '{}': {e}", entry.pattern))?;
-        compiled_bins.push((re, &entry.poly));
+    let mut helpers = Helpers::new();
+    if do_bru {
+        let mut sm = SmReference::at_13tev(125.09);
+        sm.bru = Some(setup_yr4_bru_nuisances(&mut b)?);
+        sm.insert_bru_factors(&mut helpers);
+        let (table, _) = SmHiggsParams::for_mass_energy(sm.mass, &sm.energy)?;
+        let (width, br_sum) = sm.width_sum(&table, |decay| format!("bru_{decay}"));
+        helpers.insert("bru_Gtot".into(), format!("({width}) / {br_sum}"));
     }
 
-    let mut helpers: HashMap<String, String> = HashMap::new();
-    let bru_map = if do_bru {
-        let u = setup_yr4_bru_nuisances(model, &mut added_params)?;
-        let (tbl, _) = SmHiggsParams::for_mass_energy(125.09, "13TeV")?;
-        let br_sum = tbl.sum_sm_br();
-        for &(dec, _) in YR4_SM_BR_ORDER {
-            let expr_s = u.get(dec).cloned().unwrap_or_else(|| "1.0".to_string());
-            helpers.insert(format!("bru_{dec}"), expr_s);
-        }
-        let g_bru = format!(
-            "(({:.15e})*bru_hbb + ({:.15e})*bru_htt + ({:.15e})*bru_hmm + ({:.15e})*bru_hcc \
-              + ({:.15e})*bru_hss + ({:.15e})*bru_hgluglu + ({:.15e})*bru_hgg \
-              + ({:.15e})*bru_hzg + ({:.15e})*bru_hww + ({:.15e})*bru_hzz) / ({:.15e})",
-            tbl.br_hbb,
-            tbl.br_htt,
-            tbl.br_hmm,
-            tbl.br_hcc,
-            tbl.br_hss,
-            tbl.br_hgluglu,
-            tbl.br_hgg,
-            tbl.br_hzg,
-            tbl.br_hww,
-            tbl.br_hzz,
-            br_sum
-        );
-        helpers.insert("bru_Gtot".into(), g_bru);
-        Some(u)
-    } else {
-        None
-    };
     let has_decay_model = !param.decay.is_empty() || param.total_width.is_some();
-    let tot_poly = param.total_width.clone().unwrap_or_default();
+    let total_width = param.total_width.unwrap_or_default();
+    let no_scaling = EftPoly::default();
+    let poi_names: Vec<String> = param.pois.iter().map(|p| p.name.clone()).collect();
+    let formula_of = |poly: &EftPoly| poly.to_formula(&scale_of, include_quad);
 
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let key = format!("{ch}/{proc_name}");
-
-        // First try explicit per-bin pattern match (last match wins) for the production factor.
-        let mut matched_prod_poly: Option<&EftPoly> = None;
-        for (re, poly) in &compiled_bins {
-            if re.is_match(&key) {
-                matched_prod_poly = Some(*poly);
-            }
-        }
-
+    // The scaling formula of a signal process, if the parametrization has one
+    let formula_for = |cell: &Cell| -> Result<Option<String>, String> {
         // Parse `(production, decay)` so BOTH bin-matched STXS processes AND production-fallback
         // processes always receive partial-width / total-width decay scaling (`REV-PHYS-02`).
-        let parsed_higgs = parse_higgs_prod_dec(&ch, &proc_name, "13TeV").ok();
-        let dec_opt = parsed_higgs
-            .as_ref()
-            .and_then(|(_, d, _)| d.clone())
-            .or_else(|| {
-                // Allow custom STXS bin names ending in `_<known_decay>` to pick up decay scaling too.
-                proc_name.rsplit_once('_').and_then(|(_, suffix)| {
-                    let lower = suffix.to_ascii_lowercase();
-                    KNOWN_DECAYS
-                        .iter()
-                        .find(|&&d| lower == d || lower.contains(d))
-                        .map(|&d| d.to_string())
-                })
-            });
-
-        if matched_prod_poly.is_none() && !param.production.is_empty() {
-            if let Some((prod, _, _)) = &parsed_higgs {
-                matched_prod_poly = param.production.get(prod);
-            }
-        }
-
-        let matched_formula: Option<String> = if let Some(p_poly) = matched_prod_poly {
-            if let (Some(dec), true) = (dec_opt, has_decay_model) {
-                let d_poly = param.decay.get(&dec).cloned().unwrap_or_default();
-                let base_f = if expand_equations {
-                    let expanded = EftPoly::taylor_expand(
-                        p_poly,
-                        &d_poly,
-                        &tot_poly,
-                        &all_poi_names,
-                        include_quad,
-                    );
-                    expanded.to_formula(&scale_of, include_quad)?
-                } else {
-                    let sp = p_poly.to_formula(&scale_of, include_quad)?;
-                    let sd = d_poly.to_formula(&scale_of, include_quad)?;
-                    let st = tot_poly.to_formula(&scale_of, include_quad)?;
-                    // Guard total-width denominator S_tot > 0 so crossing a linear/quadratic EFT
-                    // pole evaluates as non-finite (NLL = +inf) instead of flipping yield signs (`PHYS-18`).
-                    format!("(({st}) > 0.0 ? (({sp}) * ({sd}) / ({st})) : (0.0 / 0.0))")
-                };
-                if bru_map.is_some() && YR4_SM_BR_ORDER.iter().any(|&(d, _)| d == dec) {
-                    Some(format!("({base_f}) * (bru_{dec} / bru_Gtot)"))
-                } else {
-                    Some(base_f)
-                }
-            } else {
-                Some(p_poly.to_formula(&scale_of, include_quad)?)
-            }
-        } else {
-            None
+        let mode = HiggsMode::of(cell, "13TeV").ok();
+        let decay = mode.as_ref().and_then(|m| m.decay).or_else(|| {
+            // Allow custom STXS bin names ending in `_<known_decay>` to pick up decay scaling too.
+            let (_, suffix) = cell.process.rsplit_once('_')?;
+            let suffix = suffix.to_ascii_lowercase();
+            KNOWN_DECAYS.into_iter().find(|&d| suffix.contains(d))
+        });
+        // First try explicit per-bin pattern match (last match wins) for the production factor.
+        let key = cell.to_string();
+        let bin = bins.iter().rev().find(|(re, _)| re.is_match(&key));
+        let production = match bin {
+            Some((_, poly)) => Some(*poly),
+            None => mode.and_then(|m| param.production.get(m.prod)),
         };
-
-        if let Some(formula) = matched_formula {
-            let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
-            let (scale, _) =
-                expr_to_yield_scale(model, format!("eft_{ch}_{proc_name}"), expr, args)?;
-            model.structure_mut().cell_yield_scale[i] = scale;
-            if verbose {
-                notes.push(format!("STXS/EFT: {key} -> {formula}"));
-            }
+        let Some(production) = production else {
+            return Ok(None);
+        };
+        let Some(decay) = decay.filter(|_| has_decay_model) else {
+            return formula_of(production).map(Some);
+        };
+        let partial_width = param.decay.get(decay).unwrap_or(&no_scaling);
+        let scaling = if expand_equations {
+            formula_of(&EftPoly::taylor_expand(
+                production,
+                partial_width,
+                &total_width,
+                &poi_names,
+                include_quad,
+            ))?
         } else {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            if verbose {
-                notes.push(format!("STXS/EFT: {key} unmatched -> 1"));
-            }
-        }
-    }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        poi_indices.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "STXStoSMEFTModel", lo, hi, &mut notes);
-    }
-
-    if !poi_indices.is_empty() {
-        model.redefine_pois(poi_indices)?;
-    }
-    // Freeze any EFT POIs that aren't referenced by any active cell expression (plus unused default `r`)
-    let mut check_unused = old_pois;
-    for p in &param.pois {
-        if let Some(idx) = model.names.iter().position(|n| n == &p.name) {
-            if !model.pois.contains(&idx) {
-                check_unused.push(idx);
-            }
-        }
-    }
-    freeze_unused_params(model, &check_unused);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: if is_hel {
-            "STXStoEFTModel"
+            let sp = formula_of(production)?;
+            let sd = formula_of(partial_width)?;
+            let st = formula_of(&total_width)?;
+            // Guard total-width denominator S_tot > 0 so crossing a linear/quadratic EFT
+            // pole evaluates as non-finite (NLL = +inf) instead of flipping yield signs (`PHYS-18`).
+            format!("(({st}) > 0.0 ? (({sp}) * ({sd}) / ({st})) : (0.0 / 0.0))")
+        };
+        Ok(Some(if do_bru && decay != "hinv" {
+            format!("({scaling}) * (bru_{decay} / bru_Gtot)")
         } else {
-            "STXStoSMEFTModel"
+            scaling
+        }))
+    };
+
+    // The bins of a channel share the scaling of a process
+    let mut scales: HashMap<String, (YieldScale, String)> = HashMap::new();
+    b.scale_signals(|b, cell| {
+        let key = cell.to_string();
+        if !scales.contains_key(&key) {
+            let scaled = match formula_for(cell)? {
+                Some(formula) => {
+                    let name = format!("eft_{}_{}", cell.channel, cell.process);
+                    let scale = b.scale_with(name, &formula, &helpers, &HashMap::new())?;
+                    (scale, format!("-> {formula}"))
+                }
+                None => (YieldScale::One, "unmatched -> 1".to_string()),
+            };
+            scales.insert(key.clone(), scaled);
         }
-        .into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+        let (scale, text) = &scales[&key];
+        b.trace(|| format!("STXS/EFT: {key} {text}"));
+        Ok(*scale)
+    })?;
+
+    b.label = "STXStoSMEFTModel".into();
+    b.unused_mass_poi(125.0)?;
+    if is_hel {
+        b.label = "STXStoEFTModel".into();
+    }
+    b.finish_or_keep_pois()
 }
 
 // ===========================================================================
@@ -4883,172 +3466,108 @@ fn apply_twohdm(
     options: &[String],
     default_mass: Option<f64>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "twoHiggs");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(125.0));
     let mut thdm_type: u8 = 2;
     let mut cosbma_range = (-1.0, 1.0);
     let mut tanbeta_range = (0.05, 50.0);
-    let mut mass = default_mass.unwrap_or(125.0);
-    let mut energy = "13TeV".to_string();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po
-            .strip_prefix("thdmtype=")
-            .or_else(|| po.strip_prefix("type="))
-        {
-            thdm_type = v.parse::<u8>().map_err(|_| {
-                format!("twoHiggs: invalid thdmtype '{v}' (expected 1, 2, 3, or 4)")
-            })?;
-            if !(1..=4).contains(&thdm_type) {
-                return Err(format!(
-                    "twoHiggs: thdmtype must be 1, 2, 3, or 4, got {thdm_type}"
-                ));
+        match split_option(po) {
+            ("thdmtype" | "type", Some(v)) => {
+                thdm_type = v.parse::<u8>().map_err(|_| {
+                    format!("twoHiggs: invalid thdmtype '{v}' (expected 1, 2, 3, or 4)")
+                })?;
+                if !(1..=4).contains(&thdm_type) {
+                    return Err(format!(
+                        "twoHiggs: thdmtype must be 1, 2, 3, or 4, got {thdm_type}"
+                    ));
+                }
             }
-        } else if let Some(v) = po.strip_prefix("cosbmaRange=") {
-            cosbma_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("tanbetaRange=") {
-            tanbeta_range = parse_range_pair(v)?;
-            if tanbeta_range.0 <= 0.0 {
-                return Err(format!(
-                    "twoHiggs: tanbeta lower bound must be > 0, got {}",
-                    tanbeta_range.0
-                ));
+            ("cosbmaRange", Some(v)) => cosbma_range = parse_range_pair(v)?,
+            ("tanbetaRange", Some(v)) => {
+                tanbeta_range = parse_range_pair(v)?;
+                if tanbeta_range.0 <= 0.0 {
+                    return Err(format!(
+                        "twoHiggs: tanbeta lower bound must be > 0, got {}",
+                        tanbeta_range.0
+                    ));
+                }
             }
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("twoHiggs: unknown physics option '{po}'"));
+            _ => sm.option(&mut b, po)?,
         }
     }
 
-    let (c_idx, a1) = ensure_parameter(
-        model,
-        "cosbma",
-        0.0_f64.clamp(cosbma_range.0, cosbma_range.1),
-        cosbma_range,
-        false,
-        true,
-    )?;
-    let (tb_idx, a2) = ensure_parameter(
-        model,
-        "tanbeta",
-        1.0_f64.clamp(tanbeta_range.0, tanbeta_range.1),
-        tanbeta_range,
-        false,
-        true,
-    )?;
-    if a1 {
-        added_params.push("cosbma".into());
-    }
-    if a2 {
-        added_params.push("tanbeta".into());
-    }
-
-    let mut pois = vec![c_idx, tb_idx];
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.0_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
+    b.poi("cosbma", 0.0, cosbma_range)?;
+    b.poi("tanbeta", 1.0, tanbeta_range)?;
+    sm.float_mass(&mut b, 125.0)?;
 
     // Smooth non-negative sin(beta - alpha) avoiding 1/(2*sqrt(0)) singularity at |cosbma| == 1
     let sinbma = "sqrt(max(1.0e-12, 1.0 - cosbma * cosbma))";
-    let ku_expr = format!("({sinbma} + cosbma / tanbeta)");
-    let kd_alt = format!("({sinbma} - tanbeta * cosbma)");
-    let (kd_expr, kl_expr) = match thdm_type {
-        1 => (ku_expr.clone(), ku_expr.clone()),
-        2 => (kd_alt.clone(), kd_alt.clone()),
-        3 => (ku_expr.clone(), kd_alt.clone()), // Lepton-specific
-        4 => (kd_alt.clone(), ku_expr.clone()), // Flipped
-        _ => unreachable!(),
+    let up = format!("({sinbma} + cosbma / tanbeta)");
+    let down = format!("({sinbma} - tanbeta * cosbma)");
+    let (down_type, lepton) = match thdm_type {
+        1 => (&up, &up),
+        2 => (&down, &down),
+        3 => (&up, &down), // Lepton-specific
+        _ => (&down, &up), // Flipped
     };
-
-    let ast_helpers = if let Some((mh_idx, _, _)) = mh_poi {
-        build_mh_br_ast_helpers(mh_idx)?
-    } else {
-        HashMap::new()
+    let kappas = Kappas {
+        b: "kd_2hdm",
+        tau: "kl_2hdm",
+        mu: "kl_2hdm",
+        ..Kappas::universal("kV_2hdm", "ku_2hdm")
     };
-    let floating_mh = mh_poi.is_some();
+    let definitions = [
+        ("kV_2hdm", sinbma),
+        ("ku_2hdm", &up),
+        ("kd_2hdm", down_type),
+        ("kl_2hdm", lepton),
+    ];
+    let prefix = format!("twohdm_type{thdm_type}");
+    sm.scale_by_kappas(&mut b, &prefix, &kappas, &definitions)?;
 
-    bind_higgs_cells(
-        model,
-        mass,
-        &energy,
-        &|tbl| {
-            let mut h = build_kappa_helpers(
-                tbl,
-                "kV_2hdm",
-                "kV_2hdm",
-                "ku_2hdm",
-                "kd_2hdm",
-                "kl_2hdm",
-                "kl_2hdm",
-                "ku_2hdm",
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                floating_mh,
-            );
-            h.insert("kV_2hdm".into(), sinbma.into());
-            h.insert("ku_2hdm".into(), ku_expr.clone());
-            h.insert("kd_2hdm".into(), kd_expr.clone());
-            h.insert("kl_2hdm".into(), kl_expr.clone());
-            h
-        },
-        &ast_helpers,
-        None,
-        &format!("twohdm_type{thdm_type}"),
-        verbose,
-        &mut notes,
-    )?;
+    b.label = format!("twoHiggs(type={thdm_type})");
+    b.warn_if_dead_mh();
+    b.finish()
+}
 
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        warn_if_dead_mh(
-            model,
-            mh_idx,
-            &format!("twoHiggs(type={thdm_type})"),
-            lo,
-            hi,
-            &mut notes,
-        );
+/// The options of Combine's `TwoHiggsModels` that are not there.
+fn is_two_higgs_mass_option(po: &str) -> bool {
+    po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI"
+}
+
+/// Scale the SM Higgs processes by one scaling and the other signals by another (each with its text in the verbose
+/// notes), as Combine's `TwoHiggsModels.py:29-37`.
+fn scale_two_higgs(
+    b: &mut ModelBuilder,
+    name: &str,
+    bsm_poi: &str,
+    (sm_scale, sm_text): (YieldScale, &str),
+    (bsm_scale, bsm_text): (YieldScale, &str),
+    is_sm: impl Fn(&str) -> bool,
+    is_bsm: impl Fn(&str) -> bool,
+) -> Result<(), String> {
+    let mut bsm_scaled_cells = 0usize;
+    b.scale_cells(|b, cell| {
+        let bsm = is_bsm(&cell.process);
+        let (scale, text) = if !bsm && is_sm(&cell.process) {
+            (sm_scale, sm_text)
+        } else if bsm || cell.is_signal {
+            bsm_scaled_cells += 1;
+            (bsm_scale, bsm_text)
+        } else {
+            return Ok(YieldScale::One);
+        };
+        b.trace(|| format!("{cell} -> {text}"));
+        Ok(scale)
+    })?;
+    if bsm_scaled_cells == 0 {
+        return Err(format!(
+            "{name}: BSM POI '{bsm_poi}' scales 0 cells (no non-SM signal process matched; \
+             mark SM Higgs processes with '_SM' and declare BSM Higgs processes as signal)"
+        ));
     }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: format!("twoHiggs(type={thdm_type})"),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    Ok(())
 }
 
 /// `HiggsPlusBSM` / `bsm_higgs` (`mu_SM`, `mu_BSM`) and `twoHiggsUnconstrained` (`r`, `r_SM`).
@@ -5057,189 +3576,66 @@ fn apply_higgs_plus_bsm(
     options: &[String],
     combine_twohiggs_names: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let (sm_name, bsm_name) = if combine_twohiggs_names {
-        ("r_SM", "r")
+    let mut b = ModelBuilder::new(model, "HiggsPlusBSM");
+    let (name, sm_name, bsm_name, default_range) = if combine_twohiggs_names {
+        ("twoHiggsUnconstrained", "r_SM", "r", (0.0, 4.0))
     } else {
-        ("mu_SM", "mu_BSM")
+        ("HiggsPlusBSM", "mu_SM", "mu_BSM", (0.0, 10.0))
     };
-
-    let mut sm_range = if combine_twohiggs_names {
-        (0.0, 4.0)
-    } else {
-        (0.0, 10.0)
-    };
-    let mut bsm_range = if combine_twohiggs_names {
-        (0.0, 4.0)
-    } else {
-        (0.0, 10.0)
-    };
+    let (mut sm_range, mut bsm_range) = (default_range, default_range);
     let mut fix_sm = combine_twohiggs_names;
     let mut sm_as_poi = !combine_twohiggs_names;
-    let mut sm_re_str: Option<String> = None;
-    let mut bsm_re_str: Option<String> = None;
-    let mut verbose = false;
-
+    let mut sm_pattern: Option<&str> = None;
+    let mut bsm_pattern: Option<&str> = None;
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "fixSM" || po == "fixSM=1" {
-            fix_sm = true;
-            sm_as_poi = false;
-        } else if po == "muSMFloating" {
-            fix_sm = false;
-        } else if po == "muSMAsPOI" {
-            fix_sm = false;
-            sm_as_poi = true;
-        } else if let Some(v) = po
-            .strip_prefix("muSMRange=")
-            .or_else(|| po.strip_prefix("rSMRange="))
-        {
-            sm_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("muBSMRange=")
-            .or_else(|| po.strip_prefix("rRange="))
-        {
-            bsm_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("smPattern=")
-            .or_else(|| po.strip_prefix("smRegex="))
-        {
-            sm_re_str = Some(v.to_string());
-        } else if let Some(v) = po
-            .strip_prefix("bsmPattern=")
-            .or_else(|| po.strip_prefix("bsmRegex="))
-        {
-            bsm_re_str = Some(v.to_string());
-        } else if po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI" {
-            return Err(format!(
-                "{}: option '{po}' is not yet implemented",
-                if combine_twohiggs_names {
-                    "twoHiggsUnconstrained"
-                } else {
-                    "HiggsPlusBSM"
-                }
-            ));
-        } else {
-            return Err(format!("HiggsPlusBSM: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("fixSM", None | Some("1")) => (fix_sm, sm_as_poi) = (true, false),
+            ("muSMFloating", None) => fix_sm = false,
+            ("muSMAsPOI", None) => (fix_sm, sm_as_poi) = (false, true),
+            ("muSMRange" | "rSMRange", Some(v)) => sm_range = parse_range_pair(v)?,
+            ("muBSMRange" | "rRange", Some(v)) => bsm_range = parse_range_pair(v)?,
+            ("smPattern" | "smRegex", Some(v)) => sm_pattern = Some(v),
+            ("bsmPattern" | "bsmRegex", Some(v)) => bsm_pattern = Some(v),
+            _ if is_two_higgs_mass_option(po) => {
+                return Err(format!("{name}: option '{po}' is not yet implemented"));
+            }
+            _ => b.common_option(po)?,
         }
     }
 
-    let (sm_idx, a1) = ensure_parameter(
-        model,
-        sm_name,
-        1.0_f64.clamp(sm_range.0, sm_range.1),
-        sm_range,
-        fix_sm,
-        true,
-    )?;
-    let (bsm_idx, a2) = ensure_parameter(
-        model,
-        bsm_name,
-        1.0_f64.clamp(bsm_range.0, bsm_range.1),
-        bsm_range,
-        false,
-        true,
-    )?;
-    if a1 {
-        added_params.push(sm_name.into());
+    let sm = b.param(sm_name, 1.0, sm_range, fix_sm, true)?;
+    if sm_as_poi {
+        b.pois.push(sm);
     }
-    if a2 {
-        added_params.push(bsm_name.into());
-    }
-
-    let sm_re = sm_re_str
-        .as_deref()
-        .map(|p| Regex::new(&format!("^(?:{p})$")))
-        .transpose()
-        .map_err(|e| format!("HiggsPlusBSM: invalid smPattern: {e}"))?;
-    let bsm_re = bsm_re_str
-        .as_deref()
-        .map(|p| Regex::new(&format!("^(?:{p})$")))
-        .transpose()
-        .map_err(|e| format!("HiggsPlusBSM: invalid bsmPattern: {e}"))?;
+    let bsm = b.poi(bsm_name, 1.0, bsm_range)?;
+    let compile = |option: &str, pattern: Option<&str>| {
+        let re = pattern.map(full_match).transpose();
+        re.map_err(|e| format!("HiggsPlusBSM: invalid {option}: {e}"))
+    };
+    let sm_re = compile("smPattern", sm_pattern)?;
+    let bsm_re = compile("bsmPattern", bsm_pattern)?;
 
     // Upstream `TwoHiggsModels.py:29-37`:
     // - Processes ending in `_SM` (or matching user-supplied `smPattern`/`smRegex`) are scaled by
     //   `r_SM` EVEN IF declared as background!
     // - Non-SM signal processes (including plain `ggH`/`qqH`) are scaled by the BSM POI `r` (`mu_BSM`).
     // - Ordinary non-SM background processes remain unscaled (`YieldScale::One`).
-    let mut bsm_scaled_cells = 0usize;
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            let ch = &st.channel_of[st.cell_bin[i]];
-            let p = &st.cells[i].1;
-            let matches_bsm_override = bsm_re.as_ref().is_some_and(|re| re.is_match(p));
-            let is_sm = if matches_bsm_override {
-                false
-            } else if let Some(re) = &sm_re {
-                re.is_match(p)
-            } else if combine_twohiggs_names {
-                p.ends_with("_SM")
-            } else {
-                p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH"
-            };
-
-            if is_sm {
-                st.cell_yield_scale[i] = YieldScale::Param(sm_idx);
-                if verbose {
-                    notes.push(format!("{ch}/{p} -> {sm_name}"));
-                }
-            } else if st.is_signal[i] || matches_bsm_override {
-                st.cell_yield_scale[i] = YieldScale::Param(bsm_idx);
-                bsm_scaled_cells += 1;
-                if verbose {
-                    notes.push(format!("{ch}/{p} -> {bsm_name}"));
-                }
-            } else {
-                st.cell_yield_scale[i] = YieldScale::One;
-            }
-        }
-    }
-
-    if bsm_scaled_cells == 0 {
-        let model_label = if combine_twohiggs_names {
-            "twoHiggsUnconstrained"
-        } else {
-            "HiggsPlusBSM"
-        };
-        return Err(format!(
-            "{model_label}: BSM POI '{bsm_name}' scales 0 cells (no non-SM signal process matched; \
-             mark SM Higgs processes with '_SM' and declare BSM Higgs processes as signal)"
-        ));
-    }
-
-    let pois = if sm_as_poi {
-        vec![sm_idx, bsm_idx]
-    } else {
-        vec![bsm_idx]
+    let is_sm = |p: &str| match &sm_re {
+        Some(re) => re.is_match(p),
+        None if combine_twohiggs_names => p.ends_with("_SM"),
+        None => p.ends_with("_SM") || p.contains("_SM_") || p == "SMH" || p == "smH",
     };
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: if combine_twohiggs_names {
-            "twoHiggsUnconstrained"
-        } else {
-            "HiggsPlusBSM"
-        }
-        .into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    scale_two_higgs(
+        &mut b,
+        name,
+        bsm_name,
+        (YieldScale::Param(sm), sm_name),
+        (YieldScale::Param(bsm), bsm_name),
+        is_sm,
+        |p| bsm_re.as_ref().is_some_and(|re| re.is_match(p)),
+    )?;
+    b.label = name.into();
+    b.finish()
 }
 
 /// `TwoHiggsModels:singletMixing`: portal mixing between SM Higgs (`_SM`) and heavy scalar.
@@ -5247,462 +3643,180 @@ fn apply_singlet_mixing(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "singletMixing");
     let mut bsm_decays = false;
     let mut use_visible_mu = false;
-    let mut verbose = false;
     for po in options {
-        if po == "BSMDecays" {
-            bsm_decays = true;
-        } else if po == "UseVisibleMu" {
-            use_visible_mu = true;
-        } else if po == "verbose" {
-            verbose = true;
-        } else if po.starts_with("higgsMass") || po == "mHAsPOI" || po == "mHSMAsPOI" {
-            return Err(format!(
-                "singletMixing: option '{po}' is not yet implemented"
-            ));
-        } else {
-            return Err(format!("singletMixing: unknown physics option '{po}'"));
-        }
-    }
-
-    let (r_idx, a1) = ensure_parameter(model, "r", 0.2, (0.0, 1.0), false, true)?;
-    if a1 {
-        added_params.push("r".into());
-    }
-    let mut pois = vec![r_idx];
-    let helpers = HashMap::new();
-    let (sm_scale, bsm_scale) = if bsm_decays {
-        let (br_idx, a2) = ensure_parameter(model, "BR_BSM", 0.0, (0.0, 0.999), false, true)?;
-        if a2 {
-            added_params.push("BR_BSM".into());
-        }
-        pois.push(br_idx);
-        if use_visible_mu {
-            let (e_sm, a_sm) = compile_named_expr(
-                "((1.0 - BR_BSM) > 0.0 ? max(0.0, 1.0 - r / (1.0 - BR_BSM)) : (0.0 / 0.0))",
-                &helpers,
-                model,
-            )?;
-            let (s_sm, _) = expr_to_yield_scale(model, "singlet_sm_vis", e_sm, a_sm)?;
-            (s_sm, YieldScale::Param(r_idx))
-        } else {
-            let (e_sm, a_sm) = compile_named_expr("1.0 - r", &helpers, model)?;
-            let (e_bsm, a_bsm) = compile_named_expr("r * (1.0 - BR_BSM)", &helpers, model)?;
-            let (s_sm, _) = expr_to_yield_scale(model, "singlet_sm", e_sm, a_sm)?;
-            let (s_bsm, _) = expr_to_yield_scale(model, "singlet_bsm", e_bsm, a_bsm)?;
-            (s_sm, s_bsm)
-        }
-    } else {
-        let (e_sm, a_sm) = compile_named_expr("1.0 - r", &helpers, model)?;
-        let (s_sm, _) = expr_to_yield_scale(model, "singlet_sm", e_sm, a_sm)?;
-        (s_sm, YieldScale::Param(r_idx))
-    };
-
-    // Match `TwoHiggsBase.getYieldScale` (`TwoHiggsModels.py:29-37`):
-    // `*_SM` processes receive SM singlet scaling even when declared as background.
-    let mut bsm_scaled_cells = 0usize;
-    {
-        let st = model.structure_mut();
-        for i in 0..st.cells.len() {
-            let ch = &st.channel_of[st.cell_bin[i]];
-            let p = &st.cells[i].1;
-            if p.ends_with("_SM") {
-                st.cell_yield_scale[i] = sm_scale;
-                if verbose {
-                    notes.push(format!("{ch}/{p} -> SM singlet scaling"));
-                }
-            } else if st.is_signal[i] {
-                st.cell_yield_scale[i] = bsm_scale;
-                bsm_scaled_cells += 1;
-                if verbose {
-                    notes.push(format!("{ch}/{p} -> BSM singlet scaling"));
-                }
-            } else {
-                st.cell_yield_scale[i] = YieldScale::One;
+        match po.as_str() {
+            "BSMDecays" => bsm_decays = true,
+            "UseVisibleMu" => use_visible_mu = true,
+            _ if is_two_higgs_mass_option(po) => {
+                return Err(format!(
+                    "singletMixing: option '{po}' is not yet implemented"
+                ));
             }
+            _ => b.common_option(po)?,
         }
     }
-    if bsm_scaled_cells == 0 {
-        return Err(
-            "singletMixing: BSM POI 'r' scales 0 cells (no non-SM signal process matched; \
-             mark SM Higgs processes with '_SM' and declare BSM Higgs processes as signal)"
-                .into(),
-        );
+
+    let r = YieldScale::Param(b.poi("r", 0.2, (0.0, 1.0))?);
+    if bsm_decays {
+        b.poi("BR_BSM", 0.0, (0.0, 0.999))?;
     }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "singletMixing".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    let (sm_scale, bsm_scale) = if bsm_decays && use_visible_mu {
+        let formula = "((1.0 - BR_BSM) > 0.0 ? max(0.0, 1.0 - r / (1.0 - BR_BSM)) : (0.0 / 0.0))";
+        (b.scale("singlet_sm_vis", formula)?, r)
+    } else {
+        let sm_scale = b.scale("singlet_sm", "1.0 - r")?;
+        let bsm_scale = if bsm_decays {
+            b.scale("singlet_bsm", "r * (1.0 - BR_BSM)")?
+        } else {
+            r
+        };
+        (sm_scale, bsm_scale)
+    };
+    // `*_SM` processes receive SM singlet scaling even when declared as background.
+    scale_two_higgs(
+        &mut b,
+        "singletMixing",
+        "r",
+        (sm_scale, "SM singlet scaling"),
+        (bsm_scale, "BSM singlet scaling"),
+        |p| p.ends_with("_SM"),
+        |_| false,
+    )?;
+    b.finish()
 }
 
 // ===========================================================================
 // 8. Wave 4 Combine Parity Models (`PHYS-27`, `PHYS-05`, `PHYS-08`)
 // ===========================================================================
 
-/// Helper: check whether a canonical Higgs production mode is fermion-associated (`F`) or
-/// vector-boson-associated (`V`), matching Combine `PhysicsModel.py`.
-fn is_fermion_prod(prod: &str) -> Result<bool, String> {
-    match prod {
-        "ggH" | "ttH" | "bbH" | "tHq" | "tHW" => Ok(true),
-        "qqH" | "WH" | "WPlusH" | "WMinusH" | "ZH" | "VH" | "ggZH" => Ok(false),
-        other => Err(format!("unknown Higgs production mode '{other}'")),
-    }
-}
-
-/// Helper: collect distinct canonical decay modes present among signal cells in canonical order.
-fn detect_signal_decays(model: &Model) -> Result<Vec<String>, String> {
-    let mut found: Vec<String> = Vec::new();
-    for i in 0..model.cells.len() {
-        if !model.is_signal[i] {
-            continue;
-        }
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let proc_name = &model.cells[i].1;
-        let (_, decay_opt, _) = parse_higgs_prod_dec(ch, proc_name, "13TeV")?;
-        if let Some(d) = decay_opt {
-            if !found.contains(&d) {
-                found.push(d);
-            }
-        }
-    }
-    // Order canonically (SM_HIGG_DECAYS first, then remaining KNOWN_DECAYS)
-    let canonical = [
-        "hbb", "htt", "hgg", "hww", "hzz", "hmm", "hzg", "hcc", "hgluglu", "hss", "hinv",
-    ];
-    let mut ordered = Vec::with_capacity(found.len());
-    for &c in &canonical {
-        if found.iter().any(|d| d == c) {
-            ordered.push(c.to_string());
-        }
-    }
-    for d in found {
-        if !ordered.contains(&d) {
-            ordered.push(d);
-        }
-    }
-    Ok(ordered)
-}
-
-/// Helper: parse boolean option flag (`1/true/yes` vs `0/false/no`).
-fn parse_bool_val(po: &str, val: &str) -> Result<bool, String> {
-    match val {
-        "1" | "true" | "True" | "yes" | "Yes" => Ok(true),
-        "0" | "false" | "False" | "no" | "No" => Ok(false),
-        _ => Err(format!(
-            "invalid boolean option '{po}' (expected 0|1|true|false|yes|no)"
-        )),
-    }
-}
-
 // --- 8a. `LHCHCGModels:L1` (`lambda7` / `Lambdas`) ---
+
+/// The scalings `pw_xs_<production>` relative to `kappa_gZ^2` and `dec2_<decay>` in the coupling ratios.
+fn l1_helpers(sm: &SmReference, table: &SmHiggsParams, do_hmm: bool, do_hzg: bool) -> Helpers {
+    let (t, b, w, l) = ("lambda_tZ", "lambda_bZ", "lambda_WZ", "lambda_tauZ");
+    // Production scaling factors relative to kappa_gZ^2 (`LHCHCGModels.py:665-679`)
+    let vector_mix = |r: f64| {
+        format!(
+            "((lambda_WZ^2 + ({r:.15e})) / ({:.15e})) * lambda_Zg^2",
+            1.0 + r
+        )
+    };
+    let relative_to_zg = |scaling: String| format!("{scaling} * lambda_Zg^2");
+    let ggzh_terms = [
+        squared(t),
+        squared(b),
+        "1".to_string(),
+        product(t, b),
+        format!("({t})"),
+        format!("({b})"),
+    ];
+    let mut h = Helpers::from([
+        ("lambda_tZ".into(), "(lambda_tg / lambda_Zg)".into()),
+        ("lambda_gZ".into(), "(1.0 / lambda_Zg)".into()),
+        ("pw_xs_qqH".into(), vector_mix(table.r_vbf)),
+        ("pw_xs_VH".into(), vector_mix(R_VH)),
+        ("pw_xs_WH".into(), "(lambda_Zg^2 * lambda_WZ^2)".into()),
+        ("pw_xs_ZH".into(), "(lambda_Zg^2)".into()),
+        ("pw_xs_ttH".into(), "(lambda_tg^2)".into()),
+        ("pw_xs_bbH".into(), "(lambda_Zg^2 * lambda_bZ^2)".into()),
+        ("pw_xs_ggH".into(), "1.0".into()),
+        (
+            "pw_xs_tHq".into(),
+            relative_to_zg(two_coupling_form(&table.thq, t, w)),
+        ),
+        (
+            "pw_xs_tHW".into(),
+            relative_to_zg(two_coupling_form(&table.thw, t, w)),
+        ),
+        (
+            "pw_xs_ggZH".into(),
+            relative_to_zg(normalized_sum(&table.ggzh, &ggzh_terms)),
+        ),
+    ]);
+    // Decay scaling factors dscale^2 (`LHCHCGModels.py:680-694`)
+    let hzg = if do_hzg {
+        photon_loop_form(&table.hzg, t, b, w, l)
+    } else {
+        "(lambda_gamZ^2)".into()
+    };
+    let muon = if do_hmm { "lambda_muZ" } else { "lambda_tauZ" };
+    h.insert("dec2_hzz".into(), "1.0".into());
+    h.insert("dec2_hzg".into(), hzg);
+    for (decay, ratio) in [
+        ("hww", w),
+        ("hgg", "lambda_gamZ"),
+        ("hbb", b),
+        ("hss", b),
+        ("htt", l),
+        ("hmm", muon),
+        ("hcc", t),
+        ("hgluglu", "lambda_gZ"),
+    ] {
+        h.insert(format!("dec2_{decay}"), format!("({ratio}^2)"));
+    }
+    sm.insert_bru_factors(&mut h);
+    h
+}
 
 fn apply_lambdas_l1(
     model: &mut Model,
     options: &[String],
     default_mass: Option<f64>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut mass = default_mass.unwrap_or(125.09);
-    let mut energy = "13TeV".to_string();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut bru_opt: Option<bool> = None;
-    let mut do_hmm_opt: Option<bool> = None;
+    let mut b = ModelBuilder::new(model, "L1");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(REFERENCE_MASS));
+    let mut bru = None;
+    let mut do_hmm: Option<bool> = None;
     let mut do_hzg = false;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(res) = parse_bru_option(po) {
-            bru_opt = Some(res.map_err(|e| format!("L1: {e}"))?);
-        } else if po == "dohmm" {
-            do_hmm_opt = Some(true);
-        } else if let Some(v) = po.strip_prefix("dohmm=") {
-            do_hmm_opt = Some(parse_bool_val(po, v).map_err(|e| format!("L1: {e}"))?);
-        } else if po == "dohzg" {
-            do_hzg = true;
-        } else if let Some(v) = po.strip_prefix("dohzg=") {
-            do_hzg = parse_bool_val(po, v).map_err(|e| format!("L1: {e}"))?;
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("L1: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("BRU" | "doBRU", Some(v)) => bru = Some(parse_bru(&b.label, po, v)?),
+            ("dohmm", v) => do_hmm = Some(b.flag(po, v)?),
+            ("dohzg", v) => do_hzg = b.flag(po, v)?,
+            _ => sm.option(&mut b, po)?,
         }
     }
 
-    let do_bru = match bru_opt {
-        Some(v) => v,
-        None => {
-            if model_has_bru_nuisances(model) {
-                true
-            } else {
-                notes.push(
-                    "WARNING: L1: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
-                     are not enabled because the card declares no BRU nuisances; running with BRU=0 \
-                     (pass BRU=1 to create/enable YR4 BRU nuisances or BRU=0 to silence)"
-                        .into(),
-                );
-                false
-            }
-        }
-    };
-    let bru_map = if do_bru {
-        Some(setup_yr4_bru_nuisances(model, &mut added_params)?)
-    } else {
-        None
-    };
-
-    let has_hmm_signal = detect_signal_decays(model)?.iter().any(|d| d == "hmm");
-    let do_hmm = do_hmm_opt.unwrap_or(has_hmm_signal);
+    sm.bru = bru_factors(&mut b, "L1", bru)?;
+    let has_hmm_signal = has_hmm_signal(b.model)?;
+    let do_hmm = do_hmm.unwrap_or(has_hmm_signal);
 
     // Exact Combine `LHCHCGModels.py:626-633` variable bounds
-    let core = [
-        ("lambda_WZ", (0.0, 2.0)),
-        ("lambda_Zg", (0.0, 4.0)),
-        ("lambda_bZ", (0.0, 4.0)),
-        ("lambda_gamZ", (0.0, 2.0)),
-        ("lambda_tauZ", (0.0, 4.0)),
-    ];
-    let mut pois = Vec::new();
-    for (name, bounds) in core {
-        let (idx, added) = ensure_parameter(model, name, 1.0, bounds, false, true)?;
-        if added {
-            added_params.push(name.into());
-        }
-        pois.push(idx);
-    }
+    b.poi("lambda_WZ", 1.0, (0.0, 2.0))?;
+    b.poi("lambda_Zg", 1.0, (0.0, 4.0))?;
+    b.poi("lambda_bZ", 1.0, (0.0, 4.0))?;
+    b.poi("lambda_gamZ", 1.0, (0.0, 2.0))?;
+    b.poi("lambda_tauZ", 1.0, (0.0, 4.0))?;
     if do_hmm {
-        let (idx, added) = ensure_parameter(model, "lambda_muZ", 1.0, (0.0, 4.0), false, true)?;
-        if added {
-            added_params.push("lambda_muZ".into());
-        }
-        pois.push(idx);
+        b.poi("lambda_muZ", 1.0, (0.0, 4.0))?;
     }
-    for (name, bounds) in [("lambda_tg", (0.0, 4.0)), ("kappa_gZ", (0.0, 3.0))] {
-        let (idx, added) = ensure_parameter(model, name, 1.0, bounds, false, true)?;
-        if added {
-            added_params.push(name.into());
-        }
-        pois.push(idx);
-    }
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
+    b.poi("lambda_tg", 1.0, (0.0, 4.0))?;
+    b.poi("kappa_gZ", 1.0, (0.0, 3.0))?;
+    b.mass_poi(sm.mass)?;
 
-    // Validate default (mass, energy) eagerly
-    let (_, default_warns) = SmHiggsParams::for_mass_energy(mass, &energy)?;
-    for w in default_warns {
-        if !notes.contains(&w) {
-            notes.push(w);
-        }
-    }
-
-    let build_l1_helpers = |tbl: &SmHiggsParams| -> HashMap<String, String> {
-        let mut h = HashMap::new();
-        h.insert("lambda_tZ".into(), "(lambda_tg / lambda_Zg)".into());
-        h.insert("lambda_gZ".into(), "(1.0 / lambda_Zg)".into());
-
-        // Production scaling factors relative to kappa_gZ^2 (`LHCHCGModels.py:665-679`)
-        let vbf_den = 1.0 + tbl.r_vbf;
-        h.insert(
-            "pw_xs_qqH".into(),
-            format!(
-                "((lambda_WZ^2 + ({:.15e})) / ({:.15e})) * lambda_Zg^2",
-                tbl.r_vbf, vbf_den
-            ),
-        );
-        let vh_den = 1.0 + tbl.r_vh;
-        h.insert(
-            "pw_xs_VH".into(),
-            format!(
-                "((lambda_WZ^2 + ({:.15e})) / ({:.15e})) * lambda_Zg^2",
-                tbl.r_vh, vh_den
-            ),
-        );
-        h.insert("pw_xs_WH".into(), "(lambda_Zg^2 * lambda_WZ^2)".into());
-        h.insert("pw_xs_ZH".into(), "(lambda_Zg^2)".into());
-        h.insert("pw_xs_ttH".into(), "(lambda_tg^2)".into());
-        h.insert("pw_xs_bbH".into(), "(lambda_Zg^2 * lambda_bZ^2)".into());
-        h.insert("pw_xs_ggH".into(), "1.0".into());
-
-        let c_thq = tbl.thq;
-        let sum_thq: f64 = c_thq.iter().sum();
-        h.insert(
-            "pw_xs_tHq".into(),
-            format!(
-                "(({:.15e})*(lambda_tZ)^2 + ({:.15e})*(lambda_WZ)^2 + ({:.15e})*(lambda_tZ)*(lambda_WZ)) / ({:.15e}) * lambda_Zg^2",
-                c_thq[0], c_thq[1], c_thq[2], sum_thq
-            ),
-        );
-        let c_thw = tbl.thw;
-        let sum_thw: f64 = c_thw.iter().sum();
-        h.insert(
-            "pw_xs_tHW".into(),
-            format!(
-                "(({:.15e})*(lambda_tZ)^2 + ({:.15e})*(lambda_WZ)^2 + ({:.15e})*(lambda_tZ)*(lambda_WZ)) / ({:.15e}) * lambda_Zg^2",
-                c_thw[0], c_thw[1], c_thw[2], sum_thw
-            ),
-        );
-        let c_ggzh = tbl.ggzh;
-        let sum_ggzh: f64 = c_ggzh.iter().sum();
-        h.insert(
-            "pw_xs_ggZH".into(),
-            format!(
-                "(({:.15e})*(lambda_tZ)^2 + ({:.15e})*(lambda_bZ)^2 + ({:.15e}) \
-                  + ({:.15e})*(lambda_tZ)*(lambda_bZ) + ({:.15e})*(lambda_tZ) + ({:.15e})*(lambda_bZ)) / ({:.15e}) * lambda_Zg^2",
-                c_ggzh[0], c_ggzh[1], c_ggzh[2], c_ggzh[3], c_ggzh[4], c_ggzh[5], sum_ggzh
-            ),
-        );
-
-        // Decay scaling factors dscale^2 (`LHCHCGModels.py:680-694`)
-        h.insert("dec2_hzz".into(), "1.0".into());
-        h.insert("dec2_hww".into(), "(lambda_WZ^2)".into());
-        h.insert("dec2_hgg".into(), "(lambda_gamZ^2)".into());
-        h.insert("dec2_hbb".into(), "(lambda_bZ^2)".into());
-        h.insert("dec2_hss".into(), "(lambda_bZ^2)".into());
-        h.insert("dec2_htt".into(), "(lambda_tauZ^2)".into());
-        h.insert(
-            "dec2_hmm".into(),
-            if do_hmm {
-                "(lambda_muZ^2)".into()
-            } else {
-                "(lambda_tauZ^2)".into()
-            },
-        );
-        h.insert("dec2_hcc".into(), "(lambda_tZ^2)".into());
-        h.insert("dec2_hgluglu".into(), "(lambda_gZ^2)".into());
-        if do_hzg {
-            let c = tbl.hzg;
-            let sum: f64 = c.iter().sum();
-            h.insert(
-                "dec2_hzg".into(),
-                format!(
-                    "(({:.15e})*(lambda_tZ)^2 + ({:.15e})*(lambda_bZ)^2 + ({:.15e})*(lambda_WZ)^2 \
-                      + ({:.15e})*(lambda_tZ)*(lambda_bZ) + ({:.15e})*(lambda_tZ)*(lambda_WZ) + ({:.15e})*(lambda_bZ)*(lambda_WZ) \
-                      + ({:.15e})*(lambda_tauZ)^2 + ({:.15e})*(lambda_tZ)*(lambda_tauZ) + ({:.15e})*(lambda_bZ)*(lambda_tauZ) \
-                      + ({:.15e})*(lambda_WZ)*(lambda_tauZ)) / ({:.15e})",
-                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], sum
-                ),
-            );
-        } else {
-            h.insert("dec2_hzg".into(), "(lambda_gamZ^2)".into());
-        }
-
-        for &(dec, _) in YR4_SM_BR_ORDER {
-            let u_expr = bru_map
-                .as_ref()
-                .and_then(|m| m.get(dec))
-                .cloned()
-                .unwrap_or_else(|| "1.0".to_string());
-            h.insert(format!("bru_{dec}"), u_expr);
-        }
-        h
-    };
-
-    let mut cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, cell_energy) = parse_higgs_prod_dec(&ch, &proc_name, &energy)?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("L1: could not determine Higgs decay mode for signal {ch}/{proc_name}")
-        })?;
-        if !cache.contains_key(&cell_energy) {
-            let (tbl, warns) = SmHiggsParams::for_mass_energy(mass, &cell_energy)?;
-            for w in warns {
-                if !notes.contains(&w) {
-                    notes.push(w);
-                }
-            }
-            cache.insert(cell_energy.clone(), build_l1_helpers(&tbl));
-        }
-        let helpers = &cache[&cell_energy];
-        let formula = if decay == "hinv" {
-            "0.0".to_string()
-        } else if do_bru {
-            if decay == "hzz" {
-                format!("kappa_gZ^2 * pw_xs_{prod} * dec2_hzz * bru_hzz")
-            } else {
-                format!("kappa_gZ^2 * pw_xs_{prod} * dec2_{decay} * (bru_{decay} / bru_hzz)")
-            }
-        } else {
-            format!("kappa_gZ^2 * pw_xs_{prod} * dec2_{decay}")
-        };
-        let (expr, args) = compile_named_expr(&formula, helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(
-            model,
-            format!("L1_{prod}_{decay}_{cell_energy}"),
-            expr,
-            args,
-        )?;
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!(
-                "{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"
-            ));
-        }
-    }
-
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        warn_if_dead_mh(model, mh_idx, "L1", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "L1".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    let do_bru = sm.bru.is_some();
+    sm.scale_signals(
+        &mut b,
+        "L1",
+        false,
+        |_, table, _| l1_helpers(&sm, table, do_hmm, do_hzg),
+        |_, cell, mode| {
+            let decay = mode.require_decay("L1", format_args!("signal {cell}"))?;
+            let scaling = format!("kappa_gZ^2 * pw_xs_{} * dec2_{decay}", mode.prod);
+            let formula = match decay {
+                "hinv" => "0.0".to_string(),
+                "hzz" if do_bru => format!("{scaling} * bru_hzz"),
+                _ if do_bru => format!("{scaling} * (bru_{decay} / bru_hzz)"),
+                _ => scaling,
+            };
+            Ok((decay, formula))
+        },
+    )?;
+    b.warn_if_dead_mh();
+    b.finish()
 }
 
 // --- 8b. `PhysicsModel:floatingHiggsMass` ---
@@ -5712,182 +3826,84 @@ fn apply_floating_higgs_mass(
     options: &[String],
     default_mass: Option<f64>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut mh_range_opt: Option<(f64, f64)> = None;
-    let mut r_mode = "poi".to_string();
+    let mut b = ModelBuilder::new(model, "floatingHiggsMass");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(REFERENCE_MASS));
+    let mut r_mode = "poi";
     let mut r_range = (0.0, 10.0);
     let mut scale_xs = false;
     let mut scale_br = false;
-    let mut ref_mass = default_mass.unwrap_or(125.09);
-    let mut energy = "13TeV".to_string();
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range_opt = Some(parse_range_pair(v)?);
-        } else if let Some(v) = po.strip_prefix("signalStrengthMode=") {
-            r_mode = v.trim().to_string();
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if po == "scaleXSBR" || po == "massScaling" || po == "doXSBR" {
-            scale_xs = true;
-            scale_br = true;
-        } else if let Some(v) = po
-            .strip_prefix("scaleXSBR=")
-            .or_else(|| po.strip_prefix("massScaling="))
-            .or_else(|| po.strip_prefix("doXSBR="))
-        {
-            let flag = parse_bool_val(po, v)?;
-            scale_xs = flag;
-            scale_br = flag;
-        } else if let Some(v) = po.strip_prefix("scaleXS=") {
-            scale_xs = parse_bool_val(po, v)?;
-        } else if let Some(v) = po.strip_prefix("scaleBR=") {
-            scale_br = parse_bool_val(po, v)?;
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            ref_mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else {
-            return Err(format!("floatingHiggsMass: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("signalStrengthMode", Some(v)) => r_mode = v.trim(),
+            ("rRange", Some(v)) => r_range = parse_range_pair(v)?,
+            ("scaleXSBR" | "massScaling" | "doXSBR", v) => {
+                scale_xs = parse_flag(po, v)?;
+                scale_br = scale_xs;
+            }
+            ("scaleXS", Some(v)) => scale_xs = parse_flag(po, Some(v))?,
+            ("scaleBR", Some(v)) => scale_br = parse_flag(po, Some(v))?,
+            _ => sm.option(&mut b, po)?,
         }
     }
 
     let do_mass_scaling = scale_xs || scale_br;
-    let mh_range = mh_range_opt.unwrap_or(if do_mass_scaling {
+    let default_range = if do_mass_scaling {
         (120.0, 130.0)
     } else {
         (115.0, 135.0)
-    });
-
+    };
+    let mh_range = *b.mass_range.get_or_insert(default_range);
     if do_mass_scaling {
-        validate_yr4_mass(ref_mass)?;
+        validate_yr4_mass(sm.mass)?;
         validate_yr4_mass(mh_range.0)?;
         validate_yr4_mass(mh_range.1)?;
     }
 
-    let mut pois = Vec::new();
-    let r_idx = if let Some(fixed_str) = r_mode.strip_prefix("fixed,") {
-        let val = parse_f64_or_inf(fixed_str)?;
-        let (idx, added) = ensure_parameter(model, "r", val, (val, val), true, true)?;
-        if added {
-            added_params.push("r".into());
+    let r = match (r_mode, r_mode.strip_prefix("fixed,")) {
+        (_, Some(value)) => {
+            let value = parse_f64_or_inf(value)?;
+            b.param("r", value, (value, value), true, true)?
         }
-        idx
-    } else if r_mode == "poi" {
-        let init = 1.0_f64.clamp(r_range.0, r_range.1);
-        let (idx, added) = ensure_parameter(model, "r", init, r_range, false, true)?;
-        if added {
-            added_params.push("r".into());
+        ("poi", _) => b.poi("r", 1.0, r_range)?,
+        ("nuisance", _) => b.floating("r", 1.0, r_range)?,
+        _ => {
+            return Err(format!(
+                "floatingHiggsMass: signalStrengthMode must be 'poi', 'nuisance', or 'fixed,<val>', got '{r_mode}'"
+            ));
         }
-        pois.push(idx);
-        idx
-    } else if r_mode == "nuisance" {
-        let init = 1.0_f64.clamp(r_range.0, r_range.1);
-        let (idx, added) = ensure_parameter(model, "r", init, r_range, false, true)?;
-        if added {
-            added_params.push("r".into());
-        }
-        idx
-    } else {
-        return Err(format!(
-            "floatingHiggsMass: signalStrengthMode must be 'poi', 'nuisance', or 'fixed,<val>', got '{r_mode}'"
-        ));
     };
-
-    let mh_init = ref_mass.clamp(mh_range.0, mh_range.1);
-    let (mh_idx, added_mh) = ensure_parameter(model, "MH", mh_init, mh_range, false, true)?;
-    if added_mh {
-        added_params.push("MH".into());
-    }
-    pois.push(mh_idx);
-
-    if do_mass_scaling {
-        let helpers = HashMap::new();
-        let n_cells = model.cells.len();
-        for i in 0..n_cells {
-            if !model.is_signal[i] {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let ch = model.channel_of[model.cell_bin[i]].clone();
-            let proc_name = model.cells[i].1.clone();
-            let (prod, decay_opt, cell_energy) = parse_higgs_prod_dec(&ch, &proc_name, &energy)?;
-            let mut ast_helpers: HashMap<String, (Expr, usize)> = HashMap::new();
-            let mut factors = vec!["r".to_string()];
-
-            if scale_xs {
-                let xs_ref = sm_higgs_xs(&prod, &cell_energy, ref_mass)?;
-                let xs_e = sm_higgs_xs_expr(&prod, &cell_energy, 0)?;
-                ast_helpers.insert("sm_xs_mh".into(), (xs_e, mh_idx));
-                factors.push(format!("(sm_xs_mh / ({xs_ref:.15e}))"));
-            }
-            if scale_br {
-                let decay = decay_opt.ok_or_else(|| {
-                    format!(
-                        "floatingHiggsMass (scaleBR): could not determine Higgs decay mode for {ch}/{proc_name}"
-                    )
-                })?;
-                if decay != "hinv" {
-                    let br_ref = sm_higgs_br(&decay, ref_mass)?;
-                    let br_e = sm_higgs_br_expr(&decay, 0)?;
-                    ast_helpers.insert("sm_br_mh".into(), (br_e, mh_idx));
-                    factors.push(format!("(sm_br_mh / ({br_ref:.15e}))"));
-                }
-            }
-            let formula = factors.join(" * ");
-            let (expr, args) =
-                compile_named_expr_with_ast(&formula, &helpers, &ast_helpers, model)?;
-            let (scale, _) =
-                expr_to_yield_scale(model, format!("fhm_{prod}_{cell_energy}_{i}"), expr, args)?;
-            model.structure_mut().cell_yield_scale[i] = scale;
-            if verbose {
-                notes.push(format!(
-                    "{ch}/{proc_name} ({prod}, {cell_energy}) -> {formula} (ref MH={ref_mass})"
-                ));
-            }
-        }
-    } else {
-        for i in 0..model.cells.len() {
-            let scale = if model.is_signal[i] {
-                YieldScale::Param(r_idx)
-            } else {
-                YieldScale::One
-            };
-            model.structure_mut().cell_yield_scale[i] = scale;
-        }
-        warn_if_dead_mh(
-            model,
-            mh_idx,
-            "floatingHiggsMass",
-            mh_range.0,
-            mh_range.1,
-            &mut notes,
-        );
+    let mh = b.poi("MH", sm.mass, mh_range)?;
+    if !do_mass_scaling {
+        b.scale_signals(|_, _| Ok(YieldScale::Param(r)))?;
+        b.warn_if_dead_mh();
+        return b.finish();
     }
 
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "floatingHiggsMass".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.scale_signals(|b, cell| {
+        let mode = HiggsMode::of(cell, &sm.energy)?;
+        let HiggsMode { prod, energy, .. } = mode;
+        let mut splines: HashMap<String, (Expr, usize)> = HashMap::new();
+        let mut formula = "r".to_string();
+        if scale_xs {
+            let reference = sm_higgs_xs(prod, energy, sm.mass)?;
+            splines.insert("sm_xs_mh".into(), (sm_higgs_xs_expr(prod, energy, 0)?, mh));
+            formula += &format!(" * (sm_xs_mh / ({reference:.15e}))");
+        }
+        if scale_br {
+            let decay = mode.require_decay("floatingHiggsMass (scaleBR)", cell)?;
+            if decay != "hinv" {
+                let reference = sm_higgs_br(decay, sm.mass)?;
+                splines.insert("sm_br_mh".into(), (sm_higgs_br_expr(decay, 0)?, mh));
+                formula += &format!(" * (sm_br_mh / ({reference:.15e}))");
+            }
+        }
+        let name = format!("fhm_{prod}_{energy}_{}", cell.index);
+        let scale = b.scale_with(name, &formula, &Helpers::new(), &splines)?;
+        let reference = sm.mass;
+        b.trace(|| format!("{cell} ({prod}, {energy}) -> {formula} (ref MH={reference})"));
+        Ok(scale)
+    })?;
+    b.finish()
 }
 
 // --- 8c. `PhysicsModel:floatingBRHiggs` ---
@@ -5896,182 +3912,100 @@ fn apply_floating_br_higgs(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "floatingBRHiggs");
     let mut explicit_modes: Option<Vec<String>> = None;
     let mut all_modes = false;
-    let mut modemap: HashMap<String, String> = HashMap::new();
+    let mut modemap: HashMap<String, &str> = HashMap::new();
     let mut default_range = (0.0, 10.0);
-    let mut per_mode_range: HashMap<String, (f64, f64)> = HashMap::new();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
+    let mut mode_ranges: HashMap<String, (f64, f64)> = HashMap::new();
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            let list: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_ascii_lowercase())
-                .collect();
-            if list.is_empty() {
-                return Err("floatingBRHiggs: modes= requires at least one decay mode".into());
+        match split_option(po) {
+            ("modes", Some(v)) => {
+                let modes = decay_list(v);
+                if modes.is_empty() {
+                    return Err("floatingBRHiggs: modes= requires at least one decay mode".into());
+                }
+                explicit_modes = Some(modes);
             }
-            explicit_modes = Some(list);
-        } else if po == "allModes=1" || po == "allModes=true" || po == "allModes" {
-            all_modes = true;
-        } else if let Some(v) = po.strip_prefix("map=") {
-            let Some((mfrom, mto)) = v.split_once(':') else {
-                return Err(format!(
-                    "floatingBRHiggs: map option '{po}' must have syntax 'map=<from>:<to|0|1>'"
-                ));
-            };
-            modemap.insert(mfrom.trim().to_ascii_lowercase(), mto.trim().to_string());
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            default_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if let Some((k, v)) = po.split_once("Range=") {
-            let dec = k.to_ascii_lowercase();
-            if KNOWN_DECAYS.contains(&dec.as_str()) {
-                per_mode_range.insert(dec, parse_range_pair(v)?);
-            } else {
-                return Err(format!("floatingBRHiggs: unknown decay range '{po}'"));
+            ("allModes", None | Some("1" | "true")) => all_modes = true,
+            ("map", Some(v)) => {
+                let Some((from, to)) = v.split_once(':') else {
+                    return Err(format!(
+                        "floatingBRHiggs: map option '{po}' must have syntax 'map=<from>:<to|0|1>'"
+                    ));
+                };
+                modemap.insert(from.trim().to_ascii_lowercase(), to.trim());
             }
-        } else {
-            return Err(format!("floatingBRHiggs: unknown physics option '{po}'"));
+            ("rRange", Some(v)) => default_range = parse_range_pair(v)?,
+            ("higgsMassRange", Some(_)) => b.common_option(po)?,
+            _ => match po.split_once("Range=") {
+                Some((decay, v)) => {
+                    let decay = decay.to_ascii_lowercase();
+                    if !KNOWN_DECAYS.contains(&decay.as_str()) {
+                        return Err(format!("floatingBRHiggs: unknown decay range '{po}'"));
+                    }
+                    mode_ranges.insert(decay, parse_range_pair(v)?);
+                }
+                None => b.common_option(po)?,
+            },
         }
     }
 
-    let modes: Vec<String> = if let Some(m) = explicit_modes {
-        m
-    } else if all_modes {
-        vec![
-            "hbb".into(),
-            "htt".into(),
-            "hgg".into(),
-            "hww".into(),
-            "hzz".into(),
-        ]
-    } else {
-        let mut present: Vec<String> = detect_signal_decays(model)?
-            .into_iter()
-            .filter(|d| !modemap.contains_key(d))
-            .collect();
-        // Include any remap targets that are decay names (not "0"/"1")
-        for target in modemap.values() {
-            let t = target.to_ascii_lowercase();
-            if t != "0" && t != "1" && !present.contains(&t) {
-                present.push(t);
+    let modes = match explicit_modes {
+        Some(modes) => modes,
+        None if all_modes => owned(&MAIN_DECAYS),
+        None => {
+            let mut present = detect_signal_decays(b.model)?;
+            present.retain(|d| !modemap.contains_key(d));
+            // Include any remap targets that are decay names (not "0"/"1")
+            for target in modemap.values() {
+                let target = target.to_ascii_lowercase();
+                if target != "0" && target != "1" && !present.contains(&target) {
+                    present.push(target);
+                }
             }
-        }
-        if present.is_empty() {
-            vec![
-                "hbb".into(),
-                "htt".into(),
-                "hgg".into(),
-                "hww".into(),
-                "hzz".into(),
-            ]
-        } else {
+            if present.is_empty() {
+                present = owned(&MAIN_DECAYS);
+            }
             present
         }
     };
-
-    let mut mode_idx: HashMap<String, usize> = HashMap::new();
-    let mut pois = Vec::new();
+    let mut mode_idx: HashMap<&str, usize> = HashMap::new();
     for m in &modes {
-        let pname = format!("r_{m}");
-        let bounds = per_mode_range.get(m).copied().unwrap_or(default_range);
-        let init = 1.0_f64.clamp(bounds.0, bounds.1);
-        let (idx, added) = ensure_parameter(model, &pname, init, bounds, false, true)?;
-        if added {
-            added_params.push(pname);
-        }
-        mode_idx.insert(m.clone(), idx);
-        pois.push(idx);
+        let bounds = mode_ranges.get(m).copied().unwrap_or(default_range);
+        mode_idx.insert(m, b.poi(&format!("r_{m}"), 1.0, bounds)?);
     }
 
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (_, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("floatingBRHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        let scale = if let Some(&idx) = mode_idx.get(&decay) {
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} ({decay}) -> r_{decay}"));
-            }
-            YieldScale::Param(idx)
-        } else if let Some(mapped) = modemap.get(&decay) {
-            if mapped == "0" {
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} ({decay}) -> 0"));
-                }
-                zero_yield_scale(model)?.0
-            } else if mapped == "1" {
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} ({decay}) -> 1"));
-                }
-                YieldScale::One
-            } else {
-                let target = mapped.to_ascii_lowercase();
-                let &idx = mode_idx.get(&target).ok_or_else(|| {
-                    format!(
-                        "floatingBRHiggs: map target '{mapped}' for decay '{decay}' is not in modes"
-                    )
-                })?;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} ({decay}) -> r_{target}"));
-                }
-                YieldScale::Param(idx)
-            }
+    b.scale_signals(|b, cell| {
+        let decay = HiggsMode::of(cell, "13TeV")?.require_decay("floatingBRHiggs", cell)?;
+        let (scale, text) = if let Some(&idx) = mode_idx.get(decay) {
+            (YieldScale::Param(idx), format!("r_{decay}"))
         } else {
-            return Err(format!(
-                "floatingBRHiggs: decay mode '{decay}' in {ch}/{proc_name} is not in modes [{}]",
-                modes.join(", ")
-            ));
+            match modemap.get(decay) {
+                Some(&"0") => (b.zero()?, "0".to_string()),
+                Some(&"1") => (YieldScale::One, "1".to_string()),
+                Some(mapped) => {
+                    let target = mapped.to_ascii_lowercase();
+                    let &idx = mode_idx.get(target.as_str()).ok_or_else(|| {
+                        format!(
+                            "floatingBRHiggs: map target '{mapped}' for decay '{decay}' is not in modes"
+                        )
+                    })?;
+                    (YieldScale::Param(idx), format!("r_{target}"))
+                }
+                None => {
+                    return Err(format!(
+                        "floatingBRHiggs: decay mode '{decay}' in {cell} is not in modes [{}]",
+                        modes.join(", ")
+                    ));
+                }
+            }
         };
-        model.structure_mut().cell_yield_scale[i] = scale;
-    }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "floatingBRHiggs", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "floatingBRHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+        b.trace(|| format!("{cell} ({decay}) -> {text}"));
+        Ok(scale)
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish()
 }
 
 // --- 8d. `PhysicsModel:floatingXSBRHiggs` ---
@@ -6080,104 +4014,60 @@ fn apply_floating_xsbr_higgs(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "floatingXSBRHiggs");
     let mut r_range = (0.0, 10.0);
     let mut split_vh = false;
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("splitVH=") {
-            split_vh = parse_bool_val(po, v)?;
-        } else if po == "splitVH" {
-            split_vh = true;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("floatingXSBRHiggs: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("rRange", Some(v)) => r_range = parse_range_pair(v)?,
+            ("splitVH", v) => split_vh = parse_flag(po, v)?,
+            _ => b.common_option(po)?,
         }
     }
 
-    let mut pois: Vec<usize> = Vec::new();
-    let mut poi_map: HashMap<String, usize> = HashMap::new();
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
-
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("floatingXSBRHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
+    // `MH` comes before the signal strengths among the parameters, and after them among the POIs
+    if let Some(range) = b.mass_range {
+        b.floating("MH", REFERENCE_MASS, range)?;
+    }
+    b.scale_signals(|b, cell| {
+        let mode = HiggsMode::of(cell, "13TeV")?;
+        let decay = mode.require_decay("floatingXSBRHiggs", cell)?;
         // Combine `PhysicsModel.py:818`: merge VH/WH/WPlusH/WMinusH/ZH/ggZH -> VH unless `splitVH=1`
-        let eff_prod = if !split_vh && matches!(prod.as_str(), "VH" | "WH" | "ZH" | "ggZH") {
-            "VH"
-        } else {
-            prod.as_str()
+        let prod = match mode.prod {
+            "WH" | "ZH" | "ggZH" if !split_vh => "VH",
+            prod => prod,
         };
-        let pname = format!("r_{eff_prod}_{decay}");
-        let idx = if let Some(&existing) = poi_map.get(&pname) {
-            existing
-        } else {
-            let init = 1.0_f64.clamp(r_range.0, r_range.1);
-            let (idx, added) = ensure_parameter(model, &pname, init, r_range, false, true)?;
-            if added {
-                added_params.push(pname.clone());
-            }
-            poi_map.insert(pname.clone(), idx);
-            pois.push(idx);
-            idx
+        let name = format!("r_{prod}_{decay}");
+        let idx = b.poi(&name, 1.0, r_range)?;
+        b.trace(|| format!("{cell} -> {name}"));
+        Ok(YieldScale::Param(idx))
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish_or_keep_pois()
+}
+
+/// Scale every signal by its decay's entry in `scales`: the first scaling for fermion-associated production, the
+/// second for vector-boson-associated production. `other` gives the scalings (or the error) of any other decay,
+/// and `text` what `--PO verbose` says about a decay.
+fn scale_by_decay_and_coupling(
+    b: &mut ModelBuilder,
+    scales: &HashMap<String, (YieldScale, YieldScale)>,
+    other: impl Fn(&mut ModelBuilder, &Cell, &str) -> Result<(YieldScale, YieldScale), String>,
+    text: impl Fn(&str, bool) -> String,
+) -> Result<(), String> {
+    b.scale_signals(|b, cell| {
+        let mode = HiggsMode::of(cell, "13TeV")?;
+        let decay = mode.require_decay(&b.label, cell)?;
+        let (fermionic, bosonic) = match scales.get(decay) {
+            Some(&pair) => pair,
+            None => other(b, cell, decay)?,
         };
-        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
-        if verbose {
-            notes.push(format!("{ch}/{proc_name} -> {pname}"));
-        }
-    }
-
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "floatingXSBRHiggs", lo, hi, &mut notes);
-    }
-
-    if !pois.is_empty() {
-        model.redefine_pois(pois)?;
-    }
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "floatingXSBRHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
+        let is_fermionic = mode.is_fermionic();
+        b.trace(|| {
+            let (prod, text) = (mode.prod, text(decay, is_fermionic));
+            format!("{cell} ({prod}, {decay}) -> {text}")
+        });
+        Ok(if is_fermionic { fermionic } else { bosonic })
     })
 }
 
@@ -6187,180 +4077,61 @@ fn apply_double_ratio_higgs(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut modes_opt: Option<Vec<String>> = None;
+    let mut b = ModelBuilder::new(model, "doubleRatioHiggs");
+    let mut explicit_modes: Option<Vec<String>> = None;
     let mut rho_range = (0.0, 4.0);
     let mut rvf_range = (0.0, 4.0);
     let mut rf_range = (0.0, 4.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            modes_opt = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("rhoRange=") {
-            rho_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("RvfRange=")
-            .or_else(|| po.strip_prefix("rvfRange="))
-        {
-            rvf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("rfRange=") {
-            rf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("doubleRatioHiggs: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("modes", Some(v)) => explicit_modes = Some(decay_list(v)),
+            ("rhoRange", Some(v)) => rho_range = parse_range_pair(v)?,
+            ("RvfRange" | "rvfRange", Some(v)) => rvf_range = parse_range_pair(v)?,
+            ("rfRange", Some(v)) => rf_range = parse_range_pair(v)?,
+            _ => b.common_option(po)?,
         }
     }
 
-    let modes = match modes_opt {
-        Some(m) => m,
+    let modes = match explicit_modes {
+        Some(modes) => modes,
         None => {
-            let detected = detect_signal_decays(model)?;
-            if detected.len() == 2 {
-                detected
-            } else {
+            let detected = detect_signal_decays(b.model)?;
+            if detected.len() != 2 {
                 return Err("doubleRatioHiggs: must provide --PO modes=decay1,decay2 \
                      (could not auto-detect exactly 2 signal decay modes)"
                     .into());
             }
+            detected
         }
     };
-    if modes.len() != 2 || modes[0] == modes[1] {
-        return Err(format!(
-            "doubleRatioHiggs: --PO modes=decay1,decay2 requires 2 distinct decay modes, got [{}]",
-            modes.join(", ")
-        ));
-    }
-    let (d0, d1) = (modes[0].clone(), modes[1].clone());
+    let (d0, d1) = match modes.as_slice() {
+        [d0, d1] if d0 != d1 => (d0, d1),
+        _ => {
+            return Err(format!(
+                "doubleRatioHiggs: --PO modes=decay1,decay2 requires 2 distinct decay modes, got [{}]",
+                modes.join(", ")
+            ));
+        }
+    };
 
-    let (rho_idx, a1) = ensure_parameter(
-        model,
-        "rho",
-        1.0_f64.clamp(rho_range.0, rho_range.1),
-        rho_range,
-        false,
-        true,
-    )?;
-    let (rvf_idx, a2) = ensure_parameter(
-        model,
-        "Rvf",
-        1.0_f64.clamp(rvf_range.0, rvf_range.1),
-        rvf_range,
-        false,
-        true,
-    )?;
+    b.poi("rho", 1.0, rho_range)?;
+    let rvf = YieldScale::Param(b.poi("Rvf", 1.0, rvf_range)?);
     let rf_name = format!("rf_{d0}");
-    let (rf_idx, a3) = ensure_parameter(
-        model,
-        &rf_name,
-        1.0_f64.clamp(rf_range.0, rf_range.1),
-        rf_range,
-        false,
-        true,
-    )?;
-    if a1 {
-        added_params.push("rho".into());
-    }
-    if a2 {
-        added_params.push("Rvf".into());
-    }
-    if a3 {
-        added_params.push(rf_name.clone());
-    }
+    let rf0 = YieldScale::Param(b.poi(&rf_name, 1.0, rf_range)?);
+    let rf1 = b.scale(format!("rf_{d1}"), &format!("rho * {rf_name}"))?;
+    let rv0 = b.scale(format!("rv_{d0}"), &format!("Rvf * {rf_name}"))?;
+    let rv1 = b.scale(format!("rv_{d1}"), &format!("Rvf * rho * {rf_name}"))?;
+    let scales = HashMap::from([(d0.clone(), (rf0, rv0)), (d1.clone(), (rf1, rv1))]);
 
-    let helpers = HashMap::new();
-    let (e_rf1, a_rf1) = compile_named_expr(&format!("rho * {rf_name}"), &helpers, model)?;
-    let (e_rv0, a_rv0) = compile_named_expr(&format!("Rvf * {rf_name}"), &helpers, model)?;
-    let (e_rv1, a_rv1) = compile_named_expr(&format!("Rvf * rho * {rf_name}"), &helpers, model)?;
-    let (s_rf1, _) = expr_to_yield_scale(model, format!("rf_{d1}"), e_rf1, a_rf1)?;
-    let (s_rv0, _) = expr_to_yield_scale(model, format!("rv_{d0}"), e_rv0, a_rv0)?;
-    let (s_rv1, _) = expr_to_yield_scale(model, format!("rv_{d1}"), e_rv1, a_rv1)?;
-
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("doubleRatioHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        let is_f = is_fermion_prod(&prod)?;
-        let scale = if decay == d0 {
-            if is_f {
-                YieldScale::Param(rf_idx)
-            } else {
-                s_rv0
-            }
-        } else if decay == d1 {
-            if is_f {
-                s_rf1
-            } else {
-                s_rv1
-            }
-        } else {
-            let w = format!(
-                "WARNING: doubleRatioHiggs: extra decay '{decay}' in {ch}/{proc_name} kept at SM BR"
-            );
-            if !notes.contains(&w) {
-                notes.push(w);
-            }
-            if is_f {
-                YieldScale::One
-            } else {
-                YieldScale::Param(rvf_idx)
-            }
-        };
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
-        }
-    }
-
-    let mut pois = vec![rho_idx, rvf_idx, rf_idx];
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "doubleRatioHiggs", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "doubleRatioHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    let at_sm_br = |b: &mut ModelBuilder, cell: &Cell, decay: &str| {
+        let warning =
+            format!("WARNING: doubleRatioHiggs: extra decay '{decay}' in {cell} kept at SM BR");
+        b.warn_once(warning, false);
+        Ok((YieldScale::One, rvf))
+    };
+    scale_by_decay_and_coupling(&mut b, &scales, at_sm_br, |_, _| "scaled".into())?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish()
 }
 
 // --- 8f. `PhysicsModel:ratioBRSMHiggs` ---
@@ -6369,59 +4140,22 @@ fn apply_ratio_br_sm_higgs(
     model: &mut Model,
     options: &[String],
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "ratioBRSMHiggs");
     let mut denominator = "hww".to_string();
     let mut explicit_modes: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("denominator=") {
-            denominator = v.trim().to_ascii_lowercase();
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            explicit_modes = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("ratioBRSMHiggs: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("denominator", Some(v)) => denominator = v.trim().to_ascii_lowercase(),
+            ("modes", Some(v)) => explicit_modes = Some(decay_list(v)),
+            _ => b.common_option(po)?,
         }
     }
 
-    let modes: Vec<String> = if let Some(m) = explicit_modes {
-        m
-    } else {
-        let mut detected = detect_signal_decays(model)?;
-        if detected.is_empty() {
-            detected = vec![
-                "hbb".into(),
-                "htt".into(),
-                "hgg".into(),
-                "hww".into(),
-                "hzz".into(),
-            ];
-        } else if !detected.contains(&denominator) {
-            detected.push(denominator.clone());
-        }
-        detected
+    let mut numerators = match explicit_modes {
+        Some(modes) => modes,
+        None => signal_or_main_decays(b.model)?,
     };
-    let numerators: Vec<String> = modes
-        .iter()
-        .filter(|d| d.as_str() != denominator.as_str())
-        .cloned()
-        .collect();
+    numerators.retain(|d| *d != denominator);
     if numerators.is_empty() {
         return Err(format!(
             "ratioBRSMHiggs: no numerator decay modes remain after removing denominator '{denominator}'"
@@ -6429,378 +4163,98 @@ fn apply_ratio_br_sm_higgs(
     }
 
     // Floating nuisances (`PhysicsModel.py:917-918`)
-    let (rvf_idx, a1) = ensure_parameter(model, "r_VF", 1.0, (-5.0, 5.0), false, true)?;
-    let rf_den_name = format!("r_F_{denominator}");
-    let (rf_den_idx, a2) = ensure_parameter(model, &rf_den_name, 1.0, (0.0, 5.0), false, true)?;
-    if a1 {
-        added_params.push("r_VF".into());
-    }
-    if a2 {
-        added_params.push(rf_den_name.clone());
-    }
-
-    let helpers = HashMap::new();
-    let (e_v_den, a_v_den) = compile_named_expr(&format!("r_VF * {rf_den_name}"), &helpers, model)?;
-    let (s_v_den, _) = expr_to_yield_scale(model, format!("r_V_{denominator}"), e_v_den, a_v_den)?;
-
-    let mut pois = Vec::new();
-    let mut scale_f: HashMap<String, YieldScale> = HashMap::new();
-    let mut scale_v: HashMap<String, YieldScale> = HashMap::new();
-    scale_f.insert(denominator.clone(), YieldScale::Param(rf_den_idx));
-    scale_v.insert(denominator.clone(), s_v_den);
-
+    let r_vf = b.floating("r_VF", 1.0, (-5.0, 5.0))?;
+    let rf_name = format!("r_F_{denominator}");
+    let r_f = b.floating(&rf_name, 1.0, (0.0, 5.0))?;
+    b.freeze_if_unused.extend([r_vf, r_f]);
+    let r_v = b.scale(format!("r_V_{denominator}"), &format!("r_VF * {rf_name}"))?;
+    let mut scales = HashMap::from([(denominator.clone(), (YieldScale::Param(r_f), r_v))]);
     for num in &numerators {
-        let poi_name = format!("r_{num}_{denominator}");
-        let (idx, added) = ensure_parameter(model, &poi_name, 1.0, (-5.0, 5.0), false, true)?;
-        if added {
-            added_params.push(poi_name.clone());
-        }
-        pois.push(idx);
-        let (ef, af) = compile_named_expr(&format!("{rf_den_name} * {poi_name}"), &helpers, model)?;
-        let (ev, av) = compile_named_expr(
-            &format!("r_VF * {rf_den_name} * {poi_name}"),
-            &helpers,
-            model,
-        )?;
-        let (sf, _) = expr_to_yield_scale(model, format!("r_F_{num}"), ef, af)?;
-        let (sv, _) = expr_to_yield_scale(model, format!("r_V_{num}"), ev, av)?;
-        scale_f.insert(num.clone(), sf);
-        scale_v.insert(num.clone(), sv);
+        let ratio = format!("r_{num}_{denominator}");
+        b.poi(&ratio, 1.0, (-5.0, 5.0))?;
+        let r_f = b.scale(format!("r_F_{num}"), &format!("{rf_name} * {ratio}"))?;
+        let r_v = b.scale(format!("r_V_{num}"), &format!("r_VF * {rf_name} * {ratio}"))?;
+        scales.insert(num.clone(), (r_f, r_v));
     }
 
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("ratioBRSMHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        let is_f = is_fermion_prod(&prod)?;
-        let scale = if is_f {
-            scale_f.get(&decay).copied().ok_or_else(|| {
-                format!(
-                    "ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes"
-                )
-            })?
-        } else {
-            scale_v.get(&decay).copied().ok_or_else(|| {
-                format!(
-                    "ratioBRSMHiggs: decay '{decay}' in {ch}/{proc_name} not in configured modes"
-                )
-            })?
-        };
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!(
-                "{ch}/{proc_name} ({prod}, {decay}) -> {}",
-                if is_f {
-                    format!("r_F_{decay}")
-                } else {
-                    format!("r_V_{decay}")
-                }
-            ));
-        }
-    }
+    let not_configured = |_: &mut ModelBuilder, cell: &Cell, decay: &str| {
+        Err(format!(
+            "ratioBRSMHiggs: decay '{decay}' in {cell} not in configured modes"
+        ))
+    };
+    let text = |decay: &str, is_fermionic| {
+        let coupling = if is_fermionic { 'F' } else { 'V' };
+        format!("r_{coupling}_{decay}")
+    };
+    scale_by_decay_and_coupling(&mut b, &scales, not_configured, text)?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish()
+}
 
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "ratioBRSMHiggs", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    let mut freeze_candidates = old_pois;
-    freeze_candidates.push(rvf_idx);
-    freeze_candidates.push(rf_den_idx);
-    freeze_unused_params(model, &freeze_candidates);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "ratioBRSMHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
+/// The decays of the signals, or the main ones if no signal is tagged.
+fn signal_or_main_decays(model: &Model) -> Result<Vec<String>, String> {
+    let detected = detect_signal_decays(model)?;
+    Ok(if detected.is_empty() {
+        owned(&MAIN_DECAYS)
+    } else {
+        detected
     })
 }
 
 // --- 8g. `PhysicsModel:rVFBRHiggs` & `thetaVFBRHiggs` ---
 
-fn apply_rvf_br_higgs(
+/// One signal strength per decay, and the ratio (`Rvf`) or the angle (`thetaVF`) between vector-boson- and
+/// fermion-associated production.
+fn apply_vf_br_higgs(
     model: &mut Model,
     options: &[String],
+    as_angle: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let name = if as_angle {
+        "thetaVFBRHiggs"
+    } else {
+        "rVFBRHiggs"
+    };
+    let mut b = ModelBuilder::new(model, name);
     let mut explicit_modes: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            explicit_modes = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("rVFBRHiggs: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("modes", Some(v)) => explicit_modes = Some(decay_list(v)),
+            _ => b.common_option(po)?,
         }
     }
-
     let modes = match explicit_modes {
-        Some(m) if !m.is_empty() => m,
-        Some(_) => return Err("rVFBRHiggs: modes= must not be empty".into()),
-        None => {
-            let det = detect_signal_decays(model)?;
-            if det.is_empty() {
-                vec![
-                    "hbb".into(),
-                    "htt".into(),
-                    "hgg".into(),
-                    "hww".into(),
-                    "hzz".into(),
-                ]
-            } else {
-                det
-            }
-        }
+        Some(modes) if modes.is_empty() => return Err(format!("{name}: modes= must not be empty")),
+        Some(modes) => modes,
+        None => signal_or_main_decays(b.model)?,
     };
 
-    let (rvf_idx, a1) = ensure_parameter(model, "Rvf", 1.0, (-5.0, 20.0), false, true)?;
-    if a1 {
-        added_params.push("Rvf".into());
+    if as_angle {
+        b.poi("thetaVF", FRAC_PI_4, (-FRAC_PI_2, PI))?;
+    } else {
+        b.poi("Rvf", 1.0, (-5.0, 20.0))?;
     }
-    let mut pois = vec![rvf_idx];
-    let helpers = HashMap::new();
-    let mut scale_f: HashMap<String, YieldScale> = HashMap::new();
-    let mut scale_v: HashMap<String, YieldScale> = HashMap::new();
+    let mut scales = HashMap::new();
     for m in &modes {
-        let pname = format!("r_{m}");
-        let (idx, added) = ensure_parameter(model, &pname, 1.0, (0.0, 5.0), false, true)?;
-        if added {
-            added_params.push(pname.clone());
-        }
-        pois.push(idx);
-        let (ev, av) = compile_named_expr(&format!("Rvf * {pname}"), &helpers, model)?;
-        let (sv, _) = expr_to_yield_scale(model, format!("rv_{m}"), ev, av)?;
-        scale_f.insert(m.clone(), YieldScale::Param(idx));
-        scale_v.insert(m.clone(), sv);
-    }
-
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("rVFBRHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        let is_f = is_fermion_prod(&prod)?;
-        let scale = if is_f {
-            scale_f
-                .get(&decay)
-                .copied()
-                .ok_or_else(|| format!("rVFBRHiggs: decay '{decay}' not in configured modes"))?
+        let r = format!("r_{m}");
+        let idx = b.poi(&r, 1.0, (0.0, 5.0))?;
+        let pair = if as_angle {
+            let fermionic = b.scale(format!("rf_{m}"), &format!("cos(thetaVF) * {r}"))?;
+            let bosonic = b.scale(format!("rv_{m}"), &format!("sin(thetaVF) * {r}"))?;
+            (fermionic, bosonic)
         } else {
-            scale_v
-                .get(&decay)
-                .copied()
-                .ok_or_else(|| format!("rVFBRHiggs: decay '{decay}' not in configured modes"))?
+            let bosonic = b.scale(format!("rv_{m}"), &format!("Rvf * {r}"))?;
+            (YieldScale::Param(idx), bosonic)
         };
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
-        }
+        scales.insert(m.clone(), pair);
     }
 
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "rVFBRHiggs", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "rVFBRHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
-}
-
-fn apply_theta_vf_br_higgs(
-    model: &mut Model,
-    options: &[String],
-) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut explicit_modes: Option<Vec<String>> = None;
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-    for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            explicit_modes = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
-            );
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("thetaVFBRHiggs: unknown physics option '{po}'"));
-        }
-    }
-
-    let modes = match explicit_modes {
-        Some(m) if !m.is_empty() => m,
-        Some(_) => return Err("thetaVFBRHiggs: modes= must not be empty".into()),
-        None => {
-            let det = detect_signal_decays(model)?;
-            if det.is_empty() {
-                vec![
-                    "hbb".into(),
-                    "htt".into(),
-                    "hgg".into(),
-                    "hww".into(),
-                    "hzz".into(),
-                ]
-            } else {
-                det
-            }
-        }
+    let not_configured = |_: &mut ModelBuilder, _: &Cell, decay: &str| {
+        Err(format!("{name}: decay '{decay}' not in configured modes"))
     };
-
-    let (th_idx, a1) = ensure_parameter(
-        model,
-        "thetaVF",
-        std::f64::consts::FRAC_PI_4,
-        (-std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
-        false,
-        true,
-    )?;
-    if a1 {
-        added_params.push("thetaVF".into());
-    }
-    let mut pois = vec![th_idx];
-    let helpers = HashMap::new();
-    let mut scale_f: HashMap<String, YieldScale> = HashMap::new();
-    let mut scale_v: HashMap<String, YieldScale> = HashMap::new();
-    for m in &modes {
-        let pname = format!("r_{m}");
-        let (idx, added) = ensure_parameter(model, &pname, 1.0, (0.0, 5.0), false, true)?;
-        if added {
-            added_params.push(pname.clone());
-        }
-        pois.push(idx);
-        let (ef, af) = compile_named_expr(&format!("cos(thetaVF) * {pname}"), &helpers, model)?;
-        let (ev, av) = compile_named_expr(&format!("sin(thetaVF) * {pname}"), &helpers, model)?;
-        let (sf, _) = expr_to_yield_scale(model, format!("rf_{m}"), ef, af)?;
-        let (sv, _) = expr_to_yield_scale(model, format!("rv_{m}"), ev, av)?;
-        scale_f.insert(m.clone(), sf);
-        scale_v.insert(m.clone(), sv);
-    }
-
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, _) = parse_higgs_prod_dec(&ch, &proc_name, "13TeV")?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("thetaVFBRHiggs: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        let is_f = is_fermion_prod(&prod)?;
-        let scale =
-            if is_f {
-                scale_f.get(&decay).copied().ok_or_else(|| {
-                    format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
-                })?
-            } else {
-                scale_v.get(&decay).copied().ok_or_else(|| {
-                    format!("thetaVFBRHiggs: decay '{decay}' not in configured modes")
-                })?
-            };
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!("{ch}/{proc_name} ({prod}, {decay}) -> scaled"));
-        }
-    }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "thetaVFBRHiggs", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "thetaVFBRHiggs".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    scale_by_decay_and_coupling(&mut b, &scales, not_configured, |_, _| "scaled".into())?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish()
 }
 
 // --- 8h. `STXSModels:stage0`, `stage0ZZ`, `STXSModels:stage1_2` ---
@@ -6822,57 +4276,48 @@ fn cms_to_lhchcg_decay(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// The decay a part of a process name stands for, with or without a mass (`hgg`, `hzz125`, `hzz125p38`).
+fn decay_of_token(token: &str) -> Option<&'static str> {
+    let lower = token.to_ascii_lowercase();
+    let is_mass = |s: &str| {
+        s.chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == 'p')
+    };
+    KNOWN_DECAYS
+        .into_iter()
+        .find(|&d| lower.strip_prefix(d).is_some_and(is_mass))
+}
+
 /// Strip trailing Higgs decay (`_hgg`, `_hzz125`, ...) and energy (`_13TeV`, `_13p6TeV`, ...)
 /// suffixes from an STXS process name so bins across channels share one POI.
-fn strip_stxs_process_suffixes(proc_name: &str) -> String {
-    let mut parts: Vec<&str> = proc_name.split('_').collect();
-    while parts.len() > 1 {
-        let Some(&last) = parts.last() else {
-            break;
-        };
-        let lower = last.to_ascii_lowercase();
+fn strip_stxs_process_suffixes(process: &str) -> &str {
+    let mut name = process;
+    while let Some((head, last)) = name.rsplit_once('_') {
         let is_energy = matches!(
-            lower.as_str(),
+            last.to_ascii_lowercase().as_str(),
             "7tev" | "8tev" | "13tev" | "13p6tev" | "13.6tev" | "14tev"
         );
-        let is_decay = KNOWN_DECAYS.iter().any(|&d| {
-            lower == d
-                || (lower.starts_with(d)
-                    && lower[d.len()..]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '.' || c == 'p'))
-        });
-        if is_energy || is_decay {
-            parts.pop();
-        } else {
+        if !is_energy && decay_of_token(last).is_none() {
             break;
         }
+        name = head;
     }
-    parts.join("_")
+    name
+}
+
+/// Whether a (stripped) STXS process is the unmeasured forward part (`_fwdH`) of its production mode.
+fn is_forward(stripped: &str) -> bool {
+    let last = stripped.rsplit('_').next();
+    last.is_some_and(|s| s.eq_ignore_ascii_case("fwdh"))
 }
 
 /// Extract decay mode from an STXS process or channel name (`STXSModels.py:34-68`).
-fn extract_stxs_decay(channel: &str, proc_name: &str) -> Option<String> {
-    for tok in proc_name.split('_').rev() {
-        let lower = tok.to_ascii_lowercase();
-        for &d in KNOWN_DECAYS {
-            if lower == d
-                || (lower.starts_with(d)
-                    && lower[d.len()..]
-                        .chars()
-                        .all(|c| c.is_ascii_digit() || c == '.' || c == 'p'))
-            {
-                return Some(d.to_string());
-            }
-        }
-    }
-    let ch_lower = channel.to_ascii_lowercase();
-    for &d in KNOWN_DECAYS {
-        if ch_lower.contains(d) {
-            return Some(d.to_string());
-        }
-    }
-    None
+fn extract_stxs_decay(cell: &Cell) -> Option<&'static str> {
+    let channel = cell.channel.to_ascii_lowercase();
+    let mut tokens = cell.process.rsplit('_');
+    tokens
+        .find_map(decay_of_token)
+        .or_else(|| KNOWN_DECAYS.into_iter().find(|&d| channel.contains(d)))
 }
 
 /// Convert a simple shell glob (`*`, `?`) into a full-string regex.
@@ -6889,24 +4334,35 @@ fn glob_to_regex(pat: &str) -> Result<Regex, String> {
     Regex::new(&re_s).map_err(|e| format!("invalid glob pattern '{pat}': {e}"))
 }
 
-fn classify_stage0_mode(
-    stripped: &str,
+/// The production modes of [`Stage0Options`], in the order of their POIs.
+const STAGE0_MODES: [&str; 9] = ["ggH", "qqH", "VH", "WH", "ZH", "ggZH", "ttH", "bbH", "tH"];
+
+/// How `STXSModels:stage0PerProc` groups the production modes.
+#[derive(Default)]
+struct Stage0Grouping {
     split_vh: bool,
     merge_bbh: bool,
     merge_th: bool,
-) -> Option<&'static str> {
-    let head = stripped.split('_').next().unwrap_or(stripped);
-    match head {
-        "ggH" => Some("ggH"),
-        "qqH" => Some("qqH"),
-        "ttH" => Some("ttH"),
-        "bbH" => Some(if merge_bbh { "ggH" } else { "bbH" }),
-        "tH" | "tHq" | "tHW" => Some(if merge_th { "ttH" } else { "tH" }),
-        "WH" | "WPlusH" | "WMinusH" => Some(if split_vh { "WH" } else { "VH" }),
-        "ZH" => Some(if split_vh { "ZH" } else { "VH" }),
-        "ggZH" => Some(if split_vh { "ggZH" } else { "VH" }),
-        "VH" => Some("VH"),
-        _ => None,
+}
+
+impl Stage0Grouping {
+    fn mode_of(&self, stripped: &str) -> Option<&'static str> {
+        let head = stripped.split('_').next().unwrap_or(stripped);
+        let vh = |split| if self.split_vh { split } else { "VH" };
+        Some(match head {
+            "ggH" => "ggH",
+            "qqH" => "qqH",
+            "ttH" => "ttH",
+            "bbH" if self.merge_bbh => "ggH",
+            "bbH" => "bbH",
+            "tH" | "tHq" | "tHW" if self.merge_th => "ttH",
+            "tH" | "tHq" | "tHW" => "tH",
+            "WH" | "WPlusH" | "WMinusH" => vh("WH"),
+            "ZH" => vh("ZH"),
+            "ggZH" => vh("ggZH"),
+            "VH" => "VH",
+            _ => return None,
+        })
     }
 }
 
@@ -6918,339 +4374,166 @@ fn classify_stage0_mode(
 /// - `WH_lep*` -> `QQ2HLNU`
 /// - `[VWZ]H_had*` -> `VH2HQQ`
 fn classify_stage0_combine_group(stripped: &str) -> Option<&'static str> {
-    if stripped.starts_with("ggH") || stripped.starts_with("bbH") {
-        Some("ggH")
-    } else if stripped.starts_with("qqH") {
-        Some("qqH")
-    } else if stripped.starts_with("ttH")
-        || stripped.starts_with("tHW")
-        || stripped.starts_with("tHq")
-    {
-        Some("ttH")
-    } else if stripped.starts_with("ggZH_lep") || stripped.starts_with("ZH_lep") {
-        Some("QQ2HLL")
-    } else if stripped.starts_with("WH_lep") {
-        Some("QQ2HLNU")
-    } else if stripped.starts_with("VH_had")
-        || stripped.starts_with("WH_had")
-        || stripped.starts_with("ZH_had")
-    {
-        Some("VH2HQQ")
-    } else {
-        None
-    }
+    let groups = [
+        ("ggH", "ggH"),
+        ("bbH", "ggH"),
+        ("qqH", "qqH"),
+        ("ttH", "ttH"),
+        ("tHW", "ttH"),
+        ("tHq", "ttH"),
+        ("ggZH_lep", "QQ2HLL"),
+        ("ZH_lep", "QQ2HLL"),
+        ("WH_lep", "QQ2HLNU"),
+        ("VH_had", "VH2HQQ"),
+        ("WH_had", "VH2HQQ"),
+        ("ZH_had", "VH2HQQ"),
+    ];
+    let group = groups.iter().find(|(start, _)| stripped.starts_with(start));
+    group.map(|&(_, group)| group)
 }
 
 fn apply_stxs_stage0(
     model: &mut Model,
     options: &[String],
-    default_denom: Option<&str>,
+    default_denominator: Option<&'static str>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut denom_opt: Option<String> = default_denom.map(str::to_string);
+    let mut b = ModelBuilder::new(model, "STXSModels:stage0");
+    let mut denominator = default_denominator;
     let mut explicit_modes: Option<Vec<String>> = None;
     let mut all_pois = false;
-    let mut split_vh = false;
-    let mut merge_bbh = false;
-    let mut merge_th = false;
-    let mut float_fwd_opt: Option<bool> = None;
+    let mut grouping = Stage0Grouping::default();
+    let mut float_fwd: Option<bool> = None;
     let mut default_range = (0.0, 10.0);
-    let mut per_mode_range: HashMap<String, (f64, f64)> = HashMap::new();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
+    let mut mode_ranges: HashMap<&str, (f64, f64)> = HashMap::new();
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("denominator=") {
-            let d = cms_to_lhchcg_decay(v.trim())
-                .ok_or_else(|| format!("STXSModels:stage0: unknown denominator decay '{v}'"))?;
-            denom_opt = Some(d.to_string());
-        } else if po == "ratioMode=1" || po == "ratioMode=true" || po == "ratioMode" {
-            if denom_opt.is_none() {
-                denom_opt = Some("WW".to_string());
+        match split_option(po) {
+            ("denominator", Some(v)) => {
+                denominator = Some(cms_to_lhchcg_decay(v.trim()).ok_or_else(|| {
+                    format!("STXSModels:stage0: unknown denominator decay '{v}'")
+                })?);
             }
-        } else if let Some(v) = po.strip_prefix("modes=") {
-            explicit_modes = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            );
-        } else if po == "allPOIs=1" || po == "allPOIs=true" || po == "allPOIs" {
-            all_pois = true;
-        } else if po == "splitVH" {
-            split_vh = true;
-        } else if let Some(v) = po.strip_prefix("splitVH=") {
-            split_vh = parse_bool_val(po, v)?;
-        } else if po == "mergebbH" {
-            merge_bbh = true;
-        } else if let Some(v) = po.strip_prefix("mergebbH=") {
-            merge_bbh = parse_bool_val(po, v)?;
-        } else if po == "mergetH" {
-            merge_th = true;
-        } else if let Some(v) = po.strip_prefix("mergetH=") {
-            merge_th = parse_bool_val(po, v)?;
-        } else if po == "floatFwd" {
-            float_fwd_opt = Some(true);
-        } else if let Some(v) = po.strip_prefix("floatFwd=") {
-            float_fwd_opt = Some(parse_bool_val(po, v)?);
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            default_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if let Some((k, v)) = po.split_once("Range=") {
-            if matches!(
-                k,
-                "ggH" | "qqH" | "VH" | "WH" | "ZH" | "ggZH" | "ttH" | "bbH" | "tH"
-            ) {
-                per_mode_range.insert(k.to_string(), parse_range_pair(v)?);
-            } else {
-                return Err(format!("STXSModels:stage0: unknown range option '{po}'"));
+            ("ratioMode", None | Some("1" | "true")) => {
+                denominator.get_or_insert("WW");
             }
-        } else {
-            return Err(format!("STXSModels:stage0: unknown physics option '{po}'"));
+            ("modes", Some(v)) => explicit_modes = Some(name_list(v)),
+            ("allPOIs", None | Some("1" | "true")) => all_pois = true,
+            ("splitVH", v) => grouping.split_vh = parse_flag(po, v)?,
+            ("mergebbH", v) => grouping.merge_bbh = parse_flag(po, v)?,
+            ("mergetH", v) => grouping.merge_th = parse_flag(po, v)?,
+            ("floatFwd", v) => float_fwd = Some(parse_flag(po, v)?),
+            ("rRange", Some(v)) => default_range = parse_range_pair(v)?,
+            ("higgsMassRange", Some(_)) => b.common_option(po)?,
+            _ => match po.split_once("Range=") {
+                Some((mode, v)) if STAGE0_MODES.contains(&mode) => {
+                    mode_ranges.insert(mode, parse_range_pair(v)?);
+                }
+                Some(_) => return Err(format!("STXSModels:stage0: unknown range option '{po}'")),
+                None => b.common_option(po)?,
+            },
         }
     }
 
     // Mode B (Combine `STXSModels.py:StageZero` default for `stage0` / `stage0ZZ`):
     // XS*BR_denom & BR_D/BR_denom ratio parameterization using exact `ALL_STXS_PROCS["Stage0"]`.
-    if let Some(denom) = denom_opt {
-        let float_fwd = float_fwd_opt.unwrap_or(true);
-        let mut pois: Vec<usize> = Vec::new();
-        let mut poi_map: HashMap<String, usize> = HashMap::new();
-        let helpers = HashMap::new();
-        let n_cells = model.cells.len();
-        for i in 0..n_cells {
-            if !model.is_signal[i] {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let ch = model.channel_of[model.cell_bin[i]].clone();
-            let proc_name = model.cells[i].1.clone();
-            let stripped = strip_stxs_process_suffixes(&proc_name);
-            let is_fwd = stripped
-                .rsplit('_')
-                .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("fwdh"));
-            if is_fwd && !float_fwd {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                continue;
-            }
-            let Some(group) = classify_stage0_combine_group(&stripped) else {
-                notes.push(format!(
-                    "WARNING: STXSModels:stage0: unmatched process {ch}/{proc_name} scaled by 1"
-                ));
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-                continue;
-            };
-            let raw_dec = extract_stxs_decay(&ch, &proc_name).ok_or_else(|| {
-                format!("STXSModels:stage0 (ratio): could not determine decay mode for {ch}/{proc_name}")
-            })?;
-            let dec = cms_to_lhchcg_decay(&raw_dec).ok_or_else(|| {
-                format!("STXSModels:stage0 (ratio): unrecognized decay '{raw_dec}'")
-            })?;
-
-            let xs_name = format!("mu_XS_{group}_x_BR_{denom}");
-            let xs_idx = if let Some(&existing) = poi_map.get(&xs_name) {
-                existing
-            } else {
-                let (idx, added) = ensure_parameter(model, &xs_name, 1.0, (0.0, 5.0), false, true)?;
-                if added {
-                    added_params.push(xs_name.clone());
-                }
-                poi_map.insert(xs_name.clone(), idx);
-                pois.push(idx);
-                idx
-            };
-
-            if dec == denom.as_str() {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(xs_idx);
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> {xs_name}"));
-                }
-            } else {
-                let br_name = format!("mu_BR_{dec}_r_BR_{denom}");
-                if !poi_map.contains_key(&br_name) {
-                    let (idx, added) =
-                        ensure_parameter(model, &br_name, 1.0, (0.0, 5.0), false, true)?;
-                    if added {
-                        added_params.push(br_name.clone());
-                    }
-                    poi_map.insert(br_name.clone(), idx);
-                    pois.push(idx);
-                }
-                let (expr, args) =
-                    compile_named_expr(&format!("{xs_name} * {br_name}"), &helpers, model)?;
-                let (scale, _) =
-                    expr_to_yield_scale(model, format!("stxs0_{group}_{dec}"), expr, args)?;
-                model.structure_mut().cell_yield_scale[i] = scale;
-                if verbose {
-                    notes.push(format!("{ch}/{proc_name} -> {xs_name} * {br_name}"));
-                }
-            }
-        }
-        if let Some((lo, hi)) = mh_range {
-            let (mh_idx, am) =
-                ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-            if am {
-                added_params.push("MH".into());
-            }
-            pois.push(mh_idx);
-            warn_if_dead_mh(model, mh_idx, "STXSModels:stage0", lo, hi, &mut notes);
-        }
-        if !pois.is_empty() {
-            model.redefine_pois(pois)?;
-        }
-        freeze_unused_params(model, &old_pois);
-        let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-        return Ok(PhysicsModelSummary {
-            model_name: format!("STXSModels:stage0({denom})"),
-            pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-            added_params,
-            scaled_cells,
-            unity_cells,
-            zero_cells,
-            yield_exprs_added: model.yield_exprs.len() - ye_before,
-            formula_constraints_added: model.formula_constraints.len() - fc_before,
-            notes,
-        });
+    if let Some(denominator) = denominator {
+        return apply_stage0_ratios(b, denominator, float_fwd.unwrap_or(true));
     }
 
     // Mode A (`STXSModels:stage0PerProc` / `stage0SignalStrengths`): per-production-mode
     // signal-strength POIs (`r_ggH`, `r_qqH`, `r_VH` [or `r_WH`/`r_ZH`/`r_ggZH`], `r_ttH`, `r_bbH`, `r_tH`).
-    let float_fwd = float_fwd_opt.unwrap_or(false);
-    let canonical_order = ["ggH", "qqH", "VH", "WH", "ZH", "ggZH", "ttH", "bbH", "tH"];
-    let mut cell_modes: Vec<Option<String>> = vec![None; model.cells.len()];
-    let mut detected_modes: Vec<String> = Vec::new();
-    for (i, slot) in cell_modes.iter_mut().enumerate() {
-        if !model.is_signal[i] {
-            continue;
+    let float_fwd = float_fwd.unwrap_or(false);
+    let mode_of = |cell: &Cell| -> Result<Option<&'static str>, String> {
+        let stripped = strip_stxs_process_suffixes(&cell.process);
+        if is_forward(stripped) && !float_fwd {
+            return Ok(None);
         }
-        let ch = &model.channel_of[model.cell_bin[i]];
-        let proc_name = &model.cells[i].1;
-        let stripped = strip_stxs_process_suffixes(proc_name);
-        let is_fwd = stripped
-            .rsplit('_')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("fwdh"));
-        if is_fwd && !float_fwd {
-            continue;
-        }
-        let Some(m) = classify_stage0_mode(&stripped, split_vh, merge_bbh, merge_th) else {
-            return Err(format!(
-                "STXSModels:stage0: unrecognized Higgs production process '{proc_name}' in {ch}"
-            ));
-        };
-        *slot = Some(m.to_string());
-        if !detected_modes.iter().any(|x| x == m) {
-            detected_modes.push(m.to_string());
-        }
-    }
-
-    let active_modes: Vec<String> = if let Some(exp) = explicit_modes {
-        exp
-    } else if all_pois {
-        if split_vh {
-            vec![
-                "ggH".into(),
-                "qqH".into(),
-                "WH".into(),
-                "ZH".into(),
-                "ggZH".into(),
-                "ttH".into(),
-                "bbH".into(),
-                "tH".into(),
-            ]
-        } else {
-            vec![
-                "ggH".into(),
-                "qqH".into(),
-                "VH".into(),
-                "ttH".into(),
-                "bbH".into(),
-                "tH".into(),
-            ]
-        }
-    } else {
-        let mut ordered = Vec::new();
-        for &c in &canonical_order {
-            if detected_modes.iter().any(|x| x == c) {
-                ordered.push(c.to_string());
-            }
-        }
-        if ordered.is_empty() {
-            vec!["ggH".into(), "qqH".into(), "VH".into(), "ttH".into()]
-        } else {
-            ordered
-        }
+        let mode = grouping.mode_of(stripped).ok_or_else(|| {
+            format!(
+                "STXSModels:stage0: unrecognized Higgs production process '{}' in {}",
+                cell.process, cell.channel
+            )
+        })?;
+        Ok(Some(mode))
     };
-
-    let mut mode_idx: HashMap<String, usize> = HashMap::new();
-    let mut pois = Vec::new();
-    for m in &active_modes {
-        let pname = format!("r_{m}");
-        let bounds = per_mode_range.get(m).copied().unwrap_or(default_range);
-        let init = 1.0_f64.clamp(bounds.0, bounds.1);
-        let (idx, added) = ensure_parameter(model, &pname, init, bounds, false, true)?;
-        if added {
-            added_params.push(pname);
-        }
-        mode_idx.insert(m.clone(), idx);
-        pois.push(idx);
+    let mut detected = HashSet::new();
+    for i in (0..b.model.cells.len()).filter(|&i| b.model.is_signal[i]) {
+        detected.extend(mode_of(&Cell::of(b.model, i))?);
     }
-
-    for (i, mode_opt) in cell_modes.iter().enumerate() {
-        if let Some(ref m) = mode_opt {
-            if let Some(&idx) = mode_idx.get(m) {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
-                if verbose {
-                    let ch = &model.channel_of[model.cell_bin[i]];
-                    let p = &model.cells[i].1;
-                    notes.push(format!("{ch}/{p} -> r_{m}"));
-                }
-            } else {
-                model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            }
+    let is_active = |mode: &&str| match *mode {
+        "VH" if all_pois => !grouping.split_vh,
+        "WH" | "ZH" | "ggZH" if all_pois => grouping.split_vh,
+        mode => all_pois || detected.contains(mode),
+    };
+    let modes = explicit_modes.unwrap_or_else(|| {
+        let active: Vec<&str> = STAGE0_MODES.into_iter().filter(is_active).collect();
+        if active.is_empty() {
+            owned(&["ggH", "qqH", "VH", "ttH"])
         } else {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
+            owned(&active)
         }
+    });
+    let mut mode_idx: HashMap<&str, usize> = HashMap::new();
+    for m in &modes {
+        let bounds = mode_ranges
+            .get(m.as_str())
+            .copied()
+            .unwrap_or(default_range);
+        mode_idx.insert(m, b.poi(&format!("r_{m}"), 1.0, bounds)?);
     }
 
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "STXSModels:stage0", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "STXSModels:stage0PerProc".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.scale_signals(|b, cell| {
+        let Some((mode, &idx)) = mode_of(cell)?.and_then(|m| mode_idx.get_key_value(m)) else {
+            return Ok(YieldScale::One);
+        };
+        b.trace(|| format!("{cell} -> r_{mode}"));
+        Ok(YieldScale::Param(idx))
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.label = "STXSModels:stage0PerProc".into();
+    b.finish()
 }
 
-/// Complete CMS STXS Stage-1.2 canonical bin table (Combine `STXS.py:115-173`).
+/// One POI per production group for its cross section times the branching ratio of the `denominator` decay, and one per
+/// other decay for the ratio of the branching ratios.
+fn apply_stage0_ratios(
+    mut b: ModelBuilder,
+    denominator: &str,
+    float_fwd: bool,
+) -> Result<PhysicsModelSummary, String> {
+    b.scale_signals(|b, cell| {
+        let stripped = strip_stxs_process_suffixes(&cell.process);
+        if is_forward(stripped) && !float_fwd {
+            return Ok(YieldScale::One);
+        }
+        let Some(group) = classify_stage0_combine_group(stripped) else {
+            b.notes.push(format!(
+                "WARNING: STXSModels:stage0: unmatched process {cell} scaled by 1"
+            ));
+            return Ok(YieldScale::One);
+        };
+        let decay = extract_stxs_decay(cell).ok_or_else(|| {
+            format!("STXSModels:stage0 (ratio): could not determine decay mode for {cell}")
+        })?;
+        let decay = cms_to_lhchcg_decay(decay)
+            .ok_or_else(|| format!("STXSModels:stage0 (ratio): unrecognized decay '{decay}'"))?;
+
+        let xs = format!("mu_XS_{group}_x_BR_{denominator}");
+        let xs_idx = b.poi(&xs, 1.0, (0.0, 5.0))?;
+        if decay == denominator {
+            b.trace(|| format!("{cell} -> {xs}"));
+            return Ok(YieldScale::Param(xs_idx));
+        }
+        let br = format!("mu_BR_{decay}_r_BR_{denominator}");
+        b.poi(&br, 1.0, (0.0, 5.0))?;
+        let formula = format!("{xs} * {br}");
+        b.trace(|| format!("{cell} -> {formula}"));
+        b.scale(format!("stxs0_{group}_{decay}"), &formula)
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.label = format!("STXSModels:stage0({denominator})");
+    b.finish_or_keep_pois()
+}
+
 const STXS_STAGE1_2_BINS: &[&str] = &[
     // ggH (16 bins)
     "ggH_GE2J_MJJ_350_700_PTH_0_200_PTHJJ_0_25",
@@ -7391,50 +4674,52 @@ const STXS_STAGE1_2_FINE_MAP: &[(&str, &str)] = &[
     ("ggZH_lep_PTV_GT150", "ggZH_lep_PTV_150_250_0J"),
 ];
 
-fn matches_bin_prefix(stripped: &str, bin_name: &str) -> bool {
-    stripped == bin_name
-        || (stripped.starts_with(bin_name)
-            && stripped.as_bytes().get(bin_name.len()) == Some(&b'_'))
-}
-
-fn resolve_stage1_2_bin(stripped: &str, fine: bool) -> Option<String> {
+/// The STXS bin of a (stripped) process name.
+fn resolve_stage1_2_bin(stripped: &str, fine: bool) -> Option<&str> {
+    let is_in = |bin: &str| {
+        let rest = stripped.strip_prefix(bin);
+        rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_'))
+    };
     // 1. Check fine sub-bins first (longest match)
-    let mut best_fine: Option<(&str, &str)> = None;
-    for &(f_bin, c_bin) in STXS_STAGE1_2_FINE_MAP {
-        if matches_bin_prefix(stripped, f_bin)
-            && best_fine.is_none_or(|(prev, _)| f_bin.len() > prev.len())
-        {
-            best_fine = Some((f_bin, c_bin));
-        }
+    let fine_bin = STXS_STAGE1_2_FINE_MAP
+        .iter()
+        .filter(|(bin, _)| is_in(bin))
+        .max_by_key(|(bin, _)| bin.len());
+    if let Some(&(fine_bin, coarse_bin)) = fine_bin {
+        return Some(if fine { fine_bin } else { coarse_bin });
     }
-    if let Some((f_bin, c_bin)) = best_fine {
-        return Some(if fine { f_bin } else { c_bin }.to_string());
-    }
-
     // 2. Check standard Stage-1.2 bins (longest match)
-    let mut best_std: Option<&str> = None;
-    for &bin_name in STXS_STAGE1_2_BINS {
-        if matches_bin_prefix(stripped, bin_name)
-            && best_std.is_none_or(|prev| bin_name.len() > prev.len())
-        {
-            best_std = Some(bin_name);
-        }
-    }
-    if let Some(b) = best_std {
-        return Some(b.to_string());
-    }
-
+    let standard_bin = STXS_STAGE1_2_BINS
+        .iter()
+        .copied()
+        .filter(|bin| is_in(bin))
+        .max_by_key(|bin| bin.len());
     // 3. Fallback for inclusive Stage-0 / unsplit processes (e.g. `ttH_hgg`, `ggH_hzz`, `VH_had_hbb`)
     let inclusive = [
         "ggZH_lep", "WH_lep", "ZH_lep", "VH_had", "WH_had", "ZH_had", "WPlusH", "WMinusH", "ggZH",
         "ggH", "qqH", "ttH", "WH", "ZH", "VH", "bbH", "tHq", "tHW", "tH",
     ];
-    for &inc in &inclusive {
-        if stripped == inc {
-            return Some(inc.to_string());
-        }
+    standard_bin.or_else(|| inclusive.into_iter().find(|&bin| bin == stripped))
+}
+
+/// Parse the `<poi>=<glob>,<glob>,...` of a `merge=` option.
+fn parse_stxs_merge<'o>(po: &str, rule: &'o str) -> Result<(&'o str, Vec<Regex>), String> {
+    let Some((poi, globs)) = rule.split_once('=') else {
+        return Err(format!(
+            "STXSModels:stage1_2: merge option '{po}' must have syntax 'merge=<poi>=<pat1>,<pat2>,...'"
+        ));
+    };
+    let poi = poi.trim();
+    if poi.is_empty() {
+        return Err(format!("STXSModels:stage1_2: empty POI name in '{po}'"));
     }
-    None
+    let patterns: Vec<Regex> = split_list(globs, ',')
+        .map(glob_to_regex)
+        .collect::<Result<_, _>>()?;
+    if patterns.is_empty() {
+        return Err(format!("STXSModels:stage1_2: empty pattern list in '{po}'"));
+    }
+    Ok((poi, patterns))
 }
 
 fn apply_stxs_stage1_2(
@@ -7442,178 +4727,74 @@ fn apply_stxs_stage1_2(
     options: &[String],
     fine_default: bool,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "STXSModels:stage1_2");
     let mut fine = fine_default;
     let mut float_fwd = false;
     let mut unmatched_one = false;
     let mut r_range = (0.0, 10.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut merge_rules: Vec<(String, Vec<Regex>)> = Vec::new();
-    let mut verbose = false;
-
+    let mut merge_rules: Vec<(&str, Vec<Regex>)> = Vec::new();
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "fine" {
-            fine = true;
-        } else if let Some(v) = po.strip_prefix("fine=") {
-            fine = parse_bool_val(po, v)?;
-        } else if po == "floatFwd" {
-            float_fwd = true;
-        } else if let Some(v) = po.strip_prefix("floatFwd=") {
-            float_fwd = parse_bool_val(po, v)?;
-        } else if let Some(v) = po.strip_prefix("unmatched=") {
-            unmatched_one = v.trim() == "1";
-            if !unmatched_one {
+        match split_option(po) {
+            ("fine", v) => fine = parse_flag(po, v)?,
+            ("floatFwd", v) => float_fwd = parse_flag(po, v)?,
+            ("unmatched", Some(v)) if v.trim() == "1" => unmatched_one = true,
+            ("unmatched", Some(v)) => {
                 return Err(format!(
                     "STXSModels:stage1_2: unmatched= only supports '1' (scale unmatched by 1), got '{v}'"
                 ));
             }
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if let Some(rest) = po.strip_prefix("merge=") {
-            let Some((poi_name, pats_str)) = rest.split_once('=') else {
-                return Err(format!(
-                    "STXSModels:stage1_2: merge option '{po}' must have syntax 'merge=<poi>=<pat1>,<pat2>,...'"
-                ));
-            };
-            let poi_trimmed = poi_name.trim();
-            if poi_trimmed.is_empty() {
-                return Err(format!("STXSModels:stage1_2: empty POI name in '{po}'"));
-            }
-            let mut regexes = Vec::new();
-            for pat in pats_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                regexes.push(glob_to_regex(pat)?);
-            }
-            if regexes.is_empty() {
-                return Err(format!("STXSModels:stage1_2: empty pattern list in '{po}'"));
-            }
-            merge_rules.push((poi_trimmed.to_string(), regexes));
-        } else {
-            return Err(format!(
-                "STXSModels:stage1_2: unknown physics option '{po}'"
-            ));
+            ("rRange", Some(v)) => r_range = parse_range_pair(v)?,
+            ("merge", Some(v)) => merge_rules.push(parse_stxs_merge(po, v)?),
+            _ => b.common_option(po)?,
         }
     }
 
-    let mut poi_map: HashMap<String, usize> = HashMap::new();
-    let mut pois: Vec<usize> = Vec::new();
-    let n_cells = model.cells.len();
-
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let stripped = strip_stxs_process_suffixes(&proc_name);
-
-        let is_fwd = stripped
-            .rsplit('_')
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("fwdh"));
+    b.scale_signals(|b, cell| {
+        let process = &cell.process;
+        let stripped = strip_stxs_process_suffixes(process);
+        let is_fwd = is_forward(stripped);
         if is_fwd && !float_fwd {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            if verbose {
-                notes.push(format!("{ch}/{proc_name} (fwdH) -> 1"));
-            }
-            continue;
+            b.trace(|| format!("{cell} (fwdH) -> 1"));
+            return Ok(YieldScale::One);
         }
-
-        // Check custom merge rules first (matches either full proc_name or stripped bin name)
-        let mut custom_poi: Option<String> = None;
-        for (target_poi, regexes) in &merge_rules {
-            if regexes
+        // Check custom merge rules first (matches either the full process name or stripped bin name)
+        let merged = merge_rules.iter().find(|(_, patterns)| {
+            patterns
                 .iter()
-                .any(|re| re.is_match(&stripped) || re.is_match(&proc_name))
-            {
-                custom_poi = Some(target_poi.clone());
-                break;
-            }
-        }
-
-        let poi_name = if let Some(cp) = custom_poi {
-            cp
+                .any(|re| re.is_match(stripped) || re.is_match(process))
+        });
+        let poi = if let Some((poi, _)) = merged {
+            poi.to_string()
         } else if is_fwd {
             format!("r_{stripped}")
-        } else if let Some(bin) = resolve_stage1_2_bin(&stripped, fine) {
+        } else if let Some(bin) = resolve_stage1_2_bin(stripped, fine) {
             format!("r_{bin}")
         } else if unmatched_one {
-            notes.push(format!(
-                "WARNING: STXSModels:stage1_2: unmatched process {ch}/{proc_name} scaled by 1"
+            b.notes.push(format!(
+                "WARNING: STXSModels:stage1_2: unmatched process {cell} scaled by 1"
             ));
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
+            return Ok(YieldScale::One);
         } else {
             return Err(format!(
-                "STXSModels:stage1_2: process '{proc_name}' (stripped '{stripped}') in {ch} \
-                 does not match any Stage-1.2 STXS bin (use --PO merge=<poi>=<glob> or --PO unmatched=1)"
+                "STXSModels:stage1_2: process '{process}' (stripped '{stripped}') in {} \
+                 does not match any Stage-1.2 STXS bin (use --PO merge=<poi>=<glob> or --PO unmatched=1)",
+                cell.channel
             ));
         };
-
-        let idx = if let Some(&existing) = poi_map.get(&poi_name) {
-            existing
-        } else {
-            let init = 1.0_f64.clamp(r_range.0, r_range.1);
-            let (idx, added) = ensure_parameter(model, &poi_name, init, r_range, false, true)?;
-            if added {
-                added_params.push(poi_name.clone());
-            }
-            poi_map.insert(poi_name.clone(), idx);
-            pois.push(idx);
-            idx
-        };
-        model.structure_mut().cell_yield_scale[i] = YieldScale::Param(idx);
-        if verbose {
-            notes.push(format!("{ch}/{proc_name} -> {poi_name}"));
-        }
+        let idx = b.poi(&poi, 1.0, r_range)?;
+        b.trace(|| format!("{cell} -> {poi}"));
+        Ok(YieldScale::Param(idx))
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    if fine {
+        b.label = "STXSModels:stage1_2_fine".into();
     }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "STXSModels:stage1_2", lo, hi, &mut notes);
-    }
-
-    if !pois.is_empty() {
-        model.redefine_pois(pois)?;
-    }
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: if fine {
-            "STXSModels:stage1_2_fine"
-        } else {
-            "STXSModels:stage1_2"
-        }
-        .into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.finish_or_keep_pois()
 }
 
 // --- 8i. `HiggsWidth:higgswidth` & `FloatingHiggsWidth:floatingHiggsWidth` ---
 
-/// Classify a process name for `HiggsWidth:higgswidth` (`HiggsWidth.py:25-80`).
+/// What a process is in `HiggsWidth:higgswidth` (`HiggsWidth.py:25-80`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HiggsWidthRole {
     GgHS,
@@ -7629,52 +4810,74 @@ enum HiggsWidthRole {
     Background,
 }
 
-fn classify_higgs_width_proc(proc_name: &str, is_signal: bool) -> HiggsWidthRole {
-    if proc_name == "ggH_sbi" || proc_name.starts_with("ggH_sbi_") {
-        HiggsWidthRole::GgHSbi
-    } else if proc_name == "ggH_s" || proc_name.starts_with("ggH_s_") {
-        HiggsWidthRole::GgHS
-    } else if proc_name == "ggH_b" || proc_name.starts_with("ggH_b_") {
-        HiggsWidthRole::GgHB
-    } else if proc_name == "ggH_i" || proc_name.starts_with("ggH_i_") {
-        HiggsWidthRole::GgHI
-    } else if proc_name == "qqH_sbi" || proc_name.starts_with("qqH_sbi_") {
-        HiggsWidthRole::QqHSbi
-    } else if proc_name == "qqH_s" || proc_name.starts_with("qqH_s_") {
-        HiggsWidthRole::QqHS
-    } else if proc_name == "qqH_b" || proc_name.starts_with("qqH_b_") {
-        HiggsWidthRole::QqHB
-    } else if proc_name == "qqH_i" || proc_name.starts_with("qqH_i_") {
-        HiggsWidthRole::QqHI
-    } else if matches!(proc_name, "ggH" | "ttH") {
-        HiggsWidthRole::OnShellF
-    } else if matches!(proc_name, "qqH" | "WH" | "ZH" | "VH") {
-        HiggsWidthRole::OnShellV
-    } else if is_signal {
-        let head = proc_name.split('_').next().unwrap_or(proc_name);
-        match head {
-            "ggH" | "ttH" | "bbH" | "tHq" | "tHW" => HiggsWidthRole::OnShellF,
-            "qqH" | "WH" | "WPlusH" | "WMinusH" | "ZH" | "VH" | "ggZH" => HiggsWidthRole::OnShellV,
-            _ => HiggsWidthRole::Background,
+fn classify_higgs_width_proc(process: &str, is_signal: bool) -> HiggsWidthRole {
+    use HiggsWidthRole::*;
+    let off_shell_templates = [
+        ("ggH_sbi", GgHSbi),
+        ("ggH_s", GgHS),
+        ("ggH_b", GgHB),
+        ("ggH_i", GgHI),
+        ("qqH_sbi", QqHSbi),
+        ("qqH_s", QqHS),
+        ("qqH_b", QqHB),
+        ("qqH_i", QqHI),
+    ];
+    for (template, role) in off_shell_templates {
+        let rest = process.strip_prefix(template);
+        if rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('_')) {
+            return role;
         }
-    } else {
-        HiggsWidthRole::Background
+    }
+    // Only a signal's name may go on after the production mode
+    let production = match process.split_once('_') {
+        Some((production, _)) if is_signal => production,
+        _ => process,
+    };
+    match production {
+        "ggH" | "ttH" => OnShellF,
+        "qqH" | "WH" | "ZH" | "VH" => OnShellV,
+        "bbH" | "tHq" | "tHW" if is_signal => OnShellF,
+        "WPlusH" | "WMinusH" | "ggZH" if is_signal => OnShellV,
+        _ => Background,
     }
 }
 
-fn apply_higgs_width(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
+/// The scalings of the signal, the background and the third template of an off-shell production mode, exactly
+/// Combine's `HiggsWidth.py:181-187`. The third template is the sum S+B+I, or the interference alone if `direct`.
+fn off_shell_scales(
+    b: &mut ModelBuilder,
+    production: &str,
+    direct: bool,
+    signal: &str,
+    background: &str,
+    interference: &str,
+) -> Result<[YieldScale; 3], String> {
+    let mut scale = |template: &str, formula: &str| {
+        let kind = if direct { "direct" } else { "func" };
+        b.scale(format!("{production}_{template}_{kind}"), formula)
+    };
+    Ok(if direct {
+        [
+            scale("s", signal)?,
+            scale("b", background)?,
+            scale("i", interference)?,
+        ]
+    } else {
+        [
+            scale("s", &format!("{signal} - {interference}"))?,
+            scale("b", &format!("{background} - {interference}"))?,
+            scale("sbi", interference)?,
+        ]
+    })
+}
 
+fn apply_higgs_width(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
+    let mut b = ModelBuilder::new(model, "HiggsWidth");
     let mut ggsm_fixed = false;
     let mut rvrf_fixed = false;
     let mut ggsm_rvrf_fixed = false;
     let mut has_ac_fai1 = false;
     let mut forbid_pmf = false;
-    let mut _is_2l2nu = false;
     let mut use_rv_over_rf = false;
     let mut mu_offshell = false;
     let mut float_kbkg = false;
@@ -7683,325 +4886,151 @@ fn apply_higgs_width(model: &mut Model, options: &[String]) -> Result<PhysicsMod
     let mut rv_range = (0.0, 100.0);
     let mut rf_range = (0.0, 100.0);
     let mut kbkg_range = (0.0, 2.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "GGsmRVRFfixed" || po == "GGsmRVRFfixed=1" {
-            ggsm_rvrf_fixed = true;
-        } else if po == "GGsmfixed" || po == "GGsmfixed=1" {
-            ggsm_fixed = true;
-        } else if po == "RVRFfixed" || po == "RVRFfixed=1" {
-            rvrf_fixed = true;
-        } else if po == "is2l2nu" || po == "is2l2nu=1" {
-            _is_2l2nu = true;
-        } else if po == "useRVoverRF" || po == "useRVoverRF=1" {
-            use_rv_over_rf = true;
-        } else if po == "ACfai1" || po == "ACfai1=1" {
-            has_ac_fai1 = true;
-        } else if po == "ACfai1,forbidPMF" || po == "ACfai1:forbidPMF" {
-            has_ac_fai1 = true;
-            forbid_pmf = true;
-        } else if po == "forbidPMF" || po == "forbidPMF=1" {
-            forbid_pmf = true;
-        } else if po == "muOffshell" || po == "muOffshell=1" {
-            mu_offshell = true;
-            ggsm_fixed = true;
-        } else if po == "floatKbkg" {
-            float_kbkg = true;
-        } else if let Some(v) = po.strip_prefix("floatKbkg=") {
-            float_kbkg = parse_bool_val(po, v)?;
-        } else if let Some(v) = po.strip_prefix("GGsmRange=") {
-            ggsm_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RVRange=") {
-            rv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("RFRange=") {
-            rf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("kbkgRange=") {
-            kbkg_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("HiggsWidth: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("GGsmRVRFfixed", None | Some("1")) => ggsm_rvrf_fixed = true,
+            ("GGsmfixed", None | Some("1")) => ggsm_fixed = true,
+            ("RVRFfixed", None | Some("1")) => rvrf_fixed = true,
+            // The 2l2nu final state is scaled like the others
+            ("is2l2nu", None | Some("1")) => {}
+            ("useRVoverRF", None | Some("1")) => use_rv_over_rf = true,
+            ("ACfai1", None | Some("1")) => has_ac_fai1 = true,
+            ("ACfai1,forbidPMF" | "ACfai1:forbidPMF", None) => {
+                has_ac_fai1 = true;
+                forbid_pmf = true;
+            }
+            ("forbidPMF", None | Some("1")) => forbid_pmf = true,
+            ("muOffshell", None | Some("1")) => {
+                mu_offshell = true;
+                ggsm_fixed = true;
+            }
+            ("floatKbkg", v) => float_kbkg = parse_flag(po, v)?,
+            ("GGsmRange", Some(v)) => ggsm_range = parse_range_pair(v)?,
+            ("RRange", Some(v)) => r_range = parse_range_pair(v)?,
+            ("RVRange", Some(v)) => rv_range = parse_range_pair(v)?,
+            ("RFRange", Some(v)) => rf_range = parse_range_pair(v)?,
+            ("kbkgRange", Some(v)) => kbkg_range = parse_range_pair(v)?,
+            _ => b.common_option(po)?,
         }
     }
 
-    let kbkg_preexisting = model.names.iter().any(|n| n == "CMS_widthH_kbkg");
-    let fai1_preexisting = model.names.iter().any(|n| n == "CMS_zz4l_fai1");
+    let kbkg_in_card = b.model.index("CMS_widthH_kbkg").is_some();
+    let fai1_in_card = b.model.index("CMS_zz4l_fai1").is_some();
 
     // Determine constant flags exactly matching Combine `HiggsWidth.py:140-165`
+    let (r_const, rv_const, rf_const) = if ggsm_fixed {
+        (!use_rv_over_rf, ggsm_rvrf_fixed, use_rv_over_rf)
+    } else if ggsm_rvrf_fixed {
+        (false, true, true)
+    } else {
+        (
+            !rvrf_fixed && !use_rv_over_rf,
+            rvrf_fixed,
+            rvrf_fixed || use_rv_over_rf,
+        )
+    };
+    let r = b.param("R", 1.0, r_range, r_const, true)?;
+    let rv = b.param("RV", 1.0, rv_range, rv_const, true)?;
+    let rf = b.param("RF", 1.0, rf_range, rf_const, true)?;
     let ggsm_const = ggsm_fixed || ggsm_rvrf_fixed;
-    let r_const = if ggsm_fixed {
-        !use_rv_over_rf
-    } else if ggsm_rvrf_fixed {
-        false
-    } else {
-        !rvrf_fixed && !use_rv_over_rf
-    };
-    let rv_const = ggsm_rvrf_fixed || (!ggsm_fixed && rvrf_fixed);
-    let rf_const = if ggsm_fixed {
-        use_rv_over_rf
-    } else if ggsm_rvrf_fixed {
-        true
-    } else {
-        rvrf_fixed || use_rv_over_rf
-    };
-    let kbkg_const = !kbkg_preexisting && !float_kbkg;
-
-    let (r_cap_idx, a_r) = ensure_parameter(
-        model,
-        "R",
-        1.0_f64.clamp(r_range.0, r_range.1),
-        r_range,
-        r_const,
-        true,
-    )?;
-    let (rv_cap_idx, a_rv) = ensure_parameter(
-        model,
-        "RV",
-        1.0_f64.clamp(rv_range.0, rv_range.1),
-        rv_range,
-        rv_const,
-        true,
-    )?;
-    let (rf_cap_idx, a_rf) = ensure_parameter(
-        model,
-        "RF",
-        1.0_f64.clamp(rf_range.0, rf_range.1),
-        rf_range,
-        rf_const,
-        true,
-    )?;
-    let (ggsm_idx, a_gg) = ensure_parameter(
-        model,
-        "CMS_zz4l_GGsm",
-        1.0_f64.clamp(ggsm_range.0, ggsm_range.1),
-        ggsm_range,
-        ggsm_const,
-        true,
-    )?;
-    let (kbkg_idx, a_kb) = ensure_parameter(
-        model,
+    let ggsm = b.param("CMS_zz4l_GGsm", 1.0, ggsm_range, ggsm_const, true)?;
+    let kbkg_const = !kbkg_in_card && !float_kbkg;
+    let kbkg = b.param(
         "CMS_widthH_kbkg",
-        1.0_f64.clamp(kbkg_range.0, kbkg_range.1),
+        1.0,
         kbkg_range,
         kbkg_const,
-        !kbkg_preexisting,
+        !kbkg_in_card,
     )?;
-    for (added, name) in [
-        (a_r, "R"),
-        (a_rv, "RV"),
-        (a_rf, "RF"),
-        (a_gg, "CMS_zz4l_GGsm"),
-        (a_kb, "CMS_widthH_kbkg"),
-    ] {
-        if added {
-            added_params.push(name.into());
-        }
-    }
-
-    let mut extra_aux: Vec<usize> = vec![r_cap_idx, rv_cap_idx, rf_cap_idx, kbkg_idx];
-    let (r_lo_idx, rv_lo_idx, rf_lo_idx) = if mu_offshell {
-        let (ir, ar) = ensure_parameter(model, "r", 1.0, r_range, false, true)?;
-        let (irv, arv) = ensure_parameter(model, "rv", 1.0, rv_range, false, true)?;
-        let (irf, arf) = ensure_parameter(model, "rf", 1.0, rf_range, false, true)?;
-        if ar {
-            added_params.push("r".into());
-        }
-        if arv {
-            added_params.push("rv".into());
-        }
-        if arf {
-            added_params.push("rf".into());
-        }
-        extra_aux.extend_from_slice(&[ir, irv, irf]);
-        (Some(ir), Some(irv), Some(irf))
+    b.freeze_if_unused.extend([r, rv, rf, kbkg]);
+    // The signal strengths on shell: with `muOffshell`, they are not those off shell
+    let on_shell = if mu_offshell {
+        let on_shell = [
+            b.floating("r", 1.0, r_range)?,
+            b.floating("rv", 1.0, rv_range)?,
+            b.floating("rf", 1.0, rf_range)?,
+        ];
+        b.freeze_if_unused.extend(on_shell);
+        on_shell
     } else {
-        (None, None, None)
+        [r, rv, rf]
     };
 
-    let mut pois: Vec<usize> = if ggsm_fixed {
-        if use_rv_over_rf {
-            vec![rv_cap_idx, r_cap_idx]
-        } else {
-            vec![rv_cap_idx, rf_cap_idx]
-        }
+    if ggsm_fixed {
+        b.pois.extend([rv, if use_rv_over_rf { r } else { rf }]);
     } else if ggsm_rvrf_fixed {
-        vec![r_cap_idx]
+        b.pois.push(r);
     } else {
-        vec![ggsm_idx]
-    };
-
+        b.pois.push(ggsm);
+    }
     if has_ac_fai1 {
-        let fai1_bounds = if forbid_pmf { (0.0, 1.0) } else { (-1.0, 1.0) };
-        let (fai1_idx, af) =
-            ensure_parameter(model, "CMS_zz4l_fai1", 0.0, fai1_bounds, false, true)?;
-        if af {
-            added_params.push("CMS_zz4l_fai1".into());
-        }
-        pois.push(fai1_idx);
-    } else if fai1_preexisting {
-        let _ = ensure_parameter(model, "CMS_zz4l_fai1", 0.0, (-1.0, 1.0), true, true)?;
+        let bounds = (if forbid_pmf { 0.0 } else { -1.0 }, 1.0);
+        b.poi("CMS_zz4l_fai1", 0.0, bounds)?;
+    } else if fai1_in_card {
+        b.param("CMS_zz4l_fai1", 0.0, (-1.0, 1.0), true, true)?;
     }
 
     // Detect whether ggH / qqH use Combine's S/B/SBI templates (`ggH_sbi`) or direct S/I/B (`ggH_i`)
-    let roles: Vec<HiggsWidthRole> = (0..model.cells.len())
-        .map(|i| classify_higgs_width_proc(&model.cells[i].1, model.is_signal[i]))
+    let cells = b.model.cells.iter().zip(&b.model.is_signal);
+    let roles: Vec<HiggsWidthRole> = cells
+        .map(|((_, process), &is_signal)| classify_higgs_width_proc(process, is_signal))
         .collect();
-    let has_ggh_sbi = roles.contains(&HiggsWidthRole::GgHSbi);
-    let has_ggh_i = roles.contains(&HiggsWidthRole::GgHI);
-    let has_qqh_sbi = roles.contains(&HiggsWidthRole::QqHSbi);
-    let has_qqh_i = roles.contains(&HiggsWidthRole::QqHI);
-    let ggh_direct_sib = has_ggh_i && !has_ggh_sbi;
-    let qqh_direct_sib = has_qqh_i && !has_qqh_sbi;
-
-    let helpers = HashMap::new();
-    let (ggh_s_scale, ggh_b_scale, ggh_sbi_scale, ggh_i_scale) = if ggh_direct_sib {
-        let (es, as_) = compile_named_expr("R * CMS_zz4l_GGsm * RF", &helpers, model)?;
-        let (ei, ai) = compile_named_expr(
-            "sqrt(R * CMS_zz4l_GGsm * CMS_widthH_kbkg * RF)",
-            &helpers,
-            model,
-        )?;
-        let (ss, _) = expr_to_yield_scale(model, "ggH_s_direct", es, as_)?;
-        let (si, _) = expr_to_yield_scale(model, "ggH_i_direct", ei, ai)?;
-        (ss, YieldScale::Param(kbkg_idx), si, si)
-    } else {
-        // Exact Combine `HiggsWidth.py:181-183`
-        let (es, as_) = compile_named_expr(
-            "R * CMS_zz4l_GGsm * RF - sqrt(R * CMS_zz4l_GGsm * CMS_widthH_kbkg * RF)",
-            &helpers,
-            model,
-        )?;
-        let (eb, ab) = compile_named_expr(
-            "CMS_widthH_kbkg - sqrt(R * CMS_zz4l_GGsm * CMS_widthH_kbkg * RF)",
-            &helpers,
-            model,
-        )?;
-        let (esbi, asbi) = compile_named_expr(
-            "sqrt(R * CMS_zz4l_GGsm * CMS_widthH_kbkg * RF)",
-            &helpers,
-            model,
-        )?;
-        let (ss, _) = expr_to_yield_scale(model, "ggH_s_func", es, as_)?;
-        let (sb, _) = expr_to_yield_scale(model, "ggH_b_func", eb, ab)?;
-        let (ssbi, _) = expr_to_yield_scale(model, "ggH_sbi_func", esbi, asbi)?;
-        (ss, sb, ssbi, ssbi)
-    };
-
-    let (qqh_s_scale, qqh_b_scale, qqh_sbi_scale, qqh_i_scale) = if qqh_direct_sib {
-        let (es, as_) = compile_named_expr("R * CMS_zz4l_GGsm * RV", &helpers, model)?;
-        let (ei, ai) = compile_named_expr("sqrt(R * CMS_zz4l_GGsm * RV)", &helpers, model)?;
-        let (ss, _) = expr_to_yield_scale(model, "qqH_s_direct", es, as_)?;
-        let (si, _) = expr_to_yield_scale(model, "qqH_i_direct", ei, ai)?;
-        (ss, YieldScale::One, si, si)
-    } else {
-        // Exact Combine `HiggsWidth.py:185-187`
-        let (es, as_) = compile_named_expr(
-            "R * CMS_zz4l_GGsm * RV - sqrt(R * CMS_zz4l_GGsm * RV)",
-            &helpers,
-            model,
-        )?;
-        let (eb, ab) = compile_named_expr("1.0 - sqrt(R * CMS_zz4l_GGsm * RV)", &helpers, model)?;
-        let (esbi, asbi) = compile_named_expr("sqrt(R * CMS_zz4l_GGsm * RV)", &helpers, model)?;
-        let (ss, _) = expr_to_yield_scale(model, "qqH_s_func", es, as_)?;
-        let (sb, _) = expr_to_yield_scale(model, "qqH_b_func", eb, ab)?;
-        let (ssbi, _) = expr_to_yield_scale(model, "qqH_sbi_func", esbi, asbi)?;
-        (ss, sb, ssbi, ssbi)
-    };
+    let is_direct = |i, sbi| roles.contains(&i) && !roles.contains(&sbi);
+    let [ggh_s, ggh_b, ggh_i] = off_shell_scales(
+        &mut b,
+        "ggH",
+        is_direct(HiggsWidthRole::GgHI, HiggsWidthRole::GgHSbi),
+        "R * CMS_zz4l_GGsm * RF",
+        "CMS_widthH_kbkg",
+        "sqrt(R * CMS_zz4l_GGsm * CMS_widthH_kbkg * RF)",
+    )?;
+    let [qqh_s, qqh_b, qqh_i] = off_shell_scales(
+        &mut b,
+        "qqH",
+        is_direct(HiggsWidthRole::QqHI, HiggsWidthRole::QqHSbi),
+        "R * CMS_zz4l_GGsm * RV",
+        "1.0",
+        "sqrt(R * CMS_zz4l_GGsm * RV)",
+    )?;
 
     // On-shell V/F scales matching `HiggsWidth.py:38-79, 189-194`
-    let onshell_f_scale = if use_rv_over_rf || rvrf_fixed || ggsm_rvrf_fixed {
-        if let Some(ir) = r_lo_idx {
-            YieldScale::Param(ir)
-        } else {
-            YieldScale::Param(r_cap_idx)
-        }
-    } else if let Some(irf) = rf_lo_idx {
-        YieldScale::Param(irf)
+    let common_r = rvrf_fixed || ggsm_rvrf_fixed;
+    let [r_on, rv_on, rf_on] = on_shell.map(YieldScale::Param);
+    let on_shell_f = if common_r || use_rv_over_rf {
+        r_on
     } else {
-        YieldScale::Param(rf_cap_idx)
+        rf_on
+    };
+    let on_shell_v = if common_r {
+        r_on
+    } else if !use_rv_over_rf {
+        rv_on
+    } else if mu_offshell {
+        b.scale("rrv", "r * rv")?
+    } else {
+        b.scale("RRV", "R * RV")?
     };
 
-    let onshell_v_scale = if use_rv_over_rf {
-        if rvrf_fixed || ggsm_rvrf_fixed {
-            if let Some(ir) = r_lo_idx {
-                YieldScale::Param(ir)
-            } else {
-                YieldScale::Param(r_cap_idx)
-            }
-        } else if mu_offshell {
-            let (e, a) = compile_named_expr("r * rv", &helpers, model)?;
-            expr_to_yield_scale(model, "rrv", e, a)?.0
-        } else {
-            let (e, a) = compile_named_expr("R * RV", &helpers, model)?;
-            expr_to_yield_scale(model, "RRV", e, a)?.0
+    b.scale_cells(|b, cell| {
+        let role = roles[cell.index];
+        if role != HiggsWidthRole::Background {
+            b.trace(|| format!("{cell} -> {role:?}"));
         }
-    } else if rvrf_fixed || ggsm_rvrf_fixed {
-        if let Some(ir) = r_lo_idx {
-            YieldScale::Param(ir)
-        } else {
-            YieldScale::Param(r_cap_idx)
-        }
-    } else if let Some(irv) = rv_lo_idx {
-        YieldScale::Param(irv)
-    } else {
-        YieldScale::Param(rv_cap_idx)
-    };
-
-    for (i, role) in roles.into_iter().enumerate() {
-        let scale = match role {
-            HiggsWidthRole::GgHS => ggh_s_scale,
-            HiggsWidthRole::GgHB => ggh_b_scale,
-            HiggsWidthRole::GgHSbi => ggh_sbi_scale,
-            HiggsWidthRole::GgHI => ggh_i_scale,
-            HiggsWidthRole::QqHS => qqh_s_scale,
-            HiggsWidthRole::QqHB => qqh_b_scale,
-            HiggsWidthRole::QqHSbi => qqh_sbi_scale,
-            HiggsWidthRole::QqHI => qqh_i_scale,
-            HiggsWidthRole::OnShellF => onshell_f_scale,
-            HiggsWidthRole::OnShellV => onshell_v_scale,
+        Ok(match role {
+            HiggsWidthRole::GgHS => ggh_s,
+            HiggsWidthRole::GgHB => ggh_b,
+            HiggsWidthRole::GgHSbi | HiggsWidthRole::GgHI => ggh_i,
+            HiggsWidthRole::QqHS => qqh_s,
+            HiggsWidthRole::QqHB => qqh_b,
+            HiggsWidthRole::QqHSbi | HiggsWidthRole::QqHI => qqh_i,
+            HiggsWidthRole::OnShellF => on_shell_f,
+            HiggsWidthRole::OnShellV => on_shell_v,
             HiggsWidthRole::Background => YieldScale::One,
-        };
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose && role != HiggsWidthRole::Background {
-            let ch = &model.channel_of[model.cell_bin[i]];
-            let p = &model.cells[i].1;
-            notes.push(format!("{ch}/{p} -> {role:?}"));
-        }
-    }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "HiggsWidth", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    let mut freeze_candidates = old_pois;
-    freeze_candidates.extend(extra_aux);
-    freeze_unused_params(model, &freeze_candidates);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "HiggsWidth:higgswidth".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+        })
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.label = "HiggsWidth:higgswidth".into();
+    b.finish()
 }
 
 fn apply_floating_higgs_width(
@@ -8009,146 +5038,114 @@ fn apply_floating_higgs_width(
     options: &[String],
     default_mass: Option<f64>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
+    let mut b = ModelBuilder::new(model, "floatingHiggsWidth");
     let mut width_range = (0.001, 5000.0);
-    let mut r_mode = "poi".to_string();
+    let mut r_mode = "poi";
     let mut r_range = (0.0, 10.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(v) = po.strip_prefix("higgsWidthRange=") {
-            width_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("signalStrengthMode=") {
-            r_mode = v.trim().to_string();
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("floatingHiggsWidth: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("higgsWidthRange", Some(v)) => width_range = parse_range_pair(v)?,
+            ("signalStrengthMode", Some(v)) => r_mode = v.trim(),
+            ("rRange", Some(v)) => r_range = parse_range_pair(v)?,
+            _ => b.common_option(po)?,
         }
     }
 
-    let r_init = 1.0_f64.clamp(r_range.0, r_range.1);
-    let (r_idx, ar) = ensure_parameter(model, "r", r_init, r_range, false, true)?;
-    if ar {
-        added_params.push("r".into());
-    }
-    let mut pois = Vec::new();
-    if r_mode == "poi" {
-        pois.push(r_idx);
-    } else if r_mode != "nuisance" {
-        return Err(format!(
-            "floatingHiggsWidth: signalStrengthMode must be 'poi' or 'nuisance', got '{r_mode}'"
-        ));
-    }
-
-    let ref_mass = default_mass.unwrap_or(125.09);
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", ref_mass.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
+    let r = b.floating("r", 1.0, r_range)?;
+    match r_mode {
+        "poi" => b.pois.push(r),
+        "nuisance" => {}
+        _ => {
+            return Err(format!(
+                "floatingHiggsWidth: signalStrengthMode must be 'poi' or 'nuisance', got '{r_mode}'"
+            ));
         }
-        pois.push(mh_idx);
     }
+    let ref_mass = default_mass.unwrap_or(REFERENCE_MASS);
+    b.mass_poi(ref_mass)?;
+    let sm_width =
+        sm_higgs_total_width(ref_mass.clamp(120.0, 130.0)).map_or(0.004088, |(width, _)| width);
+    b.poi("HiggsDecayWidth", sm_width, width_range)?;
 
-    let sm_width = sm_higgs_total_width(ref_mass.clamp(120.0, 130.0))
-        .map(|(w, _)| w)
-        .unwrap_or(0.004088);
-    let w_init = sm_width.clamp(width_range.0, width_range.1);
-    let (w_idx, aw) = ensure_parameter(model, "HiggsDecayWidth", w_init, width_range, false, true)?;
-    if aw {
-        added_params.push("HiggsDecayWidth".into());
-    }
-    pois.push(w_idx);
-
-    for i in 0..model.cells.len() {
-        let scale = if model.is_signal[i] {
-            YieldScale::Param(r_idx)
-        } else {
-            YieldScale::One
-        };
-        model.structure_mut().cell_yield_scale[i] = scale;
-    }
-    if verbose {
-        notes.push(format!(
-            "floatingHiggsWidth: rMode={r_mode}, HiggsDecayWidth in [{}, {}]",
-            width_range.0, width_range.1
-        ));
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "floatingHiggsWidth".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.scale_signals(|_, _| Ok(YieldScale::Param(r)))?;
+    b.trace(|| {
+        let (lo, hi) = width_range;
+        format!("floatingHiggsWidth: rMode={r_mode}, HiggsDecayWidth in [{lo}, {hi}]")
+    });
+    b.finish()
 }
 
 // --- 8j. `TrilinearCouplingModels:trilinearHiggskVkF` ---
 
-/// NLO EW single-Higgs production `C1` and `EWK` coefficients from Combine
+/// NLO EW single-Higgs production coefficients `EWK`, and `C1` at 7, 8 and 13 TeV, from Combine
 /// `TrilinearCouplingModels.py:147-176` (Degrassi et al., arXiv:1607.04251 Tab. 2 & arXiv:1709.08649 Eq. 18).
-fn trilinear_prod_c1_ewk(prod: &str, energy: &str) -> Option<(f64, f64)> {
-    let ewk = match prod {
-        "ggH" => 1.049,
-        "qqH" => 0.932,
-        "WH" => 0.93,
-        "ZH" => 0.947,
-        "ttH" => 1.014,
-        _ => return None,
-    };
-    let c1 = match (energy, prod) {
-        ("7TeV", "ggH") => 0.66e-2,
-        ("7TeV", "qqH") => 0.65e-2,
-        ("7TeV", "WH") => 1.06e-2,
-        ("7TeV", "ZH") => 1.23e-2,
-        ("7TeV", "ttH") => 3.87e-2,
-
-        ("8TeV", "ggH") => 0.66e-2,
-        ("8TeV", "qqH") => 0.65e-2,
-        ("8TeV", "WH") => 1.05e-2,
-        ("8TeV", "ZH") => 1.22e-2,
-        ("8TeV", "ttH") => 3.78e-2,
-
-        (_, "ggH") => 0.66e-2,
-        (_, "qqH") => 0.64e-2,
-        (_, "WH") => 1.03e-2,
-        (_, "ZH") => 1.19e-2,
-        (_, "ttH") => 3.51e-2,
-        _ => return None,
-    };
-    Some((c1, ewk))
-}
+const TRILINEAR_PRODUCTION: [(&str, f64, [f64; 3]); 5] = [
+    ("ggH", 1.049, [0.66e-2, 0.66e-2, 0.66e-2]),
+    ("qqH", 0.932, [0.65e-2, 0.65e-2, 0.64e-2]),
+    ("WH", 0.93, [1.06e-2, 1.05e-2, 1.03e-2]),
+    ("ZH", 0.947, [1.23e-2, 1.22e-2, 1.19e-2]),
+    ("ttH", 1.014, [3.87e-2, 3.78e-2, 3.51e-2]),
+];
 
 /// NLO EW partial-width `C1_dec` coefficients from Combine `TrilinearCouplingModels.py:74-83`
 /// (arXiv:1709.08649 Eq. 22).
-fn trilinear_decay_c1(decay: &str) -> f64 {
+fn trilinear_decay_c1(decay: &str) -> Option<f64> {
     match decay {
-        "hgg" => 0.49e-2,
-        "hzz" => 0.83e-2,
-        "hww" => 0.73e-2,
-        "hgluglu" => 0.66e-2,
-        _ => 0.0,
+        "hgg" => Some(0.49e-2),
+        "hzz" => Some(0.83e-2),
+        "hww" => Some(0.73e-2),
+        "hgluglu" => Some(0.66e-2),
+        _ => None,
     }
+}
+
+/// Wavefunction renormalization constant dZ_H (`TrilinearCouplingModels.py:176`)
+const TRILINEAR_DZH: f64 = -1.536e-3;
+
+/// The kappa helpers with the NLO EW dependence on `kappa_lambda`: `xs_kl_<production>`, `pw_kl_<decay>` and the total
+/// width `kl_Gscal_tot`.
+fn trilinear_helpers(
+    sm: &SmReference,
+    kappas: &Kappas,
+    table: &SmHiggsParams,
+    energy: &str,
+) -> Helpers {
+    let mut h = kappas.helpers(sm, table);
+    // Partial widths with NLO EW trilinear shift: `pw_kl_d = pw_d + (kappa_lambda - 1) * C1_dec[d]`
+    for &(decay, _) in &YR4_SM_BR_ORDER {
+        let width = match trilinear_decay_c1(decay) {
+            Some(c1) => format!("(pw_{decay} + (kappa_lambda - 1.0) * ({c1:.15e}))"),
+            None => format!("pw_{decay}"),
+        };
+        h.insert(format!("pw_kl_{decay}"), width);
+    }
+    // Total width normalized to SM (`TrilinearCouplingModels.py:113`)
+    let (width, br_sum) = sm.width_sum(table, |d| format!("pw_kl_{d}*bru_{d}"));
+    h.insert("kl_Gscal_tot".into(), format!("({width}) / ({br_sum})"));
+
+    // Production scaling with NLO EW trilinear correction (`TrilinearCouplingModels.py:180-215`)
+    let dz_denom = format!("(1.0 - (kappa_lambda^2 - 1.0) * ({TRILINEAR_DZH:.15e}))");
+    for (prod, ewk, c1) in TRILINEAR_PRODUCTION {
+        let c1 = match energy {
+            "7TeV" => c1[0],
+            "8TeV" => c1[1],
+            _ => c1[2],
+        };
+        let ratio = c1 / ewk;
+        h.insert(
+            format!("xs_kl_{prod}"),
+            format!("(xs_{prod} + (kappa_lambda - 1.0) * ({ratio:.15e})) / {dz_denom}"),
+        );
+    }
+    let vh = format!(
+        "(xs_kl_WH + ({R_VH:.15e}) * xs_kl_ZH) / ({:.15e})",
+        1.0 + R_VH
+    );
+    h.insert("xs_kl_VH".into(), vh);
+    for prod in ["ggZH", "tHq", "tHW", "bbH"] {
+        h.insert(format!("xs_kl_{prod}"), format!("xs_{prod}"));
+    }
+    h
 }
 
 fn apply_trilinear_kvkf(
@@ -8156,339 +5153,171 @@ fn apply_trilinear_kvkf(
     options: &[String],
     default_mass: Option<f64>,
 ) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
-
-    let mut mass = default_mass.unwrap_or(125.09);
-    let mut energy = "13TeV".to_string();
+    let mut b = ModelBuilder::new(model, "trilinearHiggskVkF");
+    let mut sm = SmReference::at_13tev(default_mass.unwrap_or(REFERENCE_MASS));
+    let mut bru = None;
     let mut kv_range = (0.0, 2.0);
     let mut kf_range = (-2.0, 2.0);
     let mut kl_range = (-20.0, 20.0);
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut bru_opt: Option<bool> = None;
     let mut fix_kv = false;
     let mut fix_kf = false;
     let mut custom_pois: Option<Vec<String>> = None;
-    let mut verbose = false;
-
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if let Some(res) = parse_bru_option(po) {
-            bru_opt = Some(res.map_err(|e| format!("trilinearHiggskVkF: {e}"))?);
-        } else if let Some(v) = po.strip_prefix("mass=") {
-            mass = parse_f64_or_inf(v)?;
-        } else if let Some(v) = po.strip_prefix("energy=") {
-            energy = v.to_string();
-        } else if let Some(v) = po
-            .strip_prefix("kVRange=")
-            .or_else(|| po.strip_prefix("cVRange="))
-        {
-            kv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("kFRange=")
-            .or_else(|| po.strip_prefix("cFRange="))
-        {
-            kf_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("klRange=")
-            .or_else(|| po.strip_prefix("kappaLambdaRange="))
-        {
-            kl_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else if po == "fixKV" || po == "fixKV=1" {
-            fix_kv = true;
-        } else if po == "fixKF" || po == "fixKF=1" {
-            fix_kf = true;
-        } else if let Some(v) = po.strip_prefix("pois=") {
-            custom_pois = Some(
-                v.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .collect(),
-            );
-        } else {
-            return Err(format!("trilinearHiggskVkF: unknown physics option '{po}'"));
+        match split_option(po) {
+            ("BRU" | "doBRU", Some(v)) => bru = Some(parse_bru(&b.label, po, v)?),
+            ("kVRange" | "cVRange", Some(v)) => kv_range = parse_range_pair(v)?,
+            ("kFRange" | "cFRange", Some(v)) => kf_range = parse_range_pair(v)?,
+            ("klRange" | "kappaLambdaRange", Some(v)) => kl_range = parse_range_pair(v)?,
+            ("fixKV", None | Some("1")) => fix_kv = true,
+            ("fixKF", None | Some("1")) => fix_kf = true,
+            ("pois", Some(v)) => custom_pois = Some(name_list(v)),
+            _ => sm.option(&mut b, po)?,
         }
     }
 
-    let do_bru = match bru_opt {
-        Some(v) => v,
-        None => {
-            if model_has_bru_nuisances(model) {
-                true
-            } else {
-                notes.push(
-                    "WARNING: trilinearHiggskVkF: partial-width theoretical uncertainty nuisances (Combine default BRU=1) \
-                     are not enabled because the card declares no BRU nuisances; running with BRU=0 \
-                     (pass BRU=1 to create/enable YR4 BRU nuisances or BRU=0 to silence)"
-                        .into(),
-                );
-                false
-            }
-        }
-    };
-    let bru_map = if do_bru {
-        Some(setup_yr4_bru_nuisances(model, &mut added_params)?)
+    sm.bru = bru_factors(&mut b, "trilinearHiggskVkF", bru)?;
+    let kv = b.param("kappa_V", 1.0, kv_range, fix_kv, true)?;
+    let kf = b.param("kappa_F", 1.0, kf_range, fix_kf, true)?;
+    let kl = b.floating("kappa_lambda", 1.0, kl_range)?;
+    if let Some(names) = custom_pois {
+        b.pois = b.known_pois(&names)?;
     } else {
-        None
-    };
+        b.pois.extend((!fix_kv).then_some(kv));
+        b.pois.extend((!fix_kf).then_some(kf));
+        b.pois.push(kl);
+    }
+    sm.float_mass(&mut b, sm.mass)?;
 
-    let (kv_idx, a1) = ensure_parameter(
-        model,
-        "kappa_V",
-        1.0_f64.clamp(kv_range.0, kv_range.1),
-        kv_range,
-        fix_kv,
-        true,
-    )?;
-    let (kf_idx, a2) = ensure_parameter(
-        model,
-        "kappa_F",
-        1.0_f64.clamp(kf_range.0, kf_range.1),
-        kf_range,
-        fix_kf,
-        true,
-    )?;
-    let (kl_idx, a3) = ensure_parameter(
-        model,
-        "kappa_lambda",
-        1.0_f64.clamp(kl_range.0, kl_range.1),
-        kl_range,
+    let kappas = Kappas::universal("kappa_V", "kappa_F");
+    sm.scale_signals(
+        &mut b,
+        "kVkFkl",
         false,
-        true,
+        |b, table, energy| {
+            if !matches!(energy, "7TeV" | "8TeV" | "13TeV") {
+                let warning = format!(
+                    "WARNING: trilinearHiggskVkF: NLO EW C1_prod coefficients at {energy} use 13 TeV table"
+                );
+                b.warn_once(warning, false);
+            }
+            trilinear_helpers(&sm, &kappas, table, energy)
+        },
+        |_, cell, mode| {
+            let decay = mode.require_decay("trilinearHiggskVkF", cell)?;
+            if decay == "hinv" {
+                return Err(format!(
+                    "trilinearHiggskVkF: decay mode 'hinv' in {cell} is not supported"
+                ));
+            }
+            let prod = mode.prod;
+            let formula = format!("xs_kl_{prod} * pw_kl_{decay} * bru_{decay} / kl_Gscal_tot");
+            Ok((decay, formula))
+        },
     )?;
-    if a1 {
-        added_params.push("kappa_V".into());
-    }
-    if a2 {
-        added_params.push("kappa_F".into());
-    }
-    if a3 {
-        added_params.push("kappa_lambda".into());
-    }
-
-    let mut pois = if let Some(explicit) = custom_pois {
-        let mut out = Vec::new();
-        for pname in explicit {
-            let idx = model
-                .names
-                .iter()
-                .position(|n| n == &pname)
-                .ok_or_else(|| format!("trilinearHiggskVkF: unknown POI '{pname}'"))?;
-            out.push(idx);
-        }
-        out
-    } else {
-        let mut p = Vec::new();
-        if !fix_kv {
-            p.push(kv_idx);
-        }
-        if !fix_kf {
-            p.push(kf_idx);
-        }
-        p.push(kl_idx);
-        p
-    };
-
-    let mh_poi = if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", mass.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        Some((mh_idx, lo, hi))
-    } else {
-        None
-    };
-    let floating_mh = mh_poi.is_some();
-    let ast_helpers = if let Some((mh_idx, _, _)) = mh_poi {
-        build_mh_br_ast_helpers(mh_idx)?
-    } else {
-        HashMap::new()
-    };
-
-    // Wavefunction renormalization constant dZ_H (`TrilinearCouplingModels.py:176`)
-    const DZH: f64 = -1.536e-3;
-
-    let (_, default_warns) = SmHiggsParams::for_mass_energy(mass, &energy)?;
-    for w in default_warns {
-        if !notes.contains(&w) {
-            notes.push(w);
-        }
-    }
-
-    let build_tri_helpers = |tbl: &SmHiggsParams, cell_energy: &str| -> HashMap<String, String> {
-        let mut h = build_kappa_helpers(
-            tbl,
-            "kappa_V",
-            "kappa_V",
-            "kappa_F",
-            "kappa_F",
-            "kappa_F",
-            "kappa_F",
-            "kappa_F",
-            None,
-            None,
-            None,
-            None,
-            None,
-            bru_map.as_ref(),
-            floating_mh,
-        );
-
-        // Partial widths with NLO EW trilinear shift: `pw_kl_d = pw_d + (kappa_lambda - 1) * C1_dec[d]`
-        for &(dec, _) in YR4_SM_BR_ORDER {
-            let c1 = trilinear_decay_c1(dec);
-            if c1 != 0.0 {
-                h.insert(
-                    format!("pw_kl_{dec}"),
-                    format!("(pw_{dec} + (kappa_lambda - 1.0) * ({c1:.15e}))"),
-                );
-            } else {
-                h.insert(format!("pw_kl_{dec}"), format!("pw_{dec}"));
-            }
-        }
-
-        // Total width normalized to SM (`TrilinearCouplingModels.py:113`)
-        let (br_sum_sym, num) = if floating_mh {
-            (
-                "(sm_br_hbb + sm_br_htt + sm_br_hmm + sm_br_hcc + sm_br_hss \
-                  + sm_br_hgluglu + sm_br_hgg + sm_br_hzg + sm_br_hww + sm_br_hzz)"
-                    .to_string(),
-                "sm_br_hbb*pw_kl_hbb*bru_hbb + sm_br_htt*pw_kl_htt*bru_htt + sm_br_hmm*pw_kl_hmm*bru_hmm \
-                 + sm_br_hcc*pw_kl_hcc*bru_hcc + sm_br_hss*pw_kl_hss*bru_hss \
-                 + sm_br_hgluglu*pw_kl_hgluglu*bru_hgluglu + sm_br_hgg*pw_kl_hgg*bru_hgg \
-                 + sm_br_hzg*pw_kl_hzg*bru_hzg + sm_br_hww*pw_kl_hww*bru_hww + sm_br_hzz*pw_kl_hzz*bru_hzz"
-                    .to_string(),
-            )
-        } else {
-            let br_sum = tbl.sum_sm_br();
-            let num = format!(
-                "({:.15e})*pw_kl_hbb*bru_hbb + ({:.15e})*pw_kl_htt*bru_htt + ({:.15e})*pw_kl_hmm*bru_hmm \
-                 + ({:.15e})*pw_kl_hcc*bru_hcc + ({:.15e})*pw_kl_hss*bru_hss \
-                 + ({:.15e})*pw_kl_hgluglu*bru_hgluglu + ({:.15e})*pw_kl_hgg*bru_hgg \
-                 + ({:.15e})*pw_kl_hzg*bru_hzg + ({:.15e})*pw_kl_hww*bru_hww + ({:.15e})*pw_kl_hzz*bru_hzz",
-                tbl.br_hbb,
-                tbl.br_htt,
-                tbl.br_hmm,
-                tbl.br_hcc,
-                tbl.br_hss,
-                tbl.br_hgluglu,
-                tbl.br_hgg,
-                tbl.br_hzg,
-                tbl.br_hww,
-                tbl.br_hzz
-            );
-            (format!("({br_sum:.15e})"), num)
-        };
-        h.insert("kl_Gscal_tot".into(), format!("({num}) / ({br_sum_sym})"));
-
-        // Production scaling with NLO EW trilinear correction (`TrilinearCouplingModels.py:180-215`)
-        let dz_denom = format!("(1.0 - (kappa_lambda^2 - 1.0) * ({DZH:.15e}))");
-        for prod in ["ggH", "qqH", "WH", "ZH", "ttH"] {
-            if let Some((c1, ewk)) = trilinear_prod_c1_ewk(prod, cell_energy) {
-                let ratio = c1 / ewk;
-                h.insert(
-                    format!("xs_kl_{prod}"),
-                    format!("(xs_{prod} + (kappa_lambda - 1.0) * ({ratio:.15e})) / {dz_denom}"),
-                );
-            }
-        }
-        let vh_den = 1.0 + tbl.r_vh;
-        h.insert(
-            "xs_kl_VH".into(),
-            format!(
-                "(xs_kl_WH + ({:.15e}) * xs_kl_ZH) / ({:.15e})",
-                tbl.r_vh, vh_den
-            ),
-        );
-        for prod in ["ggZH", "tHq", "tHW", "bbH"] {
-            h.insert(format!("xs_kl_{prod}"), format!("xs_{prod}"));
-        }
-        h
-    };
-
-    let mut cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let n_cells = model.cells.len();
-    for i in 0..n_cells {
-        if !model.is_signal[i] {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        }
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let (prod, decay_opt, cell_energy) = parse_higgs_prod_dec(&ch, &proc_name, &energy)?;
-        let decay = decay_opt.ok_or_else(|| {
-            format!("trilinearHiggskVkF: could not determine Higgs decay mode for {ch}/{proc_name}")
-        })?;
-        if decay == "hinv" {
-            return Err(format!(
-                "trilinearHiggskVkF: decay mode 'hinv' in {ch}/{proc_name} is not supported"
-            ));
-        }
-        if !cache.contains_key(&cell_energy) {
-            let (tbl, warns) = SmHiggsParams::for_mass_energy(mass, &cell_energy)?;
-            for w in warns {
-                if !notes.contains(&w) {
-                    notes.push(w);
-                }
-            }
-            if !matches!(cell_energy.as_str(), "7TeV" | "8TeV" | "13TeV") {
-                let w = format!(
-                    "WARNING: trilinearHiggskVkF: NLO EW C1_prod coefficients at {cell_energy} use 13 TeV table"
-                );
-                if !notes.contains(&w) {
-                    notes.push(w);
-                }
-            }
-            cache.insert(cell_energy.clone(), build_tri_helpers(&tbl, &cell_energy));
-        }
-        let helpers = &cache[&cell_energy];
-        let formula = format!("xs_kl_{prod} * pw_kl_{decay} * bru_{decay} / kl_Gscal_tot");
-        let (expr, args) = compile_named_expr_with_ast(&formula, helpers, &ast_helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(
-            model,
-            format!("kVkFkl_{prod}_{decay}_{cell_energy}"),
-            expr,
-            args,
-        )?;
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            notes.push(format!(
-                "{ch}/{proc_name} ({prod}, {decay}, {cell_energy}) -> {formula}"
-            ));
-        }
-    }
-
-    if let Some((mh_idx, lo, hi)) = mh_poi {
-        warn_if_dead_mh(model, mh_idx, "trilinearHiggskVkF", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "trilinearHiggskVkF".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+    b.warn_if_dead_mh();
+    b.finish()
 }
 
 // --- 8k. `HHModel` / `HHModelPinv` (Di-Higgs ggF + VBF Interference Model) ---
+
+/// A di-Higgs production mode: its yield is a sum of terms, each a product of couplings.
+struct HhMode {
+    name: &'static str,
+    /// What scaling expressions and template names start with
+    process: &'static str,
+    /// The mode's own signal strength (`--PO doSplitR`)
+    strength: &'static str,
+    /// The couplings that identify a benchmark sample, in the order of the `<samples_option>=` values
+    couplings: &'static [&'static str],
+    samples_option: &'static str,
+    diagram_templates: &'static str,
+    /// The diagram tag and the coupling product of every term
+    terms: &'static [(&'static str, &'static str)],
+    /// The values of the terms for given values of the couplings
+    term_values: fn(&[f64]) -> Vec<f64>,
+}
+
+const HH_GGF: HhMode = HhMode {
+    name: "ggF",
+    process: "ggHH",
+    strength: "r_gghh",
+    couplings: &["kl", "kt"],
+    samples_option: "ggF_samples",
+    diagram_templates: "ggHH_box/tri/int",
+    terms: &[("box", "kt^4"), ("tri", "kt^2*kl^2"), ("int", "kt^3*kl")],
+    term_values: |couplings| {
+        let (kl, kt) = (couplings[0], couplings[1]);
+        vec![kt.powi(4), kt.powi(2) * kl.powi(2), kt.powi(3) * kl]
+    },
+};
+
+const HH_VBF: HhMode = HhMode {
+    name: "VBF",
+    process: "qqHH",
+    strength: "r_qqhh",
+    couplings: &["CV", "C2V", "kl"],
+    samples_option: "vbf_samples",
+    diagram_templates: "qqHH",
+    terms: &[
+        ("CV4", "CV^4"),
+        ("C2V2", "C2V^2"),
+        ("CV2kl2", "CV^2*kl^2"),
+        ("CV2C2V", "CV^2*C2V"),
+        ("CV3kl", "CV^3*kl"),
+        ("CVC2Vkl", "CV*C2V*kl"),
+    ],
+    term_values: |couplings| {
+        let (cv, c2v, kl) = (couplings[0], couplings[1], couplings[2]);
+        vec![
+            cv.powi(4),
+            c2v.powi(2),
+            cv.powi(2) * kl.powi(2),
+            cv.powi(2) * c2v,
+            cv.powi(3) * kl,
+            cv * c2v * kl,
+        ]
+    },
+};
+
+/// The samples a mode's `ggF_samples=` or `vbf_samples=` lists: process name to couplings.
+type HhSamples = HashMap<String, Vec<f64>>;
+
+impl HhMode {
+    /// Parse `proc1:kl,kt;proc2:kl,kt;...` into `samples`.
+    fn parse_samples(&self, list: &str, samples: &mut HhSamples) -> Result<(), String> {
+        let (option, names) = (self.samples_option, self.couplings.join(","));
+        for entry in split_list(list, ';') {
+            let Some((process, values)) = entry.split_once(':') else {
+                return Err(format!(
+                    "HHModel: {option} entry '{entry}' must have syntax 'proc:{names}'"
+                ));
+            };
+            let values: Vec<&str> = values.split(',').collect();
+            let expected = self.couplings.len();
+            if values.len() != expected {
+                return Err(format!(
+                    "HHModel: {option} entry '{entry}' requires exactly {expected} values ({names})"
+                ));
+            }
+            let point = values.into_iter().map(parse_f64_or_inf);
+            samples.insert(process.trim().into(), point.collect::<Result<_, _>>()?);
+        }
+        Ok(())
+    }
+
+    /// Human-readable label of a `(channel, final_state)` group for diagnostics.
+    fn group_label(&self, (channel, final_state): &(String, String)) -> String {
+        let separator = if final_state.is_empty() { "" } else { "/" };
+        format!("{} [{channel}{separator}{final_state}]", self.name)
+    }
+
+    /// The couplings of a sample, for messages: `kl=1, kt=1`.
+    fn describe(&self, point: &[f64]) -> String {
+        let values = self.couplings.iter().zip(point);
+        let values: Vec<_> = values.map(|(name, v)| format!("{name}={v}")).collect();
+        values.join(", ")
+    }
+}
 
 /// Parse CMS HH coupling number tokens such as `2p45`, `0p5`, `m1`, `m1p5`, `-1.5`, `1`.
 fn parse_hh_num_token(raw: &str) -> Result<f64, String> {
@@ -8496,132 +5325,76 @@ fn parse_hh_num_token(raw: &str) -> Result<f64, String> {
     if s.is_empty() {
         return Err("empty HH coupling token".into());
     }
-    let normalized = if let Some(rest) = s.strip_prefix('m') {
-        format!("-{}", rest.replace('p', "."))
-    } else if let Some(rest) = s.strip_prefix("neg") {
-        format!("-{}", rest.replace('p', "."))
-    } else {
-        s.replace('p', ".")
-    };
+    let magnitude = s.strip_prefix('m').or_else(|| s.strip_prefix("neg"));
+    let sign = if magnitude.is_some() { "-" } else { "" };
+    let normalized = format!("{sign}{}", magnitude.unwrap_or(s).replace('p', "."));
     normalized
         .parse::<f64>()
         .map_err(|_| format!("cannot parse HH coupling token '{raw}'"))
 }
 
-/// Canonical bit key for deduplicating floating-point coupling tuples across channels/decays.
-fn f64_key(v: f64) -> u64 {
-    let clean = if v == 0.0 {
-        0.0
-    } else {
-        (v * 1e9).round() * 1e-9
-    };
-    clean.to_bits()
+/// The couplings `names` where the tokens of a process name give them as `<name>_<value>`.
+fn hh_couplings(tokens: &[&str], names: &[&str]) -> Result<Vec<Option<f64>>, String> {
+    let mut values = vec![None; names.len()];
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        if let Some(k) = names.iter().position(|n| n.eq_ignore_ascii_case(tokens[i])) {
+            values[k] = Some(parse_hh_num_token(tokens[i + 1])?);
+            i += 1;
+        }
+        i += 1;
+    }
+    Ok(values)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum HhCellKind {
-    GgfSample { kl: f64, kt: f64 },
-    VbfSample { cv: f64, c2v: f64, kl: f64 },
-    GgfDiagram(&'static str), // "box", "tri", "int"
-    VbfDiagram(&'static str), // "CV4", "C2V2", "CV2kl2", "CV2C2V", "CV3kl", "CVC2Vkl"
+/// What an HH process is a template of, with an index into the production modes.
+enum HhTemplate {
+    /// The yield at a point in the mode's couplings
+    Sample(usize, Vec<f64>),
+    /// One of the mode's terms
+    Diagram(usize, usize),
 }
 
 fn classify_hh_process(
-    proc_name: &str,
-    ggf_explicit: &HashMap<String, (f64, f64)>,
-    vbf_explicit: &HashMap<String, (f64, f64, f64)>,
-) -> Result<Option<HhCellKind>, String> {
-    if let Some(&(kl, kt)) = ggf_explicit.get(proc_name) {
-        return Ok(Some(HhCellKind::GgfSample { kl, kt }));
+    process: &str,
+    modes: &[HhMode; 2],
+    samples: &[HhSamples; 2],
+) -> Result<Option<HhTemplate>, String> {
+    for (mode, samples) in samples.iter().enumerate() {
+        if let Some(point) = samples.get(process) {
+            return Ok(Some(HhTemplate::Sample(mode, point.clone())));
+        }
     }
-    if let Some(&(cv, c2v, kl)) = vbf_explicit.get(proc_name) {
-        return Ok(Some(HhCellKind::VbfSample { cv, c2v, kl }));
-    }
-    let lower = proc_name.to_ascii_lowercase();
-    let is_ggf = lower.starts_with("gghh") || lower.starts_with("ggf_hh");
-    let is_vbf =
-        lower.starts_with("qqhh") || lower.starts_with("vbfhh") || lower.starts_with("vbf_hh");
+    let lower = process.to_ascii_lowercase();
+    let starts_with = |prefixes: &[&str]| prefixes.iter().any(|p| lower.starts_with(p));
+    let tokens: Vec<&str> = process.split('_').collect();
 
-    if is_ggf {
-        // Direct diagram templates
-        let tokens: Vec<&str> = lower.split('_').collect();
-        if tokens.contains(&"box") {
-            return Ok(Some(HhCellKind::GgfDiagram("box")));
+    if starts_with(&["gghh", "ggf_hh"]) {
+        let has = |tag: &str| tokens.iter().any(|t| t.eq_ignore_ascii_case(tag));
+        let diagrams = [["box", "box"], ["tri", "triangle"], ["int", "interference"]];
+        if let Some(term) = diagrams.iter().position(|tags| tags.iter().any(|t| has(t))) {
+            return Ok(Some(HhTemplate::Diagram(0, term)));
         }
-        if tokens.contains(&"tri") || tokens.contains(&"triangle") {
-            return Ok(Some(HhCellKind::GgfDiagram("tri")));
-        }
-        if tokens.contains(&"int") || tokens.contains(&"interference") {
-            return Ok(Some(HhCellKind::GgfDiagram("int")));
-        }
-        // Parse `kl_<val>` and optional `kt_<val>` (default kt = 1.0)
-        let mut kl_val: Option<f64> = None;
-        let mut kt_val: Option<f64> = None;
-        let orig_tokens: Vec<&str> = proc_name.split('_').collect();
-        let mut idx = 0usize;
-        while idx + 1 < orig_tokens.len() {
-            let k = orig_tokens[idx].to_ascii_lowercase();
-            if k == "kl" {
-                kl_val = Some(parse_hh_num_token(orig_tokens[idx + 1])?);
-                idx += 2;
-                continue;
-            }
-            if k == "kt" {
-                kt_val = Some(parse_hh_num_token(orig_tokens[idx + 1])?);
-                idx += 2;
-                continue;
-            }
-            idx += 1;
-        }
-        if let Some(kl) = kl_val {
-            return Ok(Some(HhCellKind::GgfSample {
-                kl,
-                kt: kt_val.unwrap_or(1.0),
-            }));
+        // `kl_<val>` and optional `kt_<val>` (default kt = 1.0)
+        let couplings = hh_couplings(&tokens, modes[0].couplings)?;
+        if let Some(kl) = couplings[0] {
+            let point = vec![kl, couplings[1].unwrap_or(1.0)];
+            return Ok(Some(HhTemplate::Sample(0, point)));
         }
     }
-
-    if is_vbf {
-        let orig_tokens: Vec<&str> = proc_name.split('_').collect();
-        for &tok in &orig_tokens {
-            match tok {
-                "CV4" | "cv4" => return Ok(Some(HhCellKind::VbfDiagram("CV4"))),
-                "C2V2" | "c2v2" => return Ok(Some(HhCellKind::VbfDiagram("C2V2"))),
-                "CV2kl2" | "cv2kl2" => return Ok(Some(HhCellKind::VbfDiagram("CV2kl2"))),
-                "CV2C2V" | "cv2c2v" => return Ok(Some(HhCellKind::VbfDiagram("CV2C2V"))),
-                "CV3kl" | "cv3kl" => return Ok(Some(HhCellKind::VbfDiagram("CV3kl"))),
-                "CVC2Vkl" | "cvc2vkl" => return Ok(Some(HhCellKind::VbfDiagram("CVC2Vkl"))),
-                _ => {}
-            }
+    if starts_with(&["qqhh", "vbfhh", "vbf_hh"]) {
+        let term_of = |token: &&str| {
+            let is_tag = |tag: &str| *token == tag || *token == tag.to_ascii_lowercase();
+            modes[1].terms.iter().position(|(tag, _)| is_tag(tag))
+        };
+        if let Some(term) = tokens.iter().find_map(term_of) {
+            return Ok(Some(HhTemplate::Diagram(1, term)));
         }
-        let mut cv_val: Option<f64> = None;
-        let mut c2v_val: Option<f64> = None;
-        let mut kl_val: Option<f64> = None;
-        let mut idx = 0usize;
-        while idx + 1 < orig_tokens.len() {
-            let k = orig_tokens[idx].to_ascii_lowercase();
-            if k == "cv" {
-                cv_val = Some(parse_hh_num_token(orig_tokens[idx + 1])?);
-                idx += 2;
-                continue;
-            }
-            if k == "c2v" {
-                c2v_val = Some(parse_hh_num_token(orig_tokens[idx + 1])?);
-                idx += 2;
-                continue;
-            }
-            if k == "kl" {
-                kl_val = Some(parse_hh_num_token(orig_tokens[idx + 1])?);
-                idx += 2;
-                continue;
-            }
-            idx += 1;
-        }
-        if let (Some(cv), Some(c2v), Some(kl)) = (cv_val, c2v_val, kl_val) {
-            return Ok(Some(HhCellKind::VbfSample { cv, c2v, kl }));
+        let couplings = hh_couplings(&tokens, modes[1].couplings)?;
+        if let Some(point) = couplings.into_iter().collect() {
+            return Ok(Some(HhTemplate::Sample(1, point)));
         }
     }
-
     Ok(None)
 }
 
@@ -8629,101 +5402,57 @@ fn classify_hh_process(
 /// production prefix (`ggHH`/`qqHH`/...) and benchmark coupling tokens (`kl_<v>`, `kt_<v>`,
 /// `CV_<v>`, `C2V_<v>`) or diagram tags. Ensures channels or final states with distinct benchmark
 /// bases are solved independently (`REV-15`).
-fn hh_final_state_suffix(proc_name: &str, is_explicit: bool) -> String {
-    let tokens: Vec<&str> = proc_name.split('_').collect();
+fn hh_final_state_suffix(process: &str, is_explicit: bool) -> String {
+    let lower = process.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split('_').collect();
     if is_explicit {
-        if let Some(&last) = tokens.last() {
-            let l = last.to_ascii_lowercase();
-            if tokens.len() > 1 && l.starts_with('h') && l.len() >= 4 {
-                return l;
-            }
-        }
-        return String::new();
+        return match tokens.as_slice() {
+            [_, .., last] if last.starts_with('h') && last.len() >= 4 => last.to_string(),
+            _ => String::new(),
+        };
     }
-    let mut idx = 0usize;
-    if let Some(&first) = tokens.first() {
-        let fl = first.to_ascii_lowercase();
-        if fl == "gghh" || fl == "qqhh" || fl == "vbfhh" {
-            idx = 1;
-        } else if (fl == "ggf" || fl == "vbf")
-            && tokens.get(1).is_some_and(|s| s.eq_ignore_ascii_case("hh"))
-        {
-            idx = 2;
-        }
-    }
+    let mut rest = match tokens.as_slice() {
+        ["gghh" | "qqhh" | "vbfhh", rest @ ..] => rest,
+        ["ggf" | "vbf", "hh", rest @ ..] => rest,
+        all => all,
+    };
     let mut tail = Vec::new();
-    while idx < tokens.len() {
-        let lower = tokens[idx].to_ascii_lowercase();
-        if matches!(lower.as_str(), "kl" | "kt" | "cv" | "c2v")
-            && idx + 1 < tokens.len()
-            && parse_hh_num_token(tokens[idx + 1]).is_ok()
-        {
-            idx += 2;
-            continue;
-        }
-        if matches!(
-            lower.as_str(),
-            "box"
-                | "tri"
-                | "triangle"
-                | "int"
-                | "interference"
-                | "cv4"
-                | "c2v2"
-                | "cv2kl2"
-                | "cv2c2v"
-                | "cv3kl"
-                | "cvc2vkl"
-        ) {
-            idx += 1;
-            continue;
-        }
-        tail.push(lower);
-        idx += 1;
+    while let [token, after @ ..] = rest {
+        rest = match (*token, after) {
+            ("kl" | "kt" | "cv" | "c2v", [value, after @ ..])
+                if parse_hh_num_token(value).is_ok() =>
+            {
+                after
+            }
+            ("box" | "tri" | "triangle" | "int" | "interference", _) => after,
+            ("cv4" | "c2v2" | "cv2kl2" | "cv2c2v" | "cv3kl" | "cvc2vkl", _) => after,
+            _ => {
+                tail.push(*token);
+                after
+            }
+        };
     }
     tail.join("_")
 }
 
-/// Format a human-readable `(channel, final_state)` group label for `HHModel` diagnostics.
-fn hh_group_label(mode: &str, ch: &str, fs: &str) -> String {
-    if fs.is_empty() {
-        format!("{mode} [{ch}]")
-    } else {
-        format!("{mode} [{ch}/{fs}]")
-    }
-}
-
-/// Compute the Moore-Penrose pseudoinverse `M^+` (size `k x n`) of an `n x k` design matrix `M`
-/// (`n >= k`) with strict full-column-rank conditioning check.
+/// Compute the Moore-Penrose pseudoinverse `M^+` (size `k x n`) of the `n x k` design matrix `M`
+/// (`n >= k`) of a mode's samples with strict full-column-rank conditioning check.
 fn invert_hh_design_matrix(
-    rows: &[Vec<f64>],
-    k: usize,
+    mode: &HhMode,
+    points: &[Vec<f64>],
     label: &str,
 ) -> Result<DMatrix<f64>, String> {
-    let n = rows.len();
+    let (n, k) = (points.len(), mode.terms.len());
     if n < k {
         return Err(format!(
             "HHModel ({label}): need at least {k} linearly independent benchmark samples, found {n}"
         ));
     }
-    let mut flat = Vec::with_capacity(n * k);
-    for row in rows {
-        if row.len() != k {
-            return Err(format!(
-                "HHModel ({label}): internal row length mismatch ({} != {k})",
-                row.len()
-            ));
-        }
-        flat.extend_from_slice(row);
-    }
-    let m = DMatrix::from_row_slice(n, k, &flat);
-    let svd = m.svd(true, true);
-    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let s_min = svd
-        .singular_values
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
+    let rows: Vec<f64> = points.iter().flat_map(|p| (mode.term_values)(p)).collect();
+    let svd = DMatrix::from_row_slice(n, k, &rows).svd(true, true);
+    let singular = svd.singular_values.iter().copied();
+    let s_max = singular.clone().fold(0.0_f64, f64::max);
+    let s_min = singular.fold(f64::INFINITY, f64::min);
     if !(s_max > 0.0 && s_min.is_finite() && s_min > 1e-10 * s_max) {
         return Err(format!(
             "HHModel ({label}): benchmark design matrix is rank-deficient or ill-conditioned \
@@ -8735,13 +5464,22 @@ fn invert_hh_design_matrix(
         .map_err(|e| format!("HHModel ({label}): SVD pseudoinverse failed: {e}"))
 }
 
-fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
-    let old_pois = model.pois.clone();
-    let ye_before = model.yield_exprs.len();
-    let fc_before = model.formula_constraints.len();
-    let mut added_params = Vec::new();
-    let mut notes = Vec::new();
+/// Whether two coupling points are the same up to rounding.
+fn same_hh_point(a: &[f64], b: &[f64]) -> bool {
+    let key = |v: f64| {
+        let clean = if v == 0.0 {
+            0.0
+        } else {
+            (v * 1e9).round() * 1e-9
+        };
+        clean.to_bits()
+    };
+    a.iter().zip(b).all(|(&a, &b)| key(a) == key(b))
+}
 
+fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelSummary, String> {
+    let modes = [HH_GGF, HH_VBF];
+    let mut b = ModelBuilder::new(model, "HHModel");
     let mut r_range = (-20.0, 20.0);
     let mut kl_range = (-20.0, 20.0);
     let mut kt_range = (-10.0, 10.0);
@@ -8749,432 +5487,211 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
     let mut cv_range = (-10.0, 10.0);
     let mut do_split_r = false;
     let mut custom_pois: Option<Vec<String>> = None;
-    let mut fixed_overrides: HashMap<String, f64> = HashMap::new();
-    let mut ggf_explicit: HashMap<String, (f64, f64)> = HashMap::new();
-    let mut vbf_explicit: HashMap<String, (f64, f64, f64)> = HashMap::new();
-    let mut mh_range: Option<(f64, f64)> = None;
-    let mut verbose = false;
-
+    let mut fixed: HashMap<&str, f64> = HashMap::new();
+    let mut samples = [HhSamples::new(), HhSamples::new()];
     for po in options {
-        if po == "verbose" {
-            verbose = true;
-        } else if po == "doSplitR" || po == "doSplitR=1" || po == "doSplitR=true" {
-            do_split_r = true;
-        } else if po == "doSplitR=0" || po == "doSplitR=false" {
-            do_split_r = false;
-        } else if let Some(v) = po.strip_prefix("rRange=") {
-            r_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("klRange=") {
-            kl_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("ktRange=") {
-            kt_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("C2VRange=")
-            .or_else(|| po.strip_prefix("c2vRange="))
-        {
-            c2v_range = parse_range_pair(v)?;
-        } else if let Some(v) = po
-            .strip_prefix("CVRange=")
-            .or_else(|| po.strip_prefix("cvRange="))
-        {
-            cv_range = parse_range_pair(v)?;
-        } else if let Some(v) = po.strip_prefix("pois=") {
-            let list: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            if list.is_empty() {
-                return Err("HHModel: pois= must not be empty".into());
+        match split_option(po) {
+            ("doSplitR", None | Some("1" | "true")) => do_split_r = true,
+            ("doSplitR", Some("0" | "false")) => do_split_r = false,
+            ("rRange", Some(v)) => r_range = parse_range_pair(v)?,
+            ("klRange", Some(v)) => kl_range = parse_range_pair(v)?,
+            ("ktRange", Some(v)) => kt_range = parse_range_pair(v)?,
+            ("C2VRange" | "c2vRange", Some(v)) => c2v_range = parse_range_pair(v)?,
+            ("CVRange" | "cvRange", Some(v)) => cv_range = parse_range_pair(v)?,
+            ("pois", Some(v)) => {
+                let names = name_list(v);
+                if names.is_empty() {
+                    return Err("HHModel: pois= must not be empty".into());
+                }
+                custom_pois = Some(names);
             }
-            custom_pois = Some(list);
-        } else if let Some(v) = po.strip_prefix("fix=") {
-            for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some((pname, val_s)) = item.split_once('=') {
-                    let val = parse_f64_or_inf(val_s)?;
-                    fixed_overrides.insert(pname.trim().to_string(), val);
-                } else {
-                    fixed_overrides.insert(item.to_string(), 1.0);
+            ("fix", Some(v)) => {
+                for item in split_list(v, ',') {
+                    let (name, value) = match item.split_once('=') {
+                        Some((name, value)) => (name.trim(), parse_f64_or_inf(value)?),
+                        None => (item, 1.0),
+                    };
+                    fixed.insert(name, value);
                 }
             }
-        } else if let Some(v) = po.strip_prefix("ggF_samples=") {
-            // Syntax: `proc1:kl,kt;proc2:kl,kt;...`
-            for entry in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let Some((pname, coords)) = entry.split_once(':') else {
-                    return Err(format!(
-                        "HHModel: ggF_samples entry '{entry}' must have syntax 'proc:kl,kt'"
-                    ));
-                };
-                let parts: Vec<&str> = coords.split(',').map(str::trim).collect();
-                if parts.len() != 2 {
-                    return Err(format!(
-                        "HHModel: ggF_samples entry '{entry}' requires exactly 2 values (kl,kt)"
-                    ));
-                }
-                let kl = parse_f64_or_inf(parts[0])?;
-                let kt = parse_f64_or_inf(parts[1])?;
-                ggf_explicit.insert(pname.trim().to_string(), (kl, kt));
-            }
-        } else if let Some(v) = po.strip_prefix("vbf_samples=") {
-            // Syntax: `proc1:CV,C2V,kl;proc2:CV,C2V,kl;...`
-            for entry in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let Some((pname, coords)) = entry.split_once(':') else {
-                    return Err(format!(
-                        "HHModel: vbf_samples entry '{entry}' must have syntax 'proc:CV,C2V,kl'"
-                    ));
-                };
-                let parts: Vec<&str> = coords.split(',').map(str::trim).collect();
-                if parts.len() != 3 {
-                    return Err(format!(
-                        "HHModel: vbf_samples entry '{entry}' requires exactly 3 values (CV,C2V,kl)"
-                    ));
-                }
-                let cv = parse_f64_or_inf(parts[0])?;
-                let c2v = parse_f64_or_inf(parts[1])?;
-                let kl = parse_f64_or_inf(parts[2])?;
-                vbf_explicit.insert(pname.trim().to_string(), (cv, c2v, kl));
-            }
-        } else if let Some(v) = po.strip_prefix("higgsMassRange=") {
-            mh_range = Some(parse_range_pair(v)?);
-        } else {
-            return Err(format!("HHModel: unknown physics option '{po}'"));
+            ("ggF_samples", Some(v)) => modes[0].parse_samples(v, &mut samples[0])?,
+            ("vbf_samples", Some(v)) => modes[1].parse_samples(v, &mut samples[1])?,
+            _ => b.common_option(po)?,
         }
     }
 
     // 1. Classify all cells and build benchmark bases PER `(channel, final_state)` group (`REV-15`).
     //    Each group must carry its own complete linearly independent ggF (>= 3) or VBF (>= 6) basis
     //    so heterogeneous channels never silently drop terms from a shared global pseudoinverse.
-    type GgfGroupAccum = (Vec<(f64, f64)>, HashMap<(u64, u64), usize>);
-    type VbfGroupAccum = (Vec<(f64, f64, f64)>, HashMap<(u64, u64, u64), usize>);
-
-    let n_cells = model.cells.len();
-    let mut cell_kinds: Vec<Option<HhCellKind>> = vec![None; n_cells];
-    let mut cell_groups: Vec<Option<(String, String)>> = vec![None; n_cells];
-    let mut ggf_groups: BTreeMap<(String, String), GgfGroupAccum> = BTreeMap::new();
-    let mut vbf_groups: BTreeMap<(String, String), VbfGroupAccum> = BTreeMap::new();
-    let mut ggf_diag_groups: HashSet<(String, String)> = HashSet::new();
-    let mut vbf_diag_groups: HashSet<(String, String)> = HashSet::new();
-    let mut has_ggf = false;
-    let mut has_vbf = false;
-
-    for i in 0..n_cells {
-        let ch = model.channel_of[model.cell_bin[i]].clone();
-        let proc_name = model.cells[i].1.clone();
-        let kind_opt = classify_hh_process(&proc_name, &ggf_explicit, &vbf_explicit)?;
-        if let Some(kind) = kind_opt {
-            let is_explicit =
-                ggf_explicit.contains_key(&proc_name) || vbf_explicit.contains_key(&proc_name);
-            let fs = hh_final_state_suffix(&proc_name, is_explicit);
-            let gkey = (ch.clone(), fs);
-            cell_kinds[i] = Some(kind);
-            cell_groups[i] = Some(gkey.clone());
-            match kind {
-                HhCellKind::GgfSample { kl, kt } => {
-                    has_ggf = true;
-                    let (pts, key_to_col) = ggf_groups.entry(gkey.clone()).or_default();
-                    let key = (f64_key(kl), f64_key(kt));
-                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_col.entry(key) {
-                        let col = pts.len();
-                        e.insert(col);
-                        pts.push((kl, kt));
-                    } else {
-                        return Err(format!(
-                            "HHModel ({}): duplicate ggF benchmark coupling point (kl={kl}, kt={kt}) at process '{proc_name}'",
-                            hh_group_label("ggF", &gkey.0, &gkey.1)
-                        ));
-                    }
-                }
-                HhCellKind::GgfDiagram(_) => {
-                    has_ggf = true;
-                    ggf_diag_groups.insert(gkey);
-                }
-                HhCellKind::VbfSample { cv, c2v, kl } => {
-                    has_vbf = true;
-                    let (pts, key_to_col) = vbf_groups.entry(gkey.clone()).or_default();
-                    let key = (f64_key(cv), f64_key(c2v), f64_key(kl));
-                    if let std::collections::hash_map::Entry::Vacant(e) = key_to_col.entry(key) {
-                        let col = pts.len();
-                        e.insert(col);
-                        pts.push((cv, c2v, kl));
-                    } else {
-                        return Err(format!(
-                            "HHModel ({}): duplicate VBF benchmark coupling point (CV={cv}, C2V={c2v}, kl={kl}) at process '{proc_name}'",
-                            hh_group_label("VBF", &gkey.0, &gkey.1)
-                        ));
-                    }
-                }
-                HhCellKind::VbfDiagram(_) => {
-                    has_vbf = true;
-                    vbf_diag_groups.insert(gkey);
-                }
-            }
-        } else if model.is_signal[i] {
-            return Err(format!(
-                "HHModel: signal process '{proc_name}' in {ch} does not match ggHH/qqHH benchmark \
-                 or diagram naming (expected e.g. 'ggHH_kl_1_kt_1', 'qqHH_CV_1_C2V_1_kl_1', \
-                 'ggHH_box/tri/int', or explicit --PO ggF_samples=... / vbf_samples=...)"
-            ));
-        }
+    type GroupKey = (String, String);
+    /// The template of a cell; a sample is a column of its group's design matrix.
+    enum CellTemplate {
+        Sample(usize, GroupKey, usize),
+        Diagram(usize, usize),
     }
-
+    let mut sample_groups: [BTreeMap<GroupKey, Vec<Vec<f64>>>; 2] = Default::default();
+    let mut diagram_groups: [HashSet<GroupKey>; 2] = Default::default();
+    let mut templates: Vec<Option<CellTemplate>> = Vec::with_capacity(b.model.cells.len());
+    for i in 0..b.model.cells.len() {
+        let Cell {
+            channel,
+            process,
+            is_signal,
+            ..
+        } = Cell::of(b.model, i);
+        let Some(template) = classify_hh_process(&process, &modes, &samples)? else {
+            if is_signal {
+                return Err(format!(
+                    "HHModel: signal process '{process}' in {channel} does not match ggHH/qqHH benchmark \
+                     or diagram naming (expected e.g. 'ggHH_kl_1_kt_1', 'qqHH_CV_1_C2V_1_kl_1', \
+                     'ggHH_box/tri/int', or explicit --PO ggF_samples=... / vbf_samples=...)"
+                ));
+            }
+            templates.push(None);
+            continue;
+        };
+        let is_explicit = samples.iter().any(|s| s.contains_key(&process));
+        let group = (channel, hh_final_state_suffix(&process, is_explicit));
+        templates.push(Some(match template {
+            HhTemplate::Sample(m, point) => {
+                let points = sample_groups[m].entry(group.clone()).or_default();
+                if points.iter().any(|p| same_hh_point(p, &point)) {
+                    return Err(format!(
+                        "HHModel ({}): duplicate {} benchmark coupling point ({}) at process '{process}'",
+                        modes[m].group_label(&group),
+                        modes[m].name,
+                        modes[m].describe(&point)
+                    ));
+                }
+                points.push(point);
+                CellTemplate::Sample(m, group, points.len() - 1)
+            }
+            HhTemplate::Diagram(m, term) => {
+                diagram_groups[m].insert(group);
+                CellTemplate::Diagram(m, term)
+            }
+        }));
+    }
+    let [has_ggf, has_vbf] =
+        [0, 1].map(|m| !sample_groups[m].is_empty() || !diagram_groups[m].is_empty());
     if !has_ggf && !has_vbf {
         return Err("HHModel: no ggHH or qqHH signal processes matched in datacard".into());
     }
 
     // Reject mixing benchmark samples with diagram templates inside the same (channel, final_state).
-    for gkey in ggf_groups.keys() {
-        if ggf_diag_groups.contains(gkey) {
+    for (m, mode) in modes.iter().enumerate() {
+        let mut keys = sample_groups[m].keys();
+        if let Some(group) = keys.find(|group| diagram_groups[m].contains(group)) {
             return Err(format!(
-                "HHModel ({}): cannot mix ggF benchmark samples with ggHH_box/tri/int diagram templates in the same channel/final-state",
-                hh_group_label("ggF", &gkey.0, &gkey.1)
-            ));
-        }
-    }
-    for gkey in vbf_groups.keys() {
-        if vbf_diag_groups.contains(gkey) {
-            return Err(format!(
-                "HHModel ({}): cannot mix VBF benchmark samples with qqHH diagram templates in the same channel/final-state",
-                hh_group_label("VBF", &gkey.0, &gkey.1)
+                "HHModel ({}): cannot mix {} benchmark samples with {} diagram templates in the same channel/final-state",
+                mode.group_label(group),
+                mode.name,
+                mode.diagram_templates
             ));
         }
     }
 
     // 2. Invert ggF (3-term) and VBF (6-term) design matrices per `(channel, final_state)` group.
-    type HhGroupKey = (String, String);
-    type HhGgfSolved = (usize, DMatrix<f64>, HashMap<(u64, u64), usize>);
-    type HhVbfSolved = (usize, DMatrix<f64>, HashMap<(u64, u64, u64), usize>);
-
-    let mut ggf_solved: HashMap<HhGroupKey, HhGgfSolved> = HashMap::with_capacity(ggf_groups.len());
-    for (gid, (gkey, (pts, key_to_col))) in ggf_groups.into_iter().enumerate() {
-        let rows: Vec<Vec<f64>> = pts
-            .iter()
-            .map(|&(kl, kt)| vec![kt.powi(4), kt.powi(2) * kl.powi(2), kt.powi(3) * kl])
-            .collect();
-        let label = hh_group_label("ggF", &gkey.0, &gkey.1);
-        let pinv = invert_hh_design_matrix(&rows, 3, &label)?;
-        ggf_solved.insert(gkey, (gid, pinv, key_to_col));
-    }
-
-    let mut vbf_solved: HashMap<HhGroupKey, HhVbfSolved> = HashMap::with_capacity(vbf_groups.len());
-    for (gid, (gkey, (pts, key_to_col))) in vbf_groups.into_iter().enumerate() {
-        let rows: Vec<Vec<f64>> = pts
-            .iter()
-            .map(|&(cv, c2v, kl)| {
-                vec![
-                    cv.powi(4),
-                    c2v.powi(2),
-                    cv.powi(2) * kl.powi(2),
-                    cv.powi(2) * c2v,
-                    cv.powi(3) * kl,
-                    cv * c2v * kl,
-                ]
-            })
-            .collect();
-        let label = hh_group_label("VBF", &gkey.0, &gkey.1);
-        let pinv = invert_hh_design_matrix(&rows, 6, &label)?;
-        vbf_solved.insert(gkey, (gid, pinv, key_to_col));
+    let mut inverses: [HashMap<GroupKey, (usize, DMatrix<f64>)>; 2] = Default::default();
+    for (m, groups) in sample_groups.into_iter().enumerate() {
+        for (number, (group, points)) in groups.into_iter().enumerate() {
+            let label = modes[m].group_label(&group);
+            let inverse = invert_hh_design_matrix(&modes[m], &points, &label)?;
+            inverses[m].insert(group, (number, inverse));
+        }
     }
 
     // 3. Register parameters and determine POIs / constants
-    let default_poi_names: Vec<&str> = match (has_ggf, has_vbf) {
-        (true, true) => vec!["r", "kl", "kt", "C2V", "CV"],
-        (true, false) => vec!["r", "kl", "kt"],
-        (false, true) => vec!["r", "kl", "C2V", "CV"],
-        (false, false) => vec!["r", "kl"],
-    };
-    let active_poi_names: Vec<String> = if let Some(ref cp) = custom_pois {
-        cp.clone()
-    } else {
-        default_poi_names
-            .iter()
-            .filter(|&&n| !fixed_overrides.contains_key(n))
-            .map(|&n| n.to_string())
-            .collect()
-    };
-
-    if custom_pois
-        .as_ref()
-        .is_some_and(|cp| cp.iter().any(|p| p == "r_gghh" || p == "r_qqhh"))
-    {
-        do_split_r = true;
-    }
-
-    let param_defs: [(&str, (f64, f64), bool); 5] = [
+    let couplings = [
         ("r", r_range, true),
         ("kl", kl_range, true),
         ("kt", kt_range, has_ggf),
         ("C2V", c2v_range, has_vbf),
         ("CV", cv_range, has_vbf),
     ];
+    let has_custom_pois = custom_pois.is_some();
+    let poi_names = custom_pois.unwrap_or_else(|| {
+        let free = couplings
+            .iter()
+            .filter(|(name, _, in_card)| *in_card && !fixed.contains_key(name));
+        free.map(|(name, ..)| name.to_string()).collect()
+    });
+    let is_poi = |name: &str| poi_names.iter().any(|p| p == name);
+    do_split_r |= has_custom_pois && modes.iter().any(|mode| is_poi(mode.strength));
 
-    let mut param_indices: HashMap<String, usize> = HashMap::new();
-    for (name, bounds, active_in_card) in param_defs {
-        let is_poi = active_poi_names.iter().any(|p| p == name);
-        let (init, is_const) = if let Some(&v) = fixed_overrides.get(name) {
-            (v, true)
-        } else if custom_pois.is_some() {
+    let mut indices: HashMap<&str, usize> = HashMap::new();
+    for (name, (lo, hi), in_card) in couplings {
+        let (init, constant) = match fixed.get(name) {
+            Some(&value) => (value, true),
             // When user explicitly specifies `--PO pois=...`, keep unrequested couplings fixed to SM (1.0)
-            (1.0_f64.clamp(bounds.0, bounds.1), !is_poi)
-        } else {
-            (1.0_f64.clamp(bounds.0, bounds.1), !active_in_card)
+            None if has_custom_pois => (1.0_f64.clamp(lo, hi), !is_poi(name)),
+            None => (1.0_f64.clamp(lo, hi), !in_card),
         };
-        let eff_bounds = if is_const {
-            (bounds.0.min(init), bounds.1.max(init))
+        let bounds = if constant {
+            (lo.min(init), hi.max(init))
         } else {
-            bounds
+            (lo, hi)
         };
-        let (idx, added) = ensure_parameter(model, name, init, eff_bounds, is_const, true)?;
-        if added {
-            added_params.push(name.into());
-        }
-        param_indices.insert(name.to_string(), idx);
+        indices.insert(name, b.param(name, init, bounds, constant, true)?);
     }
-
     if do_split_r {
-        for name in ["r_gghh", "r_qqhh"] {
-            let is_poi = active_poi_names.iter().any(|p| p == name);
-            let is_const = fixed_overrides.contains_key(name) || (custom_pois.is_some() && !is_poi);
-            let init = fixed_overrides
-                .get(name)
-                .copied()
-                .unwrap_or_else(|| 1.0_f64.clamp(r_range.0, r_range.1));
-            let (idx, added) = ensure_parameter(model, name, init, r_range, is_const, true)?;
-            if added {
-                added_params.push(name.into());
-            }
-            param_indices.insert(name.to_string(), idx);
+        for HhMode { strength, .. } in &modes {
+            let value = fixed.get(strength).copied();
+            let constant = value.is_some() || (has_custom_pois && !is_poi(strength));
+            let idx = b.param(strength, value.unwrap_or(1.0), r_range, constant, true)?;
+            indices.insert(strength, idx);
         }
     }
-
-    let mut pois: Vec<usize> = Vec::new();
-    for pname in &active_poi_names {
-        let &idx = param_indices.get(pname).ok_or_else(|| {
+    for name in &poi_names {
+        let &idx = indices.get(name.as_str()).ok_or_else(|| {
             format!(
-                "HHModel: unknown POI '{pname}' (expected subset of r, kl, kt, C2V, CV, r_gghh, r_qqhh)"
+                "HHModel: unknown POI '{name}' (expected subset of r, kl, kt, C2V, CV, r_gghh, r_qqhh)"
             )
         })?;
-        if fixed_overrides.contains_key(pname) {
+        if fixed.contains_key(name.as_str()) {
             return Err(format!(
-                "HHModel: parameter '{pname}' cannot be both POI and fixed"
+                "HHModel: parameter '{name}' cannot be both POI and fixed"
             ));
         }
-        pois.push(idx);
+        b.pois.push(idx);
     }
-    if pois.is_empty() {
+    if b.pois.is_empty() {
         return Err("HHModel: at least one POI must remain floating".into());
     }
 
     // 4. Bind exact quadratic coupling scaling formulas onto every HH cell
-    let helpers = HashMap::new();
-    let ggf_pref = if do_split_r { "(r * r_gghh)" } else { "r" };
-    let vbf_pref = if do_split_r { "(r * r_qqhh)" } else { "r" };
-
-    for (i, (kind_opt, group_opt)) in cell_kinds.into_iter().zip(cell_groups).enumerate() {
-        let Some(kind) = kind_opt else {
-            model.structure_mut().cell_yield_scale[i] = YieldScale::One;
-            continue;
-        };
-        let (label_tag, formula) = match kind {
-            HhCellKind::GgfSample { kl, kt } => {
-                let gkey = group_opt
-                    .as_ref()
-                    .ok_or_else(|| "HHModel: internal error: missing ggF cell group".to_string())?;
-                let (gid, pinv, key_to_col) = ggf_solved.get(gkey).ok_or_else(|| {
-                    "HHModel: internal error: missing ggF pseudoinverse for group".to_string()
-                })?;
-                let &col = key_to_col.get(&(f64_key(kl), f64_key(kt))).ok_or_else(|| {
-                    "HHModel: internal error: missing ggF benchmark column".to_string()
-                })?;
-                let a0 = pinv[(0, col)];
-                let a1 = pinv[(1, col)];
-                let a2 = pinv[(2, col)];
+    let strengths = modes.each_ref().map(|mode| {
+        if do_split_r {
+            format!("(r * {})", mode.strength)
+        } else {
+            "r".to_string()
+        }
+    });
+    b.scale_cells(|b, cell| {
+        let (name, formula) = match &templates[cell.index] {
+            None => return Ok(YieldScale::One),
+            Some(CellTemplate::Sample(m, group, column)) => {
+                let (number, inverse) = &inverses[*m][group];
+                let terms = modes[*m].terms.iter().enumerate();
+                let sum: Vec<String> = terms
+                    .map(|(i, (_, product))| format!("({:.15e})*{product}", inverse[(i, *column)]))
+                    .collect();
                 (
-                    format!("ggHH_g{gid}_s{col}"),
-                    format!(
-                        "{ggf_pref} * (({a0:.15e})*kt^4 + ({a1:.15e})*kt^2*kl^2 + ({a2:.15e})*kt^3*kl)"
-                    ),
+                    format!("{}_g{number}_s{column}", modes[*m].process),
+                    format!("{} * ({})", strengths[*m], sum.join(" + ")),
                 )
             }
-            HhCellKind::GgfDiagram(diag) => {
-                let expr = match diag {
-                    "box" => format!("{ggf_pref} * kt^4"),
-                    "tri" => format!("{ggf_pref} * kt^2 * kl^2"),
-                    _ => format!("{ggf_pref} * kt^3 * kl"),
-                };
-                (format!("ggHH_{diag}"), expr)
-            }
-            HhCellKind::VbfSample { cv, c2v, kl } => {
-                let gkey = group_opt
-                    .as_ref()
-                    .ok_or_else(|| "HHModel: internal error: missing VBF cell group".to_string())?;
-                let (gid, pinv, key_to_col) = vbf_solved.get(gkey).ok_or_else(|| {
-                    "HHModel: internal error: missing VBF pseudoinverse for group".to_string()
-                })?;
-                let &col = key_to_col
-                    .get(&(f64_key(cv), f64_key(c2v), f64_key(kl)))
-                    .ok_or_else(|| {
-                        "HHModel: internal error: missing VBF benchmark column".to_string()
-                    })?;
-                let a0 = pinv[(0, col)];
-                let a1 = pinv[(1, col)];
-                let a2 = pinv[(2, col)];
-                let a3 = pinv[(3, col)];
-                let a4 = pinv[(4, col)];
-                let a5 = pinv[(5, col)];
+            Some(CellTemplate::Diagram(m, term)) => {
+                let (tag, product) = modes[*m].terms[*term];
                 (
-                    format!("qqHH_g{gid}_s{col}"),
-                    format!(
-                        "{vbf_pref} * (({a0:.15e})*CV^4 + ({a1:.15e})*C2V^2 + ({a2:.15e})*CV^2*kl^2 \
-                         + ({a3:.15e})*CV^2*C2V + ({a4:.15e})*CV^3*kl + ({a5:.15e})*CV*C2V*kl)"
-                    ),
+                    format!("{}_{tag}", modes[*m].process),
+                    format!("{} * {}", strengths[*m], product.replace('*', " * ")),
                 )
             }
-            HhCellKind::VbfDiagram(diag) => {
-                let expr = match diag {
-                    "CV4" => format!("{vbf_pref} * CV^4"),
-                    "C2V2" => format!("{vbf_pref} * C2V^2"),
-                    "CV2kl2" => format!("{vbf_pref} * CV^2 * kl^2"),
-                    "CV2C2V" => format!("{vbf_pref} * CV^2 * C2V"),
-                    "CV3kl" => format!("{vbf_pref} * CV^3 * kl"),
-                    _ => format!("{vbf_pref} * CV * C2V * kl"),
-                };
-                (format!("qqHH_{diag}"), expr)
-            }
         };
-        let (expr, args) = compile_named_expr(&formula, &helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(model, label_tag, expr, args)?;
-        model.structure_mut().cell_yield_scale[i] = scale;
-        if verbose {
-            let ch = &model.channel_of[model.cell_bin[i]];
-            let p = &model.cells[i].1;
-            notes.push(format!("{ch}/{p} -> {formula}"));
-        }
-    }
-
-    if let Some((lo, hi)) = mh_range {
-        let (mh_idx, am) =
-            ensure_parameter(model, "MH", 125.09_f64.clamp(lo, hi), (lo, hi), false, true)?;
-        if am {
-            added_params.push("MH".into());
-        }
-        pois.push(mh_idx);
-        warn_if_dead_mh(model, mh_idx, "HHModel", lo, hi, &mut notes);
-    }
-
-    model.redefine_pois(pois)?;
-    freeze_unused_params(model, &old_pois);
-
-    let (scaled_cells, unity_cells, zero_cells) = count_cell_scales(model);
-    Ok(PhysicsModelSummary {
-        model_name: "HHModel".into(),
-        pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-        added_params,
-        scaled_cells,
-        unity_cells,
-        zero_cells,
-        yield_exprs_added: model.yield_exprs.len() - ye_before,
-        formula_constraints_added: model.formula_constraints.len() - fc_before,
-        notes,
-    })
+        b.trace(|| format!("{cell} -> {formula}"));
+        b.scale(name, &formula)
+    })?;
+    b.unused_mass_poi(REFERENCE_MASS)?;
+    b.finish()
 }
