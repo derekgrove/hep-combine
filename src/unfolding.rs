@@ -151,35 +151,23 @@ pub struct UnfoldResult {
 impl UnfoldResult {
     /// Serialize the unfolding result into a structured JSON value.
     pub fn to_json(&self) -> Value {
-        let k = self.poi_names.len();
-        let mat_to_vec = |m: &DMatrix<f64>| -> Vec<Vec<f64>> {
-            (0..m.nrows())
-                .map(|r| (0..m.ncols()).map(|c| m[(r, c)]).collect())
-                .collect()
-        };
-        let _ = k;
-        let cov = mat_to_vec(&self.covariance);
-        let corr = mat_to_vec(&self.correlation);
-        let sand_cov = mat_to_vec(&self.sandwich_covariance);
-        let sand_corr = mat_to_vec(&self.sandwich_correlation);
-        let migration_json = self.migration.as_ref().map(|m| m.to_json());
         json!({
             "poi_names": self.poi_names,
             "values": self.values,
             "errors": self.errors,
-            "covariance": cov,
-            "correlation": corr,
+            "covariance": matrix_rows(&self.covariance),
+            "correlation": matrix_rows(&self.correlation),
             "global_correlations": self.global_correlations,
             "mean_global_corr": self.mean_global_corr,
             "max_global_corr": self.max_global_corr,
             "covariance_convention": "inverse_penalized_hessian (Combine constraint-term compatible; shrinks with regularization and excludes bias; see sandwich_covariance for frequentist data-propagated covariance E * H_data * E)",
             "sandwich_errors": self.sandwich_errors,
-            "sandwich_covariance": sand_cov,
-            "sandwich_correlation": sand_corr,
+            "sandwich_covariance": matrix_rows(&self.sandwich_covariance),
+            "sandwich_correlation": matrix_rows(&self.sandwich_correlation),
             "sandwich_global_correlations": self.sandwich_global_correlations,
             "sandwich_mean_global_corr": self.sandwich_mean_global_corr,
             "sandwich_max_global_corr": self.sandwich_max_global_corr,
-            "migration_matrix": migration_json,
+            "migration_matrix": self.migration.as_ref().map(MigrationMatrix::to_json),
             "total_nll": self.total_nll,
             "data_nll": self.data_nll,
             "data_deviance": self.data_deviance,
@@ -191,6 +179,13 @@ impl UnfoldResult {
             "converged": self.fit.converged,
         })
     }
+}
+
+/// The rows of a matrix, as JSON writes them.
+fn matrix_rows(m: &DMatrix<f64>) -> Vec<Vec<f64>> {
+    m.row_iter()
+        .map(|row| row.iter().copied().collect())
+        .collect()
 }
 
 /// One point of a regularization strength scan over $\delta$ ($\tau = 1/\delta^2$).
@@ -411,17 +406,12 @@ pub struct MigrationMatrix {
 impl MigrationMatrix {
     /// Serialize the migration matrix diagnostics into structured JSON.
     pub fn to_json(&self) -> Value {
-        let to_rows = |m: &DMatrix<f64>| -> Vec<Vec<f64>> {
-            (0..m.nrows())
-                .map(|r| (0..m.ncols()).map(|c| m[(r, c)]).collect())
-                .collect()
-        };
         json!({
             "reco_bins": self.reco_bins,
             "truth_processes": self.truth_processes,
-            "yields": to_rows(&self.yields),
-            "response": to_rows(&self.response),
-            "purity": to_rows(&self.purity),
+            "yields": matrix_rows(&self.yields),
+            "response": matrix_rows(&self.response),
+            "purity": matrix_rows(&self.purity),
             "condition_number": if self.condition_number.is_finite() { json!(self.condition_number) } else { Value::Null },
             "normalization": "conditional_on_reconstruction",
         })
@@ -459,9 +449,8 @@ pub fn build_unfolding_model_with_reference(
     if let Some(widths) = &cfg.bin_widths {
         if widths.len() != k {
             return Err(format!(
-                "unfolding: bin_widths has length {}, expected {} (matching truth_pois)",
+                "unfolding: bin_widths has length {}, expected {k} (matching truth_pois)",
                 widths.len(),
-                k
             ));
         }
         for (i, &w) in widths.iter().enumerate() {
@@ -493,10 +482,8 @@ pub fn build_unfolding_model_with_reference(
     }
 
     let mut out = model.clone();
-    // Idempotency: strip any prior Tikhonov regularization constraints injected by this module
-    out.structure_mut()
-        .formula_constraints
-        .retain(|fc| !fc.name.starts_with(REG_CONSTRAINT_PREFIX));
+    // Idempotency
+    strip_regularization(&mut out);
 
     let old_pois = out.pois.clone();
     let mut poi_indices = Vec::with_capacity(k);
@@ -514,22 +501,11 @@ pub fn build_unfolding_model_with_reference(
             out.constant.retain(|&c| c != existing);
             poi_indices.push(existing);
         } else {
-            // Try wiring a truth signal process named `poi_name` or `poi_name.strip_prefix("r_")`
-            let proc_target = if out.cells.iter().any(|(_, p)| p == poi_name) {
-                poi_name.as_str()
-            } else if let Some(stripped) = poi_name.strip_prefix("r_") {
-                if out.cells.iter().any(|(_, p)| p == stripped) {
-                    stripped
-                } else {
-                    return Err(format!(
-                        "unfolding: truth POI '{poi_name}' not found as parameter or process in model"
-                    ));
-                }
-            } else {
-                return Err(format!(
+            let process = truth_process(&out, poi_name).ok_or_else(|| {
+                format!(
                     "unfolding: truth POI '{poi_name}' not found as parameter or process in model"
-                ));
-            };
+                )
+            })?;
             let bounds = if cfg.allow_negative {
                 (f64::NEG_INFINITY, f64::INFINITY)
             } else {
@@ -537,7 +513,7 @@ pub fn build_unfolding_model_with_reference(
             };
             let (idx, _) = ensure_parameter(&mut out, poi_name, 1.0, bounds, false, true)?;
             for c in 0..out.cells.len() {
-                if out.cells[c].1 == proc_target {
+                if out.cells[c].1 == process {
                     out.structure_mut().cell_yield_scale[c] = YieldScale::Param(idx);
                 }
             }
@@ -577,6 +553,22 @@ pub fn build_unfolding_model_with_reference(
     Ok(out)
 }
 
+/// Remove the Tikhonov regularization constraints that [`build_unfolding_model`] added.
+fn strip_regularization(model: &mut Model) {
+    model
+        .structure_mut()
+        .formula_constraints
+        .retain(|fc| !fc.name.starts_with(REG_CONSTRAINT_PREFIX));
+}
+
+/// The truth signal process of a POI that is named after it, as such or as `r_<process>`.
+fn truth_process(model: &Model, poi_name: &str) -> Option<String> {
+    let mut names = std::iter::once(poi_name).chain(poi_name.strip_prefix("r_"));
+    names
+        .find(|name| model.cells.iter().any(|(_, process)| process == name))
+        .map(str::to_string)
+}
+
 /// Build the `(Expr, args)` rows of the regularization operator $\mathbf{A}(\vec r - \vec r_0)$.
 fn build_regularization_rows(
     poi_indices: &[usize],
@@ -585,49 +577,42 @@ fn build_regularization_rows(
     zero_reference: f64,
 ) -> Vec<(Expr, Vec<usize>)> {
     let k = poi_indices.len();
-    let w: Vec<f64> = match bin_widths {
-        Some(bw) => bw.to_vec(),
-        None => vec![1.0; k],
+    let w = bin_widths.map_or_else(|| vec![1.0; k], <[f64]>::to_vec);
+    let binary = |op, a, b| Expr::Binary(op, Box::new(a), Box::new(b));
+    let times = |factor, e| binary('*', Expr::Number(factor), e);
+    // A factor of 1 is left out of the expression
+    let scaled = |factor: f64, e| {
+        if (factor - 1.0).abs() < 1e-15 {
+            e
+        } else {
+            times(factor, e)
+        }
     };
-    let mut rows = Vec::new();
     match order {
-        RegOrder::Zeroth => {
-            // `REV-PHYS-09.1`: regularize toward `zero_reference` (default `1.0` for SM-normalized
-            // POIs) instead of biasing downward toward `0.0`.
-            for i in 0..k {
-                let sw = w[i].sqrt();
+        // `REV-PHYS-09.1`: regularize toward `zero_reference` (default `1.0` for SM-normalized
+        // POIs) instead of biasing downward toward `0.0`.
+        RegOrder::Zeroth => (0..k)
+            .map(|i| {
                 let shifted = if zero_reference == 0.0 {
                     Expr::Arg(0)
                 } else {
-                    Expr::Binary(
-                        '-',
-                        Box::new(Expr::Arg(0)),
-                        Box::new(Expr::Number(zero_reference)),
-                    )
+                    binary('-', Expr::Arg(0), Expr::Number(zero_reference))
                 };
-                let expr = if (sw - 1.0).abs() < 1e-15 {
-                    shifted
-                } else {
-                    Expr::Binary('*', Box::new(Expr::Number(sw)), Box::new(shifted))
-                };
-                rows.push((expr, vec![poi_indices[i]]));
-            }
-        }
-        RegOrder::First => {
-            for i in 0..k.saturating_sub(1) {
-                let dx = 0.5 * (w[i] + w[i + 1]);
-                let scale = 1.0 / dx.sqrt();
-                let diff = Expr::Binary('-', Box::new(Expr::Arg(1)), Box::new(Expr::Arg(0)));
-                let expr = if (scale - 1.0).abs() < 1e-15 {
-                    diff
-                } else {
-                    Expr::Binary('*', Box::new(Expr::Number(scale)), Box::new(diff))
-                };
-                rows.push((expr, vec![poi_indices[i], poi_indices[i + 1]]));
-            }
-        }
-        RegOrder::Second => {
-            for i in 1..k.saturating_sub(1) {
+                (scaled(w[i].sqrt(), shifted), vec![poi_indices[i]])
+            })
+            .collect(),
+        RegOrder::First => (1..k)
+            .map(|i| {
+                let dx = 0.5 * (w[i - 1] + w[i]);
+                let diff = binary('-', Expr::Arg(1), Expr::Arg(0));
+                (
+                    scaled(1.0 / dx.sqrt(), diff),
+                    poi_indices[i - 1..=i].to_vec(),
+                )
+            })
+            .collect(),
+        RegOrder::Second => (1..k.saturating_sub(1))
+            .map(|i| {
                 // Exact 3-point finite-difference second derivative on non-uniform bin centers:
                 // r''(x_i) = (1/h_avg) * ((r_{i+1} - r_i)/h_+ - (r_i - r_{i-1})/h_-)
                 // multiplied by sqrt(w_i) for L2 integral int (r'')^2 dx.
@@ -639,48 +624,39 @@ fn build_regularization_rows(
                 let c_prev = pref / h_minus;
                 let c_curr = -pref * (1.0 / h_minus + 1.0 / h_plus);
                 let c_next = pref / h_plus;
-
-                let t0 = Expr::Binary('*', Box::new(Expr::Number(c_prev)), Box::new(Expr::Arg(0)));
-                let t1 = Expr::Binary('*', Box::new(Expr::Number(c_curr)), Box::new(Expr::Arg(1)));
-                let t2 = Expr::Binary('*', Box::new(Expr::Number(c_next)), Box::new(Expr::Arg(2)));
-                let expr = Expr::Binary(
+                let first_two = binary(
                     '+',
-                    Box::new(Expr::Binary('+', Box::new(t0), Box::new(t1))),
-                    Box::new(t2),
+                    times(c_prev, Expr::Arg(0)),
+                    times(c_curr, Expr::Arg(1)),
                 );
-                rows.push((
-                    expr,
-                    vec![poi_indices[i - 1], poi_indices[i], poi_indices[i + 1]],
-                ));
-            }
-        }
+                (
+                    binary('+', first_two, times(c_next, Expr::Arg(2))),
+                    poi_indices[i - 1..=i + 1].to_vec(),
+                )
+            })
+            .collect(),
     }
-    rows
 }
 
 /// Compute global correlation coefficients from a $K \times K$ covariance matrix $C$:
 /// $\rho_i = \sqrt{1 - [C_{ii}(C^{-1})_{ii}]^{-1}}$.
 pub fn global_correlations_from_cov(cov: &DMatrix<f64>) -> (Vec<f64>, f64, f64) {
     let k = cov.nrows();
-    if k == 0 {
-        return (Vec::new(), 0.0, 0.0);
-    }
-    if k == 1 {
-        return (vec![0.0], 0.0, 0.0);
+    if k <= 1 {
+        return (vec![0.0; k], 0.0, 0.0);
     }
     let Some(inv) = cov.clone().try_inverse() else {
         return (vec![f64::NAN; k], f64::NAN, f64::NAN);
     };
-    let mut rhos = Vec::with_capacity(k);
-    for i in 0..k {
-        let prod = cov[(i, i)] * inv[(i, i)];
-        if !prod.is_finite() || prod <= 0.0 {
-            rhos.push(f64::NAN);
-        } else {
-            let arg = (1.0 - 1.0 / prod).clamp(0.0, 1.0);
-            rhos.push(arg.sqrt());
-        }
-    }
+    let rhos: Vec<f64> = (0..k)
+        .map(|i| {
+            let prod = cov[(i, i)] * inv[(i, i)];
+            if !prod.is_finite() || prod <= 0.0 {
+                return f64::NAN;
+            }
+            (1.0 - 1.0 / prod).clamp(0.0, 1.0).sqrt()
+        })
+        .collect();
     let mean = rhos.iter().sum::<f64>() / k as f64;
     let max = rhos.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     (rhos, mean, max)
@@ -750,25 +726,6 @@ fn correlation_from_cov(cov: &DMatrix<f64>) -> DMatrix<f64> {
     })
 }
 
-/// Resolve each truth POI name to its corresponding signal process name in `model`, if all map cleanly.
-fn resolve_truth_processes(model: &Model, truth_pois: &[String]) -> Option<Vec<String>> {
-    let mut procs = Vec::with_capacity(truth_pois.len());
-    for poi_name in truth_pois {
-        if model.cells.iter().any(|(_, p)| p == poi_name) {
-            procs.push(poi_name.clone());
-        } else if let Some(stripped) = poi_name.strip_prefix("r_") {
-            if model.cells.iter().any(|(_, p)| p == stripped) {
-                procs.push(stripped.to_string());
-            } else {
-                return None;
-            }
-        } else {
-            return None;
-        }
-    }
-    Some(procs)
-}
-
 /// Compute the frequentist data-propagated sandwich covariance
 /// $C_{\text{sand}} = H_{\text{pen}}^{-1} H_{\text{data}} H_{\text{pen}}^{-1}$ (truth-POI block)
 /// by evaluating the unregularized data+nuisance Hessian $H_{\text{data}}$ at the penalized minimum.
@@ -779,31 +736,27 @@ fn compute_sandwich_covariance(
 ) -> DMatrix<f64> {
     let k = poi_fit_pos.len();
     let mut data_model = unfold_model.clone();
-    data_model
-        .structure_mut()
-        .formula_constraints
-        .retain(|fc| !fc.name.starts_with(REG_CONSTRAINT_PREFIX));
+    strip_regularization(&mut data_model);
 
     let Some(free_indices): Option<Vec<usize>> =
         fit_res.names.iter().map(|n| data_model.index(n)).collect()
     else {
         return DMatrix::zeros(k, k);
     };
-    let base_point = fit_res.point.clone();
-    let free_x: Vec<f64> = free_indices.iter().map(|&idx| base_point[idx]).collect();
+    let free_of = |full: &[f64]| -> Vec<f64> { free_indices.iter().map(|&i| full[i]).collect() };
+    let free_x = free_of(&fit_res.point);
     let free_bounds: Vec<(f64, f64)> = free_indices
         .iter()
         .map(|&idx| data_model.bounds[idx])
         .collect();
 
     let fg = |xf: &[f64]| -> (f64, Vec<f64>) {
-        let mut full = base_point.clone();
-        for (pos, &idx) in free_indices.iter().enumerate() {
-            full[idx] = xf[pos];
+        let mut full = fit_res.point.clone();
+        for (&x, &idx) in xf.iter().zip(&free_indices) {
+            full[idx] = x;
         }
         let (v, g) = data_model.nll_and_grad(&full);
-        let gf: Vec<f64> = free_indices.iter().map(|&idx| g[idx]).collect();
-        (v, gf)
+        (v, free_of(&g))
     };
     let h_data = hessian_fg(&fg, &free_x, 1e-5, Some(&free_bounds));
     let e_mat = &fit_res.covariance;
@@ -836,18 +789,18 @@ pub fn unfold_with_reference(
     let fit_res = fit(&unfold_model, &[], None, log)?;
 
     let k = cfg.truth_pois.len();
-    let mut poi_fit_pos = Vec::with_capacity(k);
-    for name in &cfg.truth_pois {
-        let pos = fit_res
-            .names
-            .iter()
-            .position(|n| n == name)
-            .ok_or_else(|| format!("unfolding: truth POI '{name}' was not floated in fit"))?;
-        poi_fit_pos.push(pos);
-    }
+    let poi_fit_pos = cfg
+        .truth_pois
+        .iter()
+        .map(|name| {
+            let pos = fit_res.names.iter().position(|n| n == name);
+            pos.ok_or_else(|| format!("unfolding: truth POI '{name}' was not floated in fit"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
-    let values: Vec<f64> = poi_fit_pos.iter().map(|&p| fit_res.values[p]).collect();
-    let errors: Vec<f64> = poi_fit_pos.iter().map(|&p| fit_res.errors[p]).collect();
+    let at_pois = |all: &[f64]| -> Vec<f64> { poi_fit_pos.iter().map(|&p| all[p]).collect() };
+    let values = at_pois(&fit_res.values);
+    let errors = at_pois(&fit_res.errors);
     let covariance = DMatrix::from_fn(k, k, |r, c| {
         fit_res.covariance[(poi_fit_pos[r], poi_fit_pos[c])]
     });
@@ -874,7 +827,10 @@ pub fn unfold_with_reference(
     let (sandwich_global_correlations, sandwich_mean_global_corr, sandwich_max_global_corr) =
         global_correlations_from_cov(&sandwich_covariance);
 
-    let migration = resolve_truth_processes(model, &cfg.truth_pois)
+    let truth_pois = cfg.truth_pois.iter();
+    let migration = truth_pois
+        .map(|poi_name| truth_process(model, poi_name))
+        .collect::<Option<Vec<_>>>()
         .and_then(|procs| migration_matrix(model, &procs, None).ok());
 
     // Evaluate Tikhonov regularization norm and penalty at the fitted point
@@ -964,25 +920,17 @@ pub fn scan_regularization(
     sorted_deltas.sort_by(|a, b| a.total_cmp(b));
 
     // Unregularized baseline
-    let mut unreg_cfg = cfg.clone();
-    unreg_cfg.delta = None;
-    let unregularized = unfold(model, &unreg_cfg, &crate::quiet)?;
+    let unregularized = unfold(model, &with_delta(cfg, None), &crate::quiet)?;
 
     // Parallel scan across all deltas
     let results: Vec<Result<UnfoldResult, String>> = sorted_deltas
         .par_iter()
-        .map(|&d| {
-            let mut c = cfg.clone();
-            c.delta = Some(d);
-            unfold(model, &c, &crate::quiet)
-        })
+        .map(|&d| unfold(model, &with_delta(cfg, Some(d)), &crate::quiet))
         .collect();
 
     let mut points = Vec::with_capacity(sorted_deltas.len());
     for (d, r) in sorted_deltas.into_iter().zip(results) {
         let u = r?;
-        let l_curve_x = u.data_deviance.max(1e-30).ln();
-        let l_curve_y = u.reg_norm_sq.max(1e-30).ln();
         points.push(RegularizationPoint {
             delta: d,
             tau: u.tau,
@@ -991,8 +939,8 @@ pub fn scan_regularization(
             reg_nll: u.reg_nll,
             reg_penalty: u.reg_penalty,
             reg_norm_sq: u.reg_norm_sq,
-            l_curve_x,
-            l_curve_y,
+            l_curve_x: u.data_deviance.max(1e-30).ln(),
+            l_curve_y: u.reg_norm_sq.max(1e-30).ln(),
             mean_global_corr: u.sandwich_mean_global_corr,
             max_global_corr: u.sandwich_max_global_corr,
             global_correlations: u.sandwich_global_correlations,
@@ -1005,29 +953,22 @@ pub fn scan_regularization(
     }
 
     // Optimal delta minimizing sandwich mean_global_corr (preferring converged finite points)
-    let mut optimal_index = 0usize;
-    let mut best_gcc = f64::INFINITY;
-    for (idx, p) in points.iter().enumerate() {
-        if p.converged && p.mean_global_corr.is_finite() && p.mean_global_corr < best_gcc {
-            best_gcc = p.mean_global_corr;
-            optimal_index = idx;
-        }
-    }
-    if !best_gcc.is_finite() {
-        for (idx, p) in points.iter().enumerate() {
-            if p.mean_global_corr.is_finite() && p.mean_global_corr < best_gcc {
-                best_gcc = p.mean_global_corr;
-                optimal_index = idx;
-            }
-        }
-    }
+    let lowest = |only_converged: bool| {
+        let gcc = |i: &usize| points[*i].mean_global_corr;
+        (0..points.len())
+            .filter(|i| points[*i].converged || !only_converged)
+            .filter(|i| gcc(i).is_finite())
+            .min_by(|a, b| gcc(a).total_cmp(&gcc(b)))
+    };
+    let optimal_index = lowest(true).or_else(|| lowest(false)).unwrap_or(0);
     let optimal_delta = points[optimal_index].delta;
     let min_mean_global_corr = points[optimal_index].mean_global_corr;
     let optimal_is_interior =
         points.len() >= 3 && optimal_index > 0 && optimal_index + 1 < points.len();
+    let sits_on_edge = points.len() >= 3 && !optimal_is_interior;
 
     let mut warnings = Vec::new();
-    if points.len() >= 3 && !optimal_is_interior {
+    if sits_on_edge {
         let edge = if optimal_index == 0 { "lower" } else { "upper" };
         let w = format!(
             "no interior minimum in sandwich mean_global_corr: optimal delta = {} sits on the {edge} grid boundary",
@@ -1055,7 +996,7 @@ pub fn scan_regularization(
         crate::pyfmt::g(1.0 / (optimal_delta * optimal_delta), 4),
         min_mean_global_corr,
         unregularized.mean_global_corr,
-        if points.len() >= 3 && !optimal_is_interior {
+        if sits_on_edge {
             "; no interior minimum"
         } else {
             ""
@@ -1073,6 +1014,13 @@ pub fn scan_regularization(
         l_curve_corner_index,
         warnings,
     })
+}
+
+fn with_delta(cfg: &UnfoldConfig, delta: Option<f64>) -> UnfoldConfig {
+    UnfoldConfig {
+        delta,
+        ..cfg.clone()
+    }
 }
 
 /// Find the discrete L-curve corner (maximum strictly positive signed Menger curvature along
@@ -1095,16 +1043,14 @@ fn find_l_curve_corner(points: &[RegularizationPoint]) -> (Option<usize>, Option
     let mut best_idx: Option<usize> = None;
     for w in valid.windows(3) {
         let (p1, p2, p3) = (&points[w[0]], &points[w[1]], &points[w[2]]);
-        let dx1 = p2.l_curve_x - p1.l_curve_x;
-        let dy1 = p2.l_curve_y - p1.l_curve_y;
-        let dx2 = p3.l_curve_x - p2.l_curve_x;
-        let dy2 = p3.l_curve_y - p2.l_curve_y;
-        let dx3 = p3.l_curve_x - p1.l_curve_x;
-        let dy3 = p3.l_curve_y - p1.l_curve_y;
-        let denom =
-            ((dx1 * dx1 + dy1 * dy1) * (dx2 * dx2 + dy2 * dy2) * (dx3 * dx3 + dy3 * dy3)).sqrt();
+        let step = |a: &RegularizationPoint, b: &RegularizationPoint| {
+            (b.l_curve_x - a.l_curve_x, b.l_curve_y - a.l_curve_y)
+        };
+        let length_sq = |(dx, dy): (f64, f64)| dx * dx + dy * dy;
+        let (d1, d2, d3) = (step(p1, p2), step(p2, p3), step(p1, p3));
+        let denom = (length_sq(d1) * length_sq(d2) * length_sq(d3)).sqrt();
         if denom > 1e-24 {
-            let signed_curv = 2.0 * (dx1 * dy2 - dy1 * dx2) / denom;
+            let signed_curv = 2.0 * (d1.0 * d2.1 - d1.1 * d2.0) / denom;
             if signed_curv > best_curv {
                 best_curv = signed_curv;
                 best_idx = Some(w[1]);
@@ -1128,9 +1074,7 @@ fn build_asimov_unfolding_model(
         ));
     }
 
-    let mut gen_cfg = cfg.clone();
-    gen_cfg.delta = None;
-    let gen_model = build_unfolding_model(model, &gen_cfg)?;
+    let gen_model = build_unfolding_model(model, &with_delta(cfg, None))?;
 
     let mut truth_params = gen_model.initial.clone();
     truth_params[..gen_model.n_lnn].copy_from_slice(&gen_model.gobs[..gen_model.n_lnn]);
@@ -1178,9 +1122,7 @@ pub fn bias_test(
 
     // Unregularized reference covariance/errors on the exact same Asimov dataset (`VAL-06`)
     let (ref_errors, ref_cov) = if result.delta.is_some() {
-        let mut unreg_cfg = cfg.clone();
-        unreg_cfg.delta = None;
-        match unfold(&asimov_model, &unreg_cfg, &crate::quiet) {
+        match unfold(&asimov_model, &with_delta(cfg, None), &crate::quiet) {
             Ok(unreg) => (unreg.errors, unreg.covariance),
             Err(_) => (
                 result.sandwich_errors.clone(),
@@ -1204,20 +1146,10 @@ pub fn bias_test(
             }
         })
         .collect();
-    let max_abs_bias = bias.iter().map(|b| b.abs()).fold(0.0, f64::max);
-    let rms_bias = (bias.iter().map(|b| b * b).sum::<f64>() / k as f64).sqrt();
-    let max_abs_pull = pull
-        .iter()
-        .filter(|p| p.is_finite())
-        .map(|p| p.abs())
-        .fold(0.0, f64::max);
-    let rms_pull = (pull
-        .iter()
-        .filter(|p| p.is_finite())
-        .map(|p| p * p)
-        .sum::<f64>()
-        / k as f64)
-        .sqrt();
+    let max_abs = |v: &[f64]| v.iter().map(|x| x.abs()).fold(0.0, f64::max);
+    let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / k as f64).sqrt();
+    let (max_abs_bias, rms_bias) = (max_abs(&bias), rms(&bias));
+    let finite_pulls: Vec<f64> = pull.iter().copied().filter(|p| p.is_finite()).collect();
 
     let chi2_bias = match ref_cov.try_inverse() {
         Some(inv) => {
@@ -1238,8 +1170,8 @@ pub fn bias_test(
         pull,
         max_abs_bias,
         rms_bias,
-        max_abs_pull,
-        rms_pull,
+        max_abs_pull: max_abs(&finite_pulls),
+        rms_pull: rms(&finite_pulls),
         chi2_bias,
         result,
     })
@@ -1297,10 +1229,11 @@ pub fn toy_bias_test(
         })
         .collect();
 
+    /// The fitted values of a toy with their penalized-Hessian and sandwich errors.
     type ToySample = (Vec<f64>, Vec<f64>, Vec<f64>);
-    let toy_results: Vec<Option<ToySample>> = toy_datasets
+    let toys: Vec<ToySample> = toy_datasets
         .into_par_iter()
-        .map(|(obs, gobs, bb_gobs)| {
+        .filter_map(|(obs, gobs, bb_gobs)| {
             let toy_model = asimov_model.with_data(Some(obs), Some(gobs), Some(bb_gobs));
             match unfold(&toy_model, cfg, &crate::quiet) {
                 Ok(u) if u.fit.converged => Some((u.values, u.errors, u.sandwich_errors)),
@@ -1308,34 +1241,7 @@ pub fn toy_bias_test(
             }
         })
         .collect();
-
-    let mut fitted_samples: Vec<Vec<f64>> = vec![Vec::new(); k];
-    let mut pull_pen_samples: Vec<Vec<f64>> = vec![Vec::new(); k];
-    let mut pull_sand_samples: Vec<Vec<f64>> = vec![Vec::new(); k];
-    let mut cov_pen_hits = vec![0usize; k];
-    let mut cov_sand_hits = vec![0usize; k];
-    let mut n_converged = 0usize;
-
-    for res in toy_results.into_iter().flatten() {
-        let (vals, pen_errs, sand_errs) = res;
-        n_converged += 1;
-        for i in 0..k {
-            let diff = vals[i] - injected_truth[i];
-            fitted_samples[i].push(vals[i]);
-            if pen_errs[i] > 0.0 && pen_errs[i].is_finite() {
-                pull_pen_samples[i].push(diff / pen_errs[i]);
-                if diff.abs() <= pen_errs[i] {
-                    cov_pen_hits[i] += 1;
-                }
-            }
-            if sand_errs[i] > 0.0 && sand_errs[i].is_finite() {
-                pull_sand_samples[i].push(diff / sand_errs[i]);
-                if diff.abs() <= sand_errs[i] {
-                    cov_sand_hits[i] += 1;
-                }
-            }
-        }
-    }
+    let n_converged = toys.len();
 
     if n_converged == 0 {
         return Err(format!(
@@ -1356,31 +1262,33 @@ pub fn toy_bias_test(
         (m, var.sqrt())
     };
 
-    let mut mean_fitted = Vec::with_capacity(k);
-    let mut mean_bias = Vec::with_capacity(k);
-    let mut std_fitted = Vec::with_capacity(k);
-    let mut pull_mean_penalized = Vec::with_capacity(k);
-    let mut pull_std_penalized = Vec::with_capacity(k);
-    let mut coverage_68_penalized = Vec::with_capacity(k);
-    let mut pull_mean_sandwich = Vec::with_capacity(k);
-    let mut pull_std_sandwich = Vec::with_capacity(k);
-    let mut coverage_68_sandwich = Vec::with_capacity(k);
+    let fitted_values = |i: usize| -> Vec<f64> { toys.iter().map(|toy| toy.0[i]).collect() };
+    let (mean_fitted, std_fitted): (Vec<f64>, Vec<f64>) =
+        (0..k).map(|i| mean_and_std(&fitted_values(i))).unzip();
+    let mean_bias: Vec<f64> = (0..k).map(|i| mean_fitted[i] - injected_truth[i]).collect();
 
-    let denom = n_converged as f64;
-    for i in 0..k {
-        let (mf, sf) = mean_and_std(&fitted_samples[i]);
-        let (pmp, psp) = mean_and_std(&pull_pen_samples[i]);
-        let (pms, pss) = mean_and_std(&pull_sand_samples[i]);
-        mean_fitted.push(mf);
-        mean_bias.push(mf - injected_truth[i]);
-        std_fitted.push(sf);
-        pull_mean_penalized.push(pmp);
-        pull_std_penalized.push(psp);
-        coverage_68_penalized.push(cov_pen_hits[i] as f64 / denom);
-        pull_mean_sandwich.push(pms);
-        pull_std_sandwich.push(pss);
-        coverage_68_sandwich.push(cov_sand_hits[i] as f64 / denom);
-    }
+    // Per bin: mean and width of the pulls, and coverage, with the errors `errors_of` picks
+    let pull_study = |errors_of: fn(&ToySample) -> &[f64]| {
+        let (mut means, mut stds, mut coverages) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..k {
+            let mut pulls = Vec::with_capacity(n_converged);
+            let mut covered = 0usize;
+            for toy in &toys {
+                let (diff, error) = (toy.0[i] - injected_truth[i], errors_of(toy)[i]);
+                if error > 0.0 && error.is_finite() {
+                    pulls.push(diff / error);
+                    covered += usize::from(diff.abs() <= error);
+                }
+            }
+            let (mean, std) = mean_and_std(&pulls);
+            means.push(mean);
+            stds.push(std);
+            coverages.push(covered as f64 / n_converged as f64);
+        }
+        (means, stds, coverages)
+    };
+    let (pull_mean_penalized, pull_std_penalized, coverage_68_penalized) = pull_study(|toy| &toy.1);
+    let (pull_mean_sandwich, pull_std_sandwich, coverage_68_sandwich) = pull_study(|toy| &toy.2);
 
     log(&format!(
         "toy_bias_test ({n_converged}/{n_toys} converged): mean_bias = {:?}, cov68(sand) = {:?}",
@@ -1430,33 +1338,19 @@ pub fn migration_matrix(
         }
     }
 
-    let mut response = DMatrix::zeros(n_reco, n_truth);
-    for col in 0..n_truth {
-        let sum: f64 = (0..n_reco).map(|r| yields[(r, col)]).sum();
-        if sum > 0.0 {
-            for r in 0..n_reco {
-                response[(r, col)] = yields[(r, col)] / sum;
-            }
-        }
+    let mut response = yields.clone();
+    for mut column in response.column_iter_mut() {
+        normalize(column.iter_mut());
     }
-
-    let mut purity = DMatrix::zeros(n_reco, n_truth);
-    for row in 0..n_reco {
-        let sum: f64 = (0..n_truth).map(|c| yields[(row, c)]).sum();
-        if sum > 0.0 {
-            for c in 0..n_truth {
-                purity[(row, c)] = yields[(row, c)] / sum;
-            }
-        }
+    let mut purity = yields.clone();
+    for mut row in purity.row_iter_mut() {
+        normalize(row.iter_mut());
     }
 
     let svd = yields.clone().svd(false, false);
-    let s_max = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-    let s_min = svd
-        .singular_values
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
+    let singular = svd.singular_values.iter().copied();
+    let s_max = singular.clone().fold(0.0_f64, f64::max);
+    let s_min = singular.fold(f64::INFINITY, f64::min);
     let condition_number = if s_min > 0.0 {
         s_max / s_min
     } else {
@@ -1471,4 +1365,13 @@ pub fn migration_matrix(
         purity,
         condition_number,
     })
+}
+
+/// Divide `values` by their sum, or set them to 0 if that is not positive.
+fn normalize<'a>(values: impl Iterator<Item = &'a mut f64>) {
+    let values: Vec<&mut f64> = values.collect();
+    let sum: f64 = values.iter().map(|v| **v).sum();
+    for v in values {
+        *v = if sum > 0.0 { *v / sum } else { 0.0 };
+    }
 }
