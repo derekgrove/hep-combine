@@ -17,7 +17,7 @@ mod toml_io;
 mod validate;
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
@@ -162,7 +162,7 @@ pub(super) fn empty_graph(name: String, title: String) -> RooWorkspaceGraph {
 pub(super) fn check_allowed_keys(
     obj: &JsonMap<String, JsonValue>,
     allowed: &[&str],
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<(), String> {
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -337,7 +337,11 @@ pub(super) fn rewrite_named_formula(
     Ok((out, deps))
 }
 
-pub(super) fn alloc_const_ref(val: f64, hint: &str, graph: &mut RooWorkspaceGraph) -> String {
+pub(super) fn alloc_const_ref(
+    val: f64,
+    hint: fmt::Arguments<'_>,
+    graph: &mut RooWorkspaceGraph,
+) -> String {
     let base = format!("__const_{hint}");
     if let Some(RooFuncDef::Const(existing)) = graph.functions.get(&base) {
         if *existing == val {
@@ -368,7 +372,7 @@ pub(super) fn alloc_const_ref(val: f64, hint: &str, graph: &mut RooWorkspaceGrap
 
 pub(super) fn resolve_real_ref(
     val: &JsonValue,
-    hint: &str,
+    hint: fmt::Arguments<'_>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<String, String> {
     if let Some(s) = val.as_str() {
@@ -389,7 +393,7 @@ pub(super) fn resolve_real_ref(
         {
             if let Ok(n) = trimmed.parse::<f64>() {
                 if n.is_finite() {
-                    return Ok(alloc_const_ref(n, hint, graph));
+                    return Ok(alloc_const_ref(n, format_args!("{hint}"), graph));
                 }
             }
         }
@@ -399,7 +403,7 @@ pub(super) fn resolve_real_ref(
         if !n.is_finite() {
             return Err(format!("inline numeric constant '{hint}' must be finite"));
         }
-        return Ok(alloc_const_ref(n, hint, graph));
+        return Ok(alloc_const_ref(n, format_args!("{hint}"), graph));
     }
     Err(format!(
         "parameter reference '{hint}' must be a variable/function name string or numeric literal"
@@ -408,7 +412,7 @@ pub(super) fn resolve_real_ref(
 
 pub(super) fn resolve_real_ref_list(
     val: &JsonValue,
-    hint_prefix: &str,
+    hint_prefix: fmt::Arguments<'_>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<Vec<String>, String> {
     let arr = val
@@ -418,7 +422,7 @@ pub(super) fn resolve_real_ref_list(
     for (i, item) in arr.iter().enumerate() {
         out.push(resolve_real_ref(
             item,
-            &format!("{hint_prefix}_{i}"),
+            format_args!("{hint_prefix}_{i}"),
             graph,
         )?);
     }
@@ -434,7 +438,7 @@ pub(super) fn req_arg_field(
 ) -> Result<String, String> {
     for k in keys {
         if let Some(v) = obj.get(*k) {
-            return resolve_real_ref(v, &format!("{owner}_{canonical}"), graph);
+            return resolve_real_ref(v, format_args!("{owner}_{canonical}"), graph);
         }
     }
     Err(format!(
@@ -450,7 +454,7 @@ pub(super) fn req_arg_field(
 pub(super) fn req_nonempty_string(
     obj: &JsonMap<String, JsonValue>,
     key: &str,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<String, String> {
     let s = opt_string(obj, key)?
         .ok_or_else(|| format!("{ctx} missing required string field '{key}'"))?;
@@ -471,7 +475,7 @@ pub(super) fn opt_string(
     }
 }
 
-pub(super) fn parse_finite_f64(val: &JsonValue, ctx: &str) -> Result<f64, String> {
+pub(super) fn parse_finite_f64(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<f64, String> {
     let n = val
         .as_f64()
         .ok_or_else(|| format!("{ctx} must be a number"))?;
@@ -481,7 +485,11 @@ pub(super) fn parse_finite_f64(val: &JsonValue, ctx: &str) -> Result<f64, String
     Ok(n)
 }
 
-pub(super) fn parse_f64_bound(val: &JsonValue, default_inf: f64, ctx: &str) -> Result<f64, String> {
+pub(super) fn parse_f64_bound(
+    val: &JsonValue,
+    default_inf: f64,
+    ctx: fmt::Arguments<'_>,
+) -> Result<f64, String> {
     if let Some(s) = val.as_str() {
         return match s.trim().to_ascii_lowercase().as_str() {
             "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
@@ -495,55 +503,42 @@ pub(super) fn parse_f64_bound(val: &JsonValue, default_inf: f64, ctx: &str) -> R
     if val.is_null() {
         return Ok(default_inf);
     }
-    parse_finite_f64(val, ctx)
+    parse_finite_f64(val, format_args!("{ctx}"))
 }
 
 pub(super) fn req_f64_field(
     obj: &JsonMap<String, JsonValue>,
     key: &str,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<f64, String> {
     let v = obj
         .get(key)
         .ok_or_else(|| format!("{ctx} missing required numeric field '{key}'"))?;
-    parse_finite_f64(v, &format!("{ctx}.{key}"))
+    parse_finite_f64(v, format_args!("{ctx}.{key}"))
 }
 
-pub(super) fn parse_bool(val: &JsonValue, ctx: &str) -> Result<bool, String> {
+pub(super) fn parse_bool(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<bool, String> {
     val.as_bool()
         .ok_or_else(|| format!("{ctx} must be a boolean"))
 }
 
-pub(super) fn parse_usize(val: &JsonValue, ctx: &str) -> Result<usize, String> {
+pub(super) fn parse_usize(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<usize, String> {
     let u = val
         .as_u64()
         .ok_or_else(|| format!("{ctx} must be a non-negative integer"))?;
     usize::try_from(u).map_err(|_| format!("{ctx}: integer {u} out of range"))
 }
 
-pub(super) fn parse_i32(val: &JsonValue, ctx: &str) -> Result<i32, String> {
+pub(super) fn parse_i32(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<i32, String> {
     let i = val
         .as_i64()
         .ok_or_else(|| format!("{ctx} must be an integer"))?;
     i32::try_from(i).map_err(|_| format!("{ctx}: integer {i} out of i32 range"))
 }
 
-pub(super) fn parse_bounds_pair(val: &JsonValue, ctx: &str) -> Result<(f64, f64), String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;
-    if arr.len() != 2 {
-        return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
-    }
-    Ok((
-        parse_finite_f64(&arr[0], &format!("{ctx}[0]"))?,
-        parse_finite_f64(&arr[1], &format!("{ctx}[1]"))?,
-    ))
-}
-
-pub(super) fn parse_bounds_pair_unbounded(
+pub(super) fn parse_bounds_pair(
     val: &JsonValue,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<(f64, f64), String> {
     let arr = val
         .as_array()
@@ -552,12 +547,31 @@ pub(super) fn parse_bounds_pair_unbounded(
         return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
     }
     Ok((
-        parse_f64_bound(&arr[0], UNBOUNDED_MIN, &format!("{ctx}[0]"))?,
-        parse_f64_bound(&arr[1], UNBOUNDED_MAX, &format!("{ctx}[1]"))?,
+        parse_finite_f64(&arr[0], format_args!("{ctx}[0]"))?,
+        parse_finite_f64(&arr[1], format_args!("{ctx}[1]"))?,
     ))
 }
 
-pub(super) fn parse_string_list(val: &JsonValue, ctx: &str) -> Result<Vec<String>, String> {
+pub(super) fn parse_bounds_pair_unbounded(
+    val: &JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<(f64, f64), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;
+    if arr.len() != 2 {
+        return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
+    }
+    Ok((
+        parse_f64_bound(&arr[0], UNBOUNDED_MIN, format_args!("{ctx}[0]"))?,
+        parse_f64_bound(&arr[1], UNBOUNDED_MAX, format_args!("{ctx}[1]"))?,
+    ))
+}
+
+pub(super) fn parse_string_list(
+    val: &JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<Vec<String>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be an array of strings"))?;
@@ -571,13 +585,13 @@ pub(super) fn parse_string_list(val: &JsonValue, ctx: &str) -> Result<Vec<String
     Ok(out)
 }
 
-pub(super) fn parse_f64_list(val: &JsonValue, ctx: &str) -> Result<Vec<f64>, String> {
+pub(super) fn parse_f64_list(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<f64>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be an array of numbers"))?;
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        out.push(parse_finite_f64(item, &format!("{ctx}[{i}]"))?);
+        out.push(parse_finite_f64(item, format_args!("{ctx}[{i}]"))?);
     }
     Ok(out)
 }
@@ -585,13 +599,13 @@ pub(super) fn parse_f64_list(val: &JsonValue, ctx: &str) -> Result<Vec<f64>, Str
 pub(super) fn parse_nested_f64_list(
     obj: &JsonMap<String, JsonValue>,
     key: &str,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<Vec<f64>>, String> {
     match obj.get(key) {
         Some(JsonValue::Array(rows)) => {
             let mut out = Vec::with_capacity(rows.len());
             for (i, row) in rows.iter().enumerate() {
-                out.push(parse_f64_list(row, &format!("{ctx}.{key}[{i}]"))?);
+                out.push(parse_f64_list(row, format_args!("{ctx}.{key}[{i}]"))?);
             }
             Ok(out)
         }
@@ -603,7 +617,7 @@ pub(super) fn parse_nested_f64_list(
 pub(super) fn parse_row_matrix(
     val: &JsonValue,
     ncols: usize,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<Vec<f64>>, String> {
     let rows = val
         .as_array()
@@ -618,10 +632,10 @@ pub(super) fn parse_row_matrix(
                 ));
             }
             for (ci, item) in row.iter().enumerate() {
-                cols[ci].push(parse_finite_f64(item, &format!("{ctx}[{ri}][{ci}]"))?);
+                cols[ci].push(parse_finite_f64(item, format_args!("{ctx}[{ri}][{ci}]"))?);
             }
         } else if ncols == 1 && row_val.is_number() {
-            cols[0].push(parse_finite_f64(row_val, &format!("{ctx}[{ri}]"))?);
+            cols[0].push(parse_finite_f64(row_val, format_args!("{ctx}[{ri}]"))?);
         } else {
             return Err(format!("{ctx}[{ri}] must be an array of {ncols} numbers"));
         }
@@ -629,7 +643,10 @@ pub(super) fn parse_row_matrix(
     Ok(cols)
 }
 
-pub(super) fn validate_strictly_increasing(edges: &[f64], ctx: &str) -> Result<(), String> {
+pub(super) fn validate_strictly_increasing(
+    edges: &[f64],
+    ctx: fmt::Arguments<'_>,
+) -> Result<(), String> {
     if edges.len() < 2 {
         return Err(format!("{ctx}: require at least 2 bin edges"));
     }

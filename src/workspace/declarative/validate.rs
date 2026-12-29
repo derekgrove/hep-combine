@@ -65,7 +65,7 @@ fn validate_variables(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     }
                 }
                 RooBinning::Variable { edges } => {
-                    validate_strictly_increasing(edges, &format!("variable '{vname}'.bins"))?;
+                    validate_strictly_increasing(edges, format_args!("variable '{vname}'.bins"))?;
                 }
                 RooBinning::Unsupported(_) => {
                     // Lazy WS-17 semantics: only error when binning edges are actually requested.
@@ -296,7 +296,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                 if !bin_edges.is_empty() {
                     validate_strictly_increasing(
                         bin_edges,
-                        &format!("cms_hist_sum '{fname}'.bin_edges"),
+                        format_args!("cms_hist_sum '{fname}'.bin_edges"),
                     )?;
                 }
                 for mp in morphpars {
@@ -358,7 +358,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                 if !bin_edges.is_empty() {
                     validate_strictly_increasing(
                         bin_edges,
-                        &format!("cms_hist_horizontal_morph '{fname}'.bin_edges"),
+                        format_args!("cms_hist_horizontal_morph '{fname}'.bin_edges"),
                     )?;
                 }
                 if hpoints.len() < 2 {
@@ -369,7 +369,7 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
                 }
                 validate_strictly_increasing(
                     hpoints,
-                    &format!("cms_hist_horizontal_morph '{fname}'.hpoints"),
+                    format_args!("cms_hist_horizontal_morph '{fname}'.hpoints"),
                 )?;
                 if templates.len() != hpoints.len() {
                     return Err(format!(
@@ -602,7 +602,7 @@ fn validate_single_pdf(
             check_real("observable", observable)?;
             validate_strictly_increasing(
                 bin_edges,
-                &format!("parametric_shape_bin pdf '{pname}'.bin_edges"),
+                format_args!("parametric_shape_bin pdf '{pname}'.bin_edges"),
             )?;
         }
         RooPdfDef::AddPdf {
@@ -758,7 +758,7 @@ fn validate_single_pdf(
             if !bin_edges.is_empty() {
                 validate_strictly_increasing(
                     bin_edges,
-                    &format!("parametric_hist '{pname}'.bin_edges"),
+                    format_args!("parametric_hist '{pname}'.bin_edges"),
                 )?;
             }
         }
@@ -831,11 +831,11 @@ fn validate_single_pdf(
             if !inline_nominal.is_empty() {
                 validate_strictly_increasing(
                     inline_x_edges,
-                    &format!("fast_vertical_interp_hist_2d '{pname}'.x_edges"),
+                    format_args!("fast_vertical_interp_hist_2d '{pname}'.x_edges"),
                 )?;
                 validate_strictly_increasing(
                     inline_y_edges,
-                    &format!("fast_vertical_interp_hist_2d '{pname}'.y_edges"),
+                    format_args!("fast_vertical_interp_hist_2d '{pname}'.y_edges"),
                 )?;
             } else {
                 if funcs.len() != 2 * coefs.len() + 1 {
@@ -961,7 +961,7 @@ fn validate_single_pdf(
             if !inline_nominal.is_empty() {
                 validate_strictly_increasing(
                     inline_edges,
-                    &format!("fast_vertical_interp_hist '{pname}'.edges"),
+                    format_args!("fast_vertical_interp_hist '{pname}'.edges"),
                 )?;
                 if inline_nominal.len() + 1 != inline_edges.len() {
                     return Err(format!(
@@ -1140,7 +1140,7 @@ fn validate_data_hists(graph: &RooWorkspaceGraph) -> Result<(), String> {
                     "data_hist '{hname}': references unknown observable '{obs}'"
                 ));
             }
-            validate_strictly_increasing(edges, &format!("data_hist '{hname}' edges({obs})"))?;
+            validate_strictly_increasing(edges, format_args!("data_hist '{hname}' edges({obs})"))?;
             if let Some(v) = graph.variables.get(obs) {
                 if v.min.is_finite()
                     && v.max.is_finite()

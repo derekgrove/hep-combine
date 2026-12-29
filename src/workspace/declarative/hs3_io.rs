@@ -6,6 +6,7 @@
 //! `RooFuncDef` dispatch.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
@@ -85,7 +86,7 @@ pub(super) fn parse_hs3_value(
     let obj = root
         .as_object()
         .ok_or_else(|| "HS3 document must be a JSON object".to_string())?;
-    check_allowed_keys(obj, ALLOWED_HS3_TOP_KEYS, "HS3 document")?;
+    check_allowed_keys(obj, ALLOWED_HS3_TOP_KEYS, format_args!("HS3 document"))?;
 
     // 1. Metadata & version check (PAR-04: require metadata.hs3_version).
     let meta = obj
@@ -242,7 +243,7 @@ fn parse_hs3_domains(
         check_allowed_keys(
             d_obj,
             &["name", "type", "axes"],
-            &format!("HS3 domains[{di}]"),
+            format_args!("HS3 domains[{di}]"),
         )?;
         if let Some(dname) = opt_string(d_obj, "name")? {
             if !seen_domains.insert(dname.clone()) {
@@ -275,36 +276,41 @@ fn parse_hs3_domains(
                     "ranges",
                     "named_ranges",
                 ],
-                &format!("HS3 domains[{di}].axes[{ai}]"),
+                format_args!("HS3 domains[{di}].axes[{ai}]"),
             )?;
-            let aname = req_nonempty_string(ax, "name", &format!("HS3 domains[{di}].axes[{ai}]"))?;
+            let aname =
+                req_nonempty_string(ax, "name", format_args!("HS3 domains[{di}].axes[{ai}]"))?;
             if !seen_axes.insert(aname.clone()) {
                 return Err(format!("HS3 domains[{di}]: duplicate axis '{aname}'"));
             }
             let min = match ax.get("min") {
                 Some(v) if !v.is_null() => {
-                    parse_f64_bound(v, UNBOUNDED_MIN, &format!("HS3 axis '{aname}'.min"))?
+                    parse_f64_bound(v, UNBOUNDED_MIN, format_args!("HS3 axis '{aname}'.min"))?
                 }
                 _ => UNBOUNDED_MIN,
             };
             let max = match ax.get("max") {
                 Some(v) if !v.is_null() => {
-                    parse_f64_bound(v, UNBOUNDED_MAX, &format!("HS3 axis '{aname}'.max"))?
+                    parse_f64_bound(v, UNBOUNDED_MAX, format_args!("HS3 axis '{aname}'.max"))?
                 }
                 _ => UNBOUNDED_MAX,
             };
             let bins = if let Some(ev) = ax.get("edges") {
-                let edges = parse_f64_list(ev, &format!("HS3 axis '{aname}'.edges"))?;
-                validate_strictly_increasing(&edges, &format!("HS3 axis '{aname}'.edges"))?;
+                let edges = parse_f64_list(ev, format_args!("HS3 axis '{aname}'.edges"))?;
+                validate_strictly_increasing(&edges, format_args!("HS3 axis '{aname}'.edges"))?;
                 Some(RooBinning::Variable { edges })
             } else if let Some(nbv) = ax.get("nbins") {
-                let nbins = parse_usize(nbv, &format!("HS3 axis '{aname}'.nbins"))?;
+                let nbins = parse_usize(nbv, format_args!("HS3 axis '{aname}'.nbins"))?;
                 let blo = match ax.get("binning_min") {
-                    Some(v) => parse_f64_bound(v, min, &format!("HS3 axis '{aname}'.binning_min"))?,
+                    Some(v) => {
+                        parse_f64_bound(v, min, format_args!("HS3 axis '{aname}'.binning_min"))?
+                    }
                     None => min,
                 };
                 let bhi = match ax.get("binning_max") {
-                    Some(v) => parse_f64_bound(v, max, &format!("HS3 axis '{aname}'.binning_max"))?,
+                    Some(v) => {
+                        parse_f64_bound(v, max, format_args!("HS3 axis '{aname}'.binning_max"))?
+                    }
                     None => max,
                 };
                 Some(RooBinning::Uniform {
@@ -317,7 +323,7 @@ fn parse_hs3_domains(
             };
             if let Some(rv) = ax.get("ranges").or_else(|| ax.get("named_ranges")) {
                 for (rname, lo, hi) in
-                    parse_named_ranges_map(rv, &format!("HS3 axis '{aname}'.ranges"))?
+                    parse_named_ranges_map(rv, format_args!("HS3 axis '{aname}'.ranges"))?
                 {
                     named_ranges.push((aname.clone(), rname, lo, hi));
                 }
@@ -381,7 +387,7 @@ fn parse_hs3_parameter_points(
         check_allowed_keys(
             pp_obj,
             &["name", "parameters", "is_snapshot"],
-            &format!("HS3 parameter_points[{i}]"),
+            format_args!("HS3 parameter_points[{i}]"),
         )?;
         let pp_name = opt_string(pp_obj, "name")?.unwrap_or_else(|| format!("point_{i}"));
         if !seen_pp_names.insert(pp_name.clone()) {
@@ -442,12 +448,12 @@ fn parse_hs3_misc(
         for (k, v) in ns_obj {
             graph.named_sets.insert(
                 k.clone(),
-                parse_string_list(v, &format!("HS3 misc.named_sets.{k}"))?,
+                parse_string_list(v, format_args!("HS3 misc.named_sets.{k}"))?,
             );
         }
     }
     if let Some(dp_v) = m.get("discrete_params") {
-        for p in parse_string_list(dp_v, "HS3 misc.discrete_params")? {
+        for p in parse_string_list(dp_v, format_args!("HS3 misc.discrete_params"))? {
             push_unique(&mut graph.discrete_params, p);
         }
     }
@@ -496,7 +502,7 @@ fn parse_hs3_likelihoods_and_analyses(
             check_allowed_keys(
                 lh_obj,
                 &["name", "distributions", "data", "aux_distributions"],
-                &format!("HS3 likelihoods[{i}]"),
+                format_args!("HS3 likelihoods[{i}]"),
             )?;
             let lh_name = opt_string(lh_obj, "name")?.unwrap_or_else(|| format!("likelihood_{i}"));
             if likelihoods.contains_key(&lh_name) {
@@ -504,18 +510,19 @@ fn parse_hs3_likelihoods_and_analyses(
             }
             let distributions = match lh_obj.get("distributions") {
                 Some(v) => {
-                    parse_string_list(v, &format!("HS3 likelihood '{lh_name}'.distributions"))?
+                    parse_string_list(v, format_args!("HS3 likelihood '{lh_name}'.distributions"))?
                 }
                 None => Vec::new(),
             };
             let data = match lh_obj.get("data") {
-                Some(v) => parse_string_list(v, &format!("HS3 likelihood '{lh_name}'.data"))?,
+                Some(v) => parse_string_list(v, format_args!("HS3 likelihood '{lh_name}'.data"))?,
                 None => Vec::new(),
             };
             let aux_distributions = match lh_obj.get("aux_distributions") {
-                Some(v) => {
-                    parse_string_list(v, &format!("HS3 likelihood '{lh_name}'.aux_distributions"))?
-                }
+                Some(v) => parse_string_list(
+                    v,
+                    format_args!("HS3 likelihood '{lh_name}'.aux_distributions"),
+                )?,
                 None => Vec::new(),
             };
             likelihood_order.push(lh_name.clone());
@@ -604,14 +611,14 @@ fn parse_hs3_likelihoods_and_analyses(
                     "fit_range",
                     "range",
                 ],
-                &format!("HS3 analyses[{i}]"),
+                format_args!("HS3 analyses[{i}]"),
             )?;
             if let Some(fr_val) = an_obj
                 .get("fit_ranges")
                 .or_else(|| an_obj.get("fit_range"))
                 .or_else(|| an_obj.get("range"))
             {
-                parse_fit_ranges_spec(fr_val, &format!("HS3 analyses[{i}].fit_ranges"), graph)?;
+                parse_fit_ranges_spec(fr_val, format_args!("HS3 analyses[{i}].fit_ranges"), graph)?;
             }
             let an_name = opt_string(an_obj, "name")?.unwrap_or_else(|| {
                 if i == 0 {
@@ -638,23 +645,28 @@ fn parse_hs3_likelihoods_and_analyses(
                 .get("parameters_of_interest")
                 .or_else(|| an_obj.get("pois"))
             {
-                Some(v) => parse_string_list(v, &format!("HS3 analysis '{an_name}'.pois"))?,
+                Some(v) => parse_string_list(v, format_args!("HS3 analysis '{an_name}'.pois"))?,
                 None => Vec::new(),
             };
             let observables = match an_obj.get("observables") {
-                Some(v) => parse_string_list(v, &format!("HS3 analysis '{an_name}'.observables"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("HS3 analysis '{an_name}'.observables"))?
+                }
                 None => lh
                     .map(|l| infer_obs_from_data(&l.data, graph))
                     .unwrap_or_default(),
             };
             let nuisances = match an_obj.get("nuisances") {
-                Some(v) => parse_string_list(v, &format!("HS3 analysis '{an_name}'.nuisances"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("HS3 analysis '{an_name}'.nuisances"))?
+                }
                 None => Vec::new(),
             };
             let global_observables = match an_obj.get("global_observables") {
-                Some(v) => {
-                    parse_string_list(v, &format!("HS3 analysis '{an_name}'.global_observables"))?
-                }
+                Some(v) => parse_string_list(
+                    v,
+                    format_args!("HS3 analysis '{an_name}'.global_observables"),
+                )?,
                 None => Vec::new(),
             };
             if let Some(l) = lh {
@@ -723,40 +735,40 @@ fn parse_hs3_param(
             "parameter",
             "bounds",
         ],
-        ctx,
+        format_args!("{ctx}"),
     )?;
-    let name = req_nonempty_string(obj, "name", ctx)?;
+    let name = req_nonempty_string(obj, "name", format_args!("{ctx}"))?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
-    let value = req_f64_field(obj, "value", &format!("{ctx} ('{name}')"))?;
+    let value = req_f64_field(obj, "value", format_args!("{ctx} ('{name}')"))?;
     let constant = match obj.get("const").or_else(|| obj.get("constant")) {
-        Some(v) => parse_bool(v, &format!("{ctx} ('{name}').const"))?,
+        Some(v) => parse_bool(v, format_args!("{ctx} ('{name}').const"))?,
         None => false,
     };
     let error = match obj.get("error") {
-        Some(v) => parse_finite_f64(v, &format!("{ctx} ('{name}').error"))?,
+        Some(v) => parse_finite_f64(v, format_args!("{ctx} ('{name}').error"))?,
         None => 0.0,
     };
     let dom = domain_bounds.get(&name);
     let min = match obj.get("min") {
-        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MIN, &format!("{ctx}.min"))?,
+        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MIN, format_args!("{ctx}.min"))?,
         _ => dom.map_or(UNBOUNDED_MIN, |(lo, _, _)| *lo),
     };
     let max = match obj.get("max") {
-        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MAX, &format!("{ctx}.max"))?,
+        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MAX, format_args!("{ctx}.max"))?,
         _ => dom.map_or(UNBOUNDED_MAX, |(_, hi, _)| *hi),
     };
     let bins = if let Some(ev) = obj.get("edges") {
-        let edges = parse_f64_list(ev, &format!("{ctx}.edges"))?;
-        validate_strictly_increasing(&edges, &format!("{ctx}.edges"))?;
+        let edges = parse_f64_list(ev, format_args!("{ctx}.edges"))?;
+        validate_strictly_increasing(&edges, format_args!("{ctx}.edges"))?;
         Some(RooBinning::Variable { edges })
     } else if let Some(nbv) = obj.get("nbins") {
-        let nbins = parse_usize(nbv, &format!("{ctx}.nbins"))?;
+        let nbins = parse_usize(nbv, format_args!("{ctx}.nbins"))?;
         let blo = match obj.get("binning_min") {
-            Some(v) => parse_f64_bound(v, min, &format!("{ctx}.binning_min"))?,
+            Some(v) => parse_f64_bound(v, min, format_args!("{ctx}.binning_min"))?,
             None => min,
         };
         let bhi = match obj.get("binning_max") {
-            Some(v) => parse_f64_bound(v, max, &format!("{ctx}.binning_max"))?,
+            Some(v) => parse_f64_bound(v, max, format_args!("{ctx}.binning_max"))?,
             None => max,
         };
         Some(RooBinning::Uniform {
@@ -790,17 +802,17 @@ fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<
     let obj = val
         .as_object()
         .ok_or_else(|| "HS3 function entry must be an object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "HS3 function")?;
+    let name = req_nonempty_string(obj, "name", format_args!("HS3 function"))?;
     if graph.functions.contains_key(&name) || graph.variables.contains_key(&name) {
         return Err(format!("HS3: duplicate function/variable '{name}'"));
     }
-    let raw_type = req_nonempty_string(obj, "type", &format!("HS3 function '{name}'"))?;
+    let raw_type = req_nonempty_string(obj, "type", format_args!("HS3 function '{name}'"))?;
     let fkind = FuncKind::from_hs3_type(&raw_type)
         .ok_or_else(|| format!("HS3 function '{name}': unsupported function type '{raw_type}'"))?;
     check_allowed_keys(
         obj,
         &fkind.spec().hs3_allowed_keys.iter().collect::<Vec<_>>(),
-        &format!("HS3 {} '{name}'", fkind.spec().hs3_type),
+        format_args!("HS3 {} '{name}'", fkind.spec().hs3_type),
     )?;
 
     let func = parse_hs3_function_by_kind(fkind, &name, obj, graph)?;
@@ -817,7 +829,7 @@ fn parse_hs3_function_by_kind(
 ) -> Result<RooFuncDef, String> {
     match kind {
         FuncKind::Const => {
-            let v = req_f64_field(obj, "value", &format!("HS3 constant '{name}'"))?;
+            let v = req_f64_field(obj, "value", format_args!("HS3 constant '{name}'"))?;
             Ok(RooFuncDef::Const(v))
         }
         FuncKind::Formula => {
@@ -829,7 +841,7 @@ fn parse_hs3_function_by_kind(
                 .or_else(|| obj.get("args"))
                 .or_else(|| obj.get("parameters"))
             {
-                Some(v) => Some(resolve_real_ref_list(v, &format!("{name}_dep"), graph)?),
+                Some(v) => Some(resolve_real_ref_list(v, format_args!("{name}_dep"), graph)?),
                 None => None,
             };
             let (expression, dependents) = rewrite_named_formula(name, &raw, explicit_deps)?;
@@ -853,7 +865,7 @@ fn parse_hs3_function_by_kind(
                 .ok_or_else(|| format!("HS3 product function '{name}' missing 'factors'"))?;
             Ok(RooFuncDef::Product(resolve_real_ref_list(
                 fv,
-                &format!("{name}_f"),
+                format_args!("{name}_f"),
                 graph,
             )?))
         }
@@ -865,7 +877,7 @@ fn parse_hs3_function_by_kind(
                 .ok_or_else(|| format!("HS3 sum function '{name}' missing 'summands'"))?;
             Ok(RooFuncDef::Addition(resolve_real_ref_list(
                 sv,
-                &format!("{name}_s"),
+                format_args!("{name}_s"),
                 graph,
             )?))
         }
@@ -882,15 +894,16 @@ fn parse_hs3_function_by_kind(
                 .ok_or_else(|| format!("HS3 recursive_fraction '{name}' missing 'coeffs'"))?;
             Ok(RooFuncDef::RecursiveFraction(resolve_real_ref_list(
                 cv,
-                &format!("{name}_rf"),
+                format_args!("{name}_rf"),
                 graph,
             )?))
         }
         FuncKind::ProcessNormalization => {
             let nominal = match obj.get("nominal").or_else(|| obj.get("nominalValue")) {
-                Some(v) => {
-                    parse_finite_f64(v, &format!("HS3 process_normalization '{name}'.nominal"))?
-                }
+                Some(v) => parse_finite_f64(
+                    v,
+                    format_args!("HS3 process_normalization '{name}'.nominal"),
+                )?,
                 None => 1.0,
             };
             let mut sym_log_kappas = match obj.get("sym_log_kappas") {
@@ -900,12 +913,12 @@ fn parse_hs3_function_by_kind(
             if let Some(thetas_v) = obj.get("thetaList") {
                 let thetas = parse_string_list(
                     thetas_v,
-                    &format!("HS3 process_normalization '{name}'.thetaList"),
+                    format_args!("HS3 process_normalization '{name}'.thetaList"),
                 )?;
                 let log_kappas = match obj.get("logKappa") {
                     Some(lk_v) => parse_f64_list(
                         lk_v,
-                        &format!("HS3 process_normalization '{name}'.logKappa"),
+                        format_args!("HS3 process_normalization '{name}'.logKappa"),
                     )?,
                     None => vec![0.0; thetas.len()],
                 };
@@ -927,12 +940,12 @@ fn parse_hs3_function_by_kind(
             if let Some(athe_v) = obj.get("asymmThetaList") {
                 let athetas = parse_string_list(
                     athe_v,
-                    &format!("HS3 process_normalization '{name}'.asymmThetaList"),
+                    format_args!("HS3 process_normalization '{name}'.asymmThetaList"),
                 )?;
                 let alks = parse_nested_f64_list(
                     obj,
                     "logAsymmKappa",
-                    &format!("HS3 process_normalization '{name}'"),
+                    format_args!("HS3 process_normalization '{name}'"),
                 )?;
                 if alks.len() != athetas.len() {
                     return Err(format!(
@@ -954,7 +967,7 @@ fn parse_hs3_function_by_kind(
                 .get("other_factors")
                 .or_else(|| obj.get("otherFactorList"))
             {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_other"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_other"), graph)?,
                 None => Vec::new(),
             };
             Ok(RooFuncDef::ProcessNormalization {
@@ -980,12 +993,12 @@ fn parse_hs3_function_by_kind(
             let xs = parse_f64_list(
                 obj.get("xs")
                     .ok_or_else(|| format!("HS3 spline_1d '{name}' missing 'xs'"))?,
-                &format!("HS3 spline_1d '{name}'.xs"),
+                format_args!("HS3 spline_1d '{name}'.xs"),
             )?;
             let ys = parse_f64_list(
                 obj.get("ys")
                     .ok_or_else(|| format!("HS3 spline_1d '{name}' missing 'ys'"))?,
-                &format!("HS3 spline_1d '{name}'.ys"),
+                format_args!("HS3 spline_1d '{name}'.ys"),
             )?;
             let interp_type = opt_string(obj, "interp_type")?.unwrap_or_default();
             Ok(RooFuncDef::Spline1D {
@@ -997,7 +1010,7 @@ fn parse_hs3_function_by_kind(
         }
         FuncKind::HistFunc => {
             let observables = if let Some(ov) = obj.get("observables") {
-                parse_string_list(ov, &format!("HS3 hist_func '{name}'.observables"))?
+                parse_string_list(ov, format_args!("HS3 hist_func '{name}'.observables"))?
             } else if let Some(x) = opt_string(obj, "x")? {
                 vec![x]
             } else {
@@ -1007,11 +1020,14 @@ fn parse_hs3_function_by_kind(
                 .or_else(|| opt_string(obj, "data").ok().flatten())
                 .ok_or_else(|| format!("HS3 hist_func '{name}' missing 'data_hist'"))?;
             let interpolation_order = match obj.get("interpolation_order") {
-                Some(v) => parse_i32(v, &format!("HS3 hist_func '{name}'.interpolation_order"))?,
+                Some(v) => parse_i32(
+                    v,
+                    format_args!("HS3 hist_func '{name}'.interpolation_order"),
+                )?,
                 None => 0,
             };
             let cdf_boundaries = match obj.get("cdf_boundaries") {
-                Some(v) => parse_bool(v, &format!("HS3 hist_func '{name}'.cdf_boundaries"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 hist_func '{name}'.cdf_boundaries"))?,
                 None => false,
             };
             Ok(RooFuncDef::HistFunc {
@@ -1026,37 +1042,48 @@ fn parse_hs3_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("HS3 cms_hist_func '{name}' missing 'bin_edges'"))?,
-                &format!("HS3 cms_hist_func '{name}'.bin_edges"),
+                format_args!("HS3 cms_hist_func '{name}'.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("HS3 cms_hist_func '{name}'.bin_widths"))?,
+                Some(v) => {
+                    parse_f64_list(v, format_args!("HS3 cms_hist_func '{name}'.bin_widths"))?
+                }
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let nominal = parse_f64_list(
                 obj.get("nominal")
                     .ok_or_else(|| format!("HS3 cms_hist_func '{name}' missing 'nominal'"))?,
-                &format!("HS3 cms_hist_func '{name}'.nominal"),
+                format_args!("HS3 cms_hist_func '{name}'.nominal"),
             )?;
             let bin_errors = match obj.get("bin_errors") {
-                Some(v) => parse_f64_list(v, &format!("HS3 cms_hist_func '{name}'.bin_errors"))?,
+                Some(v) => {
+                    parse_f64_list(v, format_args!("HS3 cms_hist_func '{name}'.bin_errors"))?
+                }
                 None => vec![0.0; nominal.len()],
             };
             let vmorphs = match obj.get("vmorphs") {
-                Some(v) => parse_string_list(v, &format!("HS3 cms_hist_func '{name}'.vmorphs"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("HS3 cms_hist_func '{name}'.vmorphs"))?
+                }
                 None => Vec::new(),
             };
             let vmorph_templates =
-                parse_vmorph_templates(obj, &format!("HS3 cms_hist_func '{name}'"))?;
+                parse_vmorph_templates(obj, format_args!("HS3 cms_hist_func '{name}'"))?;
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32(v, &format!("HS3 cms_hist_func '{name}'.vtype"))?,
+                Some(v) => parse_i32(v, format_args!("HS3 cms_hist_func '{name}'.vtype"))?,
                 None => 0,
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_finite_f64(v, &format!("HS3 cms_hist_func '{name}'.vsmooth_par"))?,
+                Some(v) => {
+                    parse_finite_f64(v, format_args!("HS3 cms_hist_func '{name}'.vsmooth_par"))?
+                }
                 None => 1.0,
             };
             let divide_by_width = match obj.get("divide_by_width") {
-                Some(v) => parse_bool(v, &format!("HS3 cms_hist_func '{name}'.divide_by_width"))?,
+                Some(v) => parse_bool(
+                    v,
+                    format_args!("HS3 cms_hist_func '{name}'.divide_by_width"),
+                )?,
                 None => false,
             };
             Ok(RooFuncDef::CmsHistFunc {
@@ -1074,14 +1101,20 @@ fn parse_hs3_function_by_kind(
         }
         FuncKind::CmsHistFuncWrapper => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
-            let func =
-                req_nonempty_string(obj, "func", &format!("HS3 cms_hist_func_wrapper '{name}'"))?;
-            let err =
-                req_nonempty_string(obj, "err", &format!("HS3 cms_hist_func_wrapper '{name}'"))?;
+            let func = req_nonempty_string(
+                obj,
+                "func",
+                format_args!("HS3 cms_hist_func_wrapper '{name}'"),
+            )?;
+            let err = req_nonempty_string(
+                obj,
+                "err",
+                format_args!("HS3 cms_hist_func_wrapper '{name}'"),
+            )?;
             let idx = parse_usize(
                 obj.get("idx")
                     .ok_or_else(|| format!("HS3 cms_hist_func_wrapper '{name}' missing 'idx'"))?,
-                &format!("HS3 cms_hist_func_wrapper '{name}'.idx"),
+                format_args!("HS3 cms_hist_func_wrapper '{name}'.idx"),
             )?;
             Ok(RooFuncDef::CmsHistFuncWrapper { x, func, err, idx })
         }
@@ -1091,23 +1124,23 @@ fn parse_hs3_function_by_kind(
                 obj.get("funcs").ok_or_else(|| {
                     format!("HS3 cms_hist_error_propagator '{name}' missing 'funcs'")
                 })?,
-                &format!("HS3 cms_hist_error_propagator '{name}'.funcs"),
+                format_args!("HS3 cms_hist_error_propagator '{name}'.funcs"),
             )?;
             let coeffs = parse_string_list(
                 obj.get("coeffs").ok_or_else(|| {
                     format!("HS3 cms_hist_error_propagator '{name}' missing 'coeffs'")
                 })?,
-                &format!("HS3 cms_hist_error_propagator '{name}'.coeffs"),
+                format_args!("HS3 cms_hist_error_propagator '{name}'.coeffs"),
             )?;
             let binpars = match obj.get("binpars") {
                 Some(v) => parse_string_list(
                     v,
-                    &format!("HS3 cms_hist_error_propagator '{name}'.binpars"),
+                    format_args!("HS3 cms_hist_error_propagator '{name}'.binpars"),
                 )?,
                 None => Vec::new(),
             };
             let bintypes =
-                parse_bintypes_matrix(obj, &format!("HS3 cms_hist_error_propagator '{name}'"))?;
+                parse_bintypes_matrix(obj, format_args!("HS3 cms_hist_error_propagator '{name}'"))?;
             Ok(RooFuncDef::CmsHistErrorPropagator {
                 x,
                 funcs,
@@ -1122,51 +1155,51 @@ fn parse_hs3_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
-                &format!("{ctx}.bin_edges"),
+                format_args!("{ctx}.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_widths"))?,
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let morphpars = match obj.get("morphpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.morphpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.morphpars"))?,
                 None => Vec::new(),
             };
             let coeffpars = match obj.get("coeffpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.coeffpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.coeffpars"))?,
                 None => Vec::new(),
             };
             let binpars = match obj.get("binpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.binpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.binpars"))?,
                 None => Vec::new(),
             };
-            let storage = parse_nested_f64_list(obj, "storage", &ctx)?;
+            let storage = parse_nested_f64_list(obj, "storage", format_args!("{ctx}"))?;
             let process_fields = match obj.get("process_fields") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.process_fields"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.process_fields"))?,
                 None => Vec::new(),
             };
             let vmorph_fields = match obj.get("vmorph_fields") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.vmorph_fields"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.vmorph_fields"))?,
                 None => Vec::new(),
             };
             let n_procs = match obj.get("n_procs") {
-                Some(v) => parse_usize(v, &format!("{ctx}.n_procs"))?,
+                Some(v) => parse_usize(v, format_args!("{ctx}.n_procs"))?,
                 None => process_fields.len().max(coeffpars.len()),
             };
             let n_morphs = match obj.get("n_morphs") {
-                Some(v) => parse_usize(v, &format!("{ctx}.n_morphs"))?,
+                Some(v) => parse_usize(v, format_args!("{ctx}.n_morphs"))?,
                 None => morphpars.len(),
             };
-            let bin_errors = parse_nested_f64_list(obj, "bin_errors", &ctx)?;
+            let bin_errors = parse_nested_f64_list(obj, "bin_errors", format_args!("{ctx}"))?;
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.vtype"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.vtype"))?,
                 None => vec![0; n_procs],
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.vsmooth_par"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.vsmooth_par"))?,
                 None => vec![1.0; n_procs],
             };
-            let bintypes = parse_bintypes_matrix(obj, &ctx)?;
+            let bintypes = parse_bintypes_matrix(obj, format_args!("{ctx}"))?;
             Ok(RooFuncDef::CmsHistSum {
                 x,
                 bin_edges,
@@ -1191,46 +1224,46 @@ fn parse_hs3_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
-                &format!("{ctx}.bin_edges"),
+                format_args!("{ctx}.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_widths"))?,
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let hmorph = req_arg_field(obj, &["hmorph"], name, "hmorph", graph)?;
             let hpoints = parse_f64_list(
                 obj.get("hpoints")
                     .ok_or_else(|| format!("{ctx} missing 'hpoints'"))?,
-                &format!("{ctx}.hpoints"),
+                format_args!("{ctx}.hpoints"),
             )?;
-            let templates = parse_nested_f64_list(obj, "templates", &ctx)?;
+            let templates = parse_nested_f64_list(obj, "templates", format_args!("{ctx}"))?;
             let bin_errors = match obj.get("bin_errors") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_errors"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_errors"))?,
                 None => vec![0.0; bin_widths.len()],
             };
             let vmorphs = match obj.get("vmorphs") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.vmorphs"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.vmorphs"))?,
                 None => Vec::new(),
             };
-            let vmorph_templates = parse_hmorph_vmorph_templates(obj, &ctx)?;
+            let vmorph_templates = parse_hmorph_vmorph_templates(obj, format_args!("{ctx}"))?;
             let htype = match obj.get("htype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.htype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.htype"))?,
                 None => 1,
             };
             let mtype = match obj.get("mtype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.mtype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.mtype"))?,
                 None => 0,
             };
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.vtype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.vtype"))?,
                 None => 0,
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.vsmooth_par"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.vsmooth_par"))?,
                 None => 1.0,
             };
             let divide_by_width = match obj.get("divide_by_width") {
-                Some(v) => parse_bool(v, &format!("{ctx}.divide_by_width"))?,
+                Some(v) => parse_bool(v, format_args!("{ctx}.divide_by_width"))?,
                 None => false,
             };
             Ok(RooFuncDef::CmsHistHorizontalMorph {
@@ -1254,11 +1287,11 @@ fn parse_hs3_function_by_kind(
             let class_name = req_nonempty_string(
                 obj,
                 "class_name",
-                &format!("HS3 unsupported function '{name}'"),
+                format_args!("HS3 unsupported function '{name}'"),
             )?;
             let servers = match obj.get("servers") {
                 Some(v) => {
-                    parse_string_list(v, &format!("HS3 unsupported function '{name}'.servers"))?
+                    parse_string_list(v, format_args!("HS3 unsupported function '{name}'.servers"))?
                 }
                 None => Vec::new(),
             };
@@ -1283,11 +1316,11 @@ fn parse_hs3_distribution(
     let obj = val
         .as_object()
         .ok_or_else(|| "HS3 distribution entry must be an object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "HS3 distribution")?;
+    let name = req_nonempty_string(obj, "name", format_args!("HS3 distribution"))?;
     if graph.pdfs.contains_key(&name) {
         return Err(format!("HS3: duplicate distribution '{name}'"));
     }
-    let raw_type = req_nonempty_string(obj, "type", &format!("HS3 distribution '{name}'"))?;
+    let raw_type = req_nonempty_string(obj, "type", format_args!("HS3 distribution '{name}'"))?;
     let resolved = resolve_hs3_dist_kind(&raw_type).ok_or_else(|| {
         format!("HS3 distribution '{name}': unsupported distribution type '{raw_type}'")
     })?;
@@ -1305,7 +1338,7 @@ fn parse_hs3_distribution(
     check_allowed_keys(
         obj,
         &pdf_kind.spec().hs3_allowed_keys.iter().collect::<Vec<_>>(),
-        &format!("HS3 {} '{name}'", pdf_kind.spec().hs3_type),
+        format_args!("HS3 {} '{name}'", pdf_kind.spec().hs3_type),
     )?;
 
     let pdf = parse_hs3_distribution_by_kind(pdf_kind, &name, obj, auto_register_discrete, graph)?;
@@ -1337,7 +1370,7 @@ fn parse_hs3_distribution_by_kind(
         PdfKind::DoubleCrystalBall => {
             let sigma_r = match obj.get("sigma_r").or_else(|| obj.get("sigma_R")) {
                 Some(v) if !v.is_null() => {
-                    Some(resolve_real_ref(v, &format!("{name}_sigma_r"), graph)?)
+                    Some(resolve_real_ref(v, format_args!("{name}_sigma_r"), graph)?)
                 }
                 _ => None,
             };
@@ -1388,8 +1421,8 @@ fn parse_hs3_distribution_by_kind(
         }),
         PdfKind::Argus => {
             let p = match obj.get("p").or_else(|| obj.get("power")) {
-                Some(v) => resolve_real_ref(v, &format!("{name}_p"), graph)?,
-                None => alloc_const_ref(0.5, &format!("{name}_p"), graph),
+                Some(v) => resolve_real_ref(v, format_args!("{name}_p"), graph)?,
+                None => alloc_const_ref(0.5, format_args!("{name}_p"), graph),
             };
             Ok(RooPdfDef::Argus {
                 x: req_arg_field(obj, &["x", "m", "mass"], name, "x", graph)?,
@@ -1401,7 +1434,7 @@ fn parse_hs3_distribution_by_kind(
         PdfKind::Exponential => {
             // PAR-02: HS3 v0.2 & ROOT HS3 define exponential_dist as exp(-c * x).
             let negate = match obj.get("negate") {
-                Some(v) => parse_bool(v, &format!("HS3 exponential_dist '{name}'.negate"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 exponential_dist '{name}'.negate"))?,
                 None => true,
             };
             Ok(RooPdfDef::Exponential {
@@ -1436,7 +1469,7 @@ fn parse_hs3_distribution_by_kind(
         }
         PdfKind::Dijet => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
-            let sqrt_s = req_f64_field(obj, "sqrt_s", &format!("HS3 dijet_dist '{name}'"))?;
+            let sqrt_s = req_f64_field(obj, "sqrt_s", format_args!("HS3 dijet_dist '{name}'"))?;
             let pv = obj
                 .get("params")
                 .or_else(|| obj.get("coefficients"))
@@ -1444,7 +1477,7 @@ fn parse_hs3_distribution_by_kind(
             Ok(RooPdfDef::Dijet {
                 x,
                 sqrt_s,
-                params: resolve_real_ref_list(pv, &format!("{name}_p"), graph)?,
+                params: resolve_real_ref_list(pv, format_args!("{name}_p"), graph)?,
             })
         }
         PdfKind::Bernstein => {
@@ -1455,25 +1488,25 @@ fn parse_hs3_distribution_by_kind(
                 .ok_or_else(|| {
                     format!("HS3 bernstein_poly_dist '{name}' missing 'coefficients'")
                 })?;
-            let coeffs = resolve_real_ref_list(cv, &format!("{name}_c"), graph)?;
+            let coeffs = resolve_real_ref_list(cv, format_args!("{name}_c"), graph)?;
             let xmin = match obj.get("xmin") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("HS3 '{name}'.xmin"))?)
+                    Some(parse_finite_f64(v, format_args!("HS3 '{name}'.xmin"))?)
                 }
                 _ => None,
             };
             let xmax = match obj.get("xmax") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("HS3 '{name}'.xmax"))?)
+                    Some(parse_finite_f64(v, format_args!("HS3 '{name}'.xmax"))?)
                 }
                 _ => None,
             };
             let squared = match obj.get("squared") {
-                Some(v) => parse_bool(v, &format!("HS3 '{name}'.squared"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 '{name}'.squared"))?,
                 None => false,
             };
             let implicit_c0 = match obj.get("implicit_c0") {
-                Some(v) => parse_bool(v, &format!("HS3 '{name}'.implicit_c0"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 '{name}'.implicit_c0"))?,
                 None => false,
             };
             Ok(RooPdfDef::Bernstein {
@@ -1495,7 +1528,7 @@ fn parse_hs3_distribution_by_kind(
                 })?;
             Ok(RooPdfDef::Chebychev {
                 x,
-                coeffs: resolve_real_ref_list(cv, &format!("{name}_c"), graph)?,
+                coeffs: resolve_real_ref_list(cv, format_args!("{name}_c"), graph)?,
             })
         }
         PdfKind::Polynomial => {
@@ -1505,12 +1538,12 @@ fn parse_hs3_distribution_by_kind(
                 .or_else(|| obj.get("coeffs"))
                 .ok_or_else(|| format!("HS3 polynomial_dist '{name}' missing 'coefficients'"))?;
             let lowest_order = match obj.get("lowest_order") {
-                Some(v) => parse_i32(v, &format!("HS3 polynomial_dist '{name}'.lowest_order"))?,
+                Some(v) => parse_i32(v, format_args!("HS3 polynomial_dist '{name}'.lowest_order"))?,
                 None => 1,
             };
             Ok(RooPdfDef::Polynomial {
                 x,
-                coeffs: resolve_real_ref_list(cv, &format!("{name}_c"), graph)?,
+                coeffs: resolve_real_ref_list(cv, format_args!("{name}_c"), graph)?,
                 lowest_order,
             })
         }
@@ -1520,7 +1553,7 @@ fn parse_hs3_distribution_by_kind(
                 check_allowed_keys(
                     obj,
                     &["name", "type", "m4l", "a1", "a2", "a3"],
-                    &format!("HS3 CMS::ggZZ_background_dist '{name}'"),
+                    format_args!("HS3 CMS::ggZZ_background_dist '{name}'"),
                 )?;
                 let m4l = req_arg_field(obj, &["m4l"], name, "m4l", graph)?;
                 let a1 = req_arg_field(obj, &["a1"], name, "a1", graph)?;
@@ -1535,7 +1568,7 @@ fn parse_hs3_distribution_by_kind(
                 check_allowed_keys(
                     obj,
                     &["name", "type", "m4l", "a1", "a2", "a3", "a4"],
-                    &format!("HS3 CMS::qqZZ_background_dist '{name}'"),
+                    format_args!("HS3 CMS::qqZZ_background_dist '{name}'"),
                 )?;
                 let m4l = req_arg_field(obj, &["m4l"], name, "m4l", graph)?;
                 let a1 = req_arg_field(obj, &["a1"], name, "a1", graph)?;
@@ -1559,7 +1592,7 @@ fn parse_hs3_distribution_by_kind(
                     "parameters",
                     "observables",
                 ],
-                &format!("HS3 generic_dist '{name}'"),
+                format_args!("HS3 generic_dist '{name}'"),
             )?;
             let raw = opt_string(obj, "expression")?
                 .or_else(|| opt_string(obj, "formula").ok().flatten())
@@ -1569,7 +1602,7 @@ fn parse_hs3_distribution_by_kind(
                 .or_else(|| obj.get("args"))
                 .or_else(|| obj.get("parameters"))
             {
-                Some(v) => Some(resolve_real_ref_list(v, &format!("{name}_dep"), graph)?),
+                Some(v) => Some(resolve_real_ref_list(v, format_args!("{name}_dep"), graph)?),
                 None => None,
             };
             let (formula, dependents) = rewrite_named_formula(name, &raw, explicit_deps)?;
@@ -1580,15 +1613,18 @@ fn parse_hs3_distribution_by_kind(
         }
         PdfKind::HistPdf => {
             let interpolation_order = match obj.get("interpolation_order") {
-                Some(v) => parse_i32(v, &format!("HS3 hist_dist '{name}'.interpolation_order"))?,
+                Some(v) => parse_i32(
+                    v,
+                    format_args!("HS3 hist_dist '{name}'.interpolation_order"),
+                )?,
                 None => 0,
             };
             let (observables, data_hist) = match obj.get("data").or_else(|| obj.get("data_hist")) {
                 Some(JsonValue::String(dh_name)) => {
                     let obs = if let Some(ov) = obj.get("observables") {
-                        parse_string_list(ov, &format!("HS3 hist_dist '{name}'.observables"))?
+                        parse_string_list(ov, format_args!("HS3 hist_dist '{name}'.observables"))?
                     } else if let Some(av) = obj.get("axes") {
-                        parse_hs3_axis_names(av, &format!("HS3 hist_dist '{name}'.axes"))?
+                        parse_hs3_axis_names(av, format_args!("HS3 hist_dist '{name}'.axes"))?
                     } else if let Some(x) = opt_string(obj, "x")? {
                         vec![x]
                     } else if let Some(dh) = graph.data_hists.get(dh_name) {
@@ -1623,7 +1659,7 @@ fn parse_hs3_distribution_by_kind(
             let inner = req_nonempty_string(
                 obj,
                 "pdf",
-                &format!("HS3 parametric_shape_bin_dist '{name}'"),
+                format_args!("HS3 parametric_shape_bin_dist '{name}'"),
             )?;
             let observable = opt_string(obj, "observable")?
                 .or_else(|| opt_string(obj, "x").ok().flatten())
@@ -1638,7 +1674,7 @@ fn parse_hs3_distribution_by_kind(
                 })?;
             let bin_edges = parse_f64_list(
                 ev,
-                &format!("HS3 parametric_shape_bin_dist '{name}'.bin_edges"),
+                format_args!("HS3 parametric_shape_bin_dist '{name}'.bin_edges"),
             )?;
             Ok(RooPdfDef::ParametricShapeBinPdf {
                 pdf: inner,
@@ -1651,17 +1687,17 @@ fn parse_hs3_distribution_by_kind(
                 .get("summands")
                 .or_else(|| obj.get("pdfs"))
                 .ok_or_else(|| format!("HS3 mixture_dist '{name}' missing 'summands'"))?;
-            let pdfs = parse_string_list(sv, &format!("HS3 mixture_dist '{name}'.summands"))?;
+            let pdfs = parse_string_list(sv, format_args!("HS3 mixture_dist '{name}'.summands"))?;
             let coeffs = match obj.get("coefficients").or_else(|| obj.get("coeffs")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let recursive = match obj.get("recursive") {
-                Some(v) => parse_bool(v, &format!("HS3 mixture_dist '{name}'.recursive"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 mixture_dist '{name}'.recursive"))?,
                 None => false,
             };
             let extended = match obj.get("extended") {
-                Some(v) => parse_bool(v, &format!("HS3 mixture_dist '{name}'.extended"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 mixture_dist '{name}'.extended"))?,
                 None => coeffs.is_empty() || (!recursive && coeffs.len() == pdfs.len()),
             };
             let ref_coef_range_name =
@@ -1675,7 +1711,8 @@ fn parse_hs3_distribution_by_kind(
             })
         }
         PdfKind::ExtendPdf => {
-            let inner = req_nonempty_string(obj, "pdf", &format!("HS3 extended_dist '{name}'"))?;
+            let inner =
+                req_nonempty_string(obj, "pdf", format_args!("HS3 extended_dist '{name}'"))?;
             let norm = req_arg_field(obj, &["norm", "yield", "n"], name, "norm", graph)?;
             let range_name = opt_string(obj, "range_name")?.filter(|s| !s.is_empty());
             Ok(RooPdfDef::ExtendPdf {
@@ -1689,7 +1726,7 @@ fn parse_hs3_distribution_by_kind(
                 .get("factors")
                 .or_else(|| obj.get("pdfs"))
                 .ok_or_else(|| format!("HS3 product_dist '{name}' missing 'factors'"))?;
-            let pdfs = parse_string_list(fv, &format!("HS3 product_dist '{name}'.factors"))?;
+            let pdfs = parse_string_list(fv, format_args!("HS3 product_dist '{name}'.factors"))?;
             let conditional_obs = match obj
                 .get("conditional_observables")
                 .or_else(|| obj.get("conditional_obs"))
@@ -1740,15 +1777,17 @@ fn parse_hs3_distribution_by_kind(
                 .get("pdfs")
                 .or_else(|| obj.get("summands"))
                 .ok_or_else(|| format!("HS3 multi_pdf_dist '{name}' missing 'pdfs'"))?;
-            let pdfs = parse_string_list(pv, &format!("HS3 multi_pdf_dist '{name}'.pdfs"))?;
+            let pdfs = parse_string_list(pv, format_args!("HS3 multi_pdf_dist '{name}'.pdfs"))?;
             let correction = match obj.get("correction").or_else(|| obj.get("c_factor")) {
-                Some(v) => parse_finite_f64(v, &format!("HS3 multi_pdf_dist '{name}'.correction"))?,
+                Some(v) => {
+                    parse_finite_f64(v, format_args!("HS3 multi_pdf_dist '{name}'.correction"))?
+                }
                 None => 0.5,
             };
             let per_pdf_corrections = match obj.get("per_pdf_corrections") {
                 Some(v) => parse_f64_list(
                     v,
-                    &format!("HS3 multi_pdf_dist '{name}'.per_pdf_corrections"),
+                    format_args!("HS3 multi_pdf_dist '{name}'.per_pdf_corrections"),
                 )?,
                 None => Vec::new(),
             };
@@ -1797,12 +1836,12 @@ fn parse_hs3_distribution_by_kind(
         }),
         PdfKind::Uniform => {
             let observables = if let Some(v) = obj.get("observables") {
-                parse_string_list(v, &format!("HS3 uniform_dist '{name}'.observables"))?
+                parse_string_list(v, format_args!("HS3 uniform_dist '{name}'.observables"))?
             } else if let Some(v) = obj.get("x") {
                 if let Some(s) = v.as_str() {
                     vec![s.to_string()]
                 } else {
-                    parse_string_list(v, &format!("HS3 uniform_dist '{name}'.x"))?
+                    parse_string_list(v, format_args!("HS3 uniform_dist '{name}'.x"))?
                 }
             } else if let Some(s) = opt_string(obj, "observable")? {
                 vec![s]
@@ -1821,14 +1860,17 @@ fn parse_hs3_distribution_by_kind(
         }),
         PdfKind::Poisson => {
             let no_rounding = match obj.get("no_rounding") {
-                Some(v) => parse_bool(v, &format!("HS3 poisson_dist '{name}'.no_rounding"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 poisson_dist '{name}'.no_rounding"))?,
                 None => match obj.get("integer") {
-                    Some(v) => !parse_bool(v, &format!("HS3 poisson_dist '{name}'.integer"))?,
+                    Some(v) => !parse_bool(v, format_args!("HS3 poisson_dist '{name}'.integer"))?,
                     None => false,
                 },
             };
             let protect_negative = match obj.get("protect_negative") {
-                Some(v) => parse_bool(v, &format!("HS3 poisson_dist '{name}'.protect_negative"))?,
+                Some(v) => parse_bool(
+                    v,
+                    format_args!("HS3 poisson_dist '{name}'.protect_negative"),
+                )?,
                 None => false,
             };
             Ok(RooPdfDef::Poisson {
@@ -1843,27 +1885,28 @@ fn parse_hs3_distribution_by_kind(
             let pv = obj
                 .get("pars")
                 .ok_or_else(|| format!("HS3 parametric_hist_dist '{name}' missing 'pars'"))?;
-            let pars = resolve_real_ref_list(pv, &format!("{name}_par"), graph)?;
+            let pars = resolve_real_ref_list(pv, format_args!("{name}_par"), graph)?;
             let bin_edges = match obj.get("bin_edges").or_else(|| obj.get("edges")) {
-                Some(v) => {
-                    parse_f64_list(v, &format!("HS3 parametric_hist_dist '{name}'.bin_edges"))?
-                }
+                Some(v) => parse_f64_list(
+                    v,
+                    format_args!("HS3 parametric_hist_dist '{name}'.bin_edges"),
+                )?,
                 None => Vec::new(),
             };
             let morph_coeffs = match obj.get("morph_coeffs") {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_mc"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_mc"), graph)?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
                 Some(v) => parse_finite_f64(
                     v,
-                    &format!("HS3 parametric_hist_dist '{name}'.smooth_region"),
+                    format_args!("HS3 parametric_hist_dist '{name}'.smooth_region"),
                 )?,
                 None => 1.0,
             };
             let ctx = format!("HS3 parametric_hist_dist '{name}'");
-            let morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let morph_diffs = parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let morph_sums = parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::ParametricHist {
                 x,
                 pars,
@@ -1879,17 +1922,17 @@ fn parse_hs3_distribution_by_kind(
                 .get("funcs")
                 .or_else(|| obj.get("samples"))
                 .ok_or_else(|| format!("HS3 real_sum_dist '{name}' missing 'funcs'"))?;
-            let funcs = parse_string_list(fv, &format!("HS3 real_sum_dist '{name}'.funcs"))?;
+            let funcs = parse_string_list(fv, format_args!("HS3 real_sum_dist '{name}'.funcs"))?;
             let coeffs = match obj.get("coeffs").or_else(|| obj.get("coefficients")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let extended = match obj.get("extended") {
-                Some(v) => parse_bool(v, &format!("HS3 real_sum_dist '{name}'.extended"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 real_sum_dist '{name}'.extended"))?,
                 None => false,
             };
             let do_floor = match obj.get("do_floor") {
-                Some(v) => parse_bool(v, &format!("HS3 real_sum_dist '{name}'.do_floor"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 real_sum_dist '{name}'.do_floor"))?,
                 None => false,
             };
             Ok(RooPdfDef::RealSumPdf {
@@ -1908,18 +1951,22 @@ fn parse_hs3_distribution_by_kind(
                 .or_else(|| opt_string(obj, "resolution").ok().flatten())
                 .ok_or_else(|| format!("HS3 fft_conv_dist '{name}' missing 'pdf2'"))?;
             let buffer_fraction = match obj.get("buffer_fraction") {
-                Some(v) => {
-                    parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.buffer_fraction"))?
-                }
+                Some(v) => parse_finite_f64(
+                    v,
+                    format_args!("HS3 fft_conv_dist '{name}'.buffer_fraction"),
+                )?,
                 None => crate::pdfs::DEFAULT_BUFFER_FRACTION,
             };
             let buffer_strategy = match obj.get("buffer_strategy") {
-                Some(v) => parse_i32(v, &format!("HS3 fft_conv_dist '{name}'.buffer_strategy"))?,
+                Some(v) => parse_i32(
+                    v,
+                    format_args!("HS3 fft_conv_dist '{name}'.buffer_strategy"),
+                )?,
                 None => 0,
             };
             let n_bins = match obj.get("n_bins") {
                 Some(v) if !v.is_null() => {
-                    let raw = parse_i32(v, &format!("HS3 fft_conv_dist '{name}'.n_bins"))?;
+                    let raw = parse_i32(v, format_args!("HS3 fft_conv_dist '{name}'.n_bins"))?;
                     let nb = usize::try_from(raw)
                         .map_err(|_| format!("HS3 fft_conv_dist '{name}'.n_bins must be >= 0"))?;
                     Some(crate::pdfs::normalize_fft_bins(nb)?)
@@ -1927,15 +1974,17 @@ fn parse_hs3_distribution_by_kind(
                 _ => None,
             };
             let shift1 = match obj.get("shift1") {
-                Some(v) => parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.shift1"))?,
+                Some(v) => parse_finite_f64(v, format_args!("HS3 fft_conv_dist '{name}'.shift1"))?,
                 None => 0.0,
             };
             let shift2 = match obj.get("shift2") {
-                Some(v) => parse_finite_f64(v, &format!("HS3 fft_conv_dist '{name}'.shift2"))?,
+                Some(v) => parse_finite_f64(v, format_args!("HS3 fft_conv_dist '{name}'.shift2"))?,
                 None => 0.0,
             };
             let cache_obs = match obj.get("cache_obs") {
-                Some(v) => parse_string_list(v, &format!("HS3 fft_conv_dist '{name}'.cache_obs"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("HS3 fft_conv_dist '{name}'.cache_obs"))?
+                }
                 None => Vec::new(),
             };
             Ok(RooPdfDef::FftConv {
@@ -1958,52 +2007,54 @@ fn parse_hs3_distribution_by_kind(
                 .or_else(|| obj.get("coefficients"))
                 .or_else(|| obj.get("coefList"))
             {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
                 Some(v) => parse_string_list(
                     v,
-                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.funcs"),
+                    format_args!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.funcs"),
                 )?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
                 Some(v) => parse_finite_f64(
                     v,
-                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_region"),
+                    format_args!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_region"),
                 )?,
                 None => 1.0,
             };
             let smooth_algo = match obj.get("smooth_algo") {
                 Some(v) => parse_i32(
                     v,
-                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_algo"),
+                    format_args!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.smooth_algo"),
                 )?,
                 None => 1,
             };
             let conditional = match obj.get("conditional") {
                 Some(v) => parse_bool(
                     v,
-                    &format!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.conditional"),
+                    format_args!("HS3 fast_vertical_interp_hist_2d_dist '{name}'.conditional"),
                 )?,
                 None => false,
             };
             let inline_x_edges = match obj.get("x_edges") {
-                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.x_edges"))?,
+                Some(v) => parse_f64_list(v, format_args!("HS3 '{name}'.x_edges"))?,
                 None => Vec::new(),
             };
             let inline_y_edges = match obj.get("y_edges") {
-                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.y_edges"))?,
+                Some(v) => parse_f64_list(v, format_args!("HS3 '{name}'.y_edges"))?,
                 None => Vec::new(),
             };
             let inline_nominal = match obj.get("nominal") {
-                Some(v) => parse_f64_list(v, &format!("HS3 '{name}'.nominal"))?,
+                Some(v) => parse_f64_list(v, format_args!("HS3 '{name}'.nominal"))?,
                 None => Vec::new(),
             };
             let ctx = format!("HS3 '{name}'");
-            let inline_morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let inline_morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let inline_morph_diffs =
+                parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let inline_morph_sums =
+                parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::FastVerticalInterpHistPdf2D {
                 x,
                 y,
@@ -2025,9 +2076,11 @@ fn parse_hs3_distribution_by_kind(
             let opt_arg =
                 |key: &str, graph: &mut RooWorkspaceGraph| -> Result<Option<String>, String> {
                     match obj.get(key) {
-                        Some(v) if !v.is_null() => {
-                            Ok(Some(resolve_real_ref(v, &format!("{name}_{key}"), graph)?))
-                        }
+                        Some(v) if !v.is_null() => Ok(Some(resolve_real_ref(
+                            v,
+                            format_args!("{name}_{key}"),
+                            graph,
+                        )?)),
                         _ => Ok(None),
                     }
                 };
@@ -2036,20 +2089,20 @@ fn parse_hs3_distribution_by_kind(
             let m = opt_arg("m", graph)?;
             let w = opt_arg("w", graph)?;
             let bern_coeffs = match obj.get("bern_coeffs").or_else(|| obj.get("coefficients")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_bc"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_bc"), graph)?,
                 None => Vec::new(),
             };
             let xmin = match obj.get("xmin") {
                 Some(v) if !v.is_null() => Some(parse_finite_f64(
                     v,
-                    &format!("HS3 mod_z_dist '{name}'.xmin"),
+                    format_args!("HS3 mod_z_dist '{name}'.xmin"),
                 )?),
                 _ => None,
             };
             let xmax = match obj.get("xmax") {
                 Some(v) if !v.is_null() => Some(parse_finite_f64(
                     v,
-                    &format!("HS3 mod_z_dist '{name}'.xmax"),
+                    format_args!("HS3 mod_z_dist '{name}'.xmax"),
                 )?),
                 _ => None,
             };
@@ -2071,11 +2124,13 @@ fn parse_hs3_distribution_by_kind(
             let a2 = req_arg_field(obj, &["a2"], name, "a2", graph)?;
             let f = req_arg_field(obj, &["f", "fraction"], name, "f", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("HS3 sum_two_exp_dist '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 sum_two_exp_dist '{name}'.offset"))?,
                 None => true,
             };
             Ok(RooPdfDef::SumTwoExp {
@@ -2103,7 +2158,7 @@ fn parse_hs3_distribution_by_kind(
             {
                 Some(v) => parse_bool(
                     v,
-                    &format!("HS3 lognormal '{name}'.use_standard_parametrization"),
+                    format_args!("HS3 lognormal '{name}'.use_standard_parametrization"),
                 )?,
                 None => default_std,
             };
@@ -2124,7 +2179,7 @@ fn parse_hs3_distribution_by_kind(
             let mass_threshold = match obj.get("mass_threshold") {
                 Some(v) if !v.is_null() => Some(parse_finite_f64(
                     v,
-                    &format!("HS3 johnson '{name}'.mass_threshold"),
+                    format_args!("HS3 johnson '{name}'.mass_threshold"),
                 )?),
                 _ => None,
             };
@@ -2141,11 +2196,13 @@ fn parse_hs3_distribution_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let a1 = req_arg_field(obj, &["a1", "lambda", "c"], name, "a1", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("HS3 exp_pdf '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 exp_pdf '{name}'.offset"))?,
                 None => false,
             };
             Ok(RooPdfDef::ExpPdf { x, a1, m, offset })
@@ -2160,11 +2217,13 @@ fn parse_hs3_distribution_by_kind(
                 graph,
             )?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("HS3 power_law_pdf '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("HS3 power_law_pdf '{name}'.offset"))?,
                 None => false,
             };
             Ok(RooPdfDef::PowerLawPdf {
@@ -2182,31 +2241,33 @@ fn parse_hs3_distribution_by_kind(
                 .or_else(|| obj.get("coefficients"))
                 .or_else(|| obj.get("coefList"))
             {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
-                Some(v) => parse_string_list(v, &format!("{ctx}.funcs"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.funcs"))?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.smooth_region"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.smooth_region"))?,
                 None => 1.0,
             };
             let smooth_algo = match obj.get("smooth_algo") {
-                Some(v) => parse_i32(v, &format!("{ctx}.smooth_algo"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.smooth_algo"))?,
                 None => 1,
             };
             let inline_edges = match obj.get("edges").or_else(|| obj.get("bin_edges")) {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.edges"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.edges"))?,
                 None => Vec::new(),
             };
             let inline_nominal = match obj.get("nominal") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.nominal"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.nominal"))?,
                 None => Vec::new(),
             };
-            let inline_morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let inline_morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let inline_morph_diffs =
+                parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let inline_morph_sums =
+                parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::FastVerticalInterpHistPdf {
                 x,
                 coefs,
@@ -2225,29 +2286,29 @@ fn parse_hs3_distribution_by_kind(
                 .get("funcs")
                 .or_else(|| obj.get("pdfs"))
                 .ok_or_else(|| format!("{ctx} missing 'funcs'"))?;
-            let funcs = parse_string_list(fv, &format!("{ctx}.funcs"))?;
+            let funcs = parse_string_list(fv, format_args!("{ctx}.funcs"))?;
             let coefs = match obj.get("coefs").or_else(|| obj.get("coefficients")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let quadratic_region = match obj
                 .get("quadratic_region")
                 .or_else(|| obj.get("smooth_region"))
             {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.quadratic_region"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.quadratic_region"))?,
                 None => 1.0,
             };
             let quadratic_algo = match obj.get("quadratic_algo").or_else(|| obj.get("smooth_algo"))
             {
-                Some(v) => parse_i32(v, &format!("{ctx}.quadratic_algo"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.quadratic_algo"))?,
                 None => 0,
             };
             let pdf_floor = match obj.get("pdf_floor") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.pdf_floor"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.pdf_floor"))?,
                 None => 1e-10,
             };
             let integral_floor = match obj.get("integral_floor") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.integral_floor"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.integral_floor"))?,
                 None => 1e-10,
             };
             Ok(RooPdfDef::VerticalInterpPdf {
@@ -2265,19 +2326,19 @@ fn parse_hs3_distribution_by_kind(
                 .get("x")
                 .or_else(|| obj.get("vars"))
                 .ok_or_else(|| format!("{ctx} missing 'x'"))?;
-            let x = resolve_real_ref_list(xv, &format!("{name}_x"), graph)?;
+            let x = resolve_real_ref_list(xv, format_args!("{name}_x"), graph)?;
             let mv = obj
                 .get("mu")
                 .or_else(|| obj.get("mean"))
                 .or_else(|| obj.get("means"))
                 .ok_or_else(|| format!("{ctx} missing 'mu'"))?;
-            let mu = resolve_real_ref_list(mv, &format!("{name}_mu"), graph)?;
+            let mu = resolve_real_ref_list(mv, format_args!("{name}_mu"), graph)?;
             let cov = match obj.get("cov").or_else(|| obj.get("covariance")) {
-                Some(v) => parse_matrix_f64(v, &format!("{ctx}.cov"))?,
+                Some(v) => parse_matrix_f64(v, format_args!("{ctx}.cov"))?,
                 None => Vec::new(),
             };
             let precision = match obj.get("precision").or_else(|| obj.get("inv_cov")) {
-                Some(v) => parse_matrix_f64(v, &format!("{ctx}.precision"))?,
+                Some(v) => parse_matrix_f64(v, format_args!("{ctx}.precision"))?,
                 None => Vec::new(),
             };
             Ok(RooPdfDef::MultiVarGaussian {
@@ -2288,10 +2349,15 @@ fn parse_hs3_distribution_by_kind(
             })
         }
         PdfKind::Unsupported => {
-            let class_name =
-                req_nonempty_string(obj, "class_name", &format!("HS3 unsupported_dist '{name}'"))?;
+            let class_name = req_nonempty_string(
+                obj,
+                "class_name",
+                format_args!("HS3 unsupported_dist '{name}'"),
+            )?;
             let servers = match obj.get("servers") {
-                Some(v) => parse_string_list(v, &format!("HS3 unsupported_dist '{name}'.servers"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("HS3 unsupported_dist '{name}'.servers"))?
+                }
                 None => Vec::new(),
             };
             Ok(RooPdfDef::Unsupported {
@@ -2314,9 +2380,9 @@ fn parse_hs3_data(
     let obj = val
         .as_object()
         .ok_or_else(|| "HS3 data entry must be an object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "HS3 data")?;
+    let name = req_nonempty_string(obj, "name", format_args!("HS3 data"))?;
     let dtype =
-        req_nonempty_string(obj, "type", &format!("HS3 data '{name}'"))?.to_ascii_lowercase();
+        req_nonempty_string(obj, "type", format_args!("HS3 data '{name}'"))?.to_ascii_lowercase();
 
     match dtype.as_str() {
         "unbinned" => {
@@ -2343,7 +2409,7 @@ fn parse_hs3_data(
                     "delimiter",
                     "weight_column",
                 ],
-                &format!("HS3 unbinned data '{name}'"),
+                format_args!("HS3 unbinned data '{name}'"),
             )?;
             if graph.datasets.contains_key(&name) {
                 return Err(format!("HS3: duplicate dataset '{name}'"));
@@ -2366,9 +2432,9 @@ fn parse_hs3_data(
                 return Ok(());
             }
             let observables = if let Some(av) = obj.get("axes") {
-                parse_hs3_axis_names(av, &format!("HS3 data '{name}'.axes"))?
+                parse_hs3_axis_names(av, format_args!("HS3 data '{name}'.axes"))?
             } else if let Some(ov) = obj.get("observables") {
-                parse_string_list(ov, &format!("HS3 data '{name}'.observables"))?
+                parse_string_list(ov, format_args!("HS3 data '{name}'.observables"))?
             } else {
                 Vec::new()
             };
@@ -2378,15 +2444,19 @@ fn parse_hs3_data(
                         if let Some(aname) = opt_string(ax, "name")? {
                             if !graph.variables.contains_key(&aname) {
                                 let lo = match ax.get("min") {
-                                    Some(v) if !v.is_null() => {
-                                        parse_f64_bound(v, UNBOUNDED_MIN, "HS3 data axis min")?
-                                    }
+                                    Some(v) if !v.is_null() => parse_f64_bound(
+                                        v,
+                                        UNBOUNDED_MIN,
+                                        format_args!("HS3 data axis min"),
+                                    )?,
                                     _ => UNBOUNDED_MIN,
                                 };
                                 let hi = match ax.get("max") {
-                                    Some(v) if !v.is_null() => {
-                                        parse_f64_bound(v, UNBOUNDED_MAX, "HS3 data axis max")?
-                                    }
+                                    Some(v) if !v.is_null() => parse_f64_bound(
+                                        v,
+                                        UNBOUNDED_MAX,
+                                        format_args!("HS3 data axis max"),
+                                    )?,
                                     _ => UNBOUNDED_MAX,
                                 };
                                 graph.variables.insert(
@@ -2414,7 +2484,11 @@ fn parse_hs3_data(
                 }
             }
             let columns = if let Some(ev) = obj.get("entries") {
-                parse_row_matrix(ev, observables.len(), &format!("HS3 data '{name}'.entries"))?
+                parse_row_matrix(
+                    ev,
+                    observables.len(),
+                    format_args!("HS3 data '{name}'.entries"),
+                )?
             } else if let Some(cv) = obj.get("columns") {
                 let cmap = cv
                     .as_object()
@@ -2426,7 +2500,7 @@ fn parse_hs3_data(
                         .ok_or_else(|| format!("HS3 data '{name}': missing column '{o}'"))?;
                     cols.push(parse_f64_list(
                         v,
-                        &format!("HS3 data '{name}'.columns.{o}"),
+                        format_args!("HS3 data '{name}'.columns.{o}"),
                     )?);
                 }
                 cols
@@ -2441,9 +2515,10 @@ fn parse_hs3_data(
                 None => Vec::new(),
             };
             let weights = match obj.get("weights") {
-                Some(v) if !v.is_null() => {
-                    Some(parse_f64_list(v, &format!("HS3 data '{name}'.weights"))?)
-                }
+                Some(v) if !v.is_null() => Some(parse_f64_list(
+                    v,
+                    format_args!("HS3 data '{name}'.weights"),
+                )?),
                 _ => None,
             };
             let ds = finalize_dataset(name.clone(), observables, columns, cat_columns, weights)?;
@@ -2455,7 +2530,7 @@ fn parse_hs3_data(
                 &[
                     "name", "type", "axes", "contents", "weights", "counts", "sumw2", "errors",
                 ],
-                &format!("HS3 binned data '{name}'"),
+                format_args!("HS3 binned data '{name}'"),
             )?;
             if graph.data_hists.contains_key(&name) {
                 return Err(format!("HS3: duplicate data_hist '{name}'"));
@@ -2488,15 +2563,16 @@ fn parse_hs3_data(
             check_allowed_keys(
                 obj,
                 &["name", "type", "axes", "observable", "value", "values"],
-                &format!("HS3 point data '{name}'"),
+                format_args!("HS3 point data '{name}'"),
             )?;
             if graph.datasets.contains_key(&name) {
                 return Err(format!("HS3: duplicate dataset '{name}'"));
             }
             let (observables, values) = if let Some(val_v) = obj.get("value") {
-                let x = parse_finite_f64(val_v, &format!("HS3 point data '{name}'.value"))?;
+                let x = parse_finite_f64(val_v, format_args!("HS3 point data '{name}'.value"))?;
                 let obs_name = if let Some(av) = obj.get("axes") {
-                    let names = parse_hs3_axis_names(av, &format!("HS3 point data '{name}'.axes"))?;
+                    let names =
+                        parse_hs3_axis_names(av, format_args!("HS3 point data '{name}'.axes"))?;
                     names.into_iter().next().unwrap_or_else(|| name.clone())
                 } else if let Some(o) = opt_string(obj, "observable")? {
                     o
@@ -2505,9 +2581,9 @@ fn parse_hs3_data(
                 };
                 (vec![obs_name], vec![x])
             } else if let Some(vals_v) = obj.get("values") {
-                let vals = parse_f64_list(vals_v, &format!("HS3 point data '{name}'.values"))?;
+                let vals = parse_f64_list(vals_v, format_args!("HS3 point data '{name}'.values"))?;
                 let obs = if let Some(av) = obj.get("axes") {
-                    parse_hs3_axis_names(av, &format!("HS3 point data '{name}'.axes"))?
+                    parse_hs3_axis_names(av, format_args!("HS3 point data '{name}'.axes"))?
                 } else {
                     return Err(format!(
                         "HS3 point data '{name}' with 'values' requires 'axes'"
@@ -2576,24 +2652,41 @@ fn parse_hs3_binned_object(
         let ax = ax_val
             .as_object()
             .ok_or_else(|| format!("HS3 binned data '{name}'.axes[{ai}] must be an object"))?;
-        let aname =
-            req_nonempty_string(ax, "name", &format!("HS3 binned data '{name}'.axes[{ai}]"))?;
+        let aname = req_nonempty_string(
+            ax,
+            "name",
+            format_args!("HS3 binned data '{name}'.axes[{ai}]"),
+        )?;
         let edges = if let Some(ev) = ax.get("edges") {
-            let e = parse_f64_list(ev, &format!("HS3 binned data '{name}'.axes[{ai}].edges"))?;
+            let e = parse_f64_list(
+                ev,
+                format_args!("HS3 binned data '{name}'.axes[{ai}].edges"),
+            )?;
             validate_strictly_increasing(
                 &e,
-                &format!("HS3 binned data '{name}'.axes[{ai}].edges"),
+                format_args!("HS3 binned data '{name}'.axes[{ai}].edges"),
             )?;
             e
         } else if let Some(nbv) = ax.get("nbins") {
-            let nbins = parse_usize(nbv, &format!("HS3 binned data '{name}'.axes[{ai}].nbins"))?;
+            let nbins = parse_usize(
+                nbv,
+                format_args!("HS3 binned data '{name}'.axes[{ai}].nbins"),
+            )?;
             if nbins == 0 {
                 return Err(format!(
                     "HS3 binned data '{name}'.axes[{ai}]: nbins must be >= 1"
                 ));
             }
-            let lo = req_f64_field(ax, "min", &format!("HS3 binned data '{name}'.axes[{ai}]"))?;
-            let hi = req_f64_field(ax, "max", &format!("HS3 binned data '{name}'.axes[{ai}]"))?;
+            let lo = req_f64_field(
+                ax,
+                "min",
+                format_args!("HS3 binned data '{name}'.axes[{ai}]"),
+            )?;
+            let hi = req_f64_field(
+                ax,
+                "max",
+                format_args!("HS3 binned data '{name}'.axes[{ai}]"),
+            )?;
             if lo >= hi {
                 return Err(format!(
                     "HS3 binned data '{name}'.axes[{ai}]: min ({lo}) must be < max ({hi})"
@@ -2618,7 +2711,10 @@ fn parse_hs3_binned_object(
         .or_else(|| obj.get("weights"))
         .or_else(|| obj.get("counts"))
         .ok_or_else(|| format!("HS3 binned data '{name}' missing 'contents'"))?;
-    let weights = parse_f64_list(contents_v, &format!("HS3 binned data '{name}'.contents"))?;
+    let weights = parse_f64_list(
+        contents_v,
+        format_args!("HS3 binned data '{name}'.contents"),
+    )?;
     if weights.len() != expected_bins {
         return Err(format!(
             "HS3 binned data '{name}': contents length {} != expected bin count {expected_bins}",
@@ -2627,7 +2723,7 @@ fn parse_hs3_binned_object(
     }
 
     let sumw2 = if let Some(sw2_v) = obj.get("sumw2") {
-        let s = parse_f64_list(sw2_v, &format!("HS3 binned data '{name}'.sumw2"))?;
+        let s = parse_f64_list(sw2_v, format_args!("HS3 binned data '{name}'.sumw2"))?;
         if s.len() != weights.len() {
             return Err(format!(
                 "HS3 binned data '{name}': sumw2 length {} != contents length {}",
@@ -2637,7 +2733,7 @@ fn parse_hs3_binned_object(
         }
         s
     } else if let Some(err_v) = obj.get("errors") {
-        let errs = parse_f64_list(err_v, &format!("HS3 binned data '{name}'.errors"))?;
+        let errs = parse_f64_list(err_v, format_args!("HS3 binned data '{name}'.errors"))?;
         if errs.len() != weights.len() {
             return Err(format!(
                 "HS3 binned data '{name}': errors length {} != contents length {}",
@@ -2661,7 +2757,7 @@ fn parse_hs3_binned_object(
     })
 }
 
-fn parse_hs3_axis_names(val: &JsonValue, ctx: &str) -> Result<Vec<String>, String> {
+fn parse_hs3_axis_names(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<String>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be an array"))?;
@@ -2670,7 +2766,7 @@ fn parse_hs3_axis_names(val: &JsonValue, ctx: &str) -> Result<Vec<String>, Strin
         if let Some(s) = item.as_str() {
             out.push(s.to_string());
         } else if let Some(o) = item.as_object() {
-            out.push(req_nonempty_string(o, "name", &format!("{ctx}[{i}]"))?);
+            out.push(req_nonempty_string(o, "name", format_args!("{ctx}[{i}]"))?);
         } else {
             return Err(format!("{ctx}[{i}] must be an axis object or name string"));
         }

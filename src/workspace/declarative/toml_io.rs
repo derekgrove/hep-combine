@@ -4,6 +4,7 @@
 //! and enforce strict unknown-key rejection against the canonical schema registry (`PAR-14`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use hep_root::bulk::Values;
@@ -600,7 +601,7 @@ pub(super) fn parse_declarative_value(
         let ws_obj = ws_val
             .as_object()
             .ok_or_else(|| "[workspace] must be a table / object".to_string())?;
-        check_allowed_keys(ws_obj, &["name", "title"], "[workspace]")?;
+        check_allowed_keys(ws_obj, &["name", "title"], format_args!("[workspace]"))?;
         let name = opt_string(ws_obj, "name")?
             .or_else(|| opt_string(obj, "name").ok().flatten())
             .unwrap_or_else(|| "w".to_string());
@@ -710,12 +711,12 @@ pub(super) fn parse_declarative_value(
             .as_object()
             .ok_or_else(|| "named_sets must be a table / object".to_string())?;
         for (set_name, members_val) in ns_obj {
-            let members = parse_string_list(members_val, &format!("named_sets.{set_name}"))?;
+            let members = parse_string_list(members_val, format_args!("named_sets.{set_name}"))?;
             graph.named_sets.insert(set_name.clone(), members);
         }
     }
     if let Some(dp_val) = obj.get("discrete_params") {
-        for p in parse_string_list(dp_val, "discrete_params")? {
+        for p in parse_string_list(dp_val, format_args!("discrete_params"))? {
             push_unique(&mut graph.discrete_params, p);
         }
     }
@@ -789,7 +790,7 @@ fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList),
     let obj = val
         .as_object()
         .ok_or_else(|| "[[observable]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[observable]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[observable]]"))?;
     check_allowed_keys(
         obj,
         &[
@@ -807,21 +808,21 @@ fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList),
             "ranges",
             "named_ranges",
         ],
-        &format!("observable '{name}'"),
+        format_args!("observable '{name}'"),
     )?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
 
     let edges = match obj.get("edges") {
         Some(v) => {
-            let e = parse_f64_list(v, &format!("observable '{name}'.edges"))?;
-            validate_strictly_increasing(&e, &format!("observable '{name}'.edges"))?;
+            let e = parse_f64_list(v, format_args!("observable '{name}'.edges"))?;
+            validate_strictly_increasing(&e, format_args!("observable '{name}'.edges"))?;
             Some(e)
         }
         None => None,
     };
     let uniform_nbins = match obj.get("bins").or_else(|| obj.get("nbins")) {
         Some(v) => {
-            let n = parse_usize(v, &format!("observable '{name}'.bins"))?;
+            let n = parse_usize(v, format_args!("observable '{name}'.bins"))?;
             if n == 0 {
                 return Err(format!("observable '{name}': bins must be >= 1"));
             }
@@ -836,10 +837,10 @@ fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList),
     }
 
     let (min, max) = if let Some(b_val) = obj.get("bounds") {
-        parse_bounds_pair(b_val, &format!("observable '{name}'.bounds"))?
+        parse_bounds_pair(b_val, format_args!("observable '{name}'.bounds"))?
     } else if obj.contains_key("min") || obj.contains_key("max") {
-        let lo = req_f64_field(obj, "min", &format!("observable '{name}'"))?;
-        let hi = req_f64_field(obj, "max", &format!("observable '{name}'"))?;
+        let lo = req_f64_field(obj, "min", format_args!("observable '{name}'"))?;
+        let hi = req_f64_field(obj, "max", format_args!("observable '{name}'"))?;
         (lo, hi)
     } else if let Some(ref e) = edges {
         let lo = *e
@@ -872,12 +873,12 @@ fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList),
     };
 
     let value = match obj.get("value").or_else(|| obj.get("initial")) {
-        Some(v) => parse_finite_f64(v, &format!("observable '{name}'.value"))?,
+        Some(v) => parse_finite_f64(v, format_args!("observable '{name}'.value"))?,
         None => 0.5 * (min + max),
     };
     let error = match obj.get("error") {
         Some(v) => {
-            let err = parse_finite_f64(v, &format!("observable '{name}'.error"))?;
+            let err = parse_finite_f64(v, format_args!("observable '{name}'.error"))?;
             if err < 0.0 {
                 return Err(format!("observable '{name}': error must be >= 0"));
             }
@@ -887,7 +888,7 @@ fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList),
     };
 
     let named_ranges = match obj.get("ranges").or_else(|| obj.get("named_ranges")) {
-        Some(v) => parse_named_ranges_map(v, &format!("observable '{name}'.ranges"))?,
+        Some(v) => parse_named_ranges_map(v, format_args!("observable '{name}'.ranges"))?,
         None => Vec::new(),
     };
 
@@ -910,7 +911,7 @@ fn parse_decl_parameter(
     obj: &JsonMap<String, JsonValue>,
     allow_constraint: bool,
 ) -> Result<(RooVarDef, bool), String> {
-    let name = req_nonempty_string(obj, "name", "[[parameter]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[parameter]]"))?;
     let allowed: &[&str] = if allow_constraint {
         &[
             "name",
@@ -932,10 +933,10 @@ fn parse_decl_parameter(
             "max", "error",
         ]
     };
-    check_allowed_keys(obj, allowed, &format!("parameter '{name}'"))?;
+    check_allowed_keys(obj, allowed, format_args!("parameter '{name}'"))?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
     let value = match obj.get("initial").or_else(|| obj.get("value")) {
-        Some(v) => parse_finite_f64(v, &format!("parameter '{name}'.initial"))?,
+        Some(v) => parse_finite_f64(v, format_args!("parameter '{name}'.initial"))?,
         None => {
             return Err(format!(
                 "parameter '{name}' missing required 'initial' (or 'value')"
@@ -943,22 +944,22 @@ fn parse_decl_parameter(
         }
     };
     let constant = match obj.get("const").or_else(|| obj.get("constant")) {
-        Some(v) => parse_bool(v, &format!("parameter '{name}'.const"))?,
+        Some(v) => parse_bool(v, format_args!("parameter '{name}'.const"))?,
         None => false,
     };
     let is_poi = match obj.get("poi") {
-        Some(v) => parse_bool(v, &format!("parameter '{name}'.poi"))?,
+        Some(v) => parse_bool(v, format_args!("parameter '{name}'.poi"))?,
         None => false,
     };
     let (min, max) = if let Some(b_val) = obj.get("bounds") {
-        parse_bounds_pair_unbounded(b_val, &format!("parameter '{name}'.bounds"))?
+        parse_bounds_pair_unbounded(b_val, format_args!("parameter '{name}'.bounds"))?
     } else if obj.contains_key("min") || obj.contains_key("max") {
         let lo = match obj.get("min") {
-            Some(v) => parse_f64_bound(v, UNBOUNDED_MIN, &format!("parameter '{name}'.min"))?,
+            Some(v) => parse_f64_bound(v, UNBOUNDED_MIN, format_args!("parameter '{name}'.min"))?,
             None => UNBOUNDED_MIN,
         };
         let hi = match obj.get("max") {
-            Some(v) => parse_f64_bound(v, UNBOUNDED_MAX, &format!("parameter '{name}'.max"))?,
+            Some(v) => parse_f64_bound(v, UNBOUNDED_MAX, format_args!("parameter '{name}'.max"))?,
             None => UNBOUNDED_MAX,
         };
         (lo, hi)
@@ -972,7 +973,7 @@ fn parse_decl_parameter(
     }
     let error = match obj.get("error") {
         Some(v) => {
-            let err = parse_finite_f64(v, &format!("parameter '{name}'.error"))?;
+            let err = parse_finite_f64(v, format_args!("parameter '{name}'.error"))?;
             if err < 0.0 {
                 return Err(format!("parameter '{name}': error must be >= 0"));
             }
@@ -1004,8 +1005,12 @@ fn parse_decl_constraint(
     let obj = val
         .as_object()
         .ok_or_else(|| format!("parameter '{param_name}': constraint must be a table / object"))?;
-    let kind = req_nonempty_string(obj, "kind", &format!("parameter '{param_name}'.constraint"))?
-        .to_ascii_lowercase();
+    let kind = req_nonempty_string(
+        obj,
+        "kind",
+        format_args!("parameter '{param_name}'.constraint"),
+    )?
+    .to_ascii_lowercase();
     let gobs_name = opt_string(obj, "global_obs")?.unwrap_or_else(|| format!("{param_name}_In"));
     let pdf_name = opt_string(obj, "pdf_name")?.unwrap_or_else(|| format!("{param_name}_Pdf"));
 
@@ -1020,17 +1025,17 @@ fn parse_decl_constraint(
             check_allowed_keys(
                 obj,
                 &["kind", "global_obs", "pdf_name", "mean", "sigma"],
-                &format!("parameter '{param_name}'.constraint (gauss)"),
+                format_args!("parameter '{param_name}'.constraint (gauss)"),
             )?;
             let mean = match obj.get("mean") {
-                Some(v) => parse_finite_f64(v, &format!("constraint({param_name}).mean"))?,
+                Some(v) => parse_finite_f64(v, format_args!("constraint({param_name}).mean"))?,
                 None => 0.0,
             };
             let sigma_val = obj.get("sigma");
             let sigma_num = match sigma_val {
                 None => Some(1.0),
                 Some(v) if v.is_number() => {
-                    let s = parse_finite_f64(v, &format!("constraint({param_name}).sigma"))?;
+                    let s = parse_finite_f64(v, format_args!("constraint({param_name}).sigma"))?;
                     if s <= 0.0 {
                         return Err(format!(
                             "parameter '{param_name}': Gaussian constraint sigma must be > 0 (got {s})"
@@ -1041,8 +1046,8 @@ fn parse_decl_constraint(
                 Some(_) => None,
             };
             let sigma_ref = match sigma_val {
-                None => alloc_const_ref(1.0, &format!("{param_name}_sigma"), graph),
-                Some(v) => resolve_real_ref(v, &format!("{param_name}_sigma"), graph)?,
+                None => alloc_const_ref(1.0, format_args!("{param_name}_sigma"), graph),
+                Some(v) => resolve_real_ref(v, format_args!("{param_name}_sigma"), graph)?,
             };
             let span = 10.0 * sigma_num.unwrap_or(1.0).abs().max(1.0);
             insert_global_obs(&gobs_name, mean, mean - span, mean + span, graph)?;
@@ -1066,10 +1071,10 @@ fn parse_decl_constraint(
                     "sigma_down",
                     "sigma_up",
                 ],
-                &format!("parameter '{param_name}'.constraint (bifur_gauss)"),
+                format_args!("parameter '{param_name}'.constraint (bifur_gauss)"),
             )?;
             let mean = match obj.get("mean") {
-                Some(v) => parse_finite_f64(v, &format!("constraint({param_name}).mean"))?,
+                Some(v) => parse_finite_f64(v, format_args!("constraint({param_name}).mean"))?,
                 None => 0.0,
             };
             let sd_val = obj.get("sigma_down").ok_or_else(|| {
@@ -1079,7 +1084,8 @@ fn parse_decl_constraint(
                 format!("parameter '{param_name}': bifur_gauss constraint missing 'sigma_up'")
             })?;
             let sd_num = if sd_val.is_number() {
-                let s = parse_finite_f64(sd_val, &format!("constraint({param_name}).sigma_down"))?;
+                let s =
+                    parse_finite_f64(sd_val, format_args!("constraint({param_name}).sigma_down"))?;
                 if s <= 0.0 {
                     return Err(format!(
                         "parameter '{param_name}': bifur_gauss sigma_down must be > 0 (got {s})"
@@ -1090,7 +1096,8 @@ fn parse_decl_constraint(
                 None
             };
             let su_num = if su_val.is_number() {
-                let s = parse_finite_f64(su_val, &format!("constraint({param_name}).sigma_up"))?;
+                let s =
+                    parse_finite_f64(su_val, format_args!("constraint({param_name}).sigma_up"))?;
                 if s <= 0.0 {
                     return Err(format!(
                         "parameter '{param_name}': bifur_gauss sigma_up must be > 0 (got {s})"
@@ -1100,8 +1107,8 @@ fn parse_decl_constraint(
             } else {
                 None
             };
-            let sd_ref = resolve_real_ref(sd_val, &format!("{param_name}_sigma_down"), graph)?;
-            let su_ref = resolve_real_ref(su_val, &format!("{param_name}_sigma_up"), graph)?;
+            let sd_ref = resolve_real_ref(sd_val, format_args!("{param_name}_sigma_down"), graph)?;
+            let su_ref = resolve_real_ref(su_val, format_args!("{param_name}_sigma_up"), graph)?;
             let span = 10.0 * sd_num.unwrap_or(1.0).max(su_num.unwrap_or(1.0)).max(1.0);
             insert_global_obs(&gobs_name, mean, mean - span, mean + span, graph)?;
             graph.pdfs.insert(
@@ -1118,9 +1125,9 @@ fn parse_decl_constraint(
             check_allowed_keys(
                 obj,
                 &["kind", "global_obs", "pdf_name", "n", "scale", "tau"],
-                &format!("parameter '{param_name}'.constraint (poisson)"),
+                format_args!("parameter '{param_name}'.constraint (poisson)"),
             )?;
-            let n = req_f64_field(obj, "n", &format!("constraint({param_name})"))?;
+            let n = req_f64_field(obj, "n", format_args!("constraint({param_name})"))?;
             if n < 0.0 {
                 return Err(format!(
                     "parameter '{param_name}': Poisson constraint count 'n' must be >= 0 (got {n})"
@@ -1129,7 +1136,8 @@ fn parse_decl_constraint(
             let max_g = (n * 10.0).max(100.0);
             insert_global_obs(&gobs_name, n, 0.0, max_g, graph)?;
             let mean_ref = if let Some(scale_val) = obj.get("scale").or_else(|| obj.get("tau")) {
-                let scale_ref = resolve_real_ref(scale_val, &format!("{param_name}_scale"), graph)?;
+                let scale_ref =
+                    resolve_real_ref(scale_val, format_args!("{param_name}_scale"), graph)?;
                 let mut prod_name = format!("{pdf_name}_mean");
                 let mut suffix = 1usize;
                 while graph.functions.contains_key(&prod_name)
@@ -1199,11 +1207,11 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
     let obj = val
         .as_object()
         .ok_or_else(|| "[[category]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[category]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[category]]"))?;
     check_allowed_keys(
         obj,
         &["name", "states", "index", "state", "discrete"],
-        &format!("category '{name}'"),
+        format_args!("category '{name}'"),
     )?;
     let states_val = obj
         .get("states")
@@ -1228,7 +1236,7 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
             check_allowed_keys(
                 st_obj,
                 &["label", "name", "index"],
-                &format!("category '{name}'.states[{i}]"),
+                format_args!("category '{name}'.states[{i}]"),
             )?;
             let label = opt_string(st_obj, "label")?
                 .or_else(|| opt_string(st_obj, "name").ok().flatten())
@@ -1236,7 +1244,7 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
                     format!("category '{name}'.states[{i}] missing 'label' (or 'name')")
                 })?;
             let idx = match st_obj.get("index") {
-                Some(v) => parse_i32(v, &format!("category '{name}'.states[{i}].index"))?,
+                Some(v) => parse_i32(v, format_args!("category '{name}'.states[{i}].index"))?,
                 None => {
                     i32::try_from(i).map_err(|_| format!("category '{name}': too many states"))?
                 }
@@ -1252,7 +1260,7 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
                 .as_str()
                 .ok_or_else(|| format!("category '{name}'.states[{i}][0] must be a string label"))?
                 .to_string();
-            let idx = parse_i32(&pair[1], &format!("category '{name}'.states[{i}][1]"))?;
+            let idx = parse_i32(&pair[1], format_args!("category '{name}'.states[{i}][1]"))?;
             states.push((label, idx));
         } else {
             return Err(format!(
@@ -1262,7 +1270,7 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
     }
 
     let index = if let Some(idx_val) = obj.get("index") {
-        let idx = parse_i32(idx_val, &format!("category '{name}'.index"))?;
+        let idx = parse_i32(idx_val, format_args!("category '{name}'.index"))?;
         if !states.iter().any(|(_, s_idx)| *s_idx == idx) {
             return Err(format!(
                 "category '{name}': initial index {idx} does not match any declared state"
@@ -1282,7 +1290,7 @@ pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), 
     };
 
     let is_discrete = match obj.get("discrete") {
-        Some(v) => parse_bool(v, &format!("category '{name}'.discrete"))?,
+        Some(v) => parse_bool(v, format_args!("category '{name}'.discrete"))?,
         None => false,
     };
 
@@ -1308,7 +1316,7 @@ fn parse_decl_function(
     let obj = val
         .as_object()
         .ok_or_else(|| "[[function]] / [[formula]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[function]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[function]]"))?;
     if graph.functions.contains_key(&name) || graph.variables.contains_key(&name) {
         return Err(format!("duplicate function/variable '{name}'"));
     }
@@ -1335,7 +1343,7 @@ fn parse_decl_function(
     check_allowed_keys(
         obj,
         &fkind.spec().toml_allowed_keys.iter().collect::<Vec<_>>(),
-        &format!("{} function '{name}'", fkind.spec().toml_kind),
+        format_args!("{} function '{name}'", fkind.spec().toml_kind),
     )?;
 
     let func = parse_decl_function_by_kind(fkind, &name, obj, graph)?;
@@ -1352,7 +1360,7 @@ fn parse_decl_function_by_kind(
 ) -> Result<RooFuncDef, String> {
     match kind {
         FuncKind::Const => {
-            let v = req_f64_field(obj, "value", &format!("function '{name}'"))?;
+            let v = req_f64_field(obj, "value", format_args!("function '{name}'"))?;
             Ok(RooFuncDef::Const(v))
         }
         FuncKind::Formula => {
@@ -1365,7 +1373,7 @@ fn parse_decl_function_by_kind(
                 .or_else(|| obj.get("dependents"))
                 .or_else(|| obj.get("vars"))
             {
-                Some(v) => Some(resolve_real_ref_list(v, &format!("{name}_arg"), graph)?),
+                Some(v) => Some(resolve_real_ref_list(v, format_args!("{name}_arg"), graph)?),
                 None => None,
             };
             let (expression, dependents) = rewrite_named_formula(name, &raw_expr, explicit_deps)?;
@@ -1387,7 +1395,7 @@ fn parse_decl_function_by_kind(
                 .get("args")
                 .or_else(|| obj.get("factors"))
                 .ok_or_else(|| format!("product function '{name}' missing 'args' / 'factors'"))?;
-            let factors = resolve_real_ref_list(v, &format!("{name}_factor"), graph)?;
+            let factors = resolve_real_ref_list(v, format_args!("{name}_factor"), graph)?;
             if factors.is_empty() {
                 return Err(format!(
                     "product function '{name}' cannot have empty factors"
@@ -1401,7 +1409,7 @@ fn parse_decl_function_by_kind(
                 .or_else(|| obj.get("terms"))
                 .or_else(|| obj.get("summands"))
                 .ok_or_else(|| format!("addition function '{name}' missing 'args' / 'terms'"))?;
-            let terms = resolve_real_ref_list(v, &format!("{name}_term"), graph)?;
+            let terms = resolve_real_ref_list(v, format_args!("{name}_term"), graph)?;
             if terms.is_empty() {
                 return Err(format!(
                     "addition function '{name}' cannot have empty terms"
@@ -1421,9 +1429,9 @@ fn parse_decl_function_by_kind(
                 .get("offset")
                 .ok_or_else(|| format!("linear function '{name}' missing 'offset'"))?;
             Ok(RooFuncDef::LinearVar {
-                var: resolve_real_ref(var_v, &format!("{name}_var"), graph)?,
-                slope: resolve_real_ref(slope_v, &format!("{name}_slope"), graph)?,
-                offset: resolve_real_ref(offset_v, &format!("{name}_offset"), graph)?,
+                var: resolve_real_ref(var_v, format_args!("{name}_var"), graph)?,
+                slope: resolve_real_ref(slope_v, format_args!("{name}_slope"), graph)?,
+                offset: resolve_real_ref(offset_v, format_args!("{name}_offset"), graph)?,
             })
         }
         FuncKind::RecursiveFraction => {
@@ -1436,13 +1444,13 @@ fn parse_decl_function_by_kind(
                 })?;
             Ok(RooFuncDef::RecursiveFraction(resolve_real_ref_list(
                 v,
-                &format!("{name}_rf"),
+                format_args!("{name}_rf"),
                 graph,
             )?))
         }
         FuncKind::ProcessNormalization => {
             let nominal = match obj.get("nominal") {
-                Some(v) => parse_finite_f64(v, &format!("process_norm '{name}'.nominal"))?,
+                Some(v) => parse_finite_f64(v, format_args!("process_norm '{name}'.nominal"))?,
                 None => 1.0,
             };
             let sym_log_kappas = match obj.get("sym_log_kappas").or_else(|| obj.get("sym_kappas")) {
@@ -1457,7 +1465,7 @@ fn parse_decl_function_by_kind(
                 None => Vec::new(),
             };
             let other_factors = match obj.get("other_factors").or_else(|| obj.get("factors")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_other"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_other"), graph)?,
                 None => Vec::new(),
             };
             Ok(RooFuncDef::ProcessNormalization {
@@ -1478,9 +1486,9 @@ fn parse_decl_function_by_kind(
                 .get("theta")
                 .ok_or_else(|| format!("asym_pow '{name}' missing 'theta'"))?;
             Ok(RooFuncDef::AsymPow {
-                kappa_low: resolve_real_ref(klo, &format!("{name}_klo"), graph)?,
-                kappa_high: resolve_real_ref(khi, &format!("{name}_khi"), graph)?,
-                theta: resolve_real_ref(theta, &format!("{name}_theta"), graph)?,
+                kappa_low: resolve_real_ref(klo, format_args!("{name}_klo"), graph)?,
+                kappa_high: resolve_real_ref(khi, format_args!("{name}_khi"), graph)?,
+                theta: resolve_real_ref(theta, format_args!("{name}_theta"), graph)?,
             })
         }
         FuncKind::Spline1D => {
@@ -1488,12 +1496,12 @@ fn parse_decl_function_by_kind(
             let xs = parse_f64_list(
                 obj.get("xs")
                     .ok_or_else(|| format!("spline_1d '{name}' missing 'xs'"))?,
-                &format!("spline_1d '{name}'.xs"),
+                format_args!("spline_1d '{name}'.xs"),
             )?;
             let ys = parse_f64_list(
                 obj.get("ys")
                     .ok_or_else(|| format!("spline_1d '{name}' missing 'ys'"))?,
-                &format!("spline_1d '{name}'.ys"),
+                format_args!("spline_1d '{name}'.ys"),
             )?;
             let interp_type = opt_string(obj, "interp_type")?.unwrap_or_default();
             Ok(RooFuncDef::Spline1D {
@@ -1505,7 +1513,7 @@ fn parse_decl_function_by_kind(
         }
         FuncKind::HistFunc => {
             let observables = if let Some(ov) = obj.get("observables") {
-                parse_string_list(ov, &format!("hist_func '{name}'.observables"))?
+                parse_string_list(ov, format_args!("hist_func '{name}'.observables"))?
             } else if let Some(x) =
                 opt_string(obj, "observable")?.or_else(|| opt_string(obj, "x").ok().flatten())
             {
@@ -1517,11 +1525,11 @@ fn parse_decl_function_by_kind(
                 .or_else(|| opt_string(obj, "data").ok().flatten())
                 .ok_or_else(|| format!("hist_func '{name}' missing 'data_hist'"))?;
             let interpolation_order = match obj.get("interpolation_order") {
-                Some(v) => parse_i32(v, &format!("hist_func '{name}'.interpolation_order"))?,
+                Some(v) => parse_i32(v, format_args!("hist_func '{name}'.interpolation_order"))?,
                 None => 0,
             };
             let cdf_boundaries = match obj.get("cdf_boundaries") {
-                Some(v) => parse_bool(v, &format!("hist_func '{name}'.cdf_boundaries"))?,
+                Some(v) => parse_bool(v, format_args!("hist_func '{name}'.cdf_boundaries"))?,
                 None => false,
             };
             Ok(RooFuncDef::HistFunc {
@@ -1536,36 +1544,37 @@ fn parse_decl_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("cms_hist_func '{name}' missing 'bin_edges'"))?,
-                &format!("cms_hist_func '{name}'.bin_edges"),
+                format_args!("cms_hist_func '{name}'.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("cms_hist_func '{name}'.bin_widths"))?,
+                Some(v) => parse_f64_list(v, format_args!("cms_hist_func '{name}'.bin_widths"))?,
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let nominal = parse_f64_list(
                 obj.get("nominal")
                     .ok_or_else(|| format!("cms_hist_func '{name}' missing 'nominal'"))?,
-                &format!("cms_hist_func '{name}'.nominal"),
+                format_args!("cms_hist_func '{name}'.nominal"),
             )?;
             let bin_errors = match obj.get("bin_errors") {
-                Some(v) => parse_f64_list(v, &format!("cms_hist_func '{name}'.bin_errors"))?,
+                Some(v) => parse_f64_list(v, format_args!("cms_hist_func '{name}'.bin_errors"))?,
                 None => vec![0.0; nominal.len()],
             };
             let vmorphs = match obj.get("vmorphs") {
-                Some(v) => parse_string_list(v, &format!("cms_hist_func '{name}'.vmorphs"))?,
+                Some(v) => parse_string_list(v, format_args!("cms_hist_func '{name}'.vmorphs"))?,
                 None => Vec::new(),
             };
-            let vmorph_templates = parse_vmorph_templates(obj, &format!("cms_hist_func '{name}'"))?;
+            let vmorph_templates =
+                parse_vmorph_templates(obj, format_args!("cms_hist_func '{name}'"))?;
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32(v, &format!("cms_hist_func '{name}'.vtype"))?,
+                Some(v) => parse_i32(v, format_args!("cms_hist_func '{name}'.vtype"))?,
                 None => 0,
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_finite_f64(v, &format!("cms_hist_func '{name}'.vsmooth_par"))?,
+                Some(v) => parse_finite_f64(v, format_args!("cms_hist_func '{name}'.vsmooth_par"))?,
                 None => 1.0,
             };
             let divide_by_width = match obj.get("divide_by_width") {
-                Some(v) => parse_bool(v, &format!("cms_hist_func '{name}'.divide_by_width"))?,
+                Some(v) => parse_bool(v, format_args!("cms_hist_func '{name}'.divide_by_width"))?,
                 None => false,
             };
             Ok(RooFuncDef::CmsHistFunc {
@@ -1584,12 +1593,13 @@ fn parse_decl_function_by_kind(
         FuncKind::CmsHistFuncWrapper => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let func =
-                req_nonempty_string(obj, "func", &format!("cms_hist_func_wrapper '{name}'"))?;
-            let err = req_nonempty_string(obj, "err", &format!("cms_hist_func_wrapper '{name}'"))?;
+                req_nonempty_string(obj, "func", format_args!("cms_hist_func_wrapper '{name}'"))?;
+            let err =
+                req_nonempty_string(obj, "err", format_args!("cms_hist_func_wrapper '{name}'"))?;
             let idx = parse_usize(
                 obj.get("idx")
                     .ok_or_else(|| format!("cms_hist_func_wrapper '{name}' missing 'idx'"))?,
-                &format!("cms_hist_func_wrapper '{name}'.idx"),
+                format_args!("cms_hist_func_wrapper '{name}'.idx"),
             )?;
             Ok(RooFuncDef::CmsHistFuncWrapper { x, func, err, idx })
         }
@@ -1598,22 +1608,23 @@ fn parse_decl_function_by_kind(
             let funcs = parse_string_list(
                 obj.get("funcs")
                     .ok_or_else(|| format!("cms_hist_error_propagator '{name}' missing 'funcs'"))?,
-                &format!("cms_hist_error_propagator '{name}'.funcs"),
+                format_args!("cms_hist_error_propagator '{name}'.funcs"),
             )?;
             let coeffs = parse_string_list(
                 obj.get("coeffs").ok_or_else(|| {
                     format!("cms_hist_error_propagator '{name}' missing 'coeffs'")
                 })?,
-                &format!("cms_hist_error_propagator '{name}'.coeffs"),
+                format_args!("cms_hist_error_propagator '{name}'.coeffs"),
             )?;
             let binpars = match obj.get("binpars") {
-                Some(v) => {
-                    parse_string_list(v, &format!("cms_hist_error_propagator '{name}'.binpars"))?
-                }
+                Some(v) => parse_string_list(
+                    v,
+                    format_args!("cms_hist_error_propagator '{name}'.binpars"),
+                )?,
                 None => Vec::new(),
             };
             let bintypes =
-                parse_bintypes_matrix(obj, &format!("cms_hist_error_propagator '{name}'"))?;
+                parse_bintypes_matrix(obj, format_args!("cms_hist_error_propagator '{name}'"))?;
             Ok(RooFuncDef::CmsHistErrorPropagator {
                 x,
                 funcs,
@@ -1628,51 +1639,51 @@ fn parse_decl_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
-                &format!("{ctx}.bin_edges"),
+                format_args!("{ctx}.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_widths"))?,
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let morphpars = match obj.get("morphpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.morphpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.morphpars"))?,
                 None => Vec::new(),
             };
             let coeffpars = match obj.get("coeffpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.coeffpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.coeffpars"))?,
                 None => Vec::new(),
             };
             let binpars = match obj.get("binpars") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.binpars"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.binpars"))?,
                 None => Vec::new(),
             };
-            let storage = parse_nested_f64_list(obj, "storage", &ctx)?;
+            let storage = parse_nested_f64_list(obj, "storage", format_args!("{ctx}"))?;
             let process_fields = match obj.get("process_fields") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.process_fields"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.process_fields"))?,
                 None => Vec::new(),
             };
             let vmorph_fields = match obj.get("vmorph_fields") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.vmorph_fields"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.vmorph_fields"))?,
                 None => Vec::new(),
             };
             let n_procs = match obj.get("n_procs") {
-                Some(v) => parse_usize(v, &format!("{ctx}.n_procs"))?,
+                Some(v) => parse_usize(v, format_args!("{ctx}.n_procs"))?,
                 None => process_fields.len().max(coeffpars.len()),
             };
             let n_morphs = match obj.get("n_morphs") {
-                Some(v) => parse_usize(v, &format!("{ctx}.n_morphs"))?,
+                Some(v) => parse_usize(v, format_args!("{ctx}.n_morphs"))?,
                 None => morphpars.len(),
             };
-            let bin_errors = parse_nested_f64_list(obj, "bin_errors", &ctx)?;
+            let bin_errors = parse_nested_f64_list(obj, "bin_errors", format_args!("{ctx}"))?;
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32_list(v, &format!("{ctx}.vtype"))?,
+                Some(v) => parse_i32_list(v, format_args!("{ctx}.vtype"))?,
                 None => vec![0; n_procs],
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.vsmooth_par"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.vsmooth_par"))?,
                 None => vec![1.0; n_procs],
             };
-            let bintypes = parse_bintypes_matrix(obj, &ctx)?;
+            let bintypes = parse_bintypes_matrix(obj, format_args!("{ctx}"))?;
             Ok(RooFuncDef::CmsHistSum {
                 x,
                 bin_edges,
@@ -1697,46 +1708,46 @@ fn parse_decl_function_by_kind(
             let bin_edges = parse_f64_list(
                 obj.get("bin_edges")
                     .ok_or_else(|| format!("{ctx} missing 'bin_edges'"))?,
-                &format!("{ctx}.bin_edges"),
+                format_args!("{ctx}.bin_edges"),
             )?;
             let bin_widths = match obj.get("bin_widths") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_widths"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_widths"))?,
                 None => bin_edges.windows(2).map(|w| w[1] - w[0]).collect(),
             };
             let hmorph = req_arg_field(obj, &["hmorph"], name, "hmorph", graph)?;
             let hpoints = parse_f64_list(
                 obj.get("hpoints")
                     .ok_or_else(|| format!("{ctx} missing 'hpoints'"))?,
-                &format!("{ctx}.hpoints"),
+                format_args!("{ctx}.hpoints"),
             )?;
-            let templates = parse_nested_f64_list(obj, "templates", &ctx)?;
+            let templates = parse_nested_f64_list(obj, "templates", format_args!("{ctx}"))?;
             let bin_errors = match obj.get("bin_errors") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.bin_errors"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.bin_errors"))?,
                 None => vec![0.0; bin_widths.len()],
             };
             let vmorphs = match obj.get("vmorphs") {
-                Some(v) => parse_string_list(v, &format!("{ctx}.vmorphs"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.vmorphs"))?,
                 None => Vec::new(),
             };
-            let vmorph_templates = parse_hmorph_vmorph_templates(obj, &ctx)?;
+            let vmorph_templates = parse_hmorph_vmorph_templates(obj, format_args!("{ctx}"))?;
             let htype = match obj.get("htype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.htype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.htype"))?,
                 None => 1,
             };
             let mtype = match obj.get("mtype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.mtype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.mtype"))?,
                 None => 0,
             };
             let vtype = match obj.get("vtype") {
-                Some(v) => parse_i32(v, &format!("{ctx}.vtype"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.vtype"))?,
                 None => 0,
             };
             let vsmooth_par = match obj.get("vsmooth_par") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.vsmooth_par"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.vsmooth_par"))?,
                 None => 1.0,
             };
             let divide_by_width = match obj.get("divide_by_width") {
-                Some(v) => parse_bool(v, &format!("{ctx}.divide_by_width"))?,
+                Some(v) => parse_bool(v, format_args!("{ctx}.divide_by_width"))?,
                 None => false,
             };
             Ok(RooFuncDef::CmsHistHorizontalMorph {
@@ -1757,10 +1768,15 @@ fn parse_decl_function_by_kind(
             })
         }
         FuncKind::Unsupported => {
-            let class_name =
-                req_nonempty_string(obj, "class_name", &format!("unsupported function '{name}'"))?;
+            let class_name = req_nonempty_string(
+                obj,
+                "class_name",
+                format_args!("unsupported function '{name}'"),
+            )?;
             let servers = match obj.get("servers") {
-                Some(v) => parse_string_list(v, &format!("unsupported function '{name}'.servers"))?,
+                Some(v) => {
+                    parse_string_list(v, format_args!("unsupported function '{name}'.servers"))?
+                }
                 None => Vec::new(),
             };
             Ok(RooFuncDef::Unsupported {
@@ -1775,7 +1791,7 @@ pub(super) type VmorphTemplatePair = (Vec<f64>, Vec<f64>);
 
 pub(super) fn parse_vmorph_templates(
     obj: &JsonMap<String, JsonValue>,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<VmorphTemplatePair>, String> {
     match obj.get("vmorph_templates") {
         Some(JsonValue::Array(pairs)) => {
@@ -1787,8 +1803,9 @@ pub(super) fn parse_vmorph_templates(
                 if pair.len() != 2 {
                     return Err(format!("{ctx}.vmorph_templates[{i}] must have length 2"));
                 }
-                let down = parse_f64_list(&pair[0], &format!("{ctx}.vmorph_templates[{i}][0]"))?;
-                let up = parse_f64_list(&pair[1], &format!("{ctx}.vmorph_templates[{i}][1]"))?;
+                let down =
+                    parse_f64_list(&pair[0], format_args!("{ctx}.vmorph_templates[{i}][0]"))?;
+                let up = parse_f64_list(&pair[1], format_args!("{ctx}.vmorph_templates[{i}][1]"))?;
                 out.push((down, up));
             }
             Ok(out)
@@ -1800,7 +1817,7 @@ pub(super) fn parse_vmorph_templates(
 
 pub(super) fn parse_bintypes_matrix(
     obj: &JsonMap<String, JsonValue>,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<Vec<u32>>, String> {
     match obj.get("bintypes") {
         Some(JsonValue::Array(rows)) => {
@@ -1811,7 +1828,7 @@ pub(super) fn parse_bintypes_matrix(
                     .ok_or_else(|| format!("{ctx}.bintypes[{ri}] must be an array"))?;
                 let mut row = Vec::with_capacity(arr.len());
                 for (ci, item) in arr.iter().enumerate() {
-                    let u = parse_usize(item, &format!("{ctx}.bintypes[{ri}][{ci}]"))?;
+                    let u = parse_usize(item, format_args!("{ctx}.bintypes[{ri}][{ci}]"))?;
                     let b = u32::try_from(u)
                         .map_err(|_| format!("{ctx}.bintypes[{ri}][{ci}]={u} out of u32 range"))?;
                     row.push(b);
@@ -1825,18 +1842,21 @@ pub(super) fn parse_bintypes_matrix(
     }
 }
 
-pub(super) fn parse_i32_list(val: &JsonValue, ctx: &str) -> Result<Vec<i32>, String> {
+pub(super) fn parse_i32_list(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<i32>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be an array of integers"))?;
     let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        out.push(parse_i32(item, &format!("{ctx}[{i}]"))?);
+        out.push(parse_i32(item, format_args!("{ctx}[{i}]"))?);
     }
     Ok(out)
 }
 
-pub(super) fn parse_matrix_f64(val: &JsonValue, ctx: &str) -> Result<Vec<f64>, String> {
+pub(super) fn parse_matrix_f64(
+    val: &JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<Vec<f64>, String> {
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx} must be a flat array or 2D matrix of numbers"))?;
@@ -1846,18 +1866,18 @@ pub(super) fn parse_matrix_f64(val: &JsonValue, ctx: &str) -> Result<Vec<f64>, S
     if arr[0].is_array() {
         let mut flat = Vec::new();
         for (r, row_val) in arr.iter().enumerate() {
-            let row = parse_f64_list(row_val, &format!("{ctx}[{r}]"))?;
+            let row = parse_f64_list(row_val, format_args!("{ctx}[{r}]"))?;
             flat.extend(row);
         }
         Ok(flat)
     } else {
-        parse_f64_list(val, ctx)
+        parse_f64_list(val, format_args!("{ctx}"))
     }
 }
 
 pub(super) fn parse_hmorph_vmorph_templates(
     obj: &JsonMap<String, JsonValue>,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<Vec<VmorphTemplatePair>>, String> {
     match obj.get("vmorph_templates") {
         Some(JsonValue::Array(hps)) => {
@@ -1878,11 +1898,11 @@ pub(super) fn parse_hmorph_vmorph_templates(
                     }
                     let dn = parse_f64_list(
                         &pair[0],
-                        &format!("{ctx}.vmorph_templates[{hp}][{vm}][0]"),
+                        format_args!("{ctx}.vmorph_templates[{hp}][{vm}][0]"),
                     )?;
                     let up = parse_f64_list(
                         &pair[1],
-                        &format!("{ctx}.vmorph_templates[{hp}][{vm}][1]"),
+                        format_args!("{ctx}.vmorph_templates[{hp}][{vm}][1]"),
                     )?;
                     hp_out.push((dn, up));
                 }
@@ -1897,7 +1917,7 @@ pub(super) fn parse_hmorph_vmorph_templates(
 
 pub(super) fn parse_named_ranges_map(
     val: &JsonValue,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<(String, f64, f64)>, String> {
     let map = val
         .as_object()
@@ -1907,7 +1927,7 @@ pub(super) fn parse_named_ranges_map(
         if rname.trim().is_empty() {
             return Err(format!("{ctx}: empty range name"));
         }
-        let (lo, hi) = parse_bounds_pair(bounds_v, &format!("{ctx}.{rname}"))?;
+        let (lo, hi) = parse_bounds_pair(bounds_v, format_args!("{ctx}.{rname}"))?;
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
             return Err(format!(
                 "{ctx}.{rname}: require finite lo < hi (got [{lo}, {hi}])"
@@ -1920,7 +1940,7 @@ pub(super) fn parse_named_ranges_map(
 
 pub(super) fn parse_fit_ranges_spec(
     val: &JsonValue,
-    ctx: &str,
+    ctx: fmt::Arguments<'_>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
     if let Some(s) = val.as_str() {
@@ -1943,12 +1963,12 @@ pub(super) fn parse_fit_ranges_spec(
         return Ok(());
     }
     if arr.iter().all(JsonValue::is_string) {
-        let names = parse_string_list(val, ctx)?;
+        let names = parse_string_list(val, format_args!("{ctx}"))?;
         graph.set_fit_range_names(names);
         return Ok(());
     }
     if arr.len() == 2 && arr[0].is_number() && arr[1].is_number() {
-        let (lo, hi) = parse_bounds_pair(val, ctx)?;
+        let (lo, hi) = parse_bounds_pair(val, format_args!("{ctx}"))?;
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
             return Err(format!("{ctx}: require finite lo < hi (got [{lo}, {hi}])"));
         }
@@ -1957,7 +1977,7 @@ pub(super) fn parse_fit_ranges_spec(
     }
     let mut intervals = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
-        let (lo, hi) = parse_bounds_pair(item, &format!("{ctx}[{i}]"))?;
+        let (lo, hi) = parse_bounds_pair(item, format_args!("{ctx}[{i}]"))?;
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
             return Err(format!(
                 "{ctx}[{i}]: require finite lo < hi (got [{lo}, {hi}])"
@@ -1992,14 +2012,14 @@ pub(super) fn parse_sym_log_kappas(
                 .to_string();
             let lk = parse_finite_f64(
                 &pair[1],
-                &format!("process_norm '{owner}'.sym_log_kappas[{i}][1]"),
+                format_args!("process_norm '{owner}'.sym_log_kappas[{i}][1]"),
             )?;
             out.push((p, lk));
         } else if let Some(o) = item.as_object() {
             check_allowed_keys(
                 o,
                 &["param", "theta", "log_kappa", "kappa"],
-                &format!("process_norm '{owner}'.sym_log_kappas[{i}]"),
+                format_args!("process_norm '{owner}'.sym_log_kappas[{i}]"),
             )?;
             let p = opt_string(o, "param")?
                 .or_else(|| opt_string(o, "theta").ok().flatten())
@@ -2009,12 +2029,12 @@ pub(super) fn parse_sym_log_kappas(
             let lk = if let Some(v) = o.get("log_kappa") {
                 parse_finite_f64(
                     v,
-                    &format!("process_norm '{owner}'.sym_log_kappas[{i}].log_kappa"),
+                    format_args!("process_norm '{owner}'.sym_log_kappas[{i}].log_kappa"),
                 )?
             } else if let Some(v) = o.get("kappa") {
                 let k = parse_finite_f64(
                     v,
-                    &format!("process_norm '{owner}'.sym_log_kappas[{i}].kappa"),
+                    format_args!("process_norm '{owner}'.sym_log_kappas[{i}].kappa"),
                 )?;
                 if k <= 0.0 {
                     return Err(format!(
@@ -2060,11 +2080,11 @@ pub(super) fn parse_asym_log_kappas(
                 .to_string();
             let lo = parse_finite_f64(
                 &triple[1],
-                &format!("process_norm '{owner}'.asym_log_kappas[{i}][1]"),
+                format_args!("process_norm '{owner}'.asym_log_kappas[{i}][1]"),
             )?;
             let hi = parse_finite_f64(
                 &triple[2],
-                &format!("process_norm '{owner}'.asym_log_kappas[{i}][2]"),
+                format_args!("process_norm '{owner}'.asym_log_kappas[{i}][2]"),
             )?;
             out.push((p, lo, hi));
         } else if let Some(o) = item.as_object() {
@@ -2078,7 +2098,7 @@ pub(super) fn parse_asym_log_kappas(
                     "kappa_low",
                     "kappa_high",
                 ],
-                &format!("process_norm '{owner}'.asym_log_kappas[{i}]"),
+                format_args!("process_norm '{owner}'.asym_log_kappas[{i}]"),
             )?;
             let p = opt_string(o, "param")?
                 .or_else(|| opt_string(o, "theta").ok().flatten())
@@ -2089,12 +2109,12 @@ pub(super) fn parse_asym_log_kappas(
                 (o.get("log_kappa_low"), o.get("log_kappa_high"))
             {
                 (
-                    parse_finite_f64(lv, &format!("process_norm '{owner}'.log_kappa_low"))?,
-                    parse_finite_f64(hv, &format!("process_norm '{owner}'.log_kappa_high"))?,
+                    parse_finite_f64(lv, format_args!("process_norm '{owner}'.log_kappa_low"))?,
+                    parse_finite_f64(hv, format_args!("process_norm '{owner}'.log_kappa_high"))?,
                 )
             } else if let (Some(lv), Some(hv)) = (o.get("kappa_low"), o.get("kappa_high")) {
-                let kl = parse_finite_f64(lv, &format!("process_norm '{owner}'.kappa_low"))?;
-                let kh = parse_finite_f64(hv, &format!("process_norm '{owner}'.kappa_high"))?;
+                let kl = parse_finite_f64(lv, format_args!("process_norm '{owner}'.kappa_low"))?;
+                let kh = parse_finite_f64(hv, format_args!("process_norm '{owner}'.kappa_high"))?;
                 if kl <= 0.0 || kh <= 0.0 {
                     return Err(format!(
                         "process_norm '{owner}': kappa_low and kappa_high must be > 0"
@@ -2124,17 +2144,17 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
     let obj = val
         .as_object()
         .ok_or_else(|| "[[pdf]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[pdf]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[pdf]]"))?;
     if graph.pdfs.contains_key(&name) {
         return Err(format!("duplicate pdf '{name}'"));
     }
-    let raw_kind = req_nonempty_string(obj, "kind", &format!("pdf '{name}'"))?;
+    let raw_kind = req_nonempty_string(obj, "kind", format_args!("pdf '{name}'"))?;
     let pdf_kind = PdfKind::from_toml_kind(&raw_kind)
         .ok_or_else(|| format!("pdf '{name}': unsupported pdf kind '{raw_kind}'"))?;
     check_allowed_keys(
         obj,
         &pdf_kind.spec().toml_allowed_keys.iter().collect::<Vec<_>>(),
-        &format!("{} pdf '{name}'", pdf_kind.spec().toml_kind),
+        format_args!("{} pdf '{name}'", pdf_kind.spec().toml_kind),
     )?;
 
     let pdf = parse_decl_pdf_by_kind(pdf_kind, &name, obj, graph)?;
@@ -2175,14 +2195,14 @@ fn parse_decl_pdf_by_kind(
         }),
         PdfKind::Poisson => {
             let no_rounding = match obj.get("no_rounding") {
-                Some(v) => parse_bool(v, &format!("poisson pdf '{name}'.no_rounding"))?,
+                Some(v) => parse_bool(v, format_args!("poisson pdf '{name}'.no_rounding"))?,
                 None => match obj.get("integer") {
-                    Some(v) => !parse_bool(v, &format!("poisson pdf '{name}'.integer"))?,
+                    Some(v) => !parse_bool(v, format_args!("poisson pdf '{name}'.integer"))?,
                     None => false,
                 },
             };
             let protect_negative = match obj.get("protect_negative") {
-                Some(v) => parse_bool(v, &format!("poisson pdf '{name}'.protect_negative"))?,
+                Some(v) => parse_bool(v, format_args!("poisson pdf '{name}'.protect_negative"))?,
                 None => false,
             };
             Ok(RooPdfDef::Poisson {
@@ -2200,12 +2220,12 @@ fn parse_decl_pdf_by_kind(
         }),
         PdfKind::Uniform => {
             let observables = if let Some(v) = obj.get("observables") {
-                parse_string_list(v, &format!("uniform pdf '{name}'.observables"))?
+                parse_string_list(v, format_args!("uniform pdf '{name}'.observables"))?
             } else if let Some(v) = obj.get("x") {
                 if let Some(s) = v.as_str() {
                     vec![s.to_string()]
                 } else {
-                    parse_string_list(v, &format!("uniform pdf '{name}'.x"))?
+                    parse_string_list(v, format_args!("uniform pdf '{name}'.x"))?
                 }
             } else if let Some(s) = opt_string(obj, "observable")? {
                 vec![s]
@@ -2226,7 +2246,7 @@ fn parse_decl_pdf_by_kind(
         PdfKind::DoubleCrystalBall => {
             let sigma_r = match obj.get("sigma_r").or_else(|| obj.get("sigma_R")) {
                 Some(v) if !v.is_null() => {
-                    Some(resolve_real_ref(v, &format!("{name}_sigma_r"), graph)?)
+                    Some(resolve_real_ref(v, format_args!("{name}_sigma_r"), graph)?)
                 }
                 _ => None,
             };
@@ -2277,8 +2297,8 @@ fn parse_decl_pdf_by_kind(
         }),
         PdfKind::Argus => {
             let p = match obj.get("p").or_else(|| obj.get("power")) {
-                Some(v) => resolve_real_ref(v, &format!("{name}_p"), graph)?,
-                None => alloc_const_ref(0.5, &format!("{name}_p"), graph),
+                Some(v) => resolve_real_ref(v, format_args!("{name}_p"), graph)?,
+                None => alloc_const_ref(0.5, format_args!("{name}_p"), graph),
             };
             Ok(RooPdfDef::Argus {
                 x: req_arg_field(obj, &["x", "m", "mass"], name, "x", graph)?,
@@ -2289,7 +2309,7 @@ fn parse_decl_pdf_by_kind(
         }
         PdfKind::Exponential => {
             let negate = match obj.get("negate") {
-                Some(v) => parse_bool(v, &format!("pdf '{name}'.negate"))?,
+                Some(v) => parse_bool(v, format_args!("pdf '{name}'.negate"))?,
                 None => false,
             };
             Ok(RooPdfDef::Exponential {
@@ -2326,7 +2346,7 @@ fn parse_decl_pdf_by_kind(
         }
         PdfKind::Dijet => {
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
-            let sqrt_s = req_f64_field(obj, "sqrt_s", &format!("dijet pdf '{name}'"))?;
+            let sqrt_s = req_f64_field(obj, "sqrt_s", format_args!("dijet pdf '{name}'"))?;
             if sqrt_s <= 0.0 {
                 return Err(format!(
                     "dijet pdf '{name}': sqrt_s must be > 0 (got {sqrt_s})"
@@ -2336,7 +2356,7 @@ fn parse_decl_pdf_by_kind(
                 .get("params")
                 .or_else(|| obj.get("coeffs"))
                 .ok_or_else(|| format!("dijet pdf '{name}' missing 'params'"))?;
-            let params = resolve_real_ref_list(params_val, &format!("{name}_p"), graph)?;
+            let params = resolve_real_ref_list(params_val, format_args!("{name}_p"), graph)?;
             if params.is_empty() {
                 return Err(format!("dijet pdf '{name}': 'params' cannot be empty"));
             }
@@ -2348,28 +2368,28 @@ fn parse_decl_pdf_by_kind(
                 .get("coeffs")
                 .or_else(|| obj.get("coefficients"))
                 .ok_or_else(|| format!("bernstein pdf '{name}' missing 'coeffs'"))?;
-            let coeffs = resolve_real_ref_list(coeffs_val, &format!("{name}_c"), graph)?;
+            let coeffs = resolve_real_ref_list(coeffs_val, format_args!("{name}_c"), graph)?;
             if coeffs.is_empty() {
                 return Err(format!("bernstein pdf '{name}': 'coeffs' cannot be empty"));
             }
             let xmin = match obj.get("xmin") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("pdf '{name}'.xmin"))?)
+                    Some(parse_finite_f64(v, format_args!("pdf '{name}'.xmin"))?)
                 }
                 _ => None,
             };
             let xmax = match obj.get("xmax") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("pdf '{name}'.xmax"))?)
+                    Some(parse_finite_f64(v, format_args!("pdf '{name}'.xmax"))?)
                 }
                 _ => None,
             };
             let squared = match obj.get("squared") {
-                Some(v) => parse_bool(v, &format!("pdf '{name}'.squared"))?,
+                Some(v) => parse_bool(v, format_args!("pdf '{name}'.squared"))?,
                 None => false,
             };
             let implicit_c0 = match obj.get("implicit_c0") {
-                Some(v) => parse_bool(v, &format!("pdf '{name}'.implicit_c0"))?,
+                Some(v) => parse_bool(v, format_args!("pdf '{name}'.implicit_c0"))?,
                 None => false,
             };
             Ok(RooPdfDef::Bernstein {
@@ -2387,7 +2407,7 @@ fn parse_decl_pdf_by_kind(
                 .get("coeffs")
                 .or_else(|| obj.get("coefficients"))
                 .ok_or_else(|| format!("chebychev pdf '{name}' missing 'coeffs'"))?;
-            let coeffs = resolve_real_ref_list(coeffs_val, &format!("{name}_c"), graph)?;
+            let coeffs = resolve_real_ref_list(coeffs_val, format_args!("{name}_c"), graph)?;
             Ok(RooPdfDef::Chebychev { x, coeffs })
         }
         PdfKind::Polynomial => {
@@ -2396,9 +2416,9 @@ fn parse_decl_pdf_by_kind(
                 .get("coeffs")
                 .or_else(|| obj.get("coefficients"))
                 .ok_or_else(|| format!("polynomial pdf '{name}' missing 'coeffs'"))?;
-            let coeffs = resolve_real_ref_list(coeffs_val, &format!("{name}_c"), graph)?;
+            let coeffs = resolve_real_ref_list(coeffs_val, format_args!("{name}_c"), graph)?;
             let lowest_order = match obj.get("lowest_order") {
-                Some(v) => parse_i32(v, &format!("pdf '{name}'.lowest_order"))?,
+                Some(v) => parse_i32(v, format_args!("pdf '{name}'.lowest_order"))?,
                 None => 1,
             };
             Ok(RooPdfDef::Polynomial {
@@ -2417,12 +2437,13 @@ fn parse_decl_pdf_by_kind(
                 .or_else(|| obj.get("args"))
                 .or_else(|| obj.get("vars"))
             {
-                Some(v) => Some(resolve_real_ref_list(v, &format!("{name}_dep"), graph)?),
+                Some(v) => Some(resolve_real_ref_list(v, format_args!("{name}_dep"), graph)?),
                 None => None,
             };
             let (formula, dependents) = rewrite_named_formula(name, &raw_expr, explicit_deps)?;
             if let Some(obs_val) = obj.get("observables") {
-                let obs = parse_string_list(obs_val, &format!("generic pdf '{name}'.observables"))?;
+                let obs =
+                    parse_string_list(obs_val, format_args!("generic pdf '{name}'.observables"))?;
                 for o in obs {
                     if !dependents.iter().any(|d| d == &o) {
                         return Err(format!(
@@ -2438,7 +2459,7 @@ fn parse_decl_pdf_by_kind(
         }
         PdfKind::HistPdf => {
             let observables = if let Some(v) = obj.get("observables") {
-                parse_string_list(v, &format!("hist pdf '{name}'.observables"))?
+                parse_string_list(v, format_args!("hist pdf '{name}'.observables"))?
             } else if let Some(s) =
                 opt_string(obj, "observable")?.or_else(|| opt_string(obj, "x").ok().flatten())
             {
@@ -2451,7 +2472,7 @@ fn parse_decl_pdf_by_kind(
                 .or_else(|| opt_string(obj, "data").ok().flatten())
                 .ok_or_else(|| format!("hist pdf '{name}' missing 'data_hist'"))?;
             let interpolation_order = match obj.get("interpolation_order") {
-                Some(v) => parse_i32(v, &format!("hist pdf '{name}'.interpolation_order"))?,
+                Some(v) => parse_i32(v, format_args!("hist pdf '{name}'.interpolation_order"))?,
                 None => 0,
             };
             Ok(RooPdfDef::HistPdf {
@@ -2461,17 +2482,19 @@ fn parse_decl_pdf_by_kind(
             })
         }
         PdfKind::ParametricShapeBinPdf => {
-            let inner = req_nonempty_string(obj, "pdf", &format!("parametric_shape_bin '{name}'"))?;
+            let inner =
+                req_nonempty_string(obj, "pdf", format_args!("parametric_shape_bin '{name}'"))?;
             let observable = opt_string(obj, "observable")?
                 .or_else(|| opt_string(obj, "x").ok().flatten())
                 .ok_or_else(|| {
                     format!("parametric_shape_bin pdf '{name}' missing 'observable' (or 'x')")
                 })?;
             let bin_edges = if let Some(v) = obj.get("bin_edges").or_else(|| obj.get("edges")) {
-                let edges = parse_f64_list(v, &format!("parametric_shape_bin '{name}'.bin_edges"))?;
+                let edges =
+                    parse_f64_list(v, format_args!("parametric_shape_bin '{name}'.bin_edges"))?;
                 validate_strictly_increasing(
                     &edges,
-                    &format!("parametric_shape_bin '{name}'.bin_edges"),
+                    format_args!("parametric_shape_bin '{name}'.bin_edges"),
                 )?;
                 edges
             } else if let Some(var) = graph.variables.get(&observable) {
@@ -2499,7 +2522,7 @@ fn parse_decl_pdf_by_kind(
                 .get("pdfs")
                 .or_else(|| obj.get("summands"))
                 .ok_or_else(|| format!("add pdf '{name}' missing 'pdfs'"))?;
-            let pdfs = parse_string_list(pdfs_val, &format!("add pdf '{name}'.pdfs"))?;
+            let pdfs = parse_string_list(pdfs_val, format_args!("add pdf '{name}'.pdfs"))?;
             if pdfs.is_empty() {
                 return Err(format!("add pdf '{name}': 'pdfs' cannot be empty"));
             }
@@ -2510,15 +2533,15 @@ fn parse_decl_pdf_by_kind(
                 .or_else(|| obj.get("yields"))
                 .or_else(|| obj.get("fractions"));
             let coeffs = match coeffs_val {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let recursive = match obj.get("recursive") {
-                Some(v) => parse_bool(v, &format!("add pdf '{name}'.recursive"))?,
+                Some(v) => parse_bool(v, format_args!("add pdf '{name}'.recursive"))?,
                 None => false,
             };
             let extended = match obj.get("extended") {
-                Some(v) => parse_bool(v, &format!("add pdf '{name}'.extended"))?,
+                Some(v) => parse_bool(v, format_args!("add pdf '{name}'.extended"))?,
                 None => {
                     used_yields_key
                         || coeffs.is_empty()
@@ -2536,7 +2559,7 @@ fn parse_decl_pdf_by_kind(
             })
         }
         PdfKind::ExtendPdf => {
-            let inner = req_nonempty_string(obj, "pdf", &format!("extend pdf '{name}'"))?;
+            let inner = req_nonempty_string(obj, "pdf", format_args!("extend pdf '{name}'"))?;
             let norm = req_arg_field(obj, &["norm", "yield", "n"], name, "norm", graph)?;
             let range_name = opt_string(obj, "range_name")?.filter(|s| !s.is_empty());
             Ok(RooPdfDef::ExtendPdf {
@@ -2550,7 +2573,7 @@ fn parse_decl_pdf_by_kind(
                 .get("pdfs")
                 .or_else(|| obj.get("factors"))
                 .ok_or_else(|| format!("prod pdf '{name}' missing 'pdfs'"))?;
-            let pdfs = parse_string_list(pdfs_val, &format!("prod pdf '{name}'.pdfs"))?;
+            let pdfs = parse_string_list(pdfs_val, format_args!("prod pdf '{name}'.pdfs"))?;
             if pdfs.is_empty() {
                 return Err(format!("prod pdf '{name}': 'pdfs' cannot be empty"));
             }
@@ -2589,7 +2612,7 @@ fn parse_decl_pdf_by_kind(
             let pdfs_val = obj
                 .get("pdfs")
                 .ok_or_else(|| format!("multi_pdf '{name}' missing 'pdfs'"))?;
-            let pdfs = parse_string_list(pdfs_val, &format!("multi_pdf '{name}'.pdfs"))?;
+            let pdfs = parse_string_list(pdfs_val, format_args!("multi_pdf '{name}'.pdfs"))?;
             if pdfs.is_empty() {
                 return Err(format!("multi_pdf '{name}': 'pdfs' cannot be empty"));
             }
@@ -2598,7 +2621,7 @@ fn parse_decl_pdf_by_kind(
                 .or_else(|| obj.get("c_factor"))
                 .or_else(|| obj.get("penalty"))
             {
-                Some(v) => parse_finite_f64(v, &format!("multi_pdf '{name}'.correction"))?,
+                Some(v) => parse_finite_f64(v, format_args!("multi_pdf '{name}'.correction"))?,
                 None => 0.5,
             };
             let per_pdf_corrections = match obj
@@ -2608,7 +2631,7 @@ fn parse_decl_pdf_by_kind(
             {
                 Some(v) => {
                     let vals =
-                        parse_f64_list(v, &format!("multi_pdf '{name}'.per_pdf_corrections"))?;
+                        parse_f64_list(v, format_args!("multi_pdf '{name}'.per_pdf_corrections"))?;
                     if !vals.is_empty() && vals.len() != pdfs.len() {
                         return Err(format!(
                             "multi_pdf '{name}': per_pdf_corrections length {} != pdfs length {}",
@@ -2633,22 +2656,24 @@ fn parse_decl_pdf_by_kind(
             let pv = obj
                 .get("pars")
                 .ok_or_else(|| format!("parametric_hist pdf '{name}' missing 'pars'"))?;
-            let pars = resolve_real_ref_list(pv, &format!("{name}_par"), graph)?;
+            let pars = resolve_real_ref_list(pv, format_args!("{name}_par"), graph)?;
             let bin_edges = match obj.get("bin_edges").or_else(|| obj.get("edges")) {
-                Some(v) => parse_f64_list(v, &format!("parametric_hist '{name}'.bin_edges"))?,
+                Some(v) => parse_f64_list(v, format_args!("parametric_hist '{name}'.bin_edges"))?,
                 None => Vec::new(),
             };
             let morph_coeffs = match obj.get("morph_coeffs") {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_mc"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_mc"), graph)?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
-                Some(v) => parse_finite_f64(v, &format!("parametric_hist '{name}'.smooth_region"))?,
+                Some(v) => {
+                    parse_finite_f64(v, format_args!("parametric_hist '{name}'.smooth_region"))?
+                }
                 None => 1.0,
             };
             let ctx = format!("parametric_hist '{name}'");
-            let morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let morph_diffs = parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let morph_sums = parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::ParametricHist {
                 x,
                 pars,
@@ -2664,17 +2689,17 @@ fn parse_decl_pdf_by_kind(
                 .get("funcs")
                 .or_else(|| obj.get("samples"))
                 .ok_or_else(|| format!("real_sum pdf '{name}' missing 'funcs'"))?;
-            let funcs = parse_string_list(fv, &format!("real_sum pdf '{name}'.funcs"))?;
+            let funcs = parse_string_list(fv, format_args!("real_sum pdf '{name}'.funcs"))?;
             let coeffs = match obj.get("coeffs").or_else(|| obj.get("coefficients")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let extended = match obj.get("extended") {
-                Some(v) => parse_bool(v, &format!("real_sum pdf '{name}'.extended"))?,
+                Some(v) => parse_bool(v, format_args!("real_sum pdf '{name}'.extended"))?,
                 None => false,
             };
             let do_floor = match obj.get("do_floor") {
-                Some(v) => parse_bool(v, &format!("real_sum pdf '{name}'.do_floor"))?,
+                Some(v) => parse_bool(v, format_args!("real_sum pdf '{name}'.do_floor"))?,
                 None => false,
             };
             Ok(RooPdfDef::RealSumPdf {
@@ -2693,17 +2718,17 @@ fn parse_decl_pdf_by_kind(
                 .or_else(|| opt_string(obj, "resolution").ok().flatten())
                 .ok_or_else(|| format!("fft_conv pdf '{name}' missing 'pdf2' (or 'resolution')"))?;
             let buffer_fraction = match obj.get("buffer_fraction").or_else(|| obj.get("buf_frac")) {
-                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.buffer_fraction"))?,
+                Some(v) => parse_finite_f64(v, format_args!("fft_conv '{name}'.buffer_fraction"))?,
                 None => crate::pdfs::DEFAULT_BUFFER_FRACTION,
             };
             let buffer_strategy = match obj.get("buffer_strategy").or_else(|| obj.get("buf_strat"))
             {
-                Some(v) => parse_i32(v, &format!("fft_conv '{name}'.buffer_strategy"))?,
+                Some(v) => parse_i32(v, format_args!("fft_conv '{name}'.buffer_strategy"))?,
                 None => 0,
             };
             let n_bins = match obj.get("n_bins").or_else(|| obj.get("bins")) {
                 Some(v) if !v.is_null() => {
-                    let raw = parse_i32(v, &format!("fft_conv '{name}'.n_bins"))?;
+                    let raw = parse_i32(v, format_args!("fft_conv '{name}'.n_bins"))?;
                     let nb = usize::try_from(raw)
                         .map_err(|_| format!("fft_conv '{name}'.n_bins must be >= 0"))?;
                     Some(crate::pdfs::normalize_fft_bins(nb)?)
@@ -2711,15 +2736,15 @@ fn parse_decl_pdf_by_kind(
                 _ => None,
             };
             let shift1 = match obj.get("shift1") {
-                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.shift1"))?,
+                Some(v) => parse_finite_f64(v, format_args!("fft_conv '{name}'.shift1"))?,
                 None => 0.0,
             };
             let shift2 = match obj.get("shift2") {
-                Some(v) => parse_finite_f64(v, &format!("fft_conv '{name}'.shift2"))?,
+                Some(v) => parse_finite_f64(v, format_args!("fft_conv '{name}'.shift2"))?,
                 None => 0.0,
             };
             let cache_obs = match obj.get("cache_obs") {
-                Some(v) => parse_string_list(v, &format!("fft_conv '{name}'.cache_obs"))?,
+                Some(v) => parse_string_list(v, format_args!("fft_conv '{name}'.cache_obs"))?,
                 None => Vec::new(),
             };
             Ok(RooPdfDef::FftConv {
@@ -2738,57 +2763,63 @@ fn parse_decl_pdf_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let y = req_arg_field(obj, &["y"], name, "y", graph)?;
             let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
-                Some(v) => {
-                    parse_string_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.funcs"))?
-                }
+                Some(v) => parse_string_list(
+                    v,
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.funcs"),
+                )?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
                 Some(v) => parse_finite_f64(
                     v,
-                    &format!("fast_vertical_interp_hist_2d '{name}'.smooth_region"),
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.smooth_region"),
                 )?,
                 None => 1.0,
             };
             let smooth_algo = match obj.get("smooth_algo") {
                 Some(v) => parse_i32(
                     v,
-                    &format!("fast_vertical_interp_hist_2d '{name}'.smooth_algo"),
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.smooth_algo"),
                 )?,
                 None => 1,
             };
             let conditional = match obj.get("conditional") {
                 Some(v) => parse_bool(
                     v,
-                    &format!("fast_vertical_interp_hist_2d '{name}'.conditional"),
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.conditional"),
                 )?,
                 None => false,
             };
             let inline_x_edges = match obj.get("x_edges") {
-                Some(v) => {
-                    parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.x_edges"))?
-                }
+                Some(v) => parse_f64_list(
+                    v,
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.x_edges"),
+                )?,
                 None => Vec::new(),
             };
             let inline_y_edges = match obj.get("y_edges") {
-                Some(v) => {
-                    parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.y_edges"))?
-                }
+                Some(v) => parse_f64_list(
+                    v,
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.y_edges"),
+                )?,
                 None => Vec::new(),
             };
             let inline_nominal = match obj.get("nominal") {
-                Some(v) => {
-                    parse_f64_list(v, &format!("fast_vertical_interp_hist_2d '{name}'.nominal"))?
-                }
+                Some(v) => parse_f64_list(
+                    v,
+                    format_args!("fast_vertical_interp_hist_2d '{name}'.nominal"),
+                )?,
                 None => Vec::new(),
             };
             let ctx = format!("fast_vertical_interp_hist_2d '{name}'");
-            let inline_morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let inline_morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let inline_morph_diffs =
+                parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let inline_morph_sums =
+                parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::FastVerticalInterpHistPdf2D {
                 x,
                 y,
@@ -2810,9 +2841,11 @@ fn parse_decl_pdf_by_kind(
             let opt_arg =
                 |key: &str, graph: &mut RooWorkspaceGraph| -> Result<Option<String>, String> {
                     match obj.get(key) {
-                        Some(v) if !v.is_null() => {
-                            Ok(Some(resolve_real_ref(v, &format!("{name}_{key}"), graph)?))
-                        }
+                        Some(v) if !v.is_null() => Ok(Some(resolve_real_ref(
+                            v,
+                            format_args!("{name}_{key}"),
+                            graph,
+                        )?)),
                         _ => Ok(None),
                     }
                 };
@@ -2821,18 +2854,18 @@ fn parse_decl_pdf_by_kind(
             let m = opt_arg("m", graph)?;
             let w = opt_arg("w", graph)?;
             let bern_coeffs = match obj.get("bern_coeffs").or_else(|| obj.get("coefficients")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_bc"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_bc"), graph)?,
                 None => Vec::new(),
             };
             let xmin = match obj.get("xmin") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("mod_z '{name}'.xmin"))?)
+                    Some(parse_finite_f64(v, format_args!("mod_z '{name}'.xmin"))?)
                 }
                 _ => None,
             };
             let xmax = match obj.get("xmax") {
                 Some(v) if !v.is_null() => {
-                    Some(parse_finite_f64(v, &format!("mod_z '{name}'.xmax"))?)
+                    Some(parse_finite_f64(v, format_args!("mod_z '{name}'.xmax"))?)
                 }
                 _ => None,
             };
@@ -2854,11 +2887,13 @@ fn parse_decl_pdf_by_kind(
             let a2 = req_arg_field(obj, &["a2"], name, "a2", graph)?;
             let f = req_arg_field(obj, &["f", "frac", "fraction"], name, "f", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("sum_two_exp '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("sum_two_exp '{name}'.offset"))?,
                 None => true,
             };
             Ok(RooPdfDef::SumTwoExp {
@@ -2880,7 +2915,7 @@ fn parse_decl_pdf_by_kind(
             {
                 Some(v) => parse_bool(
                     v,
-                    &format!("lognormal '{name}'.use_standard_parametrization"),
+                    format_args!("lognormal '{name}'.use_standard_parametrization"),
                 )?,
                 None => false,
             };
@@ -2901,7 +2936,7 @@ fn parse_decl_pdf_by_kind(
             let mass_threshold = match obj.get("mass_threshold") {
                 Some(v) if !v.is_null() => Some(parse_finite_f64(
                     v,
-                    &format!("johnson '{name}'.mass_threshold"),
+                    format_args!("johnson '{name}'.mass_threshold"),
                 )?),
                 _ => None,
             };
@@ -2918,11 +2953,13 @@ fn parse_decl_pdf_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let a1 = req_arg_field(obj, &["a1", "lambda", "c"], name, "a1", graph)?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("exp_pdf '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("exp_pdf '{name}'.offset"))?,
                 None => false,
             };
             Ok(RooPdfDef::ExpPdf { x, a1, m, offset })
@@ -2937,11 +2974,13 @@ fn parse_decl_pdf_by_kind(
                 graph,
             )?;
             let m = match obj.get("m") {
-                Some(v) if !v.is_null() => Some(resolve_real_ref(v, &format!("{name}_m"), graph)?),
+                Some(v) if !v.is_null() => {
+                    Some(resolve_real_ref(v, format_args!("{name}_m"), graph)?)
+                }
                 _ => None,
             };
             let offset = match obj.get("offset") {
-                Some(v) => parse_bool(v, &format!("power_law_pdf '{name}'.offset"))?,
+                Some(v) => parse_bool(v, format_args!("power_law_pdf '{name}'.offset"))?,
                 None => false,
             };
             Ok(RooPdfDef::PowerLawPdf {
@@ -2955,31 +2994,33 @@ fn parse_decl_pdf_by_kind(
             let x = req_arg_field(obj, &["x"], name, "x", graph)?;
             let ctx = format!("fast_vertical_interp_hist '{name}'");
             let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let funcs = match obj.get("funcs").or_else(|| obj.get("pdfs")) {
-                Some(v) => parse_string_list(v, &format!("{ctx}.funcs"))?,
+                Some(v) => parse_string_list(v, format_args!("{ctx}.funcs"))?,
                 None => Vec::new(),
             };
             let smooth_region = match obj.get("smooth_region") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.smooth_region"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.smooth_region"))?,
                 None => 1.0,
             };
             let smooth_algo = match obj.get("smooth_algo") {
-                Some(v) => parse_i32(v, &format!("{ctx}.smooth_algo"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.smooth_algo"))?,
                 None => 1,
             };
             let inline_edges = match obj.get("edges").or_else(|| obj.get("bin_edges")) {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.edges"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.edges"))?,
                 None => Vec::new(),
             };
             let inline_nominal = match obj.get("nominal") {
-                Some(v) => parse_f64_list(v, &format!("{ctx}.nominal"))?,
+                Some(v) => parse_f64_list(v, format_args!("{ctx}.nominal"))?,
                 None => Vec::new(),
             };
-            let inline_morph_diffs = parse_nested_f64_list(obj, "morph_diffs", &ctx)?;
-            let inline_morph_sums = parse_nested_f64_list(obj, "morph_sums", &ctx)?;
+            let inline_morph_diffs =
+                parse_nested_f64_list(obj, "morph_diffs", format_args!("{ctx}"))?;
+            let inline_morph_sums =
+                parse_nested_f64_list(obj, "morph_sums", format_args!("{ctx}"))?;
             Ok(RooPdfDef::FastVerticalInterpHistPdf {
                 x,
                 coefs,
@@ -2998,29 +3039,29 @@ fn parse_decl_pdf_by_kind(
                 .get("funcs")
                 .or_else(|| obj.get("pdfs"))
                 .ok_or_else(|| format!("{ctx} missing 'funcs'"))?;
-            let funcs = parse_string_list(fv, &format!("{ctx}.funcs"))?;
+            let funcs = parse_string_list(fv, format_args!("{ctx}.funcs"))?;
             let coefs = match obj.get("coefs").or_else(|| obj.get("coeffs")) {
-                Some(v) => resolve_real_ref_list(v, &format!("{name}_c"), graph)?,
+                Some(v) => resolve_real_ref_list(v, format_args!("{name}_c"), graph)?,
                 None => Vec::new(),
             };
             let quadratic_region = match obj
                 .get("quadratic_region")
                 .or_else(|| obj.get("smooth_region"))
             {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.quadratic_region"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.quadratic_region"))?,
                 None => 1.0,
             };
             let quadratic_algo = match obj.get("quadratic_algo").or_else(|| obj.get("smooth_algo"))
             {
-                Some(v) => parse_i32(v, &format!("{ctx}.quadratic_algo"))?,
+                Some(v) => parse_i32(v, format_args!("{ctx}.quadratic_algo"))?,
                 None => 0,
             };
             let pdf_floor = match obj.get("pdf_floor") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.pdf_floor"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.pdf_floor"))?,
                 None => 1e-10,
             };
             let integral_floor = match obj.get("integral_floor") {
-                Some(v) => parse_finite_f64(v, &format!("{ctx}.integral_floor"))?,
+                Some(v) => parse_finite_f64(v, format_args!("{ctx}.integral_floor"))?,
                 None => 1e-10,
             };
             Ok(RooPdfDef::VerticalInterpPdf {
@@ -3038,19 +3079,19 @@ fn parse_decl_pdf_by_kind(
                 .get("x")
                 .or_else(|| obj.get("vars"))
                 .ok_or_else(|| format!("{ctx} missing 'x'"))?;
-            let x = resolve_real_ref_list(xv, &format!("{name}_x"), graph)?;
+            let x = resolve_real_ref_list(xv, format_args!("{name}_x"), graph)?;
             let mv = obj
                 .get("mu")
                 .or_else(|| obj.get("mean"))
                 .or_else(|| obj.get("means"))
                 .ok_or_else(|| format!("{ctx} missing 'mu'"))?;
-            let mu = resolve_real_ref_list(mv, &format!("{name}_mu"), graph)?;
+            let mu = resolve_real_ref_list(mv, format_args!("{name}_mu"), graph)?;
             let cov = match obj.get("cov").or_else(|| obj.get("covariance")) {
-                Some(v) => parse_matrix_f64(v, &format!("{ctx}.cov"))?,
+                Some(v) => parse_matrix_f64(v, format_args!("{ctx}.cov"))?,
                 None => Vec::new(),
             };
             let precision = match obj.get("precision").or_else(|| obj.get("inv_cov")) {
-                Some(v) => parse_matrix_f64(v, &format!("{ctx}.precision"))?,
+                Some(v) => parse_matrix_f64(v, format_args!("{ctx}.precision"))?,
                 None => Vec::new(),
             };
             Ok(RooPdfDef::MultiVarGaussian {
@@ -3062,9 +3103,9 @@ fn parse_decl_pdf_by_kind(
         }
         PdfKind::Unsupported => {
             let class_name =
-                req_nonempty_string(obj, "class_name", &format!("unsupported pdf '{name}'"))?;
+                req_nonempty_string(obj, "class_name", format_args!("unsupported pdf '{name}'"))?;
             let servers = match obj.get("servers") {
-                Some(v) => parse_string_list(v, &format!("unsupported pdf '{name}'.servers"))?,
+                Some(v) => parse_string_list(v, format_args!("unsupported pdf '{name}'.servers"))?,
                 None => Vec::new(),
             };
             Ok(RooPdfDef::Unsupported {
@@ -4096,14 +4137,14 @@ pub(super) fn parse_sum_exp_terms(
                     "sum_exp pdf '{owner}': terms[{i}] must be [coeff, lambda]"
                 ));
             }
-            let c = resolve_real_ref(&pair[0], &format!("{owner}_c{i}"), graph)?;
-            let l = resolve_real_ref(&pair[1], &format!("{owner}_l{i}"), graph)?;
+            let c = resolve_real_ref(&pair[0], format_args!("{owner}_c{i}"), graph)?;
+            let l = resolve_real_ref(&pair[1], format_args!("{owner}_l{i}"), graph)?;
             out.push((c, l));
         } else if let Some(o) = item.as_object() {
             check_allowed_keys(
                 o,
                 &["coeff", "c", "lambda", "slope"],
-                &format!("sum_exp pdf '{owner}'.terms[{i}]"),
+                format_args!("sum_exp pdf '{owner}'.terms[{i}]"),
             )?;
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("sum_exp pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
@@ -4112,8 +4153,8 @@ pub(super) fn parse_sum_exp_terms(
                 .get("lambda")
                 .or_else(|| o.get("slope"))
                 .ok_or_else(|| format!("sum_exp pdf '{owner}': terms[{i}] missing 'lambda'"))?;
-            let c = resolve_real_ref(c_val, &format!("{owner}_c{i}"), graph)?;
-            let l = resolve_real_ref(l_val, &format!("{owner}_l{i}"), graph)?;
+            let c = resolve_real_ref(c_val, format_args!("{owner}_c{i}"), graph)?;
+            let l = resolve_real_ref(l_val, format_args!("{owner}_l{i}"), graph)?;
             out.push((c, l));
         } else {
             return Err(format!("sum_exp pdf '{owner}': invalid terms[{i}] entry"));
@@ -4138,14 +4179,14 @@ pub(super) fn parse_laurent_terms(
                     "laurent pdf '{owner}': terms[{i}] must be [coeff, power]"
                 ));
             }
-            let c = resolve_real_ref(&pair[0], &format!("{owner}_c{i}"), graph)?;
-            let p = parse_finite_f64(&pair[1], &format!("laurent '{owner}'.terms[{i}][1]"))?;
+            let c = resolve_real_ref(&pair[0], format_args!("{owner}_c{i}"), graph)?;
+            let p = parse_finite_f64(&pair[1], format_args!("laurent '{owner}'.terms[{i}][1]"))?;
             out.push((c, p));
         } else if let Some(o) = item.as_object() {
             check_allowed_keys(
                 o,
                 &["coeff", "c", "power", "p"],
-                &format!("laurent pdf '{owner}'.terms[{i}]"),
+                format_args!("laurent pdf '{owner}'.terms[{i}]"),
             )?;
             let c_val = o.get("coeff").or_else(|| o.get("c")).ok_or_else(|| {
                 format!("laurent pdf '{owner}': terms[{i}] missing 'coeff' / 'c'")
@@ -4154,8 +4195,8 @@ pub(super) fn parse_laurent_terms(
                 .get("power")
                 .or_else(|| o.get("p"))
                 .ok_or_else(|| format!("laurent pdf '{owner}': terms[{i}] missing 'power'"))?;
-            let c = resolve_real_ref(c_val, &format!("{owner}_c{i}"), graph)?;
-            let p = parse_finite_f64(p_val, &format!("laurent '{owner}'.terms[{i}].power"))?;
+            let c = resolve_real_ref(c_val, format_args!("{owner}_c{i}"), graph)?;
+            let p = parse_finite_f64(p_val, format_args!("laurent '{owner}'.terms[{i}].power"))?;
             out.push((c, p));
         } else {
             return Err(format!("laurent pdf '{owner}': invalid terms[{i}] entry"));
@@ -4173,7 +4214,7 @@ pub(super) fn parse_conditional_obs(
         for (pdf_name, obs_v) in map {
             let obs = parse_string_list(
                 obs_v,
-                &format!("prod pdf '{owner}'.conditional_obs.{pdf_name}"),
+                format_args!("prod pdf '{owner}'.conditional_obs.{pdf_name}"),
             )?;
             out.push((pdf_name.clone(), obs));
         }
@@ -4186,12 +4227,12 @@ pub(super) fn parse_conditional_obs(
                 check_allowed_keys(
                     o,
                     &["pdf", "observables", "obs"],
-                    &format!("prod pdf '{owner}'.conditional_obs[{i}]"),
+                    format_args!("prod pdf '{owner}'.conditional_obs[{i}]"),
                 )?;
                 let pdf = req_nonempty_string(
                     o,
                     "pdf",
-                    &format!("prod pdf '{owner}'.conditional_obs[{i}]"),
+                    format_args!("prod pdf '{owner}'.conditional_obs[{i}]"),
                 )?;
                 let obs_v = o
                     .get("observables")
@@ -4201,7 +4242,7 @@ pub(super) fn parse_conditional_obs(
                     })?;
                 let obs = parse_string_list(
                     obs_v,
-                    &format!("prod pdf '{owner}'.conditional_obs[{i}].observables"),
+                    format_args!("prod pdf '{owner}'.conditional_obs[{i}].observables"),
                 )?;
                 out.push((pdf, obs));
             } else if let Some(pair) = item.as_array() {
@@ -4218,7 +4259,7 @@ pub(super) fn parse_conditional_obs(
                     .to_string();
                 let obs = parse_string_list(
                     &pair[1],
-                    &format!("prod pdf '{owner}'.conditional_obs[{i}][1]"),
+                    format_args!("prod pdf '{owner}'.conditional_obs[{i}][1]"),
                 )?;
                 out.push((pdf, obs));
             } else {
@@ -4275,7 +4316,7 @@ pub(super) fn parse_channel_pdfs(
                 check_allowed_keys(
                     o,
                     &["channel", "label", "pdf"],
-                    &format!("simultaneous pdf '{owner}'.channels[{i}]"),
+                    format_args!("simultaneous pdf '{owner}'.channels[{i}]"),
                 )?;
                 let ch = opt_string(o, "channel")?
                     .or_else(|| opt_string(o, "label").ok().flatten())
@@ -4287,7 +4328,7 @@ pub(super) fn parse_channel_pdfs(
                 let pdf = req_nonempty_string(
                     o,
                     "pdf",
-                    &format!("simultaneous pdf '{owner}'.channels[{i}]"),
+                    format_args!("simultaneous pdf '{owner}'.channels[{i}]"),
                 )?;
                 (ch, pdf)
             } else {
@@ -4321,7 +4362,7 @@ fn parse_decl_dataset(
     let obj = val
         .as_object()
         .ok_or_else(|| "[[dataset]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[dataset]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[dataset]]"))?;
 
     // Mode 1: External ROOT TTree
     if let Some(root_rel) = opt_string(obj, "root_file")? {
@@ -4337,7 +4378,7 @@ fn parse_decl_dataset(
                 "cat_branches",
                 "weight_branch",
             ],
-            &format!("dataset '{name}'"),
+            format_args!("dataset '{name}'"),
         )?;
         return load_root_tree_dataset(&name, &root_rel, obj, base_dir);
     }
@@ -4356,7 +4397,7 @@ fn parse_decl_dataset(
                 "cat_columns",
                 "weight_column",
             ],
-            &format!("dataset '{name}'"),
+            format_args!("dataset '{name}'"),
         )?;
         let delim = parse_delimiter(obj, &csv_rel, ',')?;
         return load_csv_dataset(&name, &csv_rel, delim, obj, base_dir, graph);
@@ -4374,7 +4415,7 @@ fn parse_decl_dataset(
                 "cat_columns",
                 "weight_column",
             ],
-            &format!("dataset '{name}'"),
+            format_args!("dataset '{name}'"),
         )?;
         let delim = parse_delimiter(obj, &tsv_rel, '\t')?;
         return load_csv_dataset(&name, &tsv_rel, delim, obj, base_dir, graph);
@@ -4392,22 +4433,22 @@ fn parse_decl_dataset(
             "cat_columns",
             "weights",
         ],
-        &format!("dataset '{name}'"),
+        format_args!("dataset '{name}'"),
     )?;
     let (observables, columns) = if let Some(rows_val) = obj.get("rows") {
         let obs_val = obj
             .get("observables")
             .or_else(|| obj.get("columns"))
             .ok_or_else(|| format!("dataset '{name}' with 'rows' requires 'observables' list"))?;
-        let obs = parse_string_list(obs_val, &format!("dataset '{name}'.observables"))?;
-        let cols = parse_row_matrix(rows_val, obs.len(), &format!("dataset '{name}'.rows"))?;
+        let obs = parse_string_list(obs_val, format_args!("dataset '{name}'.observables"))?;
+        let cols = parse_row_matrix(rows_val, obs.len(), format_args!("dataset '{name}'.rows"))?;
         (obs, cols)
     } else if let Some(cols_val) = obj.get("columns") {
         let col_map = cols_val.as_object().ok_or_else(|| {
             format!("dataset '{name}': inline 'columns' must be a table/map of column -> [f64]")
         })?;
         let obs: Vec<String> = match obj.get("observables") {
-            Some(ov) => parse_string_list(ov, &format!("dataset '{name}'.observables"))?,
+            Some(ov) => parse_string_list(ov, format_args!("dataset '{name}'.observables"))?,
             None => col_map.keys().cloned().collect(),
         };
         let mut cols = Vec::with_capacity(obs.len());
@@ -4417,7 +4458,7 @@ fn parse_decl_dataset(
             })?;
             cols.push(parse_f64_list(
                 cv,
-                &format!("dataset '{name}'.columns.{o}"),
+                format_args!("dataset '{name}'.columns.{o}"),
             )?);
         }
         (obs, cols)
@@ -4436,7 +4477,9 @@ fn parse_decl_dataset(
     };
 
     let weights = match obj.get("weights") {
-        Some(v) if !v.is_null() => Some(parse_f64_list(v, &format!("dataset '{name}'.weights"))?),
+        Some(v) if !v.is_null() => {
+            Some(parse_f64_list(v, format_args!("dataset '{name}'.weights"))?)
+        }
         _ => None,
     };
 
@@ -4533,7 +4576,7 @@ pub(super) fn parse_inline_cat_columns(
             } else {
                 let idx = parse_i32(
                     item,
-                    &format!("dataset '{ds_name}'.category_columns.{cat_name}[{i}]"),
+                    format_args!("dataset '{ds_name}'.category_columns.{cat_name}[{i}]"),
                 )?;
                 if let Some(c) = cat_def {
                     if !c.states.iter().any(|(_, s_idx)| *s_idx == idx) {
@@ -4623,15 +4666,15 @@ pub(super) fn load_csv_dataset(
         .get("category_columns")
         .or_else(|| obj.get("cat_columns"))
     {
-        Some(v) => parse_column_mapping(v, &format!("dataset '{ds_name}'.category_columns"))?,
+        Some(v) => parse_column_mapping(v, format_args!("dataset '{ds_name}'.category_columns"))?,
         None => Vec::new(),
     };
     let cat_src_set: HashSet<&str> = cat_specs.iter().map(|(_, src)| src.as_str()).collect();
 
     let col_specs: Vec<(String, String)> = if let Some(cv) = obj.get("columns") {
-        let src_cols = parse_column_mapping(cv, &format!("dataset '{ds_name}'.columns"))?;
+        let src_cols = parse_column_mapping(cv, format_args!("dataset '{ds_name}'.columns"))?;
         if let Some(ov) = obj.get("observables") {
-            let obs_names = parse_string_list(ov, &format!("dataset '{ds_name}'.observables"))?;
+            let obs_names = parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?;
             if obs_names.len() != src_cols.len() {
                 return Err(format!(
                     "dataset '{ds_name}': observables length {} != columns length {}",
@@ -4647,7 +4690,7 @@ pub(super) fn load_csv_dataset(
             src_cols
         }
     } else if let Some(ov) = obj.get("observables") {
-        parse_string_list(ov, &format!("dataset '{ds_name}'.observables"))?
+        parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?
             .into_iter()
             .map(|n| (n.clone(), n))
             .collect()
@@ -4833,12 +4876,12 @@ pub(super) fn load_root_tree_dataset(
     base_dir: Option<&Path>,
 ) -> Result<RooDataSetDef, String> {
     let path = resolve_external_path(rel_path, base_dir);
-    let tree_path = req_nonempty_string(obj, "tree", &format!("dataset '{ds_name}'"))?;
+    let tree_path = req_nonempty_string(obj, "tree", format_args!("dataset '{ds_name}'"))?;
 
     let branch_specs: Vec<(String, String)> = if let Some(bv) = obj.get("branches") {
-        let raw = parse_column_mapping(bv, &format!("dataset '{ds_name}'.branches"))?;
+        let raw = parse_column_mapping(bv, format_args!("dataset '{ds_name}'.branches"))?;
         if let Some(ov) = obj.get("observables") {
-            let obs_names = parse_string_list(ov, &format!("dataset '{ds_name}'.observables"))?;
+            let obs_names = parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?;
             if obs_names.len() != raw.len() {
                 return Err(format!(
                     "dataset '{ds_name}': observables length {} != branches length {}",
@@ -4854,7 +4897,7 @@ pub(super) fn load_root_tree_dataset(
             raw
         }
     } else if let Some(ov) = obj.get("observables") {
-        parse_string_list(ov, &format!("dataset '{ds_name}'.observables"))?
+        parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?
             .into_iter()
             .map(|n| (n.clone(), n))
             .collect()
@@ -4868,7 +4911,7 @@ pub(super) fn load_root_tree_dataset(
         .get("category_branches")
         .or_else(|| obj.get("cat_branches"))
     {
-        Some(v) => parse_column_mapping(v, &format!("dataset '{ds_name}'.category_branches"))?,
+        Some(v) => parse_column_mapping(v, format_args!("dataset '{ds_name}'.category_branches"))?,
         None => Vec::new(),
     };
     let weight_branch = opt_string(obj, "weight_branch")?;
@@ -4957,7 +5000,10 @@ pub(super) fn load_root_tree_dataset(
     )
 }
 
-fn parse_column_mapping(val: &JsonValue, ctx: &str) -> Result<Vec<(String, String)>, String> {
+fn parse_column_mapping(
+    val: &JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<Vec<(String, String)>, String> {
     if let Some(arr) = val.as_array() {
         let mut out = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
@@ -4991,7 +5037,7 @@ fn parse_decl_data_hist(
     let obj = val
         .as_object()
         .ok_or_else(|| "[[data_hist]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[data_hist]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[data_hist]]"))?;
     check_allowed_keys(
         obj,
         &[
@@ -5010,10 +5056,10 @@ fn parse_decl_data_hist(
             "contents",
             "sumw2",
         ],
-        &format!("data_hist '{name}'"),
+        format_args!("data_hist '{name}'"),
     )?;
     let observables = if let Some(v) = obj.get("observables") {
-        parse_string_list(v, &format!("data_hist '{name}'.observables"))?
+        parse_string_list(v, format_args!("data_hist '{name}'.observables"))?
     } else if let Some(s) = opt_string(obj, "observable")? {
         vec![s]
     } else {
@@ -5046,8 +5092,8 @@ fn parse_decl_data_hist(
                     observables.len()
                 ));
             }
-            let e = parse_f64_list(e_val, &format!("data_hist '{name}'.edges"))?;
-            validate_strictly_increasing(&e, &format!("data_hist '{name}'.edges"))?;
+            let e = parse_f64_list(e_val, format_args!("data_hist '{name}'.edges"))?;
+            validate_strictly_increasing(&e, format_args!("data_hist '{name}'.edges"))?;
             vec![e]
         }
     } else if let Some(nb_val) = obj.get("nbins").or_else(|| obj.get("bins")) {
@@ -5056,16 +5102,16 @@ fn parse_decl_data_hist(
                 "data_hist '{name}': scalar 'nbins' only applies to 1D data_hist"
             ));
         }
-        let nbins = parse_usize(nb_val, &format!("data_hist '{name}'.nbins"))?;
+        let nbins = parse_usize(nb_val, format_args!("data_hist '{name}'.nbins"))?;
         if nbins == 0 {
             return Err(format!("data_hist '{name}': nbins must be >= 1"));
         }
         let (lo, hi) = if let Some(bv) = obj.get("bounds") {
-            parse_bounds_pair(bv, &format!("data_hist '{name}'.bounds"))?
+            parse_bounds_pair(bv, format_args!("data_hist '{name}'.bounds"))?
         } else if obj.contains_key("min") && obj.contains_key("max") {
             (
-                req_f64_field(obj, "min", &format!("data_hist '{name}'"))?,
-                req_f64_field(obj, "max", &format!("data_hist '{name}'"))?,
+                req_f64_field(obj, "min", format_args!("data_hist '{name}'"))?,
+                req_f64_field(obj, "max", format_args!("data_hist '{name}'"))?,
             )
         } else if let Some(v) = graph.variables.get(&observables[0]) {
             (v.min, v.max)
@@ -5109,7 +5155,7 @@ fn parse_decl_data_hist(
 
     let mut expected_bins: usize = 1;
     for (obs, edges) in observables.iter().zip(bin_edges.iter()) {
-        validate_strictly_increasing(edges, &format!("data_hist '{name}' edges({obs})"))?;
+        validate_strictly_increasing(edges, format_args!("data_hist '{name}' edges({obs})"))?;
         if let Some(v) = graph.variables.get(obs) {
             if v.min.is_finite()
                 && v.max.is_finite()
@@ -5138,7 +5184,7 @@ fn parse_decl_data_hist(
         .or_else(|| obj.get("weights"))
         .or_else(|| obj.get("contents"))
         .ok_or_else(|| format!("data_hist '{name}' missing 'counts' (or 'weights')"))?;
-    let weights = parse_f64_list(weights_val, &format!("data_hist '{name}'.counts"))?;
+    let weights = parse_f64_list(weights_val, format_args!("data_hist '{name}'.counts"))?;
     if weights.len() != expected_bins {
         return Err(format!(
             "data_hist '{name}': counts length {} does not match product of bin counts {expected_bins}",
@@ -5148,7 +5194,7 @@ fn parse_decl_data_hist(
 
     let sumw2 = match obj.get("sumw2") {
         Some(v) if !v.is_null() => {
-            let s = parse_f64_list(v, &format!("data_hist '{name}'.sumw2"))?;
+            let s = parse_f64_list(v, format_args!("data_hist '{name}'.sumw2"))?;
             if s.len() != weights.len() {
                 return Err(format!(
                     "data_hist '{name}': sumw2 length {} != counts length {}",
@@ -5188,8 +5234,8 @@ fn parse_nested_edges(
     }
     let mut out = Vec::with_capacity(outer.len());
     for (d, item) in outer.iter().enumerate() {
-        let edges = parse_f64_list(item, &format!("{ctx}[{d}]"))?;
-        validate_strictly_increasing(&edges, &format!("{ctx}[{d}]"))?;
+        let edges = parse_f64_list(item, format_args!("{ctx}[{d}]"))?;
+        validate_strictly_increasing(&edges, format_args!("{ctx}[{d}]"))?;
         out.push(edges);
     }
     Ok(out)
@@ -5202,11 +5248,11 @@ fn parse_decl_snapshot(
     let obj = val
         .as_object()
         .ok_or_else(|| "[[snapshot]] entry must be a table / object".to_string())?;
-    let name = req_nonempty_string(obj, "name", "[[snapshot]]")?;
+    let name = req_nonempty_string(obj, "name", format_args!("[[snapshot]]"))?;
     check_allowed_keys(
         obj,
         &["name", "values", "parameters"],
-        &format!("snapshot '{name}'"),
+        format_args!("snapshot '{name}'"),
     )?;
     let vars_val = obj
         .get("values")
@@ -5222,18 +5268,18 @@ fn parse_decl_snapshot(
                     check_allowed_keys(
                         vobj,
                         &["value", "initial", "const", "constant"],
-                        &format!("snapshot '{name}'.{vname}"),
+                        format_args!("snapshot '{name}'.{vname}"),
                     )?;
                     if let Some(nv) = vobj.get("value").or_else(|| vobj.get("initial")) {
                         vdef.value =
-                            parse_finite_f64(nv, &format!("snapshot '{name}'.{vname}.value"))?;
+                            parse_finite_f64(nv, format_args!("snapshot '{name}'.{vname}.value"))?;
                     }
                     if let Some(cv) = vobj.get("const").or_else(|| vobj.get("constant")) {
                         vdef.constant =
-                            parse_bool(cv, &format!("snapshot '{name}'.{vname}.const"))?;
+                            parse_bool(cv, format_args!("snapshot '{name}'.{vname}.const"))?;
                     }
                 } else {
-                    vdef.value = parse_finite_f64(vval, &format!("snapshot '{name}'.{vname}"))?;
+                    vdef.value = parse_finite_f64(vval, format_args!("snapshot '{name}'.{vname}"))?;
                 }
                 vars.push(vdef);
             } else if let Some(existing_cat) = graph.categories.get(vname) {
@@ -5249,7 +5295,7 @@ fn parse_decl_snapshot(
                             )
                         })?
                 } else {
-                    let idx = parse_i32(vval, &format!("snapshot '{name}'.{vname}"))?;
+                    let idx = parse_i32(vval, format_args!("snapshot '{name}'.{vname}"))?;
                     if !cdef.states.iter().any(|(_, s_idx)| *s_idx == idx) {
                         return Err(format!(
                             "snapshot '{name}': category '{vname}' index {idx} does not match any declared state"
@@ -5316,14 +5362,14 @@ fn parse_decl_model(
             "fit_range",
             "range",
         ],
-        "[model]",
+        format_args!("[model]"),
     )?;
     if let Some(fr_val) = obj
         .get("fit_ranges")
         .or_else(|| obj.get("fit_range"))
         .or_else(|| obj.get("range"))
     {
-        parse_fit_ranges_spec(fr_val, "[model].fit_ranges", graph)?;
+        parse_fit_ranges_spec(fr_val, format_args!("[model].fit_ranges"), graph)?;
     }
     let name = opt_string(obj, "name")?.unwrap_or_else(|| {
         if idx == 0 {
@@ -5382,7 +5428,7 @@ fn parse_decl_model(
     }
 
     let mut observables = match obj.get("observables") {
-        Some(v) => parse_string_list(v, &format!("model '{name}'.observables"))?,
+        Some(v) => parse_string_list(v, format_args!("model '{name}'.observables"))?,
         None => {
             let mut obs = declared_observables.to_vec();
             if let Some(ref root_pdf) = pdf {
@@ -5400,15 +5446,15 @@ fn parse_decl_model(
         .get("pois")
         .or_else(|| obj.get("parameters_of_interest"))
     {
-        Some(v) => parse_string_list(v, &format!("model '{name}'.pois"))?,
+        Some(v) => parse_string_list(v, format_args!("model '{name}'.pois"))?,
         None => declared_pois.to_vec(),
     };
     let mut nuisances = match obj.get("nuisances") {
-        Some(v) => parse_string_list(v, &format!("model '{name}'.nuisances"))?,
+        Some(v) => parse_string_list(v, format_args!("model '{name}'.nuisances"))?,
         None => Vec::new(),
     };
     let mut global_observables = match obj.get("global_observables") {
-        Some(v) => parse_string_list(v, &format!("model '{name}'.global_observables"))?,
+        Some(v) => parse_string_list(v, format_args!("model '{name}'.global_observables"))?,
         None => Vec::new(),
     };
 
