@@ -120,13 +120,26 @@ impl<'a> ProfileScan<'a> {
     }
 
     /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = `level`, or the parameter's bound if it is
-    /// reached first: steps of `step`, quadratic-guided tight bracketing, then Brent's method inside the bracket.
+    /// reached first.
     pub(crate) fn crossing(
         &mut self,
         direction: f64,
         step: f64,
         level: f64,
     ) -> Result<f64, String> {
+        self.crossing_or_end(direction, step, level)
+            .map(|(value, _)| value)
+    }
+
+    /// [`Self::crossing`], and whether the NLL is still below the level there, where the parameter's range or the
+    /// region with a finite NLL ends: steps of `step`, quadratic-guided tight bracketing, then Brent's method inside
+    /// the bracket.
+    pub(crate) fn crossing_or_end(
+        &mut self,
+        direction: f64,
+        step: f64,
+        level: f64,
+    ) -> Result<(f64, bool), String> {
         let (lo, hi) = self.model.bounds[self.k];
         let x0 = self.best.point[self.k];
         if !self.best.nll.is_finite() {
@@ -147,10 +160,11 @@ impl<'a> ProfileScan<'a> {
                 if inner == x0 {
                     (inner, outer) = self.tighten(inner, outer, rise, level)?;
                 }
-                return self.crossing_between(inner, outer, level);
+                let value = self.crossing_between(inner, outer, level)?;
+                return Ok((value, false));
             }
             if outer == lo || outer == hi {
-                return Ok(outer);
+                return Ok((outer, true));
             }
             let factor = if rise > 0.05 * level {
                 ((level / rise).sqrt() * 1.03).clamp(1.03, 2.0)
@@ -159,24 +173,25 @@ impl<'a> ProfileScan<'a> {
             };
             (inner, outer) = (outer, x0 + factor * (outer - x0));
         }
-        Ok(outer)
+        Ok((outer, true))
     }
 
     /// The crossing when the NLL at `wall` is infinite: halves the way from `inside` until the NLL is finite and
-    /// above the level. If the NLL stays below it up to the wall, the last finite value.
+    /// above the level. If the NLL stays below it up to the wall, the last finite value and `true`.
     pub(crate) fn crossing_before_wall(
         &mut self,
         mut inside: f64,
         mut wall: f64,
         level: f64,
-    ) -> Result<f64, String> {
+    ) -> Result<(f64, bool), String> {
         for _ in 0..40 {
             let middle = 0.5 * (inside + wall);
             let excess = self.excess(middle, level)?;
             if !excess.is_finite() {
                 wall = middle;
             } else if excess > 0.0 {
-                return self.crossing_between(inside, middle, level);
+                let value = self.crossing_between(inside, middle, level)?;
+                return Ok((value, false));
             } else {
                 inside = middle;
             }
@@ -184,7 +199,7 @@ impl<'a> ProfileScan<'a> {
                 break;
             }
         }
-        Ok(inside)
+        Ok((inside, true))
     }
 
     /// The bracket from the best fit to `outer`, where the NLL has risen by `rise`, narrowed by one probe just inside

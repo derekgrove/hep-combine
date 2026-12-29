@@ -209,8 +209,7 @@ impl ProfileFit {
 
     /// The fit's uncertainty of the parameter `name`, from the Hessian; `None` where the fit has none.
     fn hesse_error(&self, name: &str) -> Option<f64> {
-        let position = self.result.names.iter().position(|n| n == name)?;
-        self.result.errors.get(position).copied()
+        self.result.error_of(name)
     }
 }
 

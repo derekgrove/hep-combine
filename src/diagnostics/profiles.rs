@@ -62,8 +62,7 @@ fn check_rise(what: &str, rise: f64) -> Result<(), String> {
 
 /// The error of `name` in a fit, if it is large enough to start a scan with.
 fn usable_error(best: &FitResult, name: &str) -> Option<f64> {
-    let i = best.names.iter().position(|n| n == name)?;
-    Some(best.errors[i]).filter(|e| e.is_finite() && *e > 1e-6)
+    best.error_of(name).filter(|e| e.is_finite() && *e > 1e-6)
 }
 
 /// The first step of a scan for a rise of the NLL by `rise`, for a parameter with error `sigma`.
@@ -142,7 +141,8 @@ fn poi_crossing(
         let outer = (x0 + step).clamp(lo, hi);
         let excess = scan.excess(outer, rise)?;
         if !excess.is_finite() {
-            return scan.crossing_before_wall(inner, outer, rise);
+            let (value, _) = scan.crossing_before_wall(inner, outer, rise)?;
+            return Ok(value);
         }
         if excess > 0.0 {
             return scan.crossing_between(inner, outer, rise);

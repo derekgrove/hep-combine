@@ -1728,6 +1728,26 @@ pub(crate) struct SparseYieldJacobian {
 }
 
 impl SparseYieldJacobian {
+    /// The derivatives of the expected yields of all bins in each of `parameters`; 0 for masked bins.
+    pub(crate) fn bin_slopes(&self, model: &Model, parameters: &[usize]) -> Vec<Vec<f64>> {
+        let mut column_of = vec![None; model.names.len()];
+        for (column, &k) in parameters.iter().enumerate() {
+            column_of[k] = Some(column);
+        }
+        let mut columns = vec![vec![0.0; model.bins.len()]; parameters.len()];
+        for (cell, &bin) in model.structure.cell_bin.iter().enumerate() {
+            if model.channel_mask[bin] {
+                continue;
+            }
+            self.for_each_slope(model, None, cell, |k, slope| {
+                if let Some(column) = column_of[k] {
+                    columns[column][bin] += slope;
+                }
+            });
+        }
+        columns
+    }
+
     /// Give `add` every term `(parameter, slope)` of the derivative of one cell's yield; with `sens`, of its
     /// post-fit yield, which includes its share of the profiled Barlow-Beeston-lite shift of its bin.
     #[inline]

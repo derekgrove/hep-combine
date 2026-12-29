@@ -125,6 +125,12 @@ impl FitResult {
         }
     }
 
+    /// The error of a parameter, if it was free in the fit.
+    pub(crate) fn error_of(&self, name: &str) -> Option<f64> {
+        let k = self.names.iter().position(|n| n == name)?;
+        self.errors.get(k).copied()
+    }
+
     /// One line per parameter: name, value and error; with `top`, only the `top` largest values by size.
     pub fn table(&self, top: Option<usize>) -> String {
         let mut order: Vec<usize> = (0..self.names.len()).collect();

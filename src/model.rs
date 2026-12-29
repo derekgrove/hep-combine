@@ -310,7 +310,7 @@ impl Constraint {
 }
 
 /// How a cell's expected yield is scaled by the physics model (POIs or derived expressions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum YieldScale {
     /// Unscaled (multiplier `1.0`, e.g. backgrounds in `defaultModel`).
     One,
@@ -1163,6 +1163,23 @@ impl Model {
             .exotic_constraints
             .push(constraint);
         Ok(idx)
+    }
+
+    /// The unmasked bins of each channel that has any, in card order.
+    pub(crate) fn bins_by_channel(&self) -> Vec<(&str, Vec<usize>)> {
+        let mut channels: Vec<(&str, Vec<usize>)> = Vec::new();
+        let mut position: HashMap<&str, usize> = HashMap::new();
+        for (bin, channel) in self.channel_of.iter().enumerate() {
+            if self.channel_mask[bin] {
+                continue;
+            }
+            let known = *position.entry(channel).or_insert(channels.len());
+            if known == channels.len() {
+                channels.push((channel, Vec::new()));
+            }
+            channels[known].1.push(bin);
+        }
+        channels
     }
 
     /// Mask or unmask all expanded bins belonging to `channel` (matches `channel_of[j] == channel` or `bins[j] == channel`).

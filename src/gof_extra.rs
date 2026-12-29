@@ -11,10 +11,8 @@
 //! - Reports BOTH the combined multi-channel sum (Combine parity) AND `max_channel` alongside
 //!   exact per-channel breakdowns and per-channel toy-calibrated $p$-values.
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::fit::fit;
 use crate::model::Model;
@@ -84,7 +82,7 @@ impl ChannelGof {
             "n_bins": self.n_bins,
             "n_obs_total": self.n_obs_total,
             "n_exp_total": self.n_exp_total,
-            "statistic": json_num(self.statistic),
+            "statistic": self.statistic,
             "empty": self.empty,
             "peak_bin": self.peak_bin,
         })
@@ -110,8 +108,8 @@ impl GofChannelBreakdown {
     pub fn to_json(&self) -> Value {
         json!({
             "algorithm": self.algorithm.as_str(),
-            "combined": json_num(self.combined),
-            "max_channel": json_num(self.max_channel),
+            "combined": self.combined,
+            "max_channel": self.max_channel,
             "channels": self.channels.iter().map(ChannelGof::to_json).collect::<Vec<_>>(),
         })
     }
@@ -190,170 +188,109 @@ impl GofExtraResult {
 
     /// Serialize to JSON (compatible with Combine's `gof.json` fields plus full per-channel details).
     pub fn to_json(&self) -> Value {
-        let mut ch_p = Map::new();
-        for (name, p) in &self.channel_p_values {
-            ch_p.insert(name.clone(), p.map(json_num).unwrap_or(Value::Null));
-        }
-        let mut root = Map::new();
-        root.insert("algo".into(), json!(self.algorithm.as_str()));
-        root.insert("mass".into(), json_num(self.mass));
-        root.insert("obs".into(), json!([json_num(self.observed.combined)]));
-        root.insert(
-            "obs_max_channel".into(),
-            json_num(self.observed.max_channel),
-        );
-        root.insert(
-            "toy".into(),
-            Value::Array(self.toy_values.iter().copied().map(json_num).collect()),
-        );
-        root.insert("n_toys".into(), json!(self.toy_values.len()));
-        root.insert("n_toys_requested".into(), json!(self.n_toys_requested));
-        root.insert("n_dropped".into(), json!(self.n_dropped));
-        root.insert(
-            "p".into(),
-            self.p_value.map(json_num).unwrap_or(Value::Null),
-        );
-        root.insert(
-            "p_err".into(),
-            self.p_value_err.map(json_num).unwrap_or(Value::Null),
-        );
-        if let Some(q) = &self.quantiles {
-            root.insert("quantiles".into(), q.to_json());
-        }
-        root.insert("observed_fit_nll".into(), json_num(self.observed_fit_nll));
-        root.insert("observed_breakdown".into(), self.observed.to_json());
-        root.insert("channel_p_values".into(), Value::Object(ch_p));
-        Value::Object(root)
-    }
-}
-
-fn json_num(x: f64) -> Value {
-    if x.is_finite() {
-        json!(x)
-    } else {
-        Value::Null
-    }
-}
-
-/// Group unmasked bin indices of `model` by `model.channel_of[j]`, preserving card appearance order.
-fn group_bins_by_channel(model: &Model) -> Vec<(String, Vec<usize>)> {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_ch: HashMap<String, Vec<usize>> = HashMap::new();
-    for j in 0..model.bins.len() {
-        if model.channel_mask[j] {
-            continue;
-        }
-        let ch = model
-            .channel_of
-            .get(j)
-            .cloned()
-            .unwrap_or_else(|| model.bins[j].clone());
-        let entry = by_ch.entry(ch.clone()).or_insert_with(|| {
-            order.push(ch);
-            Vec::new()
+        let channel_p_values = self.channel_p_values.iter();
+        let mut json = json!({
+            "algo": self.algorithm.as_str(),
+            "mass": self.mass,
+            "obs": [self.observed.combined],
+            "obs_max_channel": self.observed.max_channel,
+            "toy": self.toy_values,
+            "n_toys": self.toy_values.len(),
+            "n_toys_requested": self.n_toys_requested,
+            "n_dropped": self.n_dropped,
+            "p": self.p_value,
+            "p_err": self.p_value_err,
         });
-        entry.push(j);
+        if let Some(quantiles) = &self.quantiles {
+            json["quantiles"] = quantiles.to_json();
+        }
+        json["observed_fit_nll"] = json!(self.observed_fit_nll);
+        json["observed_breakdown"] = self.observed.to_json();
+        json["channel_p_values"] = channel_p_values
+            .map(|(channel, p)| (channel.clone(), json!(p)))
+            .collect();
+        json
     }
-    order
-        .into_iter()
-        .map(|ch| {
-            let bins = by_ch.remove(&ch).unwrap_or_default();
-            (ch, bins)
-        })
-        .collect()
 }
 
-/// Compute exact discrete-bin `KS` or `AD` for a single channel's observed and expected counts.
-fn eval_channel_stat(
-    channel: String,
-    n_obs: &[f64],
-    n_exp: &[f64],
-    algo: GofAlgorithm,
+/// The statistic of one channel, from the observed and the expected counts of its bins.
+fn channel_statistic(
+    channel: &str,
+    observed: &[f64],
+    expected: &[f64],
+    algorithm: GofAlgorithm,
 ) -> ChannelGof {
-    let n_bins = n_obs.len();
-    let obs_tot: f64 = n_obs.iter().map(|&v| v.max(0.0)).sum();
-    let exp_tot: f64 = n_exp.iter().map(|&v| v.max(0.0)).sum();
-
-    if n_bins == 0 || obs_tot <= 0.0 {
-        return ChannelGof {
-            channel,
-            n_bins,
-            n_obs_total: obs_tot,
-            n_exp_total: exp_tot,
-            statistic: 0.0,
-            empty: true,
-            peak_bin: None,
-        };
+    let total = |counts: &[f64]| -> f64 { counts.iter().map(|n| n.max(0.0)).sum() };
+    let (n_obs_total, n_exp_total) = (total(observed), total(expected));
+    let empty = observed.is_empty() || n_obs_total <= 0.0;
+    let (statistic, peak_bin) = if empty {
+        (0.0, None)
+    } else if n_exp_total <= 0.0 {
+        match algorithm {
+            GofAlgorithm::KolmogorovSmirnov => (1.0, Some(0)),
+            GofAlgorithm::AndersonDarling => (f64::INFINITY, Some(0)),
+        }
+    } else {
+        distance(observed, expected, n_obs_total, n_exp_total, algorithm)
+    };
+    ChannelGof {
+        channel: channel.to_string(),
+        n_bins: observed.len(),
+        n_obs_total,
+        n_exp_total,
+        statistic,
+        empty,
+        peak_bin,
     }
+}
 
-    if exp_tot <= 0.0 {
-        let stat = match algo {
-            GofAlgorithm::KolmogorovSmirnov => 1.0,
-            GofAlgorithm::AndersonDarling => f64::INFINITY,
-        };
-        return ChannelGof {
-            channel,
-            n_bins,
-            n_obs_total: obs_tot,
-            n_exp_total: exp_tot,
-            statistic: stat,
-            empty: false,
-            peak_bin: Some(0),
-        };
-    }
-
-    let mut cum_obs = 0.0;
-    let mut cum_exp = 0.0;
-    let mut prev_f_exp = 0.0;
-    let mut stat = 0.0;
-    let mut peak_bin: Option<usize> = None;
-    let mut peak_contrib = -1.0;
-
-    for i in 0..n_bins {
-        let oi = n_obs[i].max(0.0);
-        let ei = n_exp[i].max(0.0);
-        cum_obs += oi;
-        cum_exp += ei;
-        let f_obs = (cum_obs / obs_tot).clamp(0.0, 1.0);
-        let f_exp = (cum_exp / exp_tot).clamp(0.0, 1.0);
-        let df_exp = (f_exp - prev_f_exp).max(0.0);
-        prev_f_exp = f_exp;
-
-        match algo {
-            GofAlgorithm::KolmogorovSmirnov => {
-                let d = (f_obs - f_exp).abs();
-                if d > stat {
-                    stat = d;
-                    peak_bin = Some(i);
-                }
+/// The distance between the observed and the expected cumulative distribution, and the bin that contributes most.
+fn distance(
+    observed: &[f64],
+    expected: &[f64],
+    n_obs_total: f64,
+    n_exp_total: f64,
+    algorithm: GofAlgorithm,
+) -> (f64, Option<usize>) {
+    let (mut n_obs, mut n_exp) = (0.0, 0.0);
+    let mut below = 0.0;
+    let mut sum = 0.0;
+    // (a distance of zero everywhere has no peak, a sum of zeros has it in the first bin)
+    let mut largest = match algorithm {
+        GofAlgorithm::KolmogorovSmirnov => 0.0,
+        GofAlgorithm::AndersonDarling => -1.0,
+    };
+    let mut peak_bin = None;
+    for (bin, (o, e)) in observed.iter().zip(expected).enumerate() {
+        n_obs += o.max(0.0);
+        n_exp += e.max(0.0);
+        let f_obs = (n_obs / n_obs_total).clamp(0.0, 1.0);
+        let f_exp = (n_exp / n_exp_total).clamp(0.0, 1.0);
+        let difference = f_obs - f_exp;
+        let step = f_exp - below;
+        below = f_exp;
+        let contribution = match algorithm {
+            GofAlgorithm::KolmogorovSmirnov => difference.abs(),
+            // Like Combine's `EvaluateADDistance`, without the bins at the ends of the distribution, where the weight
+            // is infinite: an infinite sum would drop the most extreme toys (TOY-15).
+            GofAlgorithm::AndersonDarling
+                if f_exp <= 1e-15 || f_exp >= 1.0 - 1e-15 || step <= 0.0 =>
+            {
+                0.0
             }
             GofAlgorithm::AndersonDarling => {
-                let diff = f_obs - f_exp;
-                // TOY-15: match CMS Combine's `EvaluateADDistance` by skipping singular boundary
-                // bins (`f_exp == 0` or `f_exp == 1`) instead of returning +INFINITY and dropping
-                // extreme toys.
-                let term = if f_exp <= 1e-15 || f_exp >= 1.0 - 1e-15 || df_exp <= 0.0 {
-                    0.0
-                } else {
-                    obs_tot * diff * diff / (f_exp * (1.0 - f_exp)) * df_exp
-                };
-                stat += term;
-                if term > peak_contrib {
-                    peak_contrib = term;
-                    peak_bin = Some(i);
-                }
+                n_obs_total * difference * difference / (f_exp * (1.0 - f_exp)) * step
             }
+        };
+        sum += contribution;
+        if contribution > largest {
+            largest = contribution;
+            peak_bin = Some(bin);
         }
     }
-
-    ChannelGof {
-        channel,
-        n_bins,
-        n_obs_total: obs_tot,
-        n_exp_total: exp_tot,
-        statistic: stat,
-        empty: false,
-        peak_bin,
+    match algorithm {
+        GofAlgorithm::KolmogorovSmirnov => (largest, peak_bin),
+        GofAlgorithm::AndersonDarling => (sum, peak_bin),
     }
 }
 
@@ -378,24 +315,24 @@ pub fn evaluate_gof_statistic(
     if expected.iter().any(|v| v.is_nan()) {
         return Err("gof_extra: model expected yields contain NaN".into());
     }
-    let grouped = group_bins_by_channel(model);
-    let mut channels = Vec::with_capacity(grouped.len());
+    let counts = |counts: &[f64], bins: &[usize]| -> Vec<f64> {
+        bins.iter().map(|&bin| counts[bin]).collect()
+    };
+    let channels: Vec<ChannelGof> = model
+        .bins_by_channel()
+        .into_iter()
+        .map(|(channel, bins)| {
+            let (observed, expected) = (counts(&model.n_obs, &bins), counts(&expected, &bins));
+            channel_statistic(channel, &observed, &expected, algo)
+        })
+        .collect();
+
     let mut combined = 0.0;
     let mut max_channel = 0.0_f64;
-
-    for (ch_name, bin_indices) in grouped {
-        let obs_vec: Vec<f64> = bin_indices.iter().map(|&j| model.n_obs[j]).collect();
-        let exp_vec: Vec<f64> = bin_indices.iter().map(|&j| expected[j]).collect();
-        let ch_res = eval_channel_stat(ch_name, &obs_vec, &exp_vec, algo);
-        if !ch_res.empty {
-            combined += ch_res.statistic;
-            if ch_res.statistic > max_channel || ch_res.statistic.is_infinite() {
-                max_channel = ch_res.statistic;
-            }
-        }
-        channels.push(ch_res);
+    for channel in channels.iter().filter(|channel| !channel.empty) {
+        combined += channel.statistic;
+        max_channel = max_channel.max(channel.statistic);
     }
-
     Ok(GofChannelBreakdown {
         algorithm: algo,
         channels,
@@ -485,11 +422,11 @@ pub fn run_gof_extra_at_gen_pois(
     }
 
     let poi_idx = model.primary_poi();
-    let poi_name = model.names[poi_idx].clone();
-    let fixed: Vec<(String, f64)> = match opts.fixed_r {
-        Some(r0) => vec![(poi_name.clone(), r0)],
-        None => Vec::new(),
-    };
+    let fixed: Vec<(String, f64)> = opts
+        .fixed_r
+        .map(|r0| (model.names[poi_idx].clone(), r0))
+        .into_iter()
+        .collect();
 
     let obs_fit = fit(model, &fixed, None, log)?;
     if !obs_fit.nll.is_finite() {
@@ -505,152 +442,95 @@ pub fn run_gof_extra_at_gen_pois(
         observed.channels.len()
     ));
 
-    // Build unified ToyGeneratorState (TOY-05, TOY-12, TOY-21):
-    // - explicit `gen_pois` (e.g. `--expectSignal`): prepare with FixAllPois (identical to saturated GoF)
-    // - `opts.fixed_r`: prepare at `[(poi, fixed_r)]` with FixAllPois
-    // - otherwise: generate from `obs_fit.point` fixing all model POIs
-    let toy_state = if let Some(pois) = gen_pois {
-        ToyGeneratorState::prepare_with_policy(
+    // Toys at the given POIs, else at the fixed signal strength, else at the fitted point; always with all POIs held
+    // (TOY-05, TOY-12, TOY-21).
+    let generated_at = gen_pois.or(opts.fixed_r.is_some().then_some(fixed.as_slice()));
+    let toy_state = match generated_at {
+        Some(pois) => ToyGeneratorState::prepare_with_policy(
             model,
             pois,
             opts.toy_mode,
             OtherPoisPolicy::FixAllPois,
-        )?
-    } else if let Some(r0) = opts.fixed_r {
-        ToyGeneratorState::prepare_with_policy(
-            model,
-            &[(poi_name.clone(), r0)],
-            opts.toy_mode,
-            OtherPoisPolicy::FixAllPois,
-        )?
-    } else {
-        ToyGeneratorState::from_fitted_point(
+        )?,
+        None => ToyGeneratorState::from_fitted_point(
             model,
             opts.toy_mode,
             obs_fit.point.clone(),
             model.pois.clone(),
             obs_fit.point[poi_idx],
-        )
+        ),
     };
-    let gen_base_point = toy_state.base_params().to_vec();
+    let generated_from = toy_state.base_params();
 
     let stream_tag: u64 = match algo {
         GofAlgorithm::KolmogorovSmirnov => 0x4B53_0001_0000_0001,
         GofAlgorithm::AndersonDarling => 0x4144_0002_0000_0002,
     };
-
-    let toy_outcomes: Vec<Option<GofChannelBreakdown>> = (0..opts.n_toys)
-        .into_par_iter()
-        .map(|i| {
-            let toy_seed = derive_toy_seed(opts.seed, stream_tag, i);
-            let toy_model = toy_state.sample_one(model, i, toy_seed).to_model(model);
-            let eval_point = if opts.fit_toys {
-                match fit(&toy_model, &fixed, Some(&gen_base_point), &crate::quiet) {
-                    Ok(res) if res.nll.is_finite() => res.point,
-                    _ => return None,
-                }
-            } else {
-                gen_base_point.clone()
-            };
-            // TOY-15: only drop NaN (failed evaluation), never drop extreme +INFINITY toys.
-            match evaluate_gof_statistic(&toy_model, algo, &eval_point) {
-                Ok(bd) if !bd.combined.is_nan() => Some(bd),
-                _ => None,
+    // The statistic of a toy; a NaN is a failure, an infinite one is not (TOY-15).
+    let evaluate_toy = |i: usize| -> Option<GofChannelBreakdown> {
+        let seed = derive_toy_seed(opts.seed, stream_tag, i);
+        let toy = toy_state.sample_one(model, i, seed).to_model(model);
+        let statistic = if opts.fit_toys {
+            let fitted = fit(&toy, &fixed, Some(generated_from), &crate::quiet).ok()?;
+            if !fitted.nll.is_finite() {
+                return None;
             }
-        })
-        .collect();
-
-    let mut toy_values = Vec::with_capacity(opts.n_toys);
-    let n_ch = observed.channels.len();
-    let mut per_ch_toys: Vec<Vec<f64>> = vec![Vec::with_capacity(opts.n_toys); n_ch];
-    let mut n_dropped = 0usize;
-
-    for outcome in toy_outcomes {
-        match outcome {
-            Some(bd) => {
-                toy_values.push(bd.combined);
-                for (c, ch) in bd.channels.iter().enumerate() {
-                    if c < n_ch && !ch.statistic.is_nan() {
-                        per_ch_toys[c].push(ch.statistic);
-                    }
-                }
-            }
-            None => n_dropped += 1,
-        }
-    }
-
-    let (p_value, p_value_err) = if toy_values.is_empty() || observed.combined.is_nan() {
-        (None, None)
-    } else {
-        let n = toy_values.len() as f64;
-        let ge = toy_values
-            .iter()
-            .filter(|&&t| {
-                if observed.combined.is_infinite() {
-                    t.is_infinite() && t.is_sign_positive()
-                } else {
-                    t >= observed.combined - 1e-15
-                }
-            })
-            .count() as f64;
-        let p = ge / n;
-        let err = (p * (1.0 - p) / n).max(0.0).sqrt();
-        (Some(p), Some(err))
+            evaluate_gof_statistic(&toy, algo, &fitted.point)
+        } else {
+            evaluate_gof_statistic(&toy, algo, generated_from)
+        };
+        statistic.ok().filter(|toy| !toy.combined.is_nan())
     };
-
-    let finite_toys: Vec<f64> = toy_values
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
+    let toys: Vec<GofChannelBreakdown> = (0..opts.n_toys)
+        .into_par_iter()
+        .filter_map(evaluate_toy)
         .collect();
-    let quantiles = GofQuantiles::from_samples(&finite_toys);
+    let toy_values: Vec<f64> = toys.iter().map(|toy| toy.combined).collect();
+    let n_dropped = opts.n_toys - toys.len();
 
-    let channel_p_values: Vec<(String, Option<f64>)> = observed
-        .channels
-        .iter()
-        .enumerate()
-        .map(|(c, ch)| {
-            if ch.empty || ch.statistic.is_nan() || per_ch_toys[c].is_empty() {
-                (ch.channel.clone(), None)
-            } else {
-                let n = per_ch_toys[c].len() as f64;
-                let ge = per_ch_toys[c]
-                    .iter()
-                    .filter(|&&t| {
-                        if ch.statistic.is_infinite() {
-                            t.is_infinite() && t.is_sign_positive()
-                        } else {
-                            t >= ch.statistic - 1e-15
-                        }
-                    })
-                    .count() as f64;
-                (ch.channel.clone(), Some(ge / n))
-            }
-        })
-        .collect();
+    let p_value = fraction_at_least(observed.combined, &toy_values);
+    let p_value_err = p_value.map(|p| (p * (1.0 - p) / toy_values.len() as f64).sqrt());
+    let channel_p_value = |(c, channel): (usize, &ChannelGof)| {
+        let toys = toys.iter().map(|toy| toy.channels[c].statistic);
+        let toys: Vec<f64> = toys.filter(|t| !t.is_nan()).collect();
+        let p = if channel.empty {
+            None
+        } else {
+            fraction_at_least(channel.statistic, &toys)
+        };
+        (channel.channel.clone(), p)
+    };
+    let channel_p_values = observed.channels.iter().enumerate();
+    let channel_p_values = channel_p_values.map(channel_p_value).collect();
 
-    if let Some(p) = p_value {
+    if let (Some(p), Some(error)) = (p_value, p_value_err) {
         log(&format!(
-            "GoodnessOfFit ({}): p-value = {:.4} +/- {:.4} ({} valid toys, {} dropped)",
+            "GoodnessOfFit ({}): p-value = {p:.4} +/- {error:.4} ({} valid toys, {n_dropped} dropped)",
             algo.as_str(),
-            p,
-            p_value_err.unwrap_or(0.0),
             toy_values.len(),
-            n_dropped
         ));
     }
 
     Ok(GofExtraResult {
         algorithm: algo,
         observed,
+        quantiles: GofQuantiles::from_samples(&toy_values),
         toy_values,
         n_toys_requested: opts.n_toys,
         n_dropped,
         p_value,
         p_value_err,
-        quantiles,
         channel_p_values,
         observed_fit_nll: obs_fit.nll,
         mass: opts.mass,
     })
+}
+
+/// The fraction of the toys with at least the observed statistic, if there are toys and it is a number.
+fn fraction_at_least(observed: f64, toys: &[f64]) -> Option<f64> {
+    if toys.is_empty() || observed.is_nan() {
+        return None;
+    }
+    let count = toys.iter().filter(|&&t| t >= observed - 1e-15).count();
+    Some(count as f64 / toys.len() as f64)
 }

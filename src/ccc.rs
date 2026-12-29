@@ -19,11 +19,11 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::datacard::matches as glob_matches;
-use crate::fit::{fit_with, minimize, FitResult, Metric};
-use crate::likelihood::should_retry_from_best;
-use crate::model::{Model, YieldScale};
+use crate::fit::{fit_with, FitResult, Metric};
+use crate::formula::Expr;
+use crate::model::{Model, YieldExpr, YieldScale};
 use crate::multidim::chi2_pvalue;
-use crate::roots::brentq;
+use crate::profile_scan::ProfileScan;
 
 /// 1D $1\sigma$ profile-likelihood NLL rise ($\Delta\mathrm{NLL} = 0.5$, 68.2689% CL).
 const PROFILE_RISE_1SIGMA: f64 = 0.5;
@@ -94,13 +94,13 @@ impl CccChannelResult {
             "group": self.group,
             "param_name": self.param_name,
             "channels": self.channels,
-            "r_hat": json_num(self.r_hat),
-            "sigma": json_num(self.sigma),
-            "err_lo": json_num(self.err_lo),
-            "err_hi": json_num(self.err_hi),
+            "r_hat": self.r_hat,
+            "sigma": self.sigma,
+            "err_lo": self.err_lo,
+            "err_hi": self.err_hi,
             "lo_at_bound": self.lo_at_bound,
             "hi_at_bound": self.hi_at_bound,
-            "pull_vs_nominal": json_num(self.pull_vs_nominal),
+            "pull_vs_nominal": self.pull_vs_nominal,
         })
     }
 }
@@ -179,16 +179,16 @@ impl CccResult {
     /// Serialize this compatibility check result to JSON.
     pub fn to_json(&self) -> Value {
         json!({
-            "chi2": json_num(self.chi2),
+            "chi2": self.chi2,
             "ndof": self.ndof,
-            "p_value": json_num(self.p_value),
-            "r_nominal": json_num(self.r_nominal),
-            "r_nominal_sigma": json_num(self.r_nominal_sigma),
-            "r_nominal_err_lo": json_num(self.r_nominal_err_lo),
-            "r_nominal_err_hi": json_num(self.r_nominal_err_hi),
+            "p_value": self.p_value,
+            "r_nominal": self.r_nominal,
+            "r_nominal_sigma": self.r_nominal_sigma,
+            "r_nominal_err_lo": self.r_nominal_err_lo,
+            "r_nominal_err_hi": self.r_nominal_err_hi,
             "nominal_fixed": self.nominal_fixed,
-            "nll_nominal": json_num(self.nll_nominal),
-            "nll_alternate": json_num(self.nll_alternate),
+            "nll_nominal": self.nll_nominal,
+            "nll_alternate": self.nll_alternate,
             "nominal_converged": self.nominal_fit.converged,
             "alternate_converged": self.alternate_fit.converged,
             "channels": self.channels.iter().map(CccChannelResult::to_json).collect::<Vec<_>>(),
@@ -197,15 +197,7 @@ impl CccResult {
     }
 }
 
-fn json_num(x: f64) -> Value {
-    if x.is_finite() {
-        json!(x)
-    } else {
-        Value::Null
-    }
-}
-
-/// Compiled matcher for a single `--group` channel specification.
+/// Which channels a `--group` pattern takes: a regular expression, a glob, or any part of the name.
 enum ChannelMatcher {
     Regex(Regex),
     Glob(String),
@@ -218,227 +210,400 @@ impl ChannelMatcher {
         if trimmed.is_empty() {
             return Err("ccc: empty group pattern".into());
         }
-        if let Some(inner) = trimmed
+        let is_regex = trimmed.contains(['^', '$', '|', '(', ')', '[', ']', '+', '\\']);
+        let marked = trimmed
             .strip_prefix("rgx{")
-            .and_then(|s| s.strip_suffix('}'))
-        {
-            let re = Regex::new(inner)
-                .map_err(|e| format!("ccc: invalid regex pattern '{pattern}': {e}"))?;
-            return Ok(ChannelMatcher::Regex(re));
+            .and_then(|rest| rest.strip_suffix('}'));
+        if let Some(regex) = marked.or(is_regex.then_some(trimmed)) {
+            return Regex::new(regex)
+                .map(ChannelMatcher::Regex)
+                .map_err(|e| format!("ccc: invalid regex pattern '{pattern}': {e}"));
         }
-        // Check for explicit regex metacharacters (`^`, `$`, `|`, `(`, `[`, `+`, `\`).
-        let has_regex_meta = trimmed
-            .chars()
-            .any(|c| matches!(c, '^' | '$' | '|' | '(' | ')' | '[' | ']' | '+' | '\\'));
-        if has_regex_meta {
-            let re = Regex::new(trimmed)
-                .map_err(|e| format!("ccc: invalid regex pattern '{pattern}': {e}"))?;
-            return Ok(ChannelMatcher::Regex(re));
-        }
-        if trimmed.contains('*') || trimmed.contains('?') {
-            return Ok(ChannelMatcher::Glob(trimmed.to_string()));
-        }
-        Ok(ChannelMatcher::Substring(trimmed.to_string()))
+        Ok(if trimmed.contains(['*', '?']) {
+            ChannelMatcher::Glob(trimmed.to_string())
+        } else {
+            ChannelMatcher::Substring(trimmed.to_string())
+        })
     }
 
     fn is_match(&self, channel: &str) -> bool {
         match self {
-            ChannelMatcher::Regex(re) => re.is_match(channel),
-            ChannelMatcher::Glob(pat) => glob_matches(pat, channel),
-            ChannelMatcher::Substring(sub) => channel == sub || channel.contains(sub.as_str()),
+            ChannelMatcher::Regex(regex) => regex.is_match(channel),
+            ChannelMatcher::Glob(pattern) => glob_matches(pattern, channel),
+            ChannelMatcher::Substring(part) => channel.contains(part.as_str()),
         }
     }
 }
 
-/// Profile NLL 1D crossing solver for parameter `param_name` (index `param_idx`) on `model`
-/// starting from global minimum `best`, returning `((err_lo, lo_at_bound), (err_hi, hi_at_bound))`.
-fn profile_param_interval(
-    model: &Model,
-    best: &FitResult,
-    metric: Option<&Metric>,
-    param_name: &str,
-    param_idx: usize,
-    rise: f64,
-) -> ((f64, bool), (f64, bool)) {
-    let x0 = best.point[param_idx];
-    let (lo_bound, hi_bound) = model.bounds[param_idx];
-    let sigma = best
-        .names
-        .iter()
-        .position(|n| n == param_name)
-        .map(|i| best.errors[i])
-        .filter(|s| s.is_finite() && *s > 1e-8)
-        .unwrap_or(0.5);
-
-    let lo = find_one_sided_crossing(
-        model, best, metric, param_name, x0, sigma, -1.0, rise, lo_bound, hi_bound,
-    );
-    let hi = find_one_sided_crossing(
-        model, best, metric, param_name, x0, sigma, 1.0, rise, lo_bound, hi_bound,
-    );
-    (lo, hi)
+/// Channels that share one signal strength in the alternate fit.
+struct Group {
+    name: String,
+    channels: Vec<String>,
+    /// The range of the signal strength.
+    range: (f64, f64),
 }
 
-#[allow(clippy::too_many_arguments)]
-fn find_one_sided_crossing(
-    model: &Model,
-    best: &FitResult,
-    metric: Option<&Metric>,
-    param_name: &str,
-    x0: f64,
-    sigma: f64,
-    direction: f64,
-    rise: f64,
-    lo_bound: f64,
-    hi_bound: f64,
-) -> (f64, bool) {
-    if direction < 0.0 && x0 <= lo_bound + 1e-12 {
-        return (0.0, true);
+fn check_options(opts: &CccOptions) -> Result<(), String> {
+    let is_range = |lo: f64, hi: f64| lo.is_finite() && hi.is_finite() && lo < hi;
+    if !is_range(opts.r_min, opts.r_max) {
+        return Err(format!(
+            "ccc: require finite r_min < r_max, got [{}, {}]",
+            opts.r_min, opts.r_max
+        ));
     }
-    if direction > 0.0 && x0 >= hi_bound - 1e-12 {
-        return (0.0, true);
+    if !(opts.tolerance > 0.0 && opts.tolerance.is_finite()) {
+        return Err(format!(
+            "ccc: tolerance must be finite and > 0, got {}",
+            opts.tolerance
+        ));
     }
-
-    let min_nll = best.nll;
-    let mut cache: Vec<(f64, f64, Vec<f64>)> = vec![(x0, min_nll, best.point.clone())];
-
-    let mut eval_delta = |val: f64| -> Option<f64> {
-        if let Some(&(_, cached_nll, _)) = cache.iter().find(|(px, _, _)| *px == val) {
-            return Some(cached_nll - min_nll - rise);
+    if let Some(r0) = opts.fixed_signal_strength.filter(|r0| !r0.is_finite()) {
+        return Err(format!(
+            "ccc: fixed_signal_strength must be finite, got {r0}"
+        ));
+    }
+    for (name, lo, hi) in &opts.group_ranges {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("ccc: empty group name in opts.group_ranges".into());
         }
-        let mut near_idx = 0usize;
-        let mut near_dist = f64::INFINITY;
-        for (i, (px, _, _)) in cache.iter().enumerate() {
-            let d = (px - val).abs();
-            if d < near_dist {
-                near_dist = d;
-                near_idx = i;
-            }
+        if !is_range(*lo, *hi) {
+            return Err(format!(
+                "ccc: invalid per-group range [{lo}, {hi}] for group '{name}' (require finite r_min < r_max)"
+            ));
         }
-        let fixed = [(param_name.to_string(), val)];
-        let mut res = match minimize(model, &fixed, Some(&cache[near_idx].2), metric) {
-            Ok(r) => r,
-            Err(_) => return None,
+    }
+    if opts.groups.iter().any(|(name, _)| name.trim().is_empty()) {
+        return Err("ccc: empty group name in opts.groups".into());
+    }
+    Ok(())
+}
+
+/// Whether the yield of a cell is scaled by a parameter, directly or in an expression.
+fn scales_with(model: &Model, cell: usize, parameter: usize) -> bool {
+    match model.cell_yield_scale[cell] {
+        YieldScale::One => false,
+        YieldScale::Param(k) => k == parameter,
+        YieldScale::Expr(e) => model.yield_exprs[e].args.contains(&parameter),
+    }
+}
+
+/// The unmasked channels with a signal yield, and those without, both in card order.
+fn signal_channels(model: &Model) -> (Vec<String>, Vec<String>) {
+    let r = model.primary_poi();
+    let mut has_signal = vec![false; model.bins.len()];
+    for (cell, &bin) in model.cell_bin.iter().enumerate() {
+        let is_signal = model.is_signal[cell] || scales_with(model, cell, r);
+        has_signal[bin] |= is_signal && model.rate[cell] != 0.0;
+    }
+    let (mut signal, mut background_only) = (Vec::new(), Vec::new());
+    for (channel, bins) in model.bins_by_channel() {
+        let channels = if bins.iter().any(|&bin| has_signal[bin]) {
+            &mut signal
+        } else {
+            &mut background_only
         };
-        if near_idx != 0 {
-            let cached_pairs: Vec<(f64, f64)> = cache.iter().map(|&(px, pf, _)| (px, pf)).collect();
-            if should_retry_from_best(
-                val,
-                Some(res.nll),
-                res.converged,
-                x0,
-                min_nll,
-                &cached_pairs,
-            ) {
-                if let Ok(alt) = minimize(model, &fixed, Some(&best.point), metric) {
-                    if alt.nll.is_finite() && (!res.nll.is_finite() || alt.nll < res.nll) {
-                        res = alt;
-                    }
-                }
-            }
-        }
-        if !res.nll.is_finite() {
-            return None;
-        }
-        cache.push((val, res.nll, res.point));
-        Some(res.nll - min_nll - rise)
-    };
-
-    let bound = if direction < 0.0 { lo_bound } else { hi_bound };
-    let mut step = sigma.max(1e-3);
-    let mut inside_x = x0;
-    let mut outside_x = x0;
-    let mut found_bracket = false;
-
-    for _ in 0..40 {
-        let raw_cand = x0 + direction * step;
-        let hit_bound =
-            (direction < 0.0 && raw_cand <= bound) || (direction > 0.0 && raw_cand >= bound);
-        let cand = if hit_bound { bound } else { raw_cand };
-
-        match eval_delta(cand) {
-            Some(f_val) if f_val >= 0.0 => {
-                outside_x = cand;
-                found_bracket = true;
-                break;
-            }
-            Some(_) => {
-                inside_x = cand;
-                if hit_bound {
-                    // Reached the box bound before DeltaNLL reached `rise`.
-                    return ((cand - x0).abs(), true);
-                }
-                step *= 2.0;
-            }
-            None => {
-                // Crossed a non-finite domain wall (e.g. negative expected bin yield).
-                // Binary-search for the finite domain edge between `inside_x` and `cand`.
-                let mut a = inside_x;
-                let mut b = cand;
-                for _ in 0..24 {
-                    let mid = 0.5 * (a + b);
-                    match eval_delta(mid) {
-                        Some(f_mid) if f_mid >= 0.0 => {
-                            outside_x = mid;
-                            found_bracket = true;
-                            break;
-                        }
-                        Some(_) => a = mid,
-                        None => b = mid,
-                    }
-                }
-                if found_bracket {
-                    inside_x = a;
-                    break;
-                }
-                return ((a - x0).abs(), true);
-            }
-        }
+        channels.push(channel.to_string());
     }
+    (signal, background_only)
+}
 
-    if !found_bracket {
-        let edge = if bound.is_finite() { bound } else { inside_x };
-        return ((edge - x0).abs(), true);
-    }
-
-    let (a, b) = if inside_x < outside_x {
-        (inside_x, outside_x)
-    } else {
-        (outside_x, inside_x)
-    };
-    let root = brentq(&mut |v| eval_delta(v).unwrap_or(1e6), a, b, 1e-6, 1e-6, 60);
-    match root {
-        Ok(r) => {
-            let at_b = bound.is_finite() && (r - bound).abs() <= 1e-6;
-            ((r - x0).abs(), at_b)
+/// The groups of the channels with signal, in the order of their first channels. A channel that no pattern takes is a
+/// group of its own.
+fn grouped(channels: &[String], opts: &CccOptions) -> Result<Vec<Group>, String> {
+    let patterns = opts.groups.iter().map(|(_, pattern)| pattern);
+    let matchers: Vec<ChannelMatcher> = patterns
+        .map(|pattern| ChannelMatcher::compile(pattern))
+        .collect::<Result<_, _>>()?;
+    let mut is_used = vec![false; matchers.len()];
+    let mut groups: Vec<Group> = Vec::new();
+    for channel in channels {
+        let matcher = matchers.iter().position(|m| m.is_match(channel));
+        let name = matcher.map_or(channel.as_str(), |m| {
+            is_used[m] = true;
+            opts.groups[m].0.trim()
+        });
+        if let Some(group) = groups.iter_mut().find(|group| group.name == name) {
+            group.channels.push(channel.clone());
+            continue;
         }
-        Err(_) => ((outside_x - x0).abs(), false),
+        let ranges = opts.group_ranges.iter().rev();
+        let own_range = ranges
+            .filter(|(group, ..)| group.trim() == name)
+            .map(|&(_, lo, hi)| (lo, hi))
+            .next();
+        groups.push(Group {
+            name: name.to_string(),
+            channels: vec![channel.clone()],
+            range: own_range.unwrap_or((opts.r_min, opts.r_max)),
+        });
+    }
+    // (a pattern without a channel is a mistake, which would leave channels ungrouped: EXT-32b)
+    match is_used.iter().position(|is_used| !is_used) {
+        None => Ok(groups),
+        Some(m) => Err(format!(
+            "ccc: --group '{}' (pattern '{}') matched no signal channels (available: {})",
+            opts.groups[m].0.trim(),
+            opts.groups[m].1.trim(),
+            channels.join(", ")
+        )),
     }
 }
 
-/// Fit `model` from multiple candidate starts and return the lowest-NLL finite fit.
-fn best_fit_multi_start(
+/// The best of the fits from several starting points.
+fn best_fit_of(
     model: &Model,
     fixed: &[(String, f64)],
     starts: &[Vec<f64>],
     tolerance: f64,
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
-    let mut best: Option<FitResult> = None;
-    for (idx, start) in starts.iter().enumerate() {
-        let cb: &dyn Fn(&str) = if idx == 0 { log } else { &crate::quiet };
-        let candidate = fit_with(model, fixed, Some(start), tolerance, 50, cb)?;
-        let replace = match &best {
-            None => true,
-            Some(prev) => {
-                candidate.nll.is_finite() && (!prev.nll.is_finite() || candidate.nll < prev.nll)
-            }
-        };
-        if replace {
-            best = Some(candidate);
+    let from = |start: &Vec<f64>, log: &dyn Fn(&str)| {
+        fit_with(model, fixed, Some(start), tolerance, 50, log)
+    };
+    let mut best = from(&starts[0], log)?;
+    for start in &starts[1..] {
+        let fitted = from(start, &crate::quiet)?;
+        if fitted.nll.is_finite() && (!best.nll.is_finite() || fitted.nll < best.nll) {
+            best = fitted;
         }
     }
-    best.ok_or_else(|| "ccc: no candidate starting points provided".to_string())
+    Ok(best)
+}
+
+/// `point` with the signal strengths `parameters` at `value`, or at the end of their range that is nearer to it.
+fn with_strengths(model: &Model, point: &[f64], parameters: &[usize], value: f64) -> Vec<f64> {
+    let mut point = point.to_vec();
+    for &k in parameters {
+        let (lo, hi) = model.bounds[k];
+        point[k] = value.clamp(lo, hi);
+    }
+    point
+}
+
+/// The fit with one signal strength for all channels, and the model with its range.
+fn nominal_fit(
+    model: &Model,
+    opts: &CccOptions,
+    log: &dyn Fn(&str),
+) -> Result<(Model, FitResult), String> {
+    let r = model.primary_poi();
+    let mut model = model.clone();
+    let mut fixed = Vec::new();
+    model.bounds[r] = (opts.r_min, opts.r_max);
+    if let Some(r0) = opts.fixed_signal_strength {
+        model.bounds[r] = (opts.r_min.min(r0), opts.r_max.max(r0));
+        fixed.push((model.names[r].clone(), r0));
+    }
+    model.initial = with_strengths(&model, &model.initial, &[r], model.initial[r]);
+
+    let mut starts = vec![model.initial.clone()];
+    if fixed.is_empty() {
+        starts.extend([1.0, 0.0].map(|value| with_strengths(&model, &model.initial, &[r], value)));
+    }
+    let nominal = best_fit_of(&model, &fixed, &starts, opts.tolerance, log)?;
+    if !nominal.nll.is_finite() {
+        return Err("ccc: nominal fit produced non-finite NLL".into());
+    }
+    Ok((model, nominal))
+}
+
+/// The alternate model: a signal strength of its own for each group of channels, in place of the common one. All
+/// nuisance parameters are still shared, and the nominal model is the case of equal signal strengths (`TOY-17`).
+struct SplitModel {
+    model: Model,
+    /// The parameter of each group's signal strength.
+    strengths: Vec<usize>,
+    /// The nominal fit in terms of this model.
+    nominal_point: Vec<f64>,
+}
+
+impl SplitModel {
+    fn new(nominal: &Model, groups: &[Group], nominal_fit: &FitResult) -> Result<Self, String> {
+        let r = nominal.primary_poi();
+        let r_nominal = nominal_fit.point[r];
+        let mut model = nominal.clone();
+        let mut strengths = Vec::with_capacity(groups.len());
+        for Group { name, range, .. } in groups {
+            let base = format!("{}_{name}", nominal.names[r]);
+            let mut name = base.clone();
+            let mut suffix = 1;
+            while model.names.contains(&name) {
+                name = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            let initial = r_nominal.clamp(range.0, range.1);
+            strengths.push(model.add_parameter(name, initial, *range)?);
+        }
+
+        let mut group_of: HashMap<&str, usize> = HashMap::new();
+        for (g, group) in groups.iter().enumerate() {
+            group_of.extend(group.channels.iter().map(|channel| (channel.as_str(), g)));
+        }
+        // (a strength that only multiplies a scale without `r` is 1 in the nominal model)
+        let mut nominal_strengths = vec![1.0; groups.len()];
+        let mut scales: HashMap<(YieldScale, usize), YieldScale> = HashMap::new();
+        for (cell, &bin) in nominal.cell_bin.iter().enumerate() {
+            let scales_with_r = scales_with(nominal, cell, r);
+            if !nominal.is_signal[cell] && !scales_with_r {
+                continue;
+            }
+            let Some(&g) = group_of.get(nominal.channel_of[bin].as_str()) else {
+                continue;
+            };
+            if scales_with_r {
+                nominal_strengths[g] = r_nominal;
+            }
+            let scale = nominal.cell_yield_scale[cell];
+            let split = match scales.get(&(scale, g)) {
+                Some(&split) => split,
+                None => {
+                    let split = with_own_strength(&mut model, scale, r, strengths[g])?;
+                    scales.insert((scale, g), split);
+                    split
+                }
+            };
+            model.structure_mut().cell_yield_scale[cell] = split;
+        }
+
+        let mut cells = 0..model.cells.len();
+        let is_r_used = cells
+            .any(|cell| !model.channel_mask[model.cell_bin[cell]] && scales_with(&model, cell, r));
+        if !is_r_used && !model.constant.contains(&r) {
+            model.constant.push(r);
+        }
+        model.redefine_pois(strengths.clone())?;
+
+        let mut nominal_point = model.initial.clone();
+        nominal_point[..nominal_fit.point.len()].copy_from_slice(&nominal_fit.point);
+        for (&k, strength) in strengths.iter().zip(nominal_strengths) {
+            nominal_point[k] = strength;
+        }
+        for (value, &(lo, hi)) in nominal_point.iter_mut().zip(&model.bounds) {
+            *value = value.clamp(lo, hi);
+        }
+        Ok(SplitModel {
+            model,
+            strengths,
+            nominal_point,
+        })
+    }
+
+    /// The best fit, which is at least as good as the nominal one.
+    fn fit(
+        &self,
+        nll_nominal: f64,
+        tolerance: f64,
+        log: &dyn Fn(&str),
+    ) -> Result<FitResult, String> {
+        let ones = with_strengths(&self.model, &self.model.initial, &self.strengths, 1.0);
+        let starts = [self.nominal_point.clone(), ones];
+        let best = best_fit_of(&self.model, &[], &starts, tolerance, log)?;
+        if !best.nll.is_finite() {
+            return Err("ccc: alternate split-r fit produced non-finite NLL".into());
+        }
+        // (worse than the nominal fit, where it started, only if the minimizer got stuck)
+        if best.nll > nll_nominal + 1e-8 {
+            let tolerance = (tolerance * 0.1).max(1e-10);
+            let start = Some(self.nominal_point.as_slice());
+            let again = fit_with(&self.model, &[], start, tolerance, 80, &crate::quiet);
+            if let Ok(again) = again {
+                if again.nll.is_finite() && again.nll < best.nll {
+                    return Ok(again);
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    /// How many of the signal strengths the channels can measure at all: those whose expected error, from the expected
+    /// yields at nominal nuisance parameters and signal strengths of 1, is not larger than twice their range. This is a
+    /// property of the model and never depends on the data (`TOY-17`, `EXT-32c`).
+    fn n_measurable(&self) -> usize {
+        let model = &self.model;
+        let nominal = with_strengths(model, &model.nominal(1.0), &self.strengths, 1.0);
+        let jacobian = model.sparse_yield_jacobian(&nominal);
+        let slopes = jacobian.bin_slopes(model, &self.strengths);
+        let information = |slopes: &Vec<f64>| -> f64 {
+            let bins = slopes.iter().enumerate();
+            let terms = bins
+                .filter(|(_, slope)| slope.is_finite())
+                .map(|(bin, slope)| {
+                    let mc_stat = if model.bb[bin] {
+                        jacobian.t_b[bin]
+                    } else {
+                        0.0
+                    };
+                    let variance = jacobian.nu_b[bin].max(0.0) + mc_stat * mc_stat;
+                    slope * slope / variance.max(1e-12)
+                });
+            terms.sum()
+        };
+        let is_measurable = |&(&k, slopes): &(&usize, &Vec<f64>)| {
+            let information = information(slopes);
+            let (lo, hi) = model.bounds[k];
+            information > 0.0
+                && information.is_finite()
+                && 1.0 / information.sqrt() <= 2.0 * (hi - lo)
+        };
+        self.strengths
+            .iter()
+            .zip(&slopes)
+            .filter(is_measurable)
+            .count()
+    }
+}
+
+/// The scale of a cell with the signal strength `own` instead of `r`, or in addition to a scale without `r`.
+fn with_own_strength(
+    model: &mut Model,
+    scale: YieldScale,
+    r: usize,
+    own: usize,
+) -> Result<YieldScale, String> {
+    let (name, expr, mut args) = match scale {
+        YieldScale::One => return Ok(YieldScale::Param(own)),
+        YieldScale::Param(k) if k == r => return Ok(YieldScale::Param(own)),
+        YieldScale::Param(k) => (model.names[k].clone(), Expr::Arg(0), vec![k]),
+        YieldScale::Expr(e) => {
+            let YieldExpr { name, expr, args } = model.yield_exprs[e].clone();
+            (name, expr, args)
+        }
+    };
+    let expr = if args.contains(&r) {
+        for k in args.iter_mut().filter(|k| **k == r) {
+            *k = own;
+        }
+        expr
+    } else {
+        args.push(own);
+        let own = Expr::Arg(args.len() - 1);
+        Expr::Binary('*', Box::new(expr), Box::new(own))
+    };
+    let name = format!("{name}_{}", model.names[own]);
+    model.add_yield_expr(name, expr, args).map(YieldScale::Expr)
+}
+
+/// How far a parameter can go from its best fit until the profile NLL has risen by 0.5, down and up; `true` with it if
+/// the parameter's range, or the region with a finite likelihood, ends before.
+fn one_sigma_interval(
+    model: &Model,
+    best: &FitResult,
+    metric: Option<&Metric>,
+    k: usize,
+) -> Result<[(f64, bool); 2], String> {
+    let sigma = best
+        .error_of(&model.names[k])
+        .filter(|e| e.is_finite() && *e > 1e-8);
+    let step = sigma.unwrap_or(0.5).max(1e-3);
+    let (lo, hi) = model.bounds[k];
+    let mut scan = ProfileScan::new(model, k, best, metric);
+    let mut side = |direction: f64, bound: f64| -> Result<(f64, bool), String> {
+        let (value, ends) = scan.crossing_or_end(direction, step, PROFILE_RISE_1SIGMA)?;
+        let distance = (value - best.point[k]).abs();
+        Ok((distance, ends || (value - bound).abs() <= 1e-6))
+    };
+    Ok([side(-1.0, lo)?, side(1.0, hi)?])
 }
 
 /// Run CMS Combine's `ChannelCompatibilityCheck` on `model`.
@@ -457,491 +622,71 @@ pub fn channel_compatibility_check(
     opts: &CccOptions,
     log: &dyn Fn(&str),
 ) -> Result<CccResult, String> {
-    if !(opts.r_min.is_finite() && opts.r_max.is_finite() && opts.r_max > opts.r_min) {
-        return Err(format!(
-            "ccc: require finite r_min < r_max, got [{}, {}]",
-            opts.r_min, opts.r_max
-        ));
-    }
-    if !(opts.tolerance > 0.0 && opts.tolerance.is_finite()) {
-        return Err(format!(
-            "ccc: tolerance must be finite and > 0, got {}",
-            opts.tolerance
-        ));
-    }
-    if let Some(r0) = opts.fixed_signal_strength {
-        if !r0.is_finite() {
-            return Err(format!(
-                "ccc: fixed_signal_strength must be finite, got {r0}"
-            ));
-        }
-    }
-
-    // Validate optional per-group bounds overrides (`--group NAME=MIN,MAX`, `EXT-32b`).
-    let mut group_range_map: HashMap<String, (f64, f64)> = HashMap::new();
-    for (gname, lo, hi) in &opts.group_ranges {
-        let trimmed = gname.trim();
-        if trimmed.is_empty() {
-            return Err("ccc: empty group name in opts.group_ranges".into());
-        }
-        if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-            return Err(format!(
-                "ccc: invalid per-group range [{lo}, {hi}] for group '{trimmed}' (require finite r_min < r_max)"
-            ));
-        }
-        group_range_map.insert(trimmed.to_string(), (*lo, *hi));
-    }
-
-    // Compile explicit group matchers (if any).
-    let mut matchers: Vec<(String, String, ChannelMatcher)> = Vec::with_capacity(opts.groups.len());
-    for (gname, pat) in &opts.groups {
-        let trimmed = gname.trim();
-        if trimmed.is_empty() {
-            return Err("ccc: empty group name in opts.groups".into());
-        }
-        matchers.push((
-            trimmed.to_string(),
-            pat.trim().to_string(),
-            ChannelMatcher::compile(pat)?,
-        ));
-    }
-
-    let orig_poi_idx = model.primary_poi();
-    let orig_poi_name = model.names[orig_poi_idx].clone();
-
-    // Collect unique unmasked channels in card order and determine which carry signal.
-    let mut channel_order: Vec<String> = Vec::new();
-    let mut channel_has_sig: HashMap<String, bool> = HashMap::new();
-    for j in 0..model.bins.len() {
-        if model.channel_mask[j] {
-            continue;
-        }
-        let ch = model
-            .channel_of
-            .get(j)
-            .cloned()
-            .unwrap_or_else(|| model.bins[j].clone());
-        channel_has_sig.entry(ch.clone()).or_insert_with(|| {
-            channel_order.push(ch);
-            false
-        });
-    }
-    for i in 0..model.cells.len() {
-        let b = model.cell_bin[i];
-        if model.channel_mask[b] {
-            continue;
-        }
-        let scales_by_poi = model.is_signal[i]
-            || matches!(model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
-            || matches!(model.cell_yield_scale[i], YieldScale::Expr(e) if model.yield_exprs[e].args.contains(&orig_poi_idx));
-        if scales_by_poi && model.rate[i] != 0.0 {
-            let ch = model
-                .channel_of
-                .get(b)
-                .cloned()
-                .unwrap_or_else(|| model.bins[b].clone());
-            if let Some(flag) = channel_has_sig.get_mut(&ch) {
-                *flag = true;
-            }
-        }
-    }
-
-    let mut signal_channels = Vec::new();
-    let mut background_only_channels = Vec::new();
-    for ch in channel_order {
-        if channel_has_sig.get(&ch).copied().unwrap_or(false) {
-            signal_channels.push(ch);
-        } else {
-            background_only_channels.push(ch);
-        }
-    }
+    check_options(opts)?;
+    let (signal_channels, background_only_channels) = signal_channels(model);
     if signal_channels.is_empty() {
         return Err("ccc: model has no unmasked channels with non-zero signal yield".into());
     }
+    let groups = grouped(&signal_channels, opts)?;
+    let nominal_fixed = opts.fixed_signal_strength.is_some();
 
-    // Assign each signal-bearing channel to a group (preserving first-seen group order).
-    let mut group_order: Vec<String> = Vec::new();
-    let mut group_channels: HashMap<String, Vec<String>> = HashMap::new();
-    let mut channel_to_group: HashMap<String, usize> = HashMap::new();
-    let mut matcher_hits: Vec<usize> = vec![0; matchers.len()];
-
-    for ch in &signal_channels {
-        let gname = match matchers
-            .iter()
-            .enumerate()
-            .find(|(_, (_, _, m))| m.is_match(ch))
-        {
-            Some((m_idx, (name, _, _))) => {
-                matcher_hits[m_idx] += 1;
-                name.clone()
-            }
-            None => ch.clone(),
-        };
-        let g_idx = match group_order.iter().position(|g| g == &gname) {
-            Some(pos) => pos,
-            None => {
-                let pos = group_order.len();
-                group_order.push(gname.clone());
-                pos
-            }
-        };
-        group_channels.entry(gname).or_default().push(ch.clone());
-        channel_to_group.insert(ch.clone(), g_idx);
+    let r = model.primary_poi();
+    let (nominal, nominal_fit) = nominal_fit(model, opts, log)?;
+    let r_nominal = nominal_fit.point[r];
+    let mut r_nominal_sigma = 0.0;
+    let mut nominal_interval = [(0.0, false); 2];
+    if !nominal_fixed {
+        r_nominal_sigma = nominal_fit.error_of(&model.names[r]).unwrap_or(0.0);
+        let metric = Metric::from_model(&nominal, &nominal_fit.point, &[]);
+        nominal_interval = one_sigma_interval(&nominal, &nominal_fit, metric.as_ref(), r)?;
     }
 
-    // Refuse zero-match `--group` specs instead of silently leaving channels ungrouped (`EXT-32b`).
-    for ((gname, pat, _), &hits) in matchers.iter().zip(&matcher_hits) {
-        if hits == 0 {
-            return Err(format!(
-                "ccc: --group '{gname}' (pattern '{pat}') matched no signal channels (available: {})",
-                signal_channels.join(", ")
-            ));
-        }
-    }
-
-    // 1. Nominal fit (common r or fixed r).
-    let mut nom_model = model.clone();
-    let nom_bounds = if let Some(r0) = opts.fixed_signal_strength {
-        (opts.r_min.min(r0), opts.r_max.max(r0))
-    } else {
-        (opts.r_min, opts.r_max)
-    };
-    nom_model.bounds[orig_poi_idx] = nom_bounds;
-    nom_model.initial[orig_poi_idx] =
-        nom_model.initial[orig_poi_idx].clamp(nom_bounds.0, nom_bounds.1);
-
-    let nom_fixed: Vec<(String, f64)> = match opts.fixed_signal_strength {
-        Some(r0) => vec![(orig_poi_name.clone(), r0)],
-        None => Vec::new(),
-    };
-    let mut nom_starts = vec![nom_model.initial.clone()];
-    if opts.fixed_signal_strength.is_none() {
-        let mut s1 = nom_model.initial.clone();
-        s1[orig_poi_idx] = 1.0_f64.clamp(nom_bounds.0, nom_bounds.1);
-        nom_starts.push(s1);
-        let mut s0 = nom_model.initial.clone();
-        s0[orig_poi_idx] = 0.0_f64.clamp(nom_bounds.0, nom_bounds.1);
-        nom_starts.push(s0);
-    }
-    let nominal_fit =
-        best_fit_multi_start(&nom_model, &nom_fixed, &nom_starts, opts.tolerance, log)?;
-    if !nominal_fit.nll.is_finite() {
-        return Err("ccc: nominal fit produced non-finite NLL".into());
-    }
-    let r_nominal = nominal_fit.point[orig_poi_idx];
-    let (r_nominal_sigma, r_nominal_err_lo, r_nominal_err_hi) =
-        if opts.fixed_signal_strength.is_some() {
-            (0.0, 0.0, 0.0)
-        } else {
-            let sig = nominal_fit
-                .names
-                .iter()
-                .position(|n| n == &orig_poi_name)
-                .map(|i| nominal_fit.errors[i])
-                .unwrap_or(0.0);
-            let nom_metric = Metric::from_model(&nom_model, &nominal_fit.point, &nom_fixed);
-            let ((elo, _), (ehi, _)) = profile_param_interval(
-                &nom_model,
-                &nominal_fit,
-                nom_metric.as_ref(),
-                &orig_poi_name,
-                orig_poi_idx,
-                PROFILE_RISE_1SIGMA,
-            );
-            (sig, elo, ehi)
-        };
-
-    // 2. Build alternate split-r_c model, preserving nesting by substituting `orig_poi_idx -> r_g`
-    //    or composing multiplicatively with existing `YieldScale::Expr` / other-POI scales (`TOY-17`).
-    let mut alt_model = model.clone();
-    let mut group_param_names = Vec::with_capacity(group_order.len());
-    let mut group_param_indices = Vec::with_capacity(group_order.len());
-    let mut group_bounds: Vec<(f64, f64)> = Vec::with_capacity(group_order.len());
-    let mut group_uses_orig_poi_sub = vec![false; group_order.len()];
-
-    for gname in &group_order {
-        let mut pname = format!("{orig_poi_name}_{gname}");
-        let mut suffix = 1usize;
-        while alt_model.names.iter().any(|n| n == &pname) {
-            pname = format!("{orig_poi_name}_{gname}_{suffix}");
-            suffix += 1;
-        }
-        let (g_lo, g_hi) = group_range_map
-            .get(gname)
-            .copied()
-            .unwrap_or((opts.r_min, opts.r_max));
-        let r_init = r_nominal.clamp(g_lo, g_hi);
-        let pidx = alt_model.add_parameter(pname.clone(), r_init, (g_lo, g_hi))?;
-        group_param_names.push(pname);
-        group_param_indices.push(pidx);
-        group_bounds.push((g_lo, g_hi));
-    }
-
-    for i in 0..alt_model.cells.len() {
-        let b = alt_model.cell_bin[i];
-        let refs_orig_poi = matches!(alt_model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
-            || matches!(alt_model.cell_yield_scale[i], YieldScale::Expr(e) if alt_model.yield_exprs[e].args.contains(&orig_poi_idx));
-        if !alt_model.is_signal[i] && !refs_orig_poi {
-            continue;
-        }
-        let ch = alt_model
-            .channel_of
-            .get(b)
-            .cloned()
-            .unwrap_or_else(|| alt_model.bins[b].clone());
-        let Some(&g_idx) = channel_to_group.get(&ch) else {
-            continue;
-        };
-        let pidx = group_param_indices[g_idx];
-        let gname = &group_order[g_idx];
-        match alt_model.cell_yield_scale[i] {
-            YieldScale::Param(k) if k == orig_poi_idx => {
-                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Param(pidx);
-                group_uses_orig_poi_sub[g_idx] = true;
-            }
-            YieldScale::One => {
-                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Param(pidx);
-            }
-            YieldScale::Param(other_k) => {
-                // Compose multiplicatively with the existing non-primary POI/parameter scale
-                // (`other_k * r_g`) so the alternate model strictly nests the nominal model.
-                let mul_expr = crate::formula::Expr::Binary(
-                    '*',
-                    Box::new(crate::formula::Expr::Arg(0)),
-                    Box::new(crate::formula::Expr::Arg(1)),
-                );
-                let expr_name = format!("ccc_mul_{}_{}_{}", alt_model.names[other_k], gname, i);
-                let new_e = alt_model.add_yield_expr(expr_name, mul_expr, vec![other_k, pidx])?;
-                alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
-            }
-            YieldScale::Expr(e) => {
-                let ye = alt_model.yield_exprs[e].clone();
-                if ye.args.contains(&orig_poi_idx) {
-                    // Substitute `orig_poi_idx -> r_g` inside the existing expression while
-                    // preserving all other parameters and functional form.
-                    let new_args: Vec<usize> = ye
-                        .args
-                        .iter()
-                        .map(|&a| if a == orig_poi_idx { pidx } else { a })
-                        .collect();
-                    let expr_name = format!("{}_ccc_{}_{}", ye.name, gname, i);
-                    let new_e = alt_model.add_yield_expr(expr_name, ye.expr, new_args)?;
-                    alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
-                    group_uses_orig_poi_sub[g_idx] = true;
-                } else {
-                    // Compose multiplicatively (`old_expr * r_g`) so the existing expression is
-                    // never overwritten and the alternate model strictly nests the nominal model.
-                    let slot = ye.args.len();
-                    let mut new_args = ye.args;
-                    new_args.push(pidx);
-                    let mul_expr = crate::formula::Expr::Binary(
-                        '*',
-                        Box::new(ye.expr),
-                        Box::new(crate::formula::Expr::Arg(slot)),
-                    );
-                    let expr_name = format!("{}_ccc_mul_{}_{}", ye.name, gname, i);
-                    let new_e = alt_model.add_yield_expr(expr_name, mul_expr, new_args)?;
-                    alt_model.structure_mut().cell_yield_scale[i] = YieldScale::Expr(new_e);
-                }
-            }
-        }
-    }
-
-    // Freeze the replaced original primary POI only if no unmasked cell still depends on it.
-    let orig_poi_still_used = (0..alt_model.cells.len()).any(|i| {
-        !alt_model.channel_mask[alt_model.cell_bin[i]]
-            && (matches!(alt_model.cell_yield_scale[i], YieldScale::Param(k) if k == orig_poi_idx)
-                || matches!(alt_model.cell_yield_scale[i], YieldScale::Expr(e) if alt_model.yield_exprs[e].args.contains(&orig_poi_idx)))
-    });
-    if !orig_poi_still_used && !alt_model.constant.contains(&orig_poi_idx) {
-        alt_model.constant.push(orig_poi_idx);
-    }
-    alt_model.redefine_pois(group_param_indices.clone())?;
-
-    // 3. Alternate fit, warm-started from exact nested nominal point (`nll_alt <= nll_nom`).
-    let mut warm_start = alt_model.initial.clone();
-    for (k, &val) in nominal_fit.point.iter().enumerate() {
-        if k < warm_start.len() {
-            let (lo, hi) = alt_model.bounds[k];
-            warm_start[k] = val.clamp(lo, hi);
-        }
-    }
-    for (g_idx, (&pidx, &(g_lo, g_hi))) in group_param_indices.iter().zip(&group_bounds).enumerate()
-    {
-        let init_val = if group_uses_orig_poi_sub[g_idx] {
-            r_nominal
-        } else {
-            1.0
-        };
-        warm_start[pidx] = init_val.clamp(g_lo, g_hi);
-    }
-
-    let mut alt_start_1 = alt_model.initial.clone();
-    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
-        alt_start_1[pidx] = 1.0_f64.clamp(g_lo, g_hi);
-    }
-    let alt_starts = vec![warm_start.clone(), alt_start_1];
-    let mut alternate_fit =
-        best_fit_multi_start(&alt_model, &[], &alt_starts, opts.tolerance, log)?;
-    if !alternate_fit.nll.is_finite() {
-        return Err("ccc: alternate split-r fit produced non-finite NLL".into());
-    }
-    // If alternate fit ended slightly worse than nominal (only possible if optimizer stalled),
-    // verify the warm-start point directly and retry from tight tolerance.
-    if alternate_fit.nll > nominal_fit.nll + 1e-8 {
-        if let Ok(refined) = fit_with(
-            &alt_model,
-            &[],
-            Some(&warm_start),
-            (opts.tolerance * 0.1).max(1e-10),
-            80,
-            &crate::quiet,
-        ) {
-            if refined.nll.is_finite() && refined.nll < alternate_fit.nll {
-                alternate_fit = refined;
-            }
-        }
-    }
-
-    let nll_nominal = nominal_fit.nll;
-    let nll_alternate = alternate_fit.nll;
-    let chi2 = (2.0 * (nll_nominal - nll_alternate)).max(0.0);
-    let n_groups = group_order.len();
-
-    // 4. Parallel per-group asymmetric 1-sigma profile (Minos) intervals with shared curvature metric.
-    let alt_metric = Metric::from_model(&alt_model, &alternate_fit.point, &[]);
-    let profile_intervals: Vec<((f64, bool), (f64, bool))> = (0..n_groups)
-        .into_par_iter()
-        .map(|g_idx| {
-            profile_param_interval(
-                &alt_model,
-                &alternate_fit,
-                alt_metric.as_ref(),
-                &group_param_names[g_idx],
-                group_param_indices[g_idx],
-                PROFILE_RISE_1SIGMA,
-            )
-        })
-        .collect();
-
-    // Model-structural (data-independent!) nominal sensitivity check for `ndof` (`TOY-17`, preserving
-    // `EXT-32c` without letting `model.n_obs` change the chi-squared degrees of freedom!):
-    // Evaluate each group's expected Fisher information I_g = sum_b (d nu_b / d r_g)^2 / (nu_b + T_b^2)
-    // at nominal nuisances and r_g = 1.0 (strictly independent of observed data!).
-    let mut nom_probe = alt_model.nominal(1.0);
-    for (&pidx, &(g_lo, g_hi)) in group_param_indices.iter().zip(&group_bounds) {
-        nom_probe[pidx] = 1.0_f64.clamp(g_lo, g_hi);
-    }
-    let jac_nom = alt_model.sparse_yield_jacobian(&nom_probe);
-    let nu_nom = &jac_nom.nu_b;
-    let mc_err_nom = &jac_nom.t_b;
-    let mut param_to_group: Vec<Option<usize>> = vec![None; alt_model.names.len()];
-    for (g_idx, &pidx) in group_param_indices.iter().enumerate() {
-        param_to_group[pidx] = Some(g_idx);
-    }
-    let mut dnu_by_group: Vec<Vec<f64>> = vec![vec![0.0; alt_model.bins.len()]; n_groups];
-    for i in 0..alt_model.cells.len() {
-        let b = alt_model.cell_bin[i];
-        if alt_model.channel_mask[b] {
-            continue;
-        }
-        let shape_i = jac_nom.shape[i];
-        let nu_c_i = jac_nom.nu_c[i];
-        for &(k, dn) in &jac_nom.cell_dnuc[i] {
-            if let Some(g_idx) = param_to_group[k] {
-                dnu_by_group[g_idx][b] += dn * shape_i;
-            }
-        }
-        for &(k, ds) in &jac_nom.cell_dshape[i] {
-            if let Some(g_idx) = param_to_group[k] {
-                dnu_by_group[g_idx][b] += nu_c_i * ds;
-            }
-        }
-    }
-
-    let mut channels = Vec::with_capacity(n_groups);
-    let mut n_informative = 0usize;
-    for g_idx in 0..n_groups {
-        let gname = &group_order[g_idx];
-        let pname = &group_param_names[g_idx];
-        let pidx = group_param_indices[g_idx];
-        let (g_lo, g_hi) = group_bounds[g_idx];
-        let r_hat = alternate_fit.point[pidx];
-        let sigma = alternate_fit
-            .names
-            .iter()
-            .position(|n| n == pname)
-            .map(|i| alternate_fit.errors[i])
-            .unwrap_or(f64::NAN);
-        let ((err_lo, lo_at_bound), (err_hi, hi_at_bound)) = profile_intervals[g_idx];
-        let pull_vs_nominal = if sigma.is_finite() && sigma > 0.0 {
-            (r_hat - r_nominal) / sigma
-        } else {
-            0.0
-        };
-
-        // Purely model-structural expected Fisher information for group `g_idx` (never reads `n_obs`),
-        // computed analytically from `Model::sparse_yield_jacobian` (`PROP-03`):
-        let mut fisher_exp = 0.0;
-        for b in 0..alt_model.bins.len() {
-            if alt_model.channel_mask[b] {
-                continue;
-            }
-            let dnu = dnu_by_group[g_idx][b];
-            if dnu == 0.0 || !dnu.is_finite() {
-                continue;
-            }
-            let var_b = nu_nom[b].max(0.0)
-                + if alt_model.bb[b] {
-                    mc_err_nom[b] * mc_err_nom[b]
-                } else {
-                    0.0
-                };
-            fisher_exp += (dnu * dnu) / var_b.max(1e-12);
-        }
-        let sigma_exp = if fisher_exp > 0.0 && fisher_exp.is_finite() {
-            1.0 / fisher_exp.sqrt()
-        } else {
-            f64::INFINITY
-        };
-        // Exclude only structurally zero-signal / insensitive groups (entire allowed range spans
-        // < 0.5 expected Fisher sigma, purely determined by the model & bounds, never by data).
-        let structurally_uninformative = !sigma_exp.is_finite()
-            || (g_lo.is_finite() && g_hi.is_finite() && sigma_exp > 2.0 * (g_hi - g_lo));
-        if !structurally_uninformative {
-            n_informative += 1;
-        }
-        let ch_list = group_channels.get(gname).cloned().unwrap_or_default();
-        channels.push(CccChannelResult {
-            group: gname.clone(),
-            param_name: pname.clone(),
-            channels: ch_list,
+    let split = SplitModel::new(model, &groups, &nominal_fit)?;
+    let alternate_fit = split.fit(nominal_fit.nll, opts.tolerance, log)?;
+    let metric = Metric::from_model(&split.model, &alternate_fit.point, &[]);
+    let result_of = |(group, &k): (Group, &usize)| -> Result<CccChannelResult, String> {
+        let param_name = split.model.names[k].clone();
+        let r_hat = alternate_fit.point[k];
+        let sigma = alternate_fit.error_of(&param_name).unwrap_or(f64::NAN);
+        let [(err_lo, lo_at_bound), (err_hi, hi_at_bound)] =
+            one_sigma_interval(&split.model, &alternate_fit, metric.as_ref(), k)?;
+        Ok(CccChannelResult {
+            group: group.name,
+            param_name,
+            channels: group.channels,
             r_hat,
             sigma,
             err_lo,
             err_hi,
             lo_at_bound,
             hi_at_bound,
-            pull_vs_nominal,
-        });
-    }
-
-    let ndof = if opts.fixed_signal_strength.is_some() {
-        n_informative
-    } else {
-        n_informative.saturating_sub(1)
+            pull_vs_nominal: if sigma.is_finite() && sigma > 0.0 {
+                (r_hat - r_nominal) / sigma
+            } else {
+                0.0
+            },
+        })
     };
+    let channels: Vec<CccChannelResult> = groups
+        .into_par_iter()
+        .zip(&split.strengths)
+        .map(result_of)
+        .collect::<Result<_, _>>()?;
+
+    let chi2 = (2.0 * (nominal_fit.nll - alternate_fit.nll)).max(0.0);
+    let n_common = usize::from(!nominal_fixed);
+    let ndof = split.n_measurable().saturating_sub(n_common);
     let p_value = if ndof == 0 {
         1.0
     } else {
         chi2_pvalue(chi2, ndof)
     };
-
     log(&format!(
-        "ChannelCompatibilityCheck: chi2 = {:.4} (ndof = {}, p = {:.6}) across {} group(s)",
-        chi2, ndof, p_value, n_groups
+        "ChannelCompatibilityCheck: chi2 = {chi2:.4} (ndof = {ndof}, p = {p_value:.6}) across {} group(s)",
+        channels.len()
     ));
 
+    let [(r_nominal_err_lo, _), (r_nominal_err_hi, _)] = nominal_interval;
     Ok(CccResult {
         chi2,
         ndof,
@@ -950,9 +695,9 @@ pub fn channel_compatibility_check(
         r_nominal_sigma,
         r_nominal_err_lo,
         r_nominal_err_hi,
-        nominal_fixed: opts.fixed_signal_strength.is_some(),
-        nll_nominal,
-        nll_alternate,
+        nominal_fixed,
+        nll_nominal: nominal_fit.nll,
+        nll_alternate: alternate_fit.nll,
         nominal_fit,
         alternate_fit,
         channels,

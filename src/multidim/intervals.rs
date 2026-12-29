@@ -62,7 +62,6 @@ pub(super) fn run_singles(scan: &Scan, log: &dyn Fn(&str)) -> EngineResult<Findi
 fn interval(scan: &Scan, i: usize, best: f64, ends: &[Crossing]) -> SinglesInterval {
     let (lo, hi) = (&ends[0], &ends[1]);
     let name = &scan.poi_names[i];
-    let fitted = scan.best.names.iter().position(|n| n == name);
     SinglesInterval {
         name: name.clone(),
         best,
@@ -70,7 +69,7 @@ fn interval(scan: &Scan, i: usize, best: f64, ends: &[Crossing]) -> SinglesInter
         hi_68: hi.at,
         err_lo_68: (best - lo.at).max(0.0),
         err_hi_68: (hi.at - best).max(0.0),
-        hesse_err: fitted.map_or(f64::NAN, |k| scan.best.errors[k]),
+        hesse_err: scan.best.error_of(name).unwrap_or(f64::NAN),
         interval_95: ends.get(2).zip(ends.get(3)).map(|(lo, hi)| (lo.at, hi.at)),
         hit_lo_bound: lo.hit_bound,
         hit_hi_bound: hi.hit_bound,

@@ -2306,9 +2306,8 @@ fn scan_binned(bm: &BinnedModel, opts: &ScanConfig) -> Result<ScanSummary, Combi
     if scan_range_needs_fit(opts, (lo, hi)) {
         let best = kernel_fit(&m, &[], None, &crate::quiet)?;
         let best_val = require_finite("profile_scan best_fit", best.point[poi_idx])?;
-        let err = best.names.iter().position(|n| n == &poi);
-        let err = err
-            .and_then(|i| best.errors.get(i).copied())
+        let err = best
+            .error_of(&poi)
             .filter(|e| e.is_finite() && *e > 0.0)
             .unwrap_or(1.0);
         lo = if lo.is_finite() {

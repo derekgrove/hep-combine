@@ -22,8 +22,7 @@ use crate::pyfmt::g;
 
 /// The error of `name` in a fit, if it has a usable one.
 fn usable_error(fit: &FitResult, name: &str) -> Option<f64> {
-    let i = fit.names.iter().position(|n| n == name)?;
-    Some(fit.errors[i]).filter(|e| e.is_finite() && *e > 0.0)
+    fit.error_of(name).filter(|e| e.is_finite() && *e > 0.0)
 }
 
 /// Compute the 1D profile-likelihood interval `[lo, best, hi]` for parameter `name` at NLL rise `delta_nll`

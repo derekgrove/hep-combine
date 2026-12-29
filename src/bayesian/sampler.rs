@@ -1,0 +1,309 @@
+//! Markov chains by random-walk Metropolis–Hastings steps or Hamiltonian trajectories.
+
+use nalgebra::{DMatrix, DVector};
+
+use super::target::{State, Target};
+use super::{McmcOptions, ProposalKind};
+use crate::fit::Rng;
+use crate::toys::derive_toy_seed;
+
+/// The mass matrix `M` of the trajectories: the Hessian at the maximum, with its eigenvalues within limits. The steps
+/// of the random walk have the covariance `M^-1`.
+pub(super) struct Mass {
+    /// `M = root * root^T`
+    root: DMatrix<f64>,
+    /// `M^-1 = inverse_root * inverse_root^T`
+    inverse_root: DMatrix<f64>,
+}
+
+impl Mass {
+    pub fn new(hessian: &DMatrix<f64>) -> Self {
+        let n = hessian.nrows();
+        let identity = DMatrix::identity(n, n);
+        if !hessian.iter().all(|x| x.is_finite()) {
+            return Mass {
+                root: identity.clone(),
+                inverse_root: identity,
+            };
+        }
+        let eigen = hessian.clone().symmetric_eigen();
+        let largest = eigen.eigenvalues.iter().copied().fold(0.0, f64::max);
+        if largest <= 1e-8 {
+            return Mass {
+                root: identity.clone(),
+                inverse_root: identity,
+            };
+        }
+        let lowest = (largest * 1e-4).max(1e-3);
+        let widths = eigen.eigenvalues.map(|x| x.max(lowest).sqrt());
+        let scaled = |factors: DVector<f64>| {
+            let mut vectors = eigen.eigenvectors.clone();
+            for (mut vector, factor) in vectors.column_iter_mut().zip(&factors) {
+                vector *= *factor;
+            }
+            vectors
+        };
+        Mass {
+            inverse_root: scaled(widths.map(|width| 1.0 / width)),
+            root: scaled(widths),
+        }
+    }
+
+    fn normals(&self, rng: &mut Rng) -> DVector<f64> {
+        DVector::from_fn(self.root.ncols(), |_, _| rng.normal(0.0, 1.0))
+    }
+
+    /// A random step with covariance `M^-1`.
+    fn random_step(&self, rng: &mut Rng) -> DVector<f64> {
+        &self.inverse_root * self.normals(rng)
+    }
+}
+
+/// What a step of a chain led to.
+struct Step {
+    /// The new state, unless the step was rejected.
+    state: Option<State>,
+    /// The probability to accept the step.
+    acceptance: f64,
+    /// Whether the trajectory ran away or into a region without a finite density.
+    diverged: bool,
+}
+
+/// The draws of one chain.
+pub(super) struct Chain {
+    /// The values of every sampled parameter.
+    pub traces: Vec<Vec<f64>>,
+    pub acceptance_rate: f64,
+    pub n_divergences: usize,
+    pub step_size: f64,
+}
+
+pub(super) struct Sampler<'a> {
+    pub target: &'a Target<'a>,
+    pub mass: Mass,
+    /// The coordinates of the maximum of the density.
+    pub mode: Vec<f64>,
+    pub opts: &'a McmcOptions,
+}
+
+/// Whether a step is accepted, by the logarithm of a uniform random number.
+fn accepts(ln_acceptance: f64, rng: &mut Rng) -> bool {
+    (1.0 - rng.uniform()).max(1e-300).ln() < ln_acceptance
+}
+
+impl Sampler<'_> {
+    /// A state at a random distance from the maximum, so that the chains start apart (`TOY-22`), nearer to it where the
+    /// density there is not finite.
+    fn start(&self, rng: &mut Rng) -> State {
+        for scale in [2.0, 1.5, 1.0, 0.5, 0.25, 0.0] {
+            let step = self.mass.random_step(rng);
+            let u = self.mode.iter().zip(&step);
+            let u = u.map(|(u, step)| u + scale * step).collect();
+            if let Some(state) = self.target.state(u) {
+                return state;
+            }
+        }
+        State {
+            u: self.mode.clone(),
+            potential: f64::INFINITY,
+            gradient: vec![0.0; self.mode.len()],
+        }
+    }
+
+    /// A Hamiltonian trajectory of `n_steps` leapfrog steps of size `step_size` with random momenta.
+    fn trajectory(&self, from: &State, step_size: f64, n_steps: usize, rng: &mut Rng) -> Step {
+        let diverged = Step {
+            state: None,
+            acceptance: 0.0,
+            diverged: true,
+        };
+        // the inverse root of the mass matrix times the momenta, with half of their square as the kinetic energy
+        let whiten = |momenta: &DVector<f64>| self.mass.inverse_root.tr_mul(momenta);
+        let mut momenta = &self.mass.root * self.mass.normals(rng);
+        let energy = from.potential + 0.5 * whiten(&momenta).norm_squared();
+        let kick = |momenta: &mut DVector<f64>, gradient: &[f64], time: f64| {
+            for (momentum, slope) in momenta.iter_mut().zip(gradient) {
+                *momentum -= time * slope;
+            }
+        };
+
+        let mut state = from.clone();
+        kick(&mut momenta, &state.gradient, 0.5 * step_size);
+        for step in 1..=n_steps {
+            let velocities = &self.mass.inverse_root * whiten(&momenta);
+            for (u, velocity) in state.u.iter_mut().zip(&velocities) {
+                *u += step_size * velocity;
+            }
+            let Some(next) = self.target.state(state.u) else {
+                return diverged;
+            };
+            state = next;
+            let time = if step == n_steps { 0.5 } else { 1.0 };
+            kick(&mut momenta, &state.gradient, time * step_size);
+        }
+        let gain = state.potential + 0.5 * whiten(&momenta).norm_squared() - energy;
+        if !gain.is_finite() || gain.abs() > 1000.0 {
+            return diverged;
+        }
+        let ln_acceptance = (-gain).min(0.0);
+        Step {
+            state: accepts(ln_acceptance, rng).then_some(state),
+            acceptance: ln_acceptance.exp(),
+            diverged: false,
+        }
+    }
+
+    /// A step of the random walk, and `ln` of the probability to accept it.
+    fn walk(&self, from: &State, scale: f64, rng: &mut Rng) -> (State, f64) {
+        let step = self.mass.random_step(rng);
+        let u = from.u.iter().zip(&step);
+        let u: Vec<f64> = u.map(|(u, step)| u + scale * step).collect();
+        let potential = self.target.potential(&u);
+        let ln_acceptance = if potential.is_finite() {
+            (from.potential - potential).min(0.0)
+        } else {
+            f64::NEG_INFINITY
+        };
+        let to = State {
+            u,
+            potential,
+            gradient: Vec::new(),
+        };
+        (to, ln_acceptance)
+    }
+
+    /// A step size of the trajectories that is accepted about every second time (Hoffman & Gelman 2014, algorithm 4).
+    fn first_step_size(&self, from: &State, rng: &mut Rng) -> f64 {
+        let mut is_accepted = |step_size: f64| {
+            let step = self.trajectory(from, step_size, 1, rng);
+            !step.diverged && step.acceptance > 0.5
+        };
+        let mut step_size = 0.25;
+        let goes_up = is_accepted(step_size);
+        for _ in 0..20 {
+            let next = step_size * if goes_up { 2.0 } else { 0.5 };
+            if !(1e-4..=2.0).contains(&next) {
+                break;
+            }
+            step_size = next;
+            if is_accepted(step_size) != goes_up {
+                break;
+            }
+        }
+        step_size
+    }
+
+    /// The steps before the first draw of the trajectories, with a step size that adapts to the acceptance by dual
+    /// averaging (Hoffman & Gelman 2014); the step size for the draws.
+    fn warm_up_trajectories(&self, state: &mut State, rng: &mut Rng) -> f64 {
+        const SHRINKAGE: f64 = 0.05;
+        const DELAY: f64 = 10.0;
+        const DECAY: f64 = 0.75;
+
+        let opts = self.opts;
+        let wanted = opts.target_accept.unwrap_or(0.65).clamp(0.3, 0.95);
+        let is_adaptive = opts.hmc_step_size.is_none() && opts.burn_in > 0;
+        let mut step_size = match opts.hmc_step_size {
+            Some(step_size) => step_size.clamp(1e-5, 5.0),
+            None => self.first_step_size(state, rng),
+        };
+        let centre = (10.0 * step_size).ln();
+        let mut mean_ln_step_size = step_size.ln();
+        let mut missing = 0.0;
+        for i in 1..=opts.burn_in {
+            let step = self.random_trajectory(state, step_size, rng);
+            if let Some(next) = step.state {
+                *state = next;
+            }
+            if is_adaptive {
+                let i = i as f64;
+                let weight = 1.0 / (i + DELAY);
+                missing = (1.0 - weight) * missing + weight * (wanted - step.acceptance);
+                let ln_step_size = (centre - i.sqrt() / SHRINKAGE * missing).clamp(-9.0, 1.5);
+                step_size = ln_step_size.exp();
+                let weight = i.powf(-DECAY);
+                mean_ln_step_size = weight * ln_step_size + (1.0 - weight) * mean_ln_step_size;
+            }
+        }
+        if is_adaptive {
+            mean_ln_step_size.exp().clamp(1e-4, 2.0)
+        } else {
+            step_size
+        }
+    }
+
+    /// A trajectory with a step size within 15% of the given one, so that no trajectory returns to where it started.
+    fn random_trajectory(&self, from: &State, step_size: f64, rng: &mut Rng) -> Step {
+        let step_size = step_size * (0.85 + 0.30 * rng.uniform());
+        self.trajectory(from, step_size, self.opts.hmc_leapfrog_steps, rng)
+    }
+
+    /// The steps before the first draw of the random walk, with a scale that adapts to the acceptance (Robbins–Monro);
+    /// the scale for the draws.
+    fn warm_up_walk(&self, state: &mut State, rng: &mut Rng) -> f64 {
+        let n = state.u.len();
+        let best_known = if n == 1 { 0.44 } else { 0.234 };
+        let wanted = self
+            .opts
+            .target_accept
+            .unwrap_or(best_known)
+            .clamp(0.1, 0.8);
+        let mut ln_scale = (2.38 / (n as f64).sqrt()).ln();
+        for i in 1..=self.opts.burn_in {
+            let (to, ln_acceptance) = self.walk(state, ln_scale.exp(), rng);
+            let acceptance = ln_acceptance.exp();
+            // (not like `accepts`, but as it always was, for the same chains from the same seed)
+            if rng.uniform() < acceptance {
+                *state = to;
+            }
+            let weight = 1.0 / (i as f64 + 10.0).powf(0.6);
+            ln_scale = (ln_scale + weight * (acceptance - wanted)).clamp(-8.0, 3.0);
+        }
+        ln_scale.exp()
+    }
+
+    /// Run chain number `id`.
+    pub fn run(&self, id: usize) -> Chain {
+        let opts = self.opts;
+        let mut rng = Rng::new(derive_toy_seed(opts.seed, 0x4D43_4D43_0000_0001, id));
+        let mut state = self.start(&mut rng);
+        let step_size = match opts.proposal {
+            ProposalKind::PreconditionedHmc => self.warm_up_trajectories(&mut state, &mut rng),
+            ProposalKind::MetropolisHastings => self.warm_up_walk(&mut state, &mut rng),
+        };
+
+        let thin = opts.thin.max(1);
+        let n_steps = opts.n_samples * thin;
+        let (mut n_accepted, mut n_divergences) = (0, 0);
+        let mut traces = vec![Vec::with_capacity(opts.n_samples); state.u.len()];
+        for i in 0..n_steps {
+            let next = match opts.proposal {
+                ProposalKind::PreconditionedHmc => {
+                    let step = self.random_trajectory(&state, step_size, &mut rng);
+                    n_divergences += usize::from(step.diverged);
+                    step.state
+                }
+                ProposalKind::MetropolisHastings => {
+                    let (to, ln_acceptance) = self.walk(&state, step_size, &mut rng);
+                    let is_accepted = to.potential.is_finite() && accepts(ln_acceptance, &mut rng);
+                    is_accepted.then_some(to)
+                }
+            };
+            if let Some(next) = next {
+                state = next;
+                n_accepted += 1;
+            }
+            if i % thin == 0 {
+                for (trace, value) in traces.iter_mut().zip(self.target.values(&state.u)) {
+                    trace.push(value);
+                }
+            }
+        }
+        Chain {
+            traces,
+            acceptance_rate: n_accepted as f64 / n_steps as f64,
+            n_divergences,
+            step_size,
+        }
+    }
+}

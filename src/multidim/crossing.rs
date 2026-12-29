@@ -32,8 +32,7 @@ impl Scan<'_> {
     /// Roughly the uncertainty of a parameter: its error, else a part of its range.
     pub fn scale(&self, parameter: usize) -> f64 {
         let name = &self.model.names[parameter];
-        let fitted = self.best.names.iter().position(|n| n == name);
-        if let Some(error) = fitted.map(|k| self.best.errors[k]) {
+        if let Some(error) = self.best.error_of(name) {
             if error.is_finite() && error > 1e-9 {
                 return error;
             }
