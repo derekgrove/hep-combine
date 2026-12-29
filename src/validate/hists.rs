@@ -16,78 +16,58 @@ use hep_root::file::{latest_cycles, Key};
 use hep_root::streamer_info::ElementKind;
 use hep_root::{BinErrorOption, Dataset, LocalFile, Node, RootFile, Workspace};
 
-/// The class of a one- or two-dimensional histogram, by what a cell holds.
+/// The class of a one- or two-dimensional histogram, by what a cell holds: whole numbers (`C`, `S`, `I`, `L`), 32-bit
+/// floats (`F`) or doubles (`D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// `TH1C`: whole numbers.
     C,
-    /// `TH1S`: whole numbers.
     S,
-    /// `TH1I`: whole numbers.
     I,
-    /// `TH1L`: whole numbers.
     L,
-    /// `TH1F`: 32-bit floats.
     F,
-    /// `TH1D`: doubles.
     D,
-    /// `TH2C`: 2D whole numbers.
     C2,
-    /// `TH2S`: 2D whole numbers.
     S2,
-    /// `TH2I`: 2D whole numbers.
     I2,
-    /// `TH2L`: 2D whole numbers.
     L2,
-    /// `TH2F`: 2D 32-bit floats.
     F2,
-    /// `TH2D`: 2D doubles.
     D2,
 }
+
+/// Every class with ROOT's name for it.
+const CLASSES: [(Class, &str); 12] = [
+    (Class::C, "TH1C"),
+    (Class::S, "TH1S"),
+    (Class::I, "TH1I"),
+    (Class::L, "TH1L"),
+    (Class::F, "TH1F"),
+    (Class::D, "TH1D"),
+    (Class::C2, "TH2C"),
+    (Class::S2, "TH2S"),
+    (Class::I2, "TH2I"),
+    (Class::L2, "TH2L"),
+    (Class::F2, "TH2F"),
+    (Class::D2, "TH2D"),
+];
 
 impl Class {
     /// The class called `name`, if it is a one- or two-dimensional histogram class.
     pub fn of(name: &str) -> Option<Class> {
-        Some(match name {
-            "TH1C" => Class::C,
-            "TH1S" => Class::S,
-            "TH1I" => Class::I,
-            "TH1L" => Class::L,
-            "TH1F" => Class::F,
-            "TH1D" => Class::D,
-            "TH2C" => Class::C2,
-            "TH2S" => Class::S2,
-            "TH2I" => Class::I2,
-            "TH2L" => Class::L2,
-            "TH2F" => Class::F2,
-            "TH2D" => Class::D2,
-            _ => return None,
-        })
+        let found = CLASSES.iter().find(|(_, n)| *n == name);
+        found.map(|(class, _)| *class)
     }
 
     /// ROOT's name of the class.
     pub fn name(self) -> &'static str {
-        match self {
-            Class::C => "TH1C",
-            Class::S => "TH1S",
-            Class::I => "TH1I",
-            Class::L => "TH1L",
-            Class::F => "TH1F",
-            Class::D => "TH1D",
-            Class::C2 => "TH2C",
-            Class::S2 => "TH2S",
-            Class::I2 => "TH2I",
-            Class::L2 => "TH2L",
-            Class::F2 => "TH2F",
-            Class::D2 => "TH2D",
-        }
+        CLASSES[self as usize].1
     }
 
     /// 1 for `TH1*`, 2 for `TH2*`.
     pub fn dimension(self) -> usize {
-        match self {
-            Class::C | Class::S | Class::I | Class::L | Class::F | Class::D => 1,
-            Class::C2 | Class::S2 | Class::I2 | Class::L2 | Class::F2 | Class::D2 => 2,
+        if (self as usize) < Class::C2 as usize {
+            1
+        } else {
+            2
         }
     }
 
@@ -101,6 +81,11 @@ impl Class {
     pub fn real_1d(self) -> bool {
         matches!(self, Class::F | Class::D)
     }
+}
+
+/// The cells of a histogram with these bins and nothing in its underflow and overflow.
+fn with_empty_flow(bins: impl Iterator<Item = f64>) -> Vec<f64> {
+    std::iter::once(0.0).chain(bins).chain([0.0]).collect()
 }
 
 /// A one- or two-dimensional histogram as ROOT holds it: every cell (underflow, the bins, overflow; 2D histograms
@@ -140,27 +125,13 @@ impl H {
     /// `FastHisto2D` / `FastVerticalInterpHistPdf2D2` order (`ix` in `0..nx`, `iy` in `0..ny`).
     pub(crate) fn from_root_2d(class: Class, h: &hep_root::Histogram2D) -> H {
         let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
-        let mut cells = Vec::with_capacity(nx * ny + 2);
-        cells.push(0.0);
-        let has_sumw2 = !h.sumw2.is_empty();
-        let mut sumw2 = has_sumw2.then(|| {
-            let mut v = Vec::with_capacity(nx * ny + 2);
-            v.push(0.0);
-            v
-        });
-        for ix in 0..nx {
-            for iy in 0..ny {
-                let cell = h.cell(ix + 1, iy + 1).expect("in-range 2D bin");
-                cells.push(h.contents[cell]);
-                if let Some(ref mut s) = sumw2 {
-                    s.push(h.sumw2[cell]);
-                }
-            }
-        }
-        cells.push(0.0);
-        if let Some(ref mut s) = sumw2 {
-            s.push(0.0);
-        }
+        let flatten = |values: &[f64]| {
+            let bins = (0..nx).flat_map(|ix| (0..ny).map(move |iy| (ix, iy)));
+            let cell = |(ix, iy)| values[h.cell(ix + 1, iy + 1).expect("in-range 2D bin")];
+            with_empty_flow(bins.map(cell))
+        };
+        let cells = flatten(&h.contents);
+        let sumw2 = (!h.sumw2.is_empty()).then(|| flatten(&h.sumw2));
         H {
             class,
             cells,
@@ -173,15 +144,8 @@ impl H {
 
     /// A histogram with these bin contents (no underflow or overflow), with or without sums of squared weights.
     pub fn from_bins(class: Class, bins: &[f64], sumw2: Option<&[f64]>) -> H {
-        let mut cells = vec![0.0];
-        cells.extend_from_slice(bins);
-        cells.push(0.0);
-        let sumw2 = sumw2.map(|s| {
-            let mut v = vec![0.0];
-            v.extend_from_slice(s);
-            v.push(0.0);
-            v
-        });
+        let cells = with_empty_flow(bins.iter().copied());
+        let sumw2 = sumw2.map(|s| with_empty_flow(s.iter().copied()));
         let mut h = H {
             class,
             cells,
@@ -225,14 +189,7 @@ impl H {
         match self.class {
             Class::F | Class::F2 => v as f32 as f64,
             Class::D | Class::D2 => v,
-            Class::C
-            | Class::S
-            | Class::I
-            | Class::L
-            | Class::C2
-            | Class::S2
-            | Class::I2
-            | Class::L2 => v.trunc(),
+            _ => v.trunc(),
         }
     }
 
@@ -391,11 +348,6 @@ impl Files {
         fetched
     }
 
-    /// Whether the file at `path` opens as a ROOT file.
-    pub fn opens(&mut self, path: &Path) -> Result<(), String> {
-        self.open(path).map(|_| ())
-    }
-
     /// The class of the object `name` (`dir/sub/object`) in the file at `path`: `Ok(None)` when the file has no
     /// such object, `Err` when the file does not open or the directory cannot be read.
     pub fn class_of(&mut self, path: &Path, name: &str) -> Result<Option<String>, String> {
@@ -498,17 +450,14 @@ fn key(opened: &mut Opened, name: &str) -> Result<Option<Key>, String> {
 /// `CombineHarvester::GenerateShapeMapAttempts`). `rules` holds (process, channel) of each rule, in card order; the
 /// first rule of a pair wins.
 pub fn resolve(rules: &[(String, String)], process: &str, channel: &str) -> Option<usize> {
-    for (p, c) in [
+    [
         (process, channel),
         ("*", channel),
         (process, "*"),
         ("*", "*"),
-    ] {
-        if let Some(i) = rules.iter().position(|(rp, rc)| rp == p && rc == c) {
-            return Some(i);
-        }
-    }
-    None
+    ]
+    .iter()
+    .find_map(|(p, c)| rules.iter().position(|(rp, rc)| rp == p && rc == c))
 }
 
 #[cfg(test)]

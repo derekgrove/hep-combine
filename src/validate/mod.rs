@@ -20,7 +20,11 @@ mod output;
 mod structure;
 mod text;
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use serde_json::{json, Map, Value as Json};
+
+use text::Word;
 
 /// How much a finding matters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -153,6 +157,31 @@ pub struct Location {
     pub columns: Option<(usize, usize)>,
 }
 
+/// A line of the card (1-based), with the columns of the word at fault when it is about one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Place {
+    line: usize,
+    columns: Option<(usize, usize)>,
+}
+
+impl From<usize> for Place {
+    fn from(line: usize) -> Self {
+        Place {
+            line,
+            columns: None,
+        }
+    }
+}
+
+impl From<&Word> for Place {
+    fn from(word: &Word) -> Self {
+        Place {
+            line: word.line,
+            columns: Some((word.first, word.last)),
+        }
+    }
+}
+
 /// A number or a word that a finding carries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -164,9 +193,7 @@ pub enum Value {
 impl Value {
     fn to_json(&self) -> Json {
         match self {
-            Value::Number(x) => serde_json::Number::from_f64(*x)
-                .map(Json::Number)
-                .unwrap_or(Json::Null),
+            Value::Number(x) => json!(x), // null when not finite
             Value::Integer(i) => json!(i),
             Value::Text(s) => json!(s),
         }
@@ -195,6 +222,26 @@ impl Finding {
             values: Vec::new(),
             message: message.into(),
         }
+    }
+    fn error(rule: &'static str, message: impl Into<String>) -> Finding {
+        Finding::new(rule, Severity::Error, message)
+    }
+    fn warning(rule: &'static str, message: impl Into<String>) -> Finding {
+        Finding::new(rule, Severity::Warning, message)
+    }
+    fn info(rule: &'static str, message: impl Into<String>) -> Finding {
+        Finding::new(rule, Severity::Info, message)
+    }
+
+    fn at(mut self, place: impl Into<Place>) -> Self {
+        let place = place.into();
+        self.at.line = Some(place.line);
+        self.at.columns = place.columns;
+        self
+    }
+    /// About `process` in `channel`.
+    fn cell(self, channel: &str, process: &str) -> Self {
+        self.channel(channel).process(process)
     }
     pub fn channel(mut self, c: &str) -> Self {
         self.at.channel = Some(c.to_string());
@@ -244,26 +291,18 @@ impl Finding {
     }
 
     fn to_json(&self) -> Json {
-        let mut at = Map::new();
         let a = &self.at;
-        if let Some(c) = &a.channel {
-            at.insert("channel".into(), json!(c));
-        }
-        if let Some(p) = &a.process {
-            at.insert("process".into(), json!(p));
-        }
-        if let Some(n) = &a.nuisance {
-            at.insert("nuisance".into(), json!(n));
-        }
-        if let Some(b) = a.bin {
-            at.insert("bin".into(), json!(b));
-        }
-        if let Some(l) = a.line {
-            at.insert("line".into(), json!(l));
-        }
-        if let Some((first, last)) = a.columns {
-            at.insert("columns".into(), json!([first, last]));
-        }
+        let at: Map<String, Json> = [
+            ("channel", a.channel.as_ref().map(|c| json!(c))),
+            ("process", a.process.as_ref().map(|p| json!(p))),
+            ("nuisance", a.nuisance.as_ref().map(|n| json!(n))),
+            ("bin", a.bin.map(|b| json!(b))),
+            ("line", a.line.map(|l| json!(l))),
+            ("columns", a.columns.map(|c| json!(c))),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_string(), value?)))
+        .collect();
         let values: Map<String, Json> = self
             .values
             .iter()
@@ -328,99 +367,72 @@ fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "unknown panic".to_string())
 }
 
+/// Run one pass of the validation and keep its findings. No card may crash `validate`: when the pass panics, its
+/// findings are dropped and `on_panic` says what went wrong.
+fn guarded<T: Default>(
+    findings: &mut Vec<Finding>,
+    on_panic: impl FnOnce(String) -> Finding,
+    pass: impl FnOnce(&mut Vec<Finding>) -> T,
+) -> T {
+    let mut found = Vec::new();
+    match catch_unwind(AssertUnwindSafe(|| pass(&mut found))) {
+        Ok(result) => {
+            findings.append(&mut found);
+            result
+        }
+        Err(panic) => {
+            findings.push(on_panic(panic_message(panic)));
+            T::default()
+        }
+    }
+}
+
 /// Validate the card at `card_path`. Never fails: an unreadable card is a finding.
 pub fn validate(card_path: &str, options: &Options) -> Report {
     let mut findings = Vec::new();
-    let text = match std::fs::read_to_string(card_path) {
-        Ok(t) => t,
-        Err(e) => {
-            findings.push(Finding::new(
-                "unreadableCard",
-                Severity::Error,
-                format!("{card_path}: {e}"),
-            ));
-            return Report {
-                card: card_path.into(),
-                options: options.clone(),
-                findings,
-                shape_card: false,
-            };
-        }
-    };
-    let mut files = hists::Files::default();
-
-    // `VAL-02` / `VAL-23`: guard every validation pass with `catch_unwind` so malformed or
-    // adversarial cards never crash `validate()` and instead surface a structured finding.
-    let card = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut local = Vec::new();
-        let c = structure::read(card_path, &text, options, &mut files, &mut local);
-        (c, local)
-    })) {
-        Ok((c, local)) => {
-            findings.extend(local);
-            c
-        }
-        Err(panic) => {
-            let what = panic_message(panic);
-            findings.push(Finding::new(
-                "unreadableCard",
-                Severity::Error,
-                format!(
-                    "internal error parsing structure of {card_path} ({what}); please report it"
-                ),
-            ));
-            structure::Card::default()
-        }
-    };
-
-    let shape_card = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let ch = official::read(card_path, &text, &options.mass, &mut files);
-        let mut local = Vec::new();
-        local.extend(ch.stops.iter().cloned());
-        local.extend(ch.notes.iter().cloned());
-        local.extend(official::checks(&ch, options));
-        (ch.is_shape_card(), local)
-    })) {
-        Ok((is_shape, local)) => {
-            findings.extend(local);
-            is_shape
-        }
-        Err(panic) => {
-            let what = panic_message(panic);
-            findings.push(Finding::new(
-                "officialToolStops",
-                Severity::Warning,
-                format!("internal error running official validation layer on {card_path} ({what}); please report it"),
-            ));
-            false
-        }
-    };
-
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut local = Vec::new();
-        model_checks::run(card_path, &card, &mut files, options, &mut local);
-        local
-    })) {
-        Ok(local) => findings.extend(local),
-        Err(panic) => {
-            let what = panic_message(panic);
-            findings.push(Finding::new(
-                "modelNotBuilt",
-                Severity::Warning,
-                format!(
-                    "internal error running model checks on {card_path} ({what}); please report it"
-                ),
-            ));
+    let mut shape_card = false;
+    match std::fs::read_to_string(card_path) {
+        Err(e) => findings.push(Finding::error(
+            "unreadableCard",
+            format!("{card_path}: {e}"),
+        )),
+        Ok(text) => {
+            let mut files = hists::Files::default();
+            let card = guarded(
+                &mut findings,
+                |what| {
+                    Finding::error("unreadableCard", format!("internal error parsing structure of {card_path} ({what}); please report it"))
+                },
+                |found| structure::read(card_path, &text, options, &mut files, found),
+            );
+            shape_card = guarded(
+                &mut findings,
+                |what| {
+                    Finding::warning("officialToolStops", format!("internal error running official validation layer on {card_path} ({what}); please report it"))
+                },
+                |found| {
+                    let ch = official::read(card_path, &text, &options.mass, &mut files);
+                    found.extend(ch.stops.iter().chain(&ch.notes).cloned());
+                    found.extend(official::checks(&ch, options));
+                    ch.is_shape_card()
+                },
+            );
+            guarded(
+                &mut findings,
+                |what| {
+                    Finding::warning("modelNotBuilt", format!("internal error running model checks on {card_path} ({what}); please report it"))
+                },
+                |found| model_checks::run(card_path, &card, options, found),
+            );
         }
     }
-
-    let order = |f: &Finding| {
+    // stable: each rule's findings keep the order they were found in
+    findings.sort_by_key(|f| {
         RULES
             .iter()
             .position(|r| r.code == f.rule)
             .unwrap_or(RULES.len())
-    };
-    findings.sort_by_key(order); // stable: each rule's findings keep the order they were found in
+    });
     Report {
         card: card_path.into(),
         options: options.clone(),

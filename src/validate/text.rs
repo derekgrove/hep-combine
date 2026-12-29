@@ -1,9 +1,10 @@
 //! Words of a card line with the columns they occupy.
 
-/// A word and its columns (1-based, first and last character).
+/// A word, its line and its columns (1-based, first and last character).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Word {
     pub text: String,
+    pub line: usize,
     pub first: usize,
     pub last: usize,
 }
@@ -14,33 +15,30 @@ impl Word {
     }
 }
 
-/// The words of `line`, split at runs of characters for which `sep` is true.
-pub fn split(line: &str, sep: impl Fn(char) -> bool) -> Vec<Word> {
-    let mut out = Vec::new();
-    let mut current: Option<Word> = None;
-    for (i, c) in line.chars().enumerate() {
+/// The words of `text`, line `line` of the card, split at runs of characters for which `sep` is true.
+pub fn split(text: &str, line: usize, sep: impl Fn(char) -> bool) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+    let mut inside = false;
+    for (i, c) in text.chars().enumerate() {
+        let column = i + 1;
         if sep(c) {
-            if let Some(w) = current.take() {
-                out.push(w);
-            }
-        } else {
-            match &mut current {
-                Some(w) => {
-                    w.text.push(c);
-                    w.last = i + 1;
-                }
-                None => {
-                    current = Some(Word {
-                        text: c.to_string(),
-                        first: i + 1,
-                        last: i + 1,
-                    })
-                }
-            }
+            inside = false;
+            continue;
         }
+        if !inside {
+            inside = true;
+            words.push(Word {
+                text: String::new(),
+                line,
+                first: column,
+                last: column,
+            });
+        }
+        let word = words.last_mut().unwrap();
+        word.text.push(c);
+        word.last = column;
     }
-    out.extend(current);
-    out
+    words
 }
 
 /// Python's `str.split()` separators.
@@ -59,7 +57,7 @@ mod tests {
 
     #[test]
     fn words_and_columns() {
-        let w = split("  lumi\tlnN  1.1", python_space);
+        let w = split("  lumi\tlnN  1.1", 1, python_space);
         assert_eq!(
             w.iter()
                 .map(|w| (w.text.as_str(), w.first, w.last))

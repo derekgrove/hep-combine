@@ -18,21 +18,16 @@ use crate::pyfmt::g;
 
 /// Counts by name, most common first, ties in the order the names were first counted (Python's
 /// `Counter.most_common`).
-fn most_common(names: impl Iterator<Item = String>, show: usize) -> String {
-    let mut counts: Vec<(String, usize)> = Vec::new();
+pub(crate) fn most_common<'a>(names: impl Iterator<Item = &'a String>) -> Vec<(&'a String, usize)> {
+    let mut counts: Vec<(&String, usize)> = Vec::new();
     for name in names {
         match counts.iter_mut().find(|(n, _)| *n == name) {
             Some(entry) => entry.1 += 1,
             None => counts.push((name, 1)),
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1)); // stable: ties keep their order
+    counts.sort_by_key(|&(_, count)| std::cmp::Reverse(count)); // stable: ties keep their order
     counts
-        .iter()
-        .take(show)
-        .map(|(n, c)| format!("{n} {c}"))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// One lnN entry, as lint looks at it.
@@ -60,18 +55,23 @@ pub fn lint(model: &Model, max_kappa: f64, show: usize) -> Vec<String> {
 /// `lintMcErrorAboveYield` or `lintEmptyBinMcStat` (the rule codes of `validate`).
 pub fn lint_coded(model: &Model, max_kappa: f64, show: usize) -> Vec<(&'static str, String)> {
     let mut findings = Vec::new();
+    let top = |names: &mut dyn Iterator<Item = &String>| {
+        let counts = most_common(names).into_iter().take(show);
+        let counts: Vec<String> = counts.map(|(n, c)| format!("{n} {c}")).collect();
+        counts.join(", ")
+    };
+    let nuisance = |e: &&Entry| &model.lnn_names[e.nuisance];
     let limit = max_kappa.ln();
     let mut entries = Vec::new();
     for (nuisance, column) in model.lnn.iter().enumerate() {
         for (i, &cell) in column.cells.iter().enumerate() {
             let (log_hi, log_lo) = (column.log_hi[i], column.log_lo[i]);
-            let size = log_hi.abs().max(log_lo.abs());
             entries.push(Entry {
                 cell: cell as usize,
                 nuisance,
                 log_hi,
                 log_lo,
-                size,
+                size: log_hi.abs().max(log_lo.abs()),
             });
         }
     }
@@ -94,8 +94,8 @@ pub fn lint_coded(model: &Model, max_kappa: f64, show: usize) -> Vec<(&'static s
             "{} lnN entries beyond x{}: {}. Largest: {} on ('{b}', '{p}'), kappa down/up {}/{}, cell yield {}",
             big.len(),
             g(max_kappa, 6),
-            most_common(big.iter().map(|e| model.lnn_names[e.nuisance].clone()), show),
-            model.lnn_names[largest.nuisance],
+            top(&mut big.iter().copied().map(|e| nuisance(&e))),
+            nuisance(&largest),
             g((-largest.log_lo).exp(), 3),
             g(largest.log_hi.exp(), 3),
             g(model.rate[largest.cell], 3),
@@ -111,7 +111,7 @@ pub fn lint_coded(model: &Model, max_kappa: f64, show: usize) -> Vec<(&'static s
         findings.push(("lintSameSidedKappa", format!(
             "{} same-sided lnN entries (both kappas on one side of 1), which make the likelihood non-convex: {}",
             same.len(),
-            most_common(same.iter().map(|e| model.lnn_names[e.nuisance].clone()), show),
+            top(&mut same.iter().copied().map(|e| nuisance(&e))),
         )));
     }
 
@@ -125,7 +125,7 @@ pub fn lint_coded(model: &Model, max_kappa: f64, show: usize) -> Vec<(&'static s
                 format!(
                     "{} cells with MC error above their yield: {}",
                     over.len(),
-                    most_common(over.iter().map(|&i| model.cells[i].1.clone()), show),
+                    top(&mut over.iter().map(|&i| &model.cells[i].1)),
                 ),
             ));
         }

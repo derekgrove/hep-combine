@@ -59,7 +59,7 @@ use hep_root::Node;
 
 use super::hists::{resolve, Class, Fetched, Files, Ws, WsRead, H};
 use super::text::{ch_space, split, Word};
-use super::{Finding, Options, Severity};
+use super::{Finding, Options, Place};
 use crate::pyfmt::g;
 
 /// One `shapes` line, as `HistMapping`.
@@ -82,7 +82,7 @@ impl Mapping {
 }
 
 /// A `ch::Process`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Proc {
     pub bin: String,
     pub process: String,
@@ -100,12 +100,12 @@ pub struct Proc {
     /// The `RooRealVar` that normalises it (`<object>_norm`): its name, value and range. A `param` or `rateParam`
     /// line of that name sets it later (`Parameter::set_val`, which `RooRealVar::setVal` clips to the range).
     pub norm: Option<(String, f64, f64, f64)>,
-    pub line: usize,
-    pub columns: (usize, usize),
+    /// Its word on the rate line.
+    pub at: Place,
 }
 
 /// A `ch::Systematic` (one per entry of a nuisance line).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Syst {
     pub name: String,
     pub kind: String,
@@ -121,8 +121,8 @@ pub struct Syst {
     /// Why `value_u` / `value_d` are not known here (the sums of entries of RooDataHists hep-root cannot work out,
     /// or a workspace it does not read); `None` when they are.
     pub unknown: Option<String>,
-    pub line: usize,
-    pub columns: (usize, usize),
+    /// Its word on the nuisance line.
+    pub at: Place,
 }
 
 /// What CombineHarvester holds after `ParseDatacard`.
@@ -155,26 +155,36 @@ impl Ch {
     /// `bin_set()`: the bins of the observations, the processes and the systematics. A `param` line is a
     /// systematic without a bin, which makes the empty name one of them.
     fn bin_set(&self) -> BTreeSet<&str> {
-        let systs = self.systs.iter().map(|s| s.bin.as_str());
-        let of_params = self.param_bin.then_some("");
-        self.obs_bins
-            .iter()
-            .map(String::as_str)
+        let observed = self.obs_bins.iter().map(String::as_str);
+        observed
             .chain(self.procs.iter().map(|p| p.bin.as_str()))
-            .chain(systs)
-            .chain(of_params)
+            .chain(self.systs.iter().map(|s| s.bin.as_str()))
+            .chain(self.param_bin.then_some(""))
             .collect()
     }
 
     fn matching<'a>(&'a self, p: &'a Proc) -> impl Iterator<Item = &'a Syst> + 'a {
         // `MatchingProcess`: bin, process and signal flag (the other fields are the same for one card)
-        self.systs
-            .iter()
-            .filter(move |s| s.bin == p.bin && s.process == p.process && s.signal == p.signal)
+        self.systs.iter().filter(move |s| {
+            s.kind != "rateParam"
+                && s.bin == p.bin
+                && s.process == p.process
+                && s.signal == p.signal
+        })
     }
 
-    fn x(&self, name: &str) -> f64 {
-        self.params.get(name).copied().unwrap_or(0.0)
+    /// The value of the nuisance of `s`, times its scale.
+    fn x(&self, s: &Syst) -> f64 {
+        self.params.get(&s.name).copied().unwrap_or(0.0) * s.scale
+    }
+
+    /// The factor `s` puts on the rate of its process.
+    fn factor(&self, s: &Syst) -> f64 {
+        if s.asymm {
+            log_kappa_for_x(self.x(s), s.value_d, s.value_u)
+        } else {
+            s.value_u.powf(self.x(s))
+        }
     }
 
     /// `GetRate()` over `procs`.
@@ -183,15 +193,7 @@ impl Ch {
         for p in procs {
             let mut p_rate = p.rate;
             for s in self.matching(p) {
-                if s.kind == "rateParam" {
-                    continue;
-                }
-                let x = self.x(&s.name);
-                p_rate *= if s.asymm {
-                    log_kappa_for_x(x * s.scale, s.value_d, s.value_u)
-                } else {
-                    s.value_u.powf(x * s.scale)
-                };
+                p_rate *= self.factor(s);
             }
             rate += p_rate;
         }
@@ -216,19 +218,9 @@ impl Ch {
             let mut p_rate = p.rate;
             let mut h = nominal.to_th1f();
             for s in self.matching(p) {
-                if s.kind == "rateParam" {
-                    continue;
-                }
-                let x = self.x(&s.name);
-                if s.asymm {
-                    p_rate *= log_kappa_for_x(x * s.scale, s.value_d, s.value_u);
-                    if matches!(s.kind.as_str(), "shape" | "shapeN" | "shapeN2" | "shapeU") {
-                        if let (Some(u), Some(d)) = (&s.shape_u, &s.shape_d) {
-                            shape_diff(x * s.scale, &mut h, nominal, d, u, s.kind != "shapeN2");
-                        }
-                    }
-                } else {
-                    p_rate *= s.value_u.powf(x * s.scale);
+                p_rate *= self.factor(s);
+                if let (true, Some(u), Some(d)) = (is_shape(&s.kind), &s.shape_u, &s.shape_d) {
+                    shape_diff(self.x(s), &mut h, nominal, d, u, s.kind != "shapeN2");
                 }
             }
             for b in 1..=h.nbins() {
@@ -237,19 +229,27 @@ impl Ch {
                 }
             }
             h.scale(p_rate);
-            match &mut total {
-                None => {
-                    let mut t = h.clone();
-                    t.reset();
-                    t.add(&h);
-                    total = Some(t);
-                }
-                Some(t) => {
-                    t.add(&h);
-                }
-            }
+            let total = total.get_or_insert_with(|| {
+                let mut empty = h.clone();
+                empty.reset();
+                empty
+            });
+            total.add(&h);
         }
         total
+    }
+}
+
+/// The kinds of nuisance with an Up and a Down template.
+fn is_shape(kind: &str) -> bool {
+    matches!(kind, "shape" | "shapeN" | "shapeN2" | "shapeU")
+}
+
+/// Scale `h` to 1 when its integral is positive (`Process::set_shape`, `Systematic::set_shapes`).
+fn normalise(h: &mut H) {
+    let integral = h.integral();
+    if integral > 0.0 {
+        h.scale(1.0 / integral);
     }
 }
 
@@ -301,16 +301,13 @@ fn shape_diff(x: f64, target: &mut H, nom: &H, low: &H, high: &H, linear: bool) 
         } else {
             let t = target.content(i) as f32;
             target.set_content(i, if t > 0.0 { t.ln() as f64 } else { -999.0 });
-            h = if h > 0.0 && n > 0.0 {
-                (h / n).ln()
-            } else {
-                0.0
-            };
-            l = if l > 0.0 && n > 0.0 {
-                (l / n).ln()
-            } else {
-                0.0
-            };
+            for side in [&mut h, &mut l] {
+                *side = if *side > 0.0 && n > 0.0 {
+                    (*side / n).ln()
+                } else {
+                    0.0
+                };
+            }
             let v = target.content(i) + 0.5 * x * (((h - l) as f64) + ((h + l) as f64) * fx);
             target.set_content(i, v);
             let e = target.content(i).exp();
@@ -347,7 +344,6 @@ fn c_space(c: char) -> bool {
 
 /// A line of the card as `ParseDatacard` keeps it: trimmed, split at spaces and tabs.
 struct ChLine {
-    number: usize,
     words: Vec<Word>,
 }
 
@@ -355,6 +351,25 @@ impl ChLine {
     fn w(&self, i: usize) -> &str {
         &self.words[i].text
     }
+
+    fn number(&self) -> usize {
+        self.words[0].line
+    }
+
+    /// Whether the first word is `key`, in any case.
+    fn is(&self, key: &str) -> bool {
+        iequals(self.w(0), key)
+    }
+
+    /// The word `i` as a number.
+    fn f64(&self, i: usize) -> Result<f64, String> {
+        self.w(i).parse().map_err(|_| not_a_number(self.w(i)))
+    }
+}
+
+/// What `boost::lexical_cast` throws on.
+fn not_a_number(text: &str) -> String {
+    format!("\"{text}\" is not a number (boost::bad_lexical_cast)")
 }
 
 fn subst(pattern: &str, bin: &str, process: &str, mass: &str) -> String {
@@ -434,10 +449,7 @@ impl Reader<'_> {
             let name = subst(&m.pattern, &p.bin, &p.process, &self.mass);
             let mut h = self.th1(i, &name)?;
             p.rate = h.integral();
-            if h.integral() > 0.0 {
-                let c = 1.0 / h.integral();
-                h.scale(c);
-            }
+            normalise(&mut h);
             p.shape = Some(h);
         }
         Ok(())
@@ -610,14 +622,8 @@ impl Reader<'_> {
                 s.value_u = u.integral() / h.integral();
                 s.value_d = d.integral() / h.integral();
             }
-            if u.integral() > 0.0 {
-                let c = 1.0 / u.integral();
-                u.scale(c);
-            }
-            if d.integral() > 0.0 {
-                let c = 1.0 / d.integral();
-                d.scale(c);
-            }
+            normalise(&mut u);
+            normalise(&mut d);
             s.shape_u = Some(u);
             s.shape_d = Some(d);
             Ok(())
@@ -630,125 +636,124 @@ impl Reader<'_> {
     }
 }
 
-fn stop(line: usize, columns: Option<(usize, usize)>, what: String) -> Finding {
-    let f = Finding::new(
-        "officialToolStops",
-        Severity::Warning,
-        format!("CombineHarvester stops reading the card here ({what}), so ValidateDatacards.py writes no validation.json; this report leaves the object out"),
+fn stop(place: impl Into<Place>, what: impl std::fmt::Display) -> Finding {
+    Finding::warning("officialToolStops", format!("CombineHarvester stops reading the card here ({what}), so ValidateDatacards.py writes no validation.json; this report leaves the object out")).at(place)
+}
+
+/// A crash of CombineHarvester while it reads the card (a null pointer, an exception nobody catches).
+fn crash(place: impl Into<Place>, what: String) -> Finding {
+    Finding::warning("officialToolStops", format!("CombineHarvester crashes reading the card here ({what}), so ValidateDatacards.py writes no validation.json")).at(place)
+}
+
+/// A `workspaceNotEvaluated` finding at a word of the card.
+fn not_read(place: impl Into<Place>, what: String) -> Finding {
+    Finding::info(
+        "workspaceNotEvaluated",
+        format!("{what}; the official checks go on as if CombineHarvester got past it"),
     )
-    .line(line);
-    match columns {
-        Some(c) => f.columns(c),
-        None => f,
+    .at(place)
+}
+
+/// The lines of the card that `ParseDatacard` looks at.
+fn card_lines(text: &str) -> Vec<ChLine> {
+    let mut lines = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim_matches(c_space);
+        if trimmed.starts_with(['#', '-']) {
+            continue;
+        }
+        let lead = raw.chars().take_while(|&c| c_space(c)).count();
+        let mut words = split(trimmed, i + 1, ch_space);
+        for w in &mut words {
+            w.first += lead;
+            w.last += lead;
+        }
+        if !words.is_empty() {
+            lines.push(ChLine { words });
+        }
     }
+    lines
+}
+
+/// The `shapes` lines, and the line number of each.
+fn read_mappings(path: &str, lines: &[ChLine]) -> (Vec<Mapping>, Vec<usize>) {
+    let dir = path.rfind('/').map(|i| &path[..i]);
+    let (mut mappings, mut numbers) = (Vec::new(), Vec::new());
+    for l in lines.iter().filter(|l| l.is("shapes")) {
+        let n = l.words.len();
+        let fake = n == 4 && iequals(l.w(3), "FAKE");
+        if n < 5 && !fake {
+            continue;
+        }
+        let word = |i: usize| l.words.get(i).map_or(String::new(), |w| w.text.clone());
+        // the file is joined to the card's directory as written, even when absolute
+        let file = match dir {
+            Some(d) => format!("{d}/{}", l.w(3)),
+            None => word(3),
+        };
+        mappings.push(Mapping {
+            process: word(1),
+            category: word(2),
+            file: (!fake).then(|| PathBuf::from(file)),
+            pattern: word(4),
+            syst_pattern: word(5),
+            fake,
+        });
+        numbers.push(l.number());
+    }
+    (mappings, numbers)
+}
+
+/// Whether `lines[i]` and the three before it are the bin, process, process and rate lines.
+fn is_process_block(lines: &[ChLine], i: usize) -> bool {
+    i >= 3
+        && lines[i].is("rate")
+        && lines[i - 1].is("process")
+        && lines[i - 2].is("process")
+        && lines[i - 3].is("bin")
 }
 
 /// The card at `path` (text `text`) as `CombineHarvester::ParseDatacard` reads it, with `$MASS` = `mass`.
 pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
     let mut ch = Ch::default();
-    let lines: Vec<ChLine> = text
-        .lines()
-        .enumerate()
-        .filter_map(|(i, raw)| {
-            let lead = raw.chars().take_while(|&c| c_space(c)).count();
-            let trimmed = raw.trim_matches(c_space);
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
-                return None;
-            }
-            let words: Vec<Word> = split(trimmed, ch_space)
-                .into_iter()
-                .map(|w| Word {
-                    first: w.first + lead,
-                    last: w.last + lead,
-                    ..w
-                })
-                .collect();
-            if words.is_empty() {
-                return None;
-            }
-            Some(ChLine {
-                number: i + 1,
-                words,
-            })
-        })
-        .collect();
-    let dir = path.rfind('/').map(|i| &path[..i]);
-
+    let lines = card_lines(text);
+    let (mappings, shapes_lines) = read_mappings(path, &lines);
     let mut reader = Reader {
-        mappings: Vec::new(),
-        rules: Vec::new(),
+        rules: mappings
+            .iter()
+            .map(|m| (m.process.clone(), m.category.clone()))
+            .collect(),
+        mappings,
         files,
         mass: mass.to_string(),
         obs_ws_bins: BTreeSet::new(),
     };
-    let mut shapes_lines: Vec<usize> = Vec::new();
-    for l in &lines {
-        let n = l.words.len();
-        if n <= 1 || !iequals(l.w(0), "shapes") {
-            continue;
-        }
-        if n >= 5 {
-            // the file is joined to the card's directory as written, even when absolute
-            let file = match dir {
-                Some(d) => format!("{d}/{}", l.w(3)),
-                None => l.w(3).to_string(),
-            };
-            reader.mappings.push(Mapping {
-                process: l.w(1).into(),
-                category: l.w(2).into(),
-                file: Some(PathBuf::from(&file)),
-                pattern: l.w(4).into(),
-                syst_pattern: if n > 5 { l.w(5).into() } else { String::new() },
-                fake: false,
-            });
-            shapes_lines.push(l.number);
-        } else if n == 4 && iequals(l.w(3), "FAKE") {
-            reader.mappings.push(Mapping {
-                process: l.w(1).into(),
-                category: l.w(2).into(),
-                file: None,
-                pattern: String::new(),
-                syst_pattern: String::new(),
-                fake: true,
-            });
-            shapes_lines.push(l.number);
-        }
-    }
-    reader.rules = reader
-        .mappings
-        .iter()
-        .map(|m| (m.process.clone(), m.category.clone()))
-        .collect();
     // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines, and the one of
     // its systematics pattern when it has one (`SystWorkspaceName`, empty when the pattern has no `:`); `ws_store`
     // keeps each under the file as written followed by the workspace's name, in the order of a `std::map`
     let mut store: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
-    for (k, m) in reader.mappings.iter().enumerate() {
-        if !m.is_pdf() {
+    for (m, &line) in reader.mappings.iter().zip(&shapes_lines) {
+        let Some(path) = m.file.as_ref().filter(|_| m.is_pdf()) else {
             continue;
+        };
+        let workspace = |pattern: &str| pattern.rfind(':').unwrap_or(0);
+        let mut names = vec![&m.pattern[..workspace(&m.pattern)]];
+        if !m.syst_pattern.is_empty() {
+            names.push(&m.syst_pattern[..workspace(&m.syst_pattern)]);
         }
-        let syst = (!m.syst_pattern.is_empty()).then(|| {
-            m.syst_pattern
-                .rfind(':')
-                .map_or("", |at| &m.syst_pattern[..at])
-        });
-        for ws in std::iter::once(&m.pattern[..m.pattern.rfind(':').unwrap()]).chain(syst) {
-            let found = match &m.file {
-                Some(path) => {
-                    matches!(reader.files.class_of(path, ws), Ok(Some(class)) if class == "RooWorkspace")
-                }
-                None => false,
-            };
-            if !found {
+        for ws in names {
+            let class = reader.files.class_of(path, ws);
+            if !matches!(class, Ok(Some(class)) if class == "RooWorkspace") {
                 ch.stops.push(stop(
-                    shapes_lines[k],
-                    None,
+                    line,
                     format!("\"Workspace not found in file\" ({ws})"),
                 ));
                 break;
             }
-            let path = m.file.clone().unwrap();
-            store.insert(format!("{}{ws}", path.display()), (path, ws.to_string()));
+            store.insert(
+                format!("{}{ws}", path.display()),
+                (path.clone(), ws.to_string()),
+            );
         }
     }
 
@@ -760,22 +765,19 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
             continue;
         }
         let has_range = n == 4 && l.w(3).starts_with('[');
-        let from_workspace = l.w(2).parse::<f64>().is_err();
+        let from_workspace = l.f64(2).is_err();
         if !from_workspace && (n == 3 || has_range) {
             if let Err(e) = rate_params.var(l.w(0)) {
-                ch.stops.push(crash(l.number, l.words[0].columns(), e));
+                ch.stops.push(crash(&l.words[0], e));
             } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
-                ch.stops.push(stop(
-                    l.number,
-                    Some(l.words[3].columns()),
-                    format!("\"{bad}\" is not a number (boost::bad_lexical_cast)"),
-                ));
+                ch.stops.push(stop(&l.words[3], not_a_number(bad)));
             }
         } else if n == 3 && from_workspace {
-            let tokens: Vec<&str> = l.w(2).split(':').collect();
+            let (name, spec) = (l.w(0), &l.words[2]);
+            let tokens: Vec<&str> = spec.text.split(':').collect();
             if tokens.len() < 2 {
-                let e = format!("{} is not a number and not file:workspace: the workspace's name is read past the end of what was split", l.w(2));
-                ch.stops.push(crash(l.number, l.words[2].columns(), e));
+                let e = format!("{} is not a number and not file:workspace: the workspace's name is read past the end of what was split", spec.text);
+                ch.stops.push(crash(spec, e));
                 continue;
             }
             // `SetupRateParamWspObjFromWsStore`: the first workspace of the store whose key ends with the file and
@@ -787,425 +789,283 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
                 .find(|(key, _)| key.ends_with(&suffix))
                 .map(|(_, (path, ws))| reader.files.workspace(path, ws));
             if let Some(Ok(Some(read))) = from_store {
-                match read.as_ref() {
-                    Ok(w) if w.arg(l.w(0)).is_some() => {
-                        rate_params.imported(l.w(0));
-                        continue;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        ch.notes.push(not_read(l.number, l.words[2].columns(), format!("whether workspace {} holds {} is not known: hep-root does not read it ({e})", tokens[1], l.w(0))));
-                        rate_params.imported(l.w(0));
-                        continue;
-                    }
+                let unread = read.as_ref().as_ref().err();
+                if let Some(e) = unread {
+                    ch.notes.push(not_read(spec, format!("whether workspace {} holds {name} is not known: hep-root does not read it ({e})", tokens[1])));
+                }
+                if unread.is_some() || matches!(&*read, Ok(w) if w.arg(name).is_some()) {
+                    rate_params.imported(name);
+                    continue;
                 }
             }
-            match rate_params.import(l.w(0), l.w(2), reader.files) {
-                Err(e) => ch.stops.push(crash(l.number, l.words[2].columns(), e)),
-                Ok(Some(note)) => ch
-                    .notes
-                    .push(not_read(l.number, l.words[2].columns(), note)),
-                Ok(None) => {}
-            }
+            rate_params.import(name, spec, reader.files, &mut ch);
         }
     }
 
     let mut r: Option<usize> = None; // the rate line
-                                     // the values `param` and `rateParam` lines give their names after the processes are loaded
+
+    // the values `param` and `rateParam` lines give their names after the processes are loaded
     let mut set_later: HashMap<String, f64> = HashMap::new();
     let mut bin_names: BTreeSet<String> = BTreeSet::new();
     let mut single_obs: Option<usize> = None;
-    let number = |w: &Word| {
-        w.text
-            .parse::<f64>()
-            .map_err(|_| format!("\"{}\" is not a number (boost::bad_lexical_cast)", w.text))
-    };
-    for i in 0..lines.len() {
-        let l = &lines[i];
+    for (i, l) in lines.iter().enumerate() {
         let n = l.words.len();
         if n <= 1 {
             continue;
         }
-        if i >= 1
-            && iequals(l.w(0), "observation")
-            && iequals(lines[i - 1].w(0), "bin")
-            && n == lines[i - 1].words.len()
-        {
-            for p in 1..n {
-                if let Err(e) = number(&l.words[p]) {
-                    ch.stops.push(stop(l.number, Some(l.words[p].columns()), e));
-                    continue;
-                }
-                let bin = lines[i - 1].w(p).to_string();
-                match load_observation(&mut reader, &bin) {
-                    Ok(note) => {
-                        ch.notes
-                            .extend(note.map(|e| not_read(l.number, l.words[p].columns(), e)));
-                        ch.obs_bins.push(bin);
+        if l.is("observation") {
+            let above = i.checked_sub(1).map(|k| &lines[k]).filter(|a| a.is("bin"));
+            match above {
+                Some(bins) if n == bins.words.len() => {
+                    for p in 1..n {
+                        if let Err(e) = l.f64(p) {
+                            ch.stops.push(stop(&l.words[p], e));
+                        } else {
+                            load_observation(&mut reader, bins.w(p), &l.words[p], &mut ch);
+                        }
                     }
-                    Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
                 }
+                None if n == 2 => {
+                    single_obs.get_or_insert(i);
+                }
+                _ => {}
             }
         }
-        if iequals(l.w(0), "observation")
-            && (i == 0 || !iequals(lines[i - 1].w(0), "bin"))
-            && n == 2
-            && single_obs.is_none()
-        {
-            single_obs = Some(i);
-        }
-        if i >= 3
-            && iequals(l.w(0), "rate")
-            && iequals(lines[i - 1].w(0), "process")
-            && iequals(lines[i - 2].w(0), "process")
-            && iequals(lines[i - 3].w(0), "bin")
-            && n == lines[i - 1].words.len()
-            && n == lines[i - 2].words.len()
-            && n == lines[i - 3].words.len()
-        {
-            for p in 1..n {
-                let bin = lines[i - 3].w(p).to_string();
-                bin_names.insert(bin.clone());
-                let Some((process, signal)) = process_of(&lines[i - 2], &lines[i - 1], p) else {
-                    ch.stops.push(stop(
-                        lines[i - 1].number,
-                        Some(lines[i - 1].words[p].columns()),
-                        "a process index that is not an integer".into(),
-                    ));
-                    continue;
-                };
-                let rate = match number(&l.words[p]) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ch.stops.push(stop(l.number, Some(l.words[p].columns()), e));
+        if is_process_block(&lines, i) {
+            let block = &lines[i - 3..=i];
+            if block.iter().all(|line| line.words.len() == n) {
+                let (bins, first, second) = (&block[0], &block[1], &block[2]);
+                for p in 1..n {
+                    let bin = bins.w(p).to_string();
+                    bin_names.insert(bin.clone());
+                    let Some((process, signal)) = process_of(first, second, p) else {
+                        let what = "a process index that is not an integer";
+                        ch.stops.push(stop(&second.words[p], what));
                         continue;
+                    };
+                    let loaded = l.f64(p).and_then(|rate| {
+                        let mut proc = Proc {
+                            bin,
+                            process,
+                            signal,
+                            rate,
+                            at: (&l.words[p]).into(),
+                            ..Proc::default()
+                        };
+                        reader.load_process(&mut proc).map(|()| proc)
+                    });
+                    match loaded {
+                        Ok(proc) => ch.procs.push(proc),
+                        Err(e) => ch.stops.push(stop(&l.words[p], e)),
                     }
-                };
-                let mut proc = Proc {
-                    bin,
-                    process,
-                    signal,
-                    rate,
-                    unknown: None,
-                    shape: None,
-                    pdf: false,
-                    norm: None,
-                    line: l.number,
-                    columns: l.words[p].columns(),
-                };
-                match reader.load_process(&mut proc) {
-                    Ok(()) => ch.procs.push(proc),
-                    Err(e) => ch.stops.push(stop(l.number, Some(l.words[p].columns()), e)),
                 }
+                r = Some(i);
+                continue;
             }
-            r = Some(i);
-            continue;
-        }
-        if i >= 3
-            && r.is_none()
-            && iequals(l.w(0), "rate")
-            && iequals(lines[i - 1].w(0), "process")
-            && iequals(lines[i - 2].w(0), "process")
-            && iequals(lines[i - 3].w(0), "bin")
-        {
-            let counts: Vec<String> = (0..4)
-                .rev()
-                .map(|k| lines[i - k].words.len().to_string())
-                .collect();
-            ch.notes.push(
-                Finding::new(
-                    "officialToolReadsDifferently",
-                    Severity::Warning,
-                    format!(
-                        "CombineHarvester takes the bin, process, process and rate lines as the process block only when all four have the same number of words (here {}): it reads no process and no nuisance from this card, without a word, and its checks run on nothing",
-                        counts.join(", ")
-                    ),
-                )
-                .line(l.number),
-            );
+            if r.is_none() {
+                let counts: Vec<String> = block
+                    .iter()
+                    .map(|line| line.words.len().to_string())
+                    .collect();
+                ch.notes.push(Finding::warning("officialToolReadsDifferently", format!("CombineHarvester takes the bin, process, process and rate lines as the process block only when all four have the same number of words (here {}): it reads no process and no nuisance from this card, without a word, and its checks run on nothing", counts.join(", "))).at(l.number()));
+            }
         }
         let Some(r) = r else { continue };
-        let kind = l.w(1);
+        let (name, kind) = (l.w(0), l.w(1));
         if n >= 4 && iequals(kind, "param") {
             // boost::lexical_cast of the mean, then the RooRealVar, then the sigma (or both halves of `d/u`) and a
             // `[lo,hi]` range
-            let mut words: Vec<(&Word, String)> = Vec::new();
-            match l.w(3).split_once('/') {
-                Some((d, u)) => {
-                    words.extend([(&l.words[3], d.to_string()), (&l.words[3], u.to_string())])
-                }
-                None => words.push((&l.words[3], l.w(3).to_string())),
+            let mut casts: Vec<(usize, &str)> = l.w(3).splitn(2, '/').map(|t| (3, t)).collect();
+            if let Some(limits) = l.words.get(4).and_then(|w| range(&w.text)) {
+                casts.extend(limits.map(|t| (4, t)));
             }
-            if n >= 5 {
-                if let Some([lo, hi]) = range(l.w(4)) {
-                    words.extend([(&l.words[4], lo.to_string()), (&l.words[4], hi.to_string())]);
+            match l.f64(2) {
+                Err(e) => ch.stops.push(stop(&l.words[2], e)),
+                Ok(mean) => {
+                    if let Err(e) = rate_params.var(name) {
+                        ch.stops.push(crash(&l.words[0], e));
+                    } else if let Some((k, t)) =
+                        casts.iter().find(|(_, t)| t.parse::<f64>().is_err())
+                    {
+                        ch.stops.push(stop(&l.words[*k], not_a_number(t)));
+                    } else {
+                        ch.params.insert(name.to_string(), mean);
+                        set_later.insert(name.to_string(), mean);
+                        ch.param_bin = true;
+                    }
                 }
-            }
-            let not_a_number =
-                |t: &str| format!("\"{t}\" is not a number (boost::bad_lexical_cast)");
-            if l.w(2).parse::<f64>().is_err() {
-                ch.stops.push(stop(
-                    l.number,
-                    Some(l.words[2].columns()),
-                    not_a_number(l.w(2)),
-                ));
-            } else if let Err(e) = rate_params.var(l.w(0)) {
-                ch.stops.push(crash(l.number, l.words[0].columns(), e));
-            } else if let Some((w, t)) = words.iter().find(|(_, t)| t.parse::<f64>().is_err()) {
-                ch.stops
-                    .push(stop(l.number, Some(w.columns()), not_a_number(t)));
-            } else {
-                ch.params
-                    .insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
-                set_later.insert(l.w(0).to_string(), l.w(2).parse::<f64>().unwrap());
-                ch.param_bin = true;
             }
             continue;
         }
         if n >= 5 && iequals(kind, "rateParam") {
             // a number (with an optional range), a formula and its arguments, or an object of a workspace
             let has_range = n == 6 && l.w(5).starts_with('[');
-            let from_workspace = l.w(4).parse::<f64>().is_err();
-            if !from_workspace && (n == 5 || has_range) {
-                if let Err(e) = rate_params.var(l.w(0)) {
-                    ch.stops.push(crash(l.number, l.words[0].columns(), e));
-                } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
-                    ch.stops.push(stop(
-                        l.number,
-                        Some(l.words[5].columns()),
-                        format!("\"{bad}\" is not a number (boost::bad_lexical_cast)"),
-                    ));
-                } else {
-                    set_later.insert(l.w(0).to_string(), l.w(4).parse::<f64>().unwrap());
+            match l.f64(4) {
+                Ok(value) if n == 5 || has_range => {
+                    if let Err(e) = rate_params.var(name) {
+                        ch.stops.push(crash(&l.words[0], e));
+                    } else if let Some(bad) = bad_range(l.w(n - 1)).filter(|_| has_range) {
+                        ch.stops.push(stop(&l.words[5], not_a_number(bad)));
+                    } else {
+                        set_later.insert(name.to_string(), value);
+                    }
                 }
-            } else if n == 6 && !has_range {
-                if let Some((at, e)) = rate_params.formula(l.w(0), l.w(4), l.w(5)) {
-                    ch.stops.push(crash(l.number, l.words[at].columns(), e));
+                _ if n == 6 && !has_range => {
+                    if let Some((at, e)) = rate_params.formula(name, l.w(4), l.w(5)) {
+                        ch.stops.push(crash(&l.words[at], e));
+                    }
                 }
-            } else if n == 5 && from_workspace {
-                match rate_params.import(l.w(0), l.w(4), reader.files) {
-                    Err(e) => ch.stops.push(crash(l.number, l.words[4].columns(), e)),
-                    Ok(Some(note)) => ch
-                        .notes
-                        .push(not_read(l.number, l.words[4].columns(), note)),
-                    Ok(None) => {}
-                }
+                Err(_) if n == 5 => rate_params.import(name, &l.words[4], reader.files, &mut ch),
+                _ => {}
             }
             continue;
         }
         if n >= 4 && iequals(kind, "group") {
             continue;
         }
-        if iequals(kind, "constr")
-            || iequals(kind, "discrete")
-            || iequals(kind, "edit")
-            || iequals(kind, "flatParam")
+        if ["constr", "discrete", "edit", "flatParam"]
+            .iter()
+            .any(|other| iequals(kind, other))
         {
             continue;
         }
         if n >= 3 && iequals(kind, "autoMCStats") {
             // the threshold is cast to double, the optional flags to int, once per bin it applies to
-            let applies = l.w(0) != "*" || !bin_names.is_empty();
-            let bad = (2..n.min(5)).find(|&k| {
-                if k == 2 {
-                    l.w(k).parse::<f64>().is_err()
-                } else {
-                    l.w(k).parse::<i32>().is_err()
-                }
-            });
-            if let (true, Some(k)) = (applies, bad) {
-                ch.stops.push(stop(
-                    l.number,
-                    Some(l.words[k].columns()),
-                    format!("\"{}\" is not a number (boost::bad_lexical_cast)", l.w(k)),
-                ));
-                continue;
-            }
-            if l.w(0) == "*" {
+            let applies = name != "*" || !bin_names.is_empty();
+            let is_number = |k: usize| match k {
+                2 => l.f64(k).is_ok(),
+                _ => l.w(k).parse::<i32>().is_ok(),
+            };
+            if let Some(k) = (2..n.min(5)).find(|&k| applies && !is_number(k)) {
+                ch.stops.push(stop(&l.words[k], not_a_number(l.w(k))));
+            } else if name == "*" {
                 ch.auto_bins.extend(bin_names.iter().cloned());
             } else {
-                ch.auto_bins.insert(l.w(0).to_string());
+                ch.auto_bins.insert(name.to_string());
             }
             continue;
         }
-        let rate_line = &lines[r];
-        if n - 1 != rate_line.words.len() {
+        if n - 1 != lines[r].words.len() {
             continue; // not a nuisance line for CombineHarvester: skipped without a word
         }
-        if ![
-            "shape", "shape?", "shapeN", "shapeN2", "shapeU", "lnN", "lnU",
-        ]
-        .contains(&kind)
-        {
+        if !is_shape(kind) && !matches!(kind, "shape?" | "lnN" | "lnU") {
             if l.words[2..].iter().any(|w| w.text != "-") {
-                ch.stops.push(stop(
-                    l.number,
-                    Some(l.words[1].columns()),
-                    format!("\"Systematic type {kind} not supported\""),
-                ));
+                let what = format!("\"Systematic type {kind} not supported\"");
+                ch.stops.push(stop(&l.words[1], what));
             }
             continue;
         }
-        for p in 2..n {
-            let word = &l.words[p];
+        for (p, word) in l.words.iter().enumerate().skip(2) {
             if word.text == "-" {
                 continue;
             }
-            let bin = lines[r - 3].w(p - 1).to_string();
             let Some((process, signal)) = process_of(&lines[r - 2], &lines[r - 1], p - 1) else {
                 continue;
             };
-            let mut s = Syst {
-                name: l.w(0).to_string(),
+            let s = Syst {
+                name: name.to_string(),
                 kind: kind.to_string(),
-                bin,
+                bin: lines[r - 3].w(p - 1).to_string(),
                 process,
                 signal,
-                value_u: 0.0,
-                value_d: 0.0,
                 scale: 1.0,
-                asymm: false,
-                shape_u: None,
-                shape_d: None,
-                unknown: None,
-                line: l.number,
-                columns: word.columns(),
+                at: word.into(),
+                ..Syst::default()
             };
-            let parsed = match word.text.split_once('/') {
-                Some((d, u)) => d
-                    .parse::<f64>()
-                    .and_then(|d| u.parse::<f64>().map(|u| (d, u, true))),
-                None => word.text.parse::<f64>().map(|u| (0.0, u, false)),
-            };
-            let Ok((d, u, asymm)) = parsed else {
-                ch.stops.push(stop(
-                    l.number,
-                    Some(word.columns()),
-                    format!(
-                        "\"{}\" is not a number (boost::bad_lexical_cast)",
-                        word.text
-                    ),
-                ));
-                continue;
-            };
-            (s.value_d, s.value_u, s.asymm) = (d, u, asymm);
-            let shape_kind = matches!(kind, "shape" | "shapeN" | "shapeN2" | "shapeU");
-            if shape_kind {
-                let Ok(scale) = word.text.parse::<f64>() else {
-                    ch.stops.push(stop(
-                        l.number,
-                        Some(word.columns()),
-                        format!(
-                            "\"{}\" is not a number (boost::bad_lexical_cast)",
-                            word.text
-                        ),
-                    ));
-                    continue;
-                };
-                s.scale = scale;
-                if let Err(e) = reader.load_syst(&mut s) {
-                    ch.stops.push(stop(l.number, Some(word.columns()), e));
-                    continue;
-                }
-            } else if kind == "shape?" {
-                let loaded = reader.load_syst(&mut s);
-                if loaded.is_err() || s.shape_u.is_none() || s.shape_d.is_none() {
-                    // an lnN, with the numbers loading left: the card's, or for three RooDataHists their ratios
-                    s.kind = "lnN".into();
-                    s.shape_u = None;
-                    s.shape_d = None;
-                } else {
-                    s.kind = "shape".into();
-                    match word.text.parse::<f64>() {
-                        Ok(scale) => s.scale = scale,
-                        Err(_) => {
-                            ch.stops.push(stop(
-                                l.number,
-                                Some(word.columns()),
-                                format!(
-                                    "\"{}\" is not a number (boost::bad_lexical_cast)",
-                                    word.text
-                                ),
-                            ));
-                            continue;
-                        }
-                    }
-                }
+            match read_entry(&mut reader, s, &word.text) {
+                Ok(s) => ch.systs.push(s),
+                Err(e) => ch.stops.push(stop(word, e)),
             }
-            if matches!(s.kind.as_str(), "shape" | "shapeN" | "shapeN2" | "shapeU") {
-                s.asymm = true;
-            }
-            ch.systs.push(s);
         }
     }
-    if let Some(i) = single_obs {
-        let l = &lines[i];
-        if bin_names.len() == 1 {
-            let bin = bin_names.iter().next().unwrap().clone();
-            match load_observation(&mut reader, &bin) {
-                Ok(note) => {
-                    ch.notes
-                        .extend(note.map(|e| not_read(l.number, l.words[1].columns(), e)));
-                    ch.obs_bins.push(bin);
-                }
-                Err(e) => ch.stops.push(stop(l.number, Some(l.words[1].columns()), e)),
+    if let Some(l) = single_obs.map(|i| &lines[i]) {
+        match bin_names.first() {
+            Some(bin) if bin_names.len() == 1 => {
+                load_observation(&mut reader, bin, &l.words[1], &mut ch);
             }
-        } else {
-            ch.stops.push(stop(l.number, None, "\"Input card specifies a single observation entry without a bin, but multiple bins defined elsewhere\"".into()));
+            _ => ch.stops.push(stop(l.number(), "\"Input card specifies a single observation entry without a bin, but multiple bins defined elsewhere\"")),
         }
     }
     // `Process::rate()`: the rate times the `_norm` variable, as the last line of its name left it
     for p in &mut ch.procs {
         if let Some((name, value, min, max)) = &p.norm {
-            let v = match set_later.get(name) {
-                Some(&x) if x < *min => *min,
-                Some(&x) if x > *max => *max,
-                Some(&x) => x,
-                None => *value,
+            p.rate *= match set_later.get(name) {
+                Some(x) if x < min => min,
+                Some(x) if x > max => max,
+                Some(x) => x,
+                None => value,
             };
-            p.rate *= v;
         }
     }
     ch
 }
 
-/// `LoadShapes(Observation*)`, for what it can throw: a histogram that is not there, or a workspace without a
-/// dataset of that name (`RooAbsData not found in workspace`; allowing missing shapes does not cover this one).
-/// `Ok(Some)` is why that could not be checked.
-fn load_observation(reader: &mut Reader, bin: &str) -> Result<Option<String>, String> {
+/// The entry `text` of a nuisance line, with its templates; `Err` is where CombineHarvester stops.
+fn read_entry(reader: &mut Reader, mut s: Syst, text: &str) -> Result<Syst, String> {
+    let number = |t: &str| t.parse::<f64>().map_err(|_| not_a_number(text));
+    s.value_u = match text.split_once('/') {
+        Some((down, up)) => {
+            s.value_d = number(down)?;
+            s.asymm = true;
+            number(up)?
+        }
+        None => number(text)?,
+    };
+    if is_shape(&s.kind) {
+        s.scale = number(text)?;
+        reader.load_syst(&mut s)?;
+    } else if s.kind == "shape?" {
+        let loaded = reader.load_syst(&mut s);
+        if loaded.is_err() || s.shape_u.is_none() || s.shape_d.is_none() {
+            // an lnN, with the numbers loading left: the card's, or for three RooDataHists their ratios
+            s.kind = "lnN".into();
+            (s.shape_u, s.shape_d) = (None, None);
+        } else {
+            s.kind = "shape".into();
+            s.scale = number(text)?;
+        }
+    }
+    s.asymm |= is_shape(&s.kind);
+    Ok(s)
+}
+
+/// `LoadShapes(Observation*)` for the observation of `bin` at `word`, for what it can throw: a histogram that is
+/// not there, or a workspace without a dataset of that name (`RooAbsData not found in workspace`; allowing missing
+/// shapes does not cover this one).
+fn load_observation(reader: &mut Reader, bin: &str, word: &Word, ch: &mut Ch) {
+    match find_observation(reader, bin) {
+        Ok(note) => {
+            ch.notes.extend(note.map(|e| not_read(word, e)));
+            ch.obs_bins.push(bin.to_string());
+        }
+        Err(e) => ch.stops.push(stop(word, e)),
+    }
+}
+
+/// Looks for the data of `bin`; `Ok(Some)` is why that could not be done.
+fn find_observation(reader: &mut Reader, bin: &str) -> Result<Option<String>, String> {
     if reader.mappings.is_empty() {
         return Ok(None);
     }
-    let i = resolve(&reader.rules, "data_obs", bin).ok_or_else(|| {
-        format!("no shapes line for ({bin}, data_obs): \"Valid mapping not found\"")
-    })?;
+    let i = reader.mapping("data_obs", bin)?;
     let m = &reader.mappings[i];
-    if m.fake {
-        return Ok(None);
-    }
     let name = subst(&m.pattern, bin, "data_obs", &reader.mass);
     if m.is_pdf() {
         let Some(read) = reader.ws(i, false) else {
             return Ok(None);
         };
         reader.obs_ws_bins.insert(bin.to_string());
+        let object = object(&name);
         return match read.as_ref() {
-            Ok(w) if w.data(object(&name)).is_none() => Err(format!("\"RooAbsData not found in workspace\" ({} in {})", object(&name), w.w.name)),
+            Ok(w) if w.data(object).is_none() => Err(format!("\"RooAbsData not found in workspace\" ({object} in {})", w.w.name)),
             Ok(_) => Ok(None),
-            Err(e) => Ok(Some(format!("whether the workspace holds {} for data_obs in {bin} is not known: hep-root does not read it ({e})", object(&name)))),
+            Err(e) => Ok(Some(format!("whether the workspace holds {object} for data_obs in {bin} is not known: hep-root does not read it ({e})"))),
         };
     }
-    if !m.is_hist() {
-        return Ok(None);
+    if m.is_hist() {
+        reader.th1(i, &name)?;
     }
-    reader.th1(i, &name).map(|_| None)
-}
-
-/// A crash of CombineHarvester while it reads the card (a null pointer, an exception nobody catches).
-fn crash(line: usize, columns: (usize, usize), what: String) -> Finding {
-    Finding::new("officialToolStops", Severity::Warning, format!("CombineHarvester crashes reading the card here ({what}), so ValidateDatacards.py writes no validation.json"))
-        .line(line)
-        .columns(columns)
+    Ok(None)
 }
 
 /// A `[lo,hi]` word as `ParseDatacard` reads it: split at `[`, `]` and `,`, and four pieces make a range, of which
@@ -1293,17 +1153,6 @@ fn import_from_workspace(
     }
 }
 
-/// A `workspaceNotEvaluated` finding at a word of the card.
-fn not_read(line: usize, columns: (usize, usize), what: String) -> Finding {
-    Finding::new(
-        "workspaceNotEvaluated",
-        Severity::Info,
-        format!("{what}; the official checks go on as if CombineHarvester got past it"),
-    )
-    .line(line)
-    .columns(columns)
-}
-
 /// What the `_rateParams` workspace holds under a name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Held {
@@ -1349,20 +1198,15 @@ impl RateParams {
 
     /// `SetupRateParamWspObj(name, spec)`: the import, whose outcome CombineHarvester does not look at, and then
     /// the object it expects to have: after a failed import that is a null pointer, unless the name was there
-    /// before. `Err` is why it crashes, `Ok(Some)` why that could not be told.
-    fn import(
-        &mut self,
-        name: &str,
-        spec: &str,
-        files: &mut Files,
-    ) -> Result<Option<String>, String> {
-        match import_from_workspace(spec, name, files) {
+    /// before.
+    fn import(&mut self, name: &str, spec: &Word, files: &mut Files, ch: &mut Ch) {
+        match import_from_workspace(&spec.text, name, files) {
             Ok(note) => {
                 self.imported(name);
-                Ok(note)
+                ch.notes.extend(note.map(|e| not_read(spec, e)));
             }
-            Err(_) if self.held.contains_key(name) => Ok(None),
-            Err(e) => Err(e),
+            Err(_) if self.held.contains_key(name) => {}
+            Err(e) => ch.stops.push(crash(spec, e)),
         }
     }
 
@@ -1423,13 +1267,8 @@ impl RateParams {
                 if let Ok(k) = formula[i + 1..end].parse::<usize>() {
                     if k >= args.len() {
                         let n = args.len();
-                        return Some((
-                            4,
-                            format!(
-                                "@{k} in a formula with {n} argument{}",
-                                if n == 1 { "" } else { "s" }
-                            ),
-                        ));
+                        let s = if n == 1 { "" } else { "s" };
+                        return Some((4, format!("@{k} in a formula with {n} argument{s}")));
                     }
                 }
                 i = end.max(i + 1);
@@ -1477,354 +1316,111 @@ fn pct(x: f64) -> String {
     format!("{}%", g(100.0 * x, 4))
 }
 
-fn syst_finding(rule: &'static str, severity: Severity, s: &Syst, message: String) -> Finding {
-    Finding::new(rule, severity, message)
-        .channel(&s.bin)
-        .process(&s.process)
-        .nuisance(&s.name)
-        .line(s.line)
-        .columns(s.columns)
+impl Proc {
+    /// `finding`, about this process.
+    fn label(&self, finding: Finding) -> Finding {
+        finding.cell(&self.bin, &self.process).at(self.at)
+    }
+}
+
+impl Syst {
+    /// `finding`, about this systematic.
+    fn label(&self, finding: Finding) -> Finding {
+        finding
+            .cell(&self.bin, &self.process)
+            .nuisance(&self.name)
+            .at(self.at)
+    }
+
+    /// `finding`, about this systematic, with its two values.
+    fn with_values(&self, finding: Finding) -> Finding {
+        self.label(finding)
+            .number("value_u", self.value_u)
+            .number("value_d", self.value_d)
+    }
+}
+
+/// The relative difference of two contents, 0 when both are 0.
+fn relative_difference(a: f64, b: f64) -> f64 {
+    let size = a.abs() + b.abs();
+    if size > 0.0 {
+        2.0 * (a - b).abs() / size
+    } else {
+        0.0
+    }
 }
 
 /// The eleven checks of `ValidateCards`, with its thresholds from `o`.
 pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
     let mut out = Vec::new();
     let bins = ch.bin_set();
-    // the processes GetShape() throws on, in the order the checks come to them
-    let refused = RefCell::new(Vec::new());
-    let backgrounds = |b: &str| {
-        ch.shape(
-            ch.procs.iter().filter(move |p| p.bin == b && !p.signal),
-            &refused,
-        )
-    };
-
     if ch.is_shape_card() {
-        // ValidateShapeUncertaintyDirection
-        for s in ch.systs.iter().filter(|s| s.kind == "shape") {
-            let (u, d) = (s.value_u, s.value_d);
-            if (u > 1.0 && d > 1.0) || (u < 1.0 && d < 1.0) {
-                let way = if u > 1.0 { "raise" } else { "lower" };
-                out.push(
-                    syst_finding(
-                        "uncertVarySameDirect",
-                        Severity::Warning,
-                        s,
-                        format!(
-                            "{}: Up and Down both {way} the yield of {} in {} (x{} and x{})",
-                            s.name,
-                            s.process,
-                            s.bin,
-                            g(u, 4),
-                            g(d, 4)
-                        ),
-                    )
-                    .number("value_u", u)
-                    .number("value_d", d),
-                );
-            }
-        }
-        // CheckSizeOfShapeEffect
-        for s in ch.systs.iter().filter(|s| s.kind == "shape") {
-            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
-                continue;
-            };
-            let Some(mut nom) = ch.shape(
-                ch.procs
-                    .iter()
-                    .filter(|p| p.bin == s.bin && p.process == s.process),
-                &refused,
-            ) else {
-                continue;
-            };
-            let c = 1.0 / nom.integral();
-            nom.scale(c);
-            let diff = |h: &H| {
-                let mut total = 0.0;
-                for i in 1..=h.nbins() {
-                    let (a, b) = (h.content(i), nom.content(i));
-                    if a.abs() + b.abs() > 0.0 {
-                        total += 2.0 * (a - b).abs() / (a.abs() + b.abs());
-                    }
-                }
-                total
-            };
-            let (du, dd) = (diff(hu), diff(hd));
-            if hu.nbins() == 1 {
-                out.push(
-                    syst_finding("smallShapeEff1bin", Severity::Info, s, format!("{}: a shape uncertainty on the one-bin template of {} in {}; an lnN does the same", s.name, s.process, s.bin))
-                        .number("diff_u", du)
-                        .number("diff_d", dd),
-                );
-            } else if du < 0.001 && dd < 0.001 {
-                out.push(
-                    syst_finding(
-                        "smallShapeEff",
-                        Severity::Warning,
-                        s,
-                        format!("{}: no genuine shape effect on {} in {} (summed relative differences to the nominal {} and {}, both below 0.001); an lnN would do", s.name, s.process, s.bin, g(du, 3), g(dd, 3)),
-                    )
-                    .number("diff_u", du)
-                    .number("diff_d", dd),
-                );
-            }
-        }
-        // ValidateShapeTemplates
-        for s in ch
-            .systs
-            .iter()
-            .filter(|s| s.kind == "shape" && (s.value_u - s.value_d).abs() < 0.0000001)
-        {
-            let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
-                continue;
-            };
-            let same = (1..=hu.nbins()).all(|i| {
-                let (a, b) = (hu.content(i), hd.content(i));
-                !(a.abs() + b.abs() > 0.0 && 2.0 * (a - b).abs() / (a.abs() + b.abs()) > 0.001)
-            });
-            if same {
-                out.push(
-                    syst_finding(
-                        "uncertTemplSame",
-                        Severity::Warning,
-                        s,
-                        format!(
-                            "{}: the Up and Down templates of {} in {} are identical (x{} both)",
-                            s.name,
-                            s.process,
-                            s.bin,
-                            g(s.value_u, 4)
-                        ),
-                    )
-                    .number("value_u", s.value_u)
-                    .number("value_d", s.value_d),
-                );
-            }
-        }
-        // CheckEmptyBins
-        for &b in &bins {
-            let (total, summed) = match backgrounds(b) {
-                Some(total) => (total, true),
-                // every background histogram of the channel was refused: GetShape() throws
-                None if ch
-                    .procs
-                    .iter()
-                    .any(|p| p.bin == b && !p.signal && p.shape.is_some()) =>
-                {
-                    continue
-                }
-                None => (default_th1f(), false),
-            };
-            for i in 1..=total.nbins() {
-                if total.content(i) <= 0.0 {
-                    let (severity, message) = if summed {
-                        (
-                            Severity::Warning,
-                            format!("bin {i} of {b} has no background"),
-                        )
-                    } else if b.is_empty() {
-                        let what = "an artefact of ValidateDatacards.py, not a fault of the card: CombineHarvester files a param line under a channel with no name, which has no process, sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets";
-                        (Severity::Info, what.to_string())
-                    } else {
-                        (Severity::Warning, format!("{b} has no background process: CombineHarvester sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets"))
-                    };
-                    out.push(
-                        Finding::new("emptyBkgBin", severity, message)
-                            .channel(b)
-                            .bin(i)
-                            .integer("bin", i as i64),
-                    );
-                }
-            }
-        }
-        // CheckBinErrors, on the bins of autoMCStats lines
-        for p in ch.procs.iter().filter(|p| ch.auto_bins.contains(&p.bin)) {
-            let Some(shape) = &p.shape else { continue };
-            let (kind, message) = if shape.error_option != BinErrorOption::Normal {
-                let option = if shape.error_option == BinErrorOption::Poisson {
-                    "TH1::kPoisson"
-                } else {
-                    "TH1::kPoisson2"
-                };
-                (
-                    format!("BinErrorOption={option}"),
-                    format!("the histogram of {} in {} is set to give Poisson intervals as its bin errors ({option}), not TH1::kNormal: autoMCStats needs sqrt(sum of w^2)", p.process, p.bin),
-                )
-            } else if shape.cells.len() >= 3 && shape.sumw2.is_none() {
-                ("NoSumw2Defined".to_string(), format!("the histogram of {} in {} has no sums of squared weights (Sumw2): autoMCStats takes its errors from them", p.process, p.bin))
-            } else if errors_are_sqrt_n(shape, p.rate) {
-                (
-                    "BinErrorIsSqrtN".to_string(),
-                    format!("the bin errors of {} in {} are sqrt(N) of the yields, not sqrt(sum of w^2): autoMCStats would use Poisson errors of the weighted yields", p.process, p.bin),
-                )
-            } else {
-                continue;
-            };
-            out.push(
-                Finding::new("binErrorIsNotSumw2", Severity::Warning, message)
-                    .channel(&p.bin)
-                    .process(&p.process)
-                    .line(p.line)
-                    .columns(p.columns)
-                    .text("error", &kind),
-            );
-        }
-        for b in bins.iter().filter(|b| ch.auto_bins.contains(**b)) {
-            let Some(total) = backgrounds(b) else {
-                continue;
-            };
-            for i in 1..=total.nbins() {
-                let content = total.content(i);
-                if content != 0.0 {
-                    let rel = total.error(i) / content;
-                    if rel > o.report_bin_err_over {
-                        out.push(
-                            Finding::new("largeBinError", Severity::Warning, format!("bin {i} of {b}: the background's relative MC error is {} (above {})", g(rel, 3), g(o.report_bin_err_over, 3)))
-                                .channel(b)
-                                .bin(i)
-                                .integer("bin", i as i64)
-                                .number("relative_error", rel),
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // GetShape() threw on these (once is enough for the tool; each is said here)
-    let mut said = BTreeSet::new();
-    for p in refused.into_inner() {
-        let Some(shape) = p
-            .shape
-            .as_ref()
-            .filter(|_| said.insert((p.line, p.columns)))
-        else {
-            continue;
-        };
-        let message = if shape.class.dimension() == 2 {
-            format!(
-                "the histogram of {} in {} is a {}: CombineHarvester's ShapeAsTH1F accepts only TH1F and TH1D (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
-                p.process,
-                p.bin,
-                shape.class.name()
-            )
-        } else {
-            format!(
-                "the histogram of {} in {} is a {}: CombineHarvester takes it, cuts it to whole numbers when it normalises it, and stops when a check needs it as a TH1F (\"TH1 shape is not a TH1F or a TH1D\"), so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes",
-                p.process,
-                p.bin,
-                shape.class.name()
-            )
-        };
-        out.push(
-            Finding::new("officialToolStops", Severity::Warning, message)
-                .channel(&p.bin)
-                .process(&p.process)
-                .line(p.line)
-                .columns(p.columns),
-        );
+        template_checks(ch, o, &bins, &mut out);
     }
 
     // what of a RooWorkspace is not known here: a process is taken as not empty (so its systematics are checked)
     // and its channel's signals are not compared; a systematic whose numbers are not known is not checked
-    for p in ch.procs.iter() {
+    for p in &ch.procs {
         let Some(why) = &p.unknown else { continue };
-        out.push(
-            Finding::new(
-                "workspaceNotEvaluated",
-                Severity::Info,
-                format!(
-                    "the rate CombineHarvester gives {} in {} is not known here: {why}; so emptyProcessShape for it and smallSignalProc for the signals of {} were not checked, and its systematics were checked as if it were not empty",
-                    p.process, p.bin, p.bin
-                ),
-            )
-            .channel(&p.bin)
-            .process(&p.process)
-            .line(p.line)
-            .columns(p.columns),
-        );
+        let (process, bin) = (&p.process, &p.bin);
+        out.push(p.label(Finding::info("workspaceNotEvaluated", format!("the rate CombineHarvester gives {process} in {bin} is not known here: {why}; so emptyProcessShape for it and smallSignalProc for the signals of {bin} were not checked, and its systematics were checked as if it were not empty"))));
     }
-    for s in ch.systs.iter() {
+    for s in &ch.systs {
         let Some(why) = &s.unknown else { continue };
-        out.push(syst_finding("workspaceNotEvaluated", Severity::Info, s, format!("{} on {} in {}: {why}; so emptySystematicShape and largeNormEff were not checked for it", s.name, s.process, s.bin)));
+        out.push(s.label(Finding::info("workspaceNotEvaluated", format!("{} on {} in {}: {why}; so emptySystematicShape and largeNormEff were not checked for it", s.name, s.process, s.bin))));
     }
-    let unknown = |s: &Syst| s.unknown.is_some();
 
     // CheckEmptyShapes
-    let empty: Vec<&Proc> = ch
-        .procs
-        .iter()
-        .filter(|p| p.unknown.is_none() && p.rate == 0.0)
-        .collect();
+    let is_empty = |p: &&Proc| p.unknown.is_none() && p.rate == 0.0;
+    let empty: Vec<&Proc> = ch.procs.iter().filter(is_empty).collect();
     for p in &empty {
-        out.push(
-            Finding::new(
-                "emptyProcessShape",
-                Severity::Warning,
-                format!("{} in {} has zero yield", p.process, p.bin),
-            )
-            .channel(&p.bin)
-            .process(&p.process)
-            .line(p.line)
-            .columns(p.columns),
-        );
+        let message = format!("{} in {} has zero yield", p.process, p.bin);
+        out.push(p.label(Finding::warning("emptyProcessShape", message)));
     }
-    let of_empty = |s: &Syst| {
-        empty
-            .iter()
-            .any(|p| p.bin == s.bin && p.process == s.process && p.signal == s.signal)
-    };
-    for s in ch.systs.iter().filter(|s| {
-        !of_empty(s) && !unknown(s) && s.kind == "shape" && (s.value_u == 0.0 || s.value_d == 0.0)
-    }) {
+    let known: Vec<&Syst> = (ch.systs.iter())
+        .filter(|s| {
+            s.unknown.is_none()
+                && !empty
+                    .iter()
+                    .any(|p| p.bin == s.bin && p.process == s.process && p.signal == s.signal)
+        })
+        .collect();
+    for s in known.iter().filter(|s| s.kind == "shape") {
         let which = match (s.value_u == 0.0, s.value_d == 0.0) {
             (true, true) => "Up and Down templates",
             (true, false) => "Up template",
-            _ => "Down template",
+            (false, true) => "Down template",
+            (false, false) => continue,
         };
-        out.push(
-            syst_finding(
-                "emptySystematicShape",
-                Severity::Warning,
-                s,
-                format!(
-                    "{}: the {which} of {} in {} is empty, the nominal is not",
-                    s.name, s.process, s.bin
-                ),
-            )
-            .number("value_u", s.value_u)
-            .number("value_d", s.value_d),
-        );
+        out.push(s.with_values(Finding::warning(
+            "emptySystematicShape",
+            format!(
+                "{}: the {which} of {} in {} is empty, the nominal is not",
+                s.name, s.process, s.bin
+            ),
+        )));
     }
     // CheckNormEff: both sides for shape, only value_u for lnN
-    let t = o.check_uncert_over;
-    for s in ch.systs.iter().filter(|s| !of_empty(s) && !unknown(s)) {
-        let large = (s.kind == "shape"
-            && ((s.value_u - 1.0).abs() > t || (s.value_d - 1.0).abs() > t))
-            || (s.kind == "lnN" && (s.value_u - 1.0).abs() > t);
-        if large {
-            let effect = if s.kind == "shape" {
+    let threshold = o.check_uncert_over;
+    let large = |value: f64| (value - 1.0).abs() > threshold;
+    for s in &known {
+        let effect = match s.kind.as_str() {
+            "shape" if large(s.value_u) || large(s.value_d) => {
                 format!("x{} (Up) and x{} (Down)", g(s.value_u, 4), g(s.value_d, 4))
-            } else {
-                format!("x{}", g(s.value_u, 4))
-            };
-            out.push(
-                syst_finding(
-                    "largeNormEff",
-                    Severity::Warning,
-                    s,
-                    format!(
-                        "{} changes the yield of {} in {} by more than {}: {effect}",
-                        s.name,
-                        s.process,
-                        s.bin,
-                        pct(t)
-                    ),
-                )
-                .number("value_u", s.value_u)
-                .number("value_d", s.value_d),
-            );
-        }
+            }
+            "lnN" if large(s.value_u) => format!("x{}", g(s.value_u, 4)),
+            _ => continue,
+        };
+        out.push(s.with_values(Finding::warning(
+            "largeNormEff",
+            format!(
+                "{} changes the yield of {} in {} by more than {}: {effect}",
+                s.name,
+                s.process,
+                s.bin,
+                pct(threshold)
+            ),
+        )));
     }
     // CheckSmallSignals
     for &b in &bins {
@@ -1833,33 +1429,191 @@ pub fn checks(ch: &Ch, o: &Options) -> Vec<Finding> {
             continue;
         }
         let total = ch.rate(signals.iter().copied());
-        let names: BTreeSet<&str> = signals.iter().map(|p| p.process.as_str()).collect();
-        for name in names {
+        let mut first_of: BTreeMap<&str, &Proc> = BTreeMap::new();
+        for &p in &signals {
+            first_of.entry(&p.process).or_insert(p);
+        }
+        for (name, first) in first_of {
             let rate = ch.rate(signals.iter().copied().filter(|p| p.process == name));
             if rate < o.report_sig_under * total {
-                let first = signals.iter().find(|p| p.process == name).unwrap();
+                let message = format!(
+                    "signal {name} has {} of the {} signal events in {b} (below {})",
+                    g(rate, 4),
+                    g(total, 4),
+                    pct(o.report_sig_under)
+                );
                 out.push(
-                    Finding::new(
-                        "smallSignalProc",
-                        Severity::Info,
-                        format!(
-                            "signal {name} has {} of the {} signal events in {b} (below {})",
-                            g(rate, 4),
-                            g(total, 4),
-                            pct(o.report_sig_under)
-                        ),
-                    )
-                    .channel(b)
-                    .process(name)
-                    .line(first.line)
-                    .columns(first.columns)
-                    .number("sigrate_tot", total)
-                    .number("procrate", rate),
+                    first
+                        .label(Finding::info("smallSignalProc", message))
+                        .number("sigrate_tot", total)
+                        .number("procrate", rate),
                 );
             }
         }
     }
     out
+}
+
+/// The checks that compare templates, which `ValidateCards` makes on a shape card only.
+fn template_checks(ch: &Ch, o: &Options, bins: &BTreeSet<&str>, out: &mut Vec<Finding>) {
+    // the processes GetShape() throws on, in the order the checks come to them
+    let refused = RefCell::new(Vec::new());
+    let backgrounds = |b: &str| {
+        let procs = ch.procs.iter().filter(|p| p.bin == b && !p.signal);
+        ch.shape(procs, &refused)
+    };
+    let shape_systs = || ch.systs.iter().filter(|s| s.kind == "shape");
+
+    // ValidateShapeUncertaintyDirection
+    for s in shape_systs() {
+        let (u, d) = (s.value_u, s.value_d);
+        let way = if u > 1.0 && d > 1.0 {
+            "raise"
+        } else if u < 1.0 && d < 1.0 {
+            "lower"
+        } else {
+            continue;
+        };
+        out.push(s.with_values(Finding::warning(
+            "uncertVarySameDirect",
+            format!(
+                "{}: Up and Down both {way} the yield of {} in {} (x{} and x{})",
+                s.name,
+                s.process,
+                s.bin,
+                g(u, 4),
+                g(d, 4)
+            ),
+        )));
+    }
+    // CheckSizeOfShapeEffect
+    for s in shape_systs() {
+        let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
+            continue;
+        };
+        let of_syst = |p: &&Proc| p.bin == s.bin && p.process == s.process;
+        let Some(mut nominal) = ch.shape(ch.procs.iter().filter(of_syst), &refused) else {
+            continue;
+        };
+        nominal.scale(1.0 / nominal.integral());
+        let difference = |h: &H| -> f64 {
+            let bins = 1..=h.nbins();
+            bins.fold(0.0, |total, i| {
+                total + relative_difference(h.content(i), nominal.content(i))
+            })
+        };
+        let (du, dd) = (difference(hu), difference(hd));
+        let finding = if hu.nbins() == 1 {
+            Finding::info("smallShapeEff1bin", format!("{}: a shape uncertainty on the one-bin template of {} in {}; an lnN does the same", s.name, s.process, s.bin))
+        } else if du < 0.001 && dd < 0.001 {
+            Finding::warning("smallShapeEff", format!("{}: no genuine shape effect on {} in {} (summed relative differences to the nominal {} and {}, both below 0.001); an lnN would do", s.name, s.process, s.bin, g(du, 3), g(dd, 3)))
+        } else {
+            continue;
+        };
+        out.push(s.label(finding).number("diff_u", du).number("diff_d", dd));
+    }
+    // ValidateShapeTemplates
+    for s in shape_systs().filter(|s| (s.value_u - s.value_d).abs() < 0.0000001) {
+        let (Some(hu), Some(hd)) = (&s.shape_u, &s.shape_d) else {
+            continue;
+        };
+        let differ = |i: usize| relative_difference(hu.content(i), hd.content(i)) > 0.001;
+        if !(1..=hu.nbins()).any(differ) {
+            out.push(s.with_values(Finding::warning(
+                "uncertTemplSame",
+                format!(
+                    "{}: the Up and Down templates of {} in {} are identical (x{} both)",
+                    s.name,
+                    s.process,
+                    s.bin,
+                    g(s.value_u, 4)
+                ),
+            )));
+        }
+    }
+    // CheckEmptyBins
+    for &b in bins {
+        let summed = backgrounds(b);
+        let has_histogram = |p: &Proc| p.bin == b && !p.signal && p.shape.is_some();
+        if summed.is_none() && ch.procs.iter().any(has_histogram) {
+            continue; // every background histogram of the channel was refused: GetShape() throws
+        }
+        let nothing = summed.is_none();
+        let total = summed.unwrap_or_else(default_th1f);
+        for i in (1..=total.nbins()).filter(|&i| total.content(i) <= 0.0) {
+            let finding = if !nothing {
+                Finding::warning("emptyBkgBin", format!("bin {i} of {b} has no background"))
+            } else if b.is_empty() {
+                Finding::info("emptyBkgBin", "an artefact of ValidateDatacards.py, not a fault of the card: CombineHarvester files a param line under a channel with no name, which has no process, sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets")
+            } else {
+                Finding::warning("emptyBkgBin", format!("{b} has no background process: CombineHarvester sums nothing for it, and reports bin 1 of the empty one-bin histogram it gets"))
+            };
+            out.push(finding.channel(b).bin(i).integer("bin", i as i64));
+        }
+    }
+    // CheckBinErrors, on the bins of autoMCStats lines
+    for p in ch.procs.iter().filter(|p| ch.auto_bins.contains(&p.bin)) {
+        let Some(shape) = &p.shape else { continue };
+        let (process, bin) = (&p.process, &p.bin);
+        let (kind, message) = if shape.error_option != BinErrorOption::Normal {
+            let option = if shape.error_option == BinErrorOption::Poisson {
+                "TH1::kPoisson"
+            } else {
+                "TH1::kPoisson2"
+            };
+            (format!("BinErrorOption={option}"), format!("the histogram of {process} in {bin} is set to give Poisson intervals as its bin errors ({option}), not TH1::kNormal: autoMCStats needs sqrt(sum of w^2)"))
+        } else if shape.cells.len() >= 3 && shape.sumw2.is_none() {
+            ("NoSumw2Defined".to_string(), format!("the histogram of {process} in {bin} has no sums of squared weights (Sumw2): autoMCStats takes its errors from them"))
+        } else if errors_are_sqrt_n(shape, p.rate) {
+            ("BinErrorIsSqrtN".to_string(), format!("the bin errors of {process} in {bin} are sqrt(N) of the yields, not sqrt(sum of w^2): autoMCStats would use Poisson errors of the weighted yields"))
+        } else {
+            continue;
+        };
+        out.push(
+            p.label(Finding::warning("binErrorIsNotSumw2", message))
+                .text("error", &kind),
+        );
+    }
+    for &b in bins.iter().filter(|b| ch.auto_bins.contains(**b)) {
+        let Some(total) = backgrounds(b) else {
+            continue;
+        };
+        for i in 1..=total.nbins() {
+            let content = total.content(i);
+            let relative = total.error(i) / content;
+            if content != 0.0 && relative > o.report_bin_err_over {
+                out.push(
+                    Finding::warning(
+                        "largeBinError",
+                        format!(
+                            "bin {i} of {b}: the background's relative MC error is {} (above {})",
+                            g(relative, 3),
+                            g(o.report_bin_err_over, 3)
+                        ),
+                    )
+                    .channel(b)
+                    .bin(i)
+                    .integer("bin", i as i64)
+                    .number("relative_error", relative),
+                );
+            }
+        }
+    }
+
+    // GetShape() threw on these (once is enough for the tool; each is said here)
+    let mut said = BTreeSet::new();
+    for p in refused.into_inner() {
+        let Some(shape) = &p.shape else { continue };
+        if !said.insert((p.at.line, p.at.columns)) {
+            continue;
+        }
+        let why = if shape.class.dimension() == 2 {
+            "CombineHarvester's ShapeAsTH1F accepts only TH1F and TH1D (\"TH1 shape is not a TH1F or a TH1D\")"
+        } else {
+            "CombineHarvester takes it, cuts it to whole numbers when it normalises it, and stops when a check needs it as a TH1F (\"TH1 shape is not a TH1F or a TH1D\")"
+        };
+        out.push(p.label(Finding::warning("officialToolStops", format!("the histogram of {} in {} is a {}: {why}, so ValidateDatacards.py writes no validation.json; this report leaves the process out of the sums of shapes", p.process, p.bin, shape.class.name()))));
+    }
 }
 
 #[cfg(test)]

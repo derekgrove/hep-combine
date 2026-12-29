@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use super::hists::{resolve, Fetched, Files, H};
 use super::text::{python_space, split, Word};
-use super::{Finding, Options, Severity};
+use super::{Finding, Options, Place};
+use crate::cards::nuisance_edit::parse_edit_words;
 use crate::datacard::matches as fnmatch;
 use crate::pyfmt::g;
 
@@ -22,8 +23,8 @@ pub struct Cell {
     pub signal: bool,
     /// The rate line's value (after `-1` is replaced by the histogram's integral).
     pub rate: f64,
-    pub line: usize,
-    pub columns: (usize, usize),
+    /// Its word on the rate line.
+    pub at: Place,
     /// A shapes line gives it a histogram (or a RooWorkspace pdf), so a rate of `-1` means the integral.
     pub shaped: bool,
 }
@@ -40,10 +41,10 @@ pub enum Entry {
 /// A nuisance line with one entry per cell (`None` for `-` and 0).
 #[derive(Debug, Clone)]
 pub struct Nuisance {
-    pub line: usize,
     pub name: String,
+    /// Where the name is.
+    pub at: Place,
     pub pdf: String,
-    pub columns: (usize, usize),
     /// One per cell (`None` for `-`), padded with `None` when the line is short.
     pub entries: Vec<Option<Entry>>,
     /// The line has fewer entries than there are cells.
@@ -118,52 +119,37 @@ struct Out<'a> {
 }
 
 impl Out<'_> {
-    fn at(
-        &mut self,
-        rule: &'static str,
-        severity: Severity,
-        line: usize,
-        word: Option<&Word>,
-        message: String,
-    ) {
-        let mut f = Finding::new(rule, severity, message).line(line);
-        if let Some(w) = word {
-            f = f.columns(w.columns());
-        }
-        self.findings.push(f);
+    fn push(&mut self, finding: Finding) {
+        self.findings.push(finding);
     }
-}
 
-fn parse_f64(w: &Word) -> Option<f64> {
-    w.text.parse::<f64>().ok()
+    fn error(&mut self, rule: &'static str, place: impl Into<Place>, message: impl Into<String>) {
+        self.push(Finding::error(rule, message).at(place));
+    }
+
+    fn warning(&mut self, rule: &'static str, place: impl Into<Place>, message: impl Into<String>) {
+        self.findings
+            .push(Finding::warning(rule, message).at(place));
+    }
+
+    fn info(&mut self, rule: &'static str, place: impl Into<Place>, message: impl Into<String>) {
+        self.push(Finding::info(rule, message).at(place));
+    }
 }
 
 /// `w` as a number: a `badNumber` finding when it is not one, a `nonFinite` one when it is NaN or infinite.
-fn number_at(out: &mut Out, line: usize, w: &Word, what: &str) -> Option<f64> {
-    match w.text.parse::<f64>() {
-        Ok(v) => {
-            if !v.is_finite() {
-                out.at(
-                    "nonFinite",
-                    Severity::Error,
-                    line,
-                    Some(w),
-                    format!("{what} is {}", w.text),
-                );
-            }
-            Some(v)
-        }
-        Err(_) => {
-            out.at(
-                "badNumber",
-                Severity::Error,
-                line,
-                Some(w),
-                format!("{what} '{}' is not a number", w.text),
-            );
-            None
-        }
+fn number_at(out: &mut Out, w: &Word, what: &str) -> Option<f64> {
+    let value = w.text.parse::<f64>().ok();
+    match value {
+        Some(v) if v.is_finite() => {}
+        Some(_) => out.error("nonFinite", w, format!("{what} is {}", w.text)),
+        None => out.error(
+            "badNumber",
+            w,
+            format!("{what} '{}' is not a number", w.text),
+        ),
     }
+    value
 }
 
 /// The text of `raw` without a comment, as Combine's nuisance section strips it (`strip`: from a `#` that is not the
@@ -188,21 +174,17 @@ pub fn read(
     let lines: Vec<&str> = text.lines().collect();
 
     // ---- the header, up to the rate line (parseCard's first loop) ----
-    // (line, value) of each header line
-    let (mut imax, mut jmax, mut kmax) = (
-        None::<(usize, i64)>,
-        None::<(usize, i64)>,
-        None::<(usize, i64)>,
-    );
+    type Count = Option<(usize, i64)>; // the line and the value
+    let (mut imax, mut jmax, mut kmax): (Count, Count, Count) = (None, None, None);
     let mut binline: Vec<Word> = Vec::new();
     let mut bins_declared = false;
-    let mut process_names: Option<(usize, Vec<Word>)> = None;
-    let mut process_ids: Option<(usize, Vec<Word>)> = None;
-    let mut shapes: Vec<(usize, Vec<Word>)> = Vec::new();
+    let mut process_names: Option<Vec<Word>> = None;
+    let mut process_ids: Option<Vec<Word>> = None;
+    let mut shapes: Vec<Vec<Word>> = Vec::new();
     let mut rate_at: Option<usize> = None;
     for (index, raw) in lines.iter().enumerate() {
         let n = index + 1;
-        let words = split(raw, python_space);
+        let words = split(raw, n, python_space);
         let Some(first) = words.first() else { continue };
         let key = first.text.clone();
         let key = key.as_str();
@@ -221,7 +203,7 @@ pub fn read(
         // Combine does not strip comments in the header; hep-combine and this pass do
         let (stripped, had_comment) = strip_comment(raw);
         let words = if had_comment {
-            split(stripped, python_space)
+            split(stripped, n, python_space)
         } else {
             words
         };
@@ -234,15 +216,15 @@ pub fn read(
                 "imax" | "jmax" | "kmax" => {}
                 // the comment's words are extra entries: the systematic pattern when there is only a nominal one
                 "shapes" => {
-                    let kept = split(stripped, python_space).len();
+                    let kept = split(stripped, n, python_space).len();
                     let why = if kept == 5 {
                         "with only a nominal pattern before it, Combine takes the comment's first word as the systematic pattern, so every shape nuisance on this line fails (\"Failed to find #...\"); hep-combine strips it"
                     } else {
                         "Combine keeps the comment's words as extra entries of the line and ignores them here; hep-combine strips it"
                     };
-                    out.at("inlineComment", Severity::Warning, n, None, format!("an inline comment on a shapes line: {why}"));
+                    out.warning("inlineComment", n, format!("an inline comment on a shapes line: {why}"));
                 }
-                _ => out.at("inlineComment", Severity::Error, n, None, format!("an inline comment on the '{key}' line: Combine does not strip comments before the rate line, so it reads the comment's words as entries")),
+                _ => out.error("inlineComment", n, format!("an inline comment on the '{key}' line: Combine does not strip comments before the rate line, so it reads the comment's words as entries")),
             }
         }
         if !header {
@@ -250,111 +232,79 @@ pub fn read(
                 continue;
             }
             match words.get(1) {
-                Some(w) if is_entry_pdf(&w.text) || KNOWN.contains(&w.text.as_str()) => out.at(
-                    "ignoredLine",
-                    Severity::Warning,
-                    n,
-                    Some(&words[0]),
-                    format!("'{}' ({}) comes before the rate line: Combine ignores it (hep-combine stops on it); nuisances go after the bin/process/process/rate block", words[0].text, w.text),
-                ),
-                _ => out.at("ignoredLine", Severity::Warning, n, Some(&words[0]), format!("'{key}' is not a header keyword (imax, jmax, kmax, shapes, bin, observation, process, rate): Combine ignores this line")),
+                Some(w) if is_entry_pdf(&w.text) || KNOWN.contains(&w.text.as_str()) => out.warning("ignoredLine", &words[0], format!("'{}' ({}) comes before the rate line: Combine ignores it (hep-combine stops on it); nuisances go after the bin/process/process/rate block", words[0].text, w.text)),
+                _ => out.warning("ignoredLine", &words[0], format!("'{key}' is not a header keyword (imax, jmax, kmax, shapes, bin, observation, process, rate): Combine ignores this line")),
             }
             continue;
         }
+        let entries = words.len() - 1;
         match key {
             "imax" | "jmax" | "kmax" => {
                 let Some(v) = words.get(1) else {
-                    out.at(
-                        "badNumber",
-                        Severity::Error,
-                        n,
-                        Some(&words[0]),
-                        format!("'{key}' needs a value"),
-                    );
+                    out.error("badNumber", &words[0], format!("'{key}' needs a value"));
                     continue;
                 };
                 if v.text == "*" {
                     continue;
                 }
-                match v.text.parse::<i64>() {
-                    Ok(x) => {
-                        let slot = match key {
-                            "imax" => &mut imax,
-                            "jmax" => &mut jmax,
-                            _ => &mut kmax,
-                        };
-                        *slot = Some((n, x));
+                match (v.text.parse::<i64>(), key) {
+                    (Ok(x), "imax") => imax = Some((n, x)),
+                    (Ok(x), "jmax") => jmax = Some((n, x)),
+                    (Ok(x), _) => kmax = Some((n, x)),
+                    (Err(_), _) => {
+                        let message = format!("'{key} {}': expected an integer or *", v.text);
+                        out.error("badNumber", v, message);
                     }
-                    Err(_) => out.at(
-                        "badNumber",
-                        Severity::Error,
-                        n,
-                        Some(v),
-                        format!("'{key} {}': expected an integer or *", v.text),
-                    ),
                 }
             }
             "shapes" => {
                 card.has_shapes = true;
                 if words.len() < 4 || (words.len() == 4 && words[3].text != "FAKE") {
-                    out.at("badShapesLine", Severity::Error, n, Some(&words[0]), "malformed shapes line: expected shapes <process> <channel> <file> <histogram> [<systematic histogram>], or shapes <process> <channel> FAKE".into());
+                    out.error("badShapesLine", &words[0], "malformed shapes line: expected shapes <process> <channel> <file> <histogram> [<systematic histogram>], or shapes <process> <channel> FAKE");
                     continue;
                 }
-                if let Some((first, _)) = shapes
+                let (process, channel) = (&words[1].text, &words[2].text);
+                if let Some(first) = shapes
                     .iter()
-                    .find(|(_, w)| w[1].text == words[1].text && w[2].text == words[2].text)
+                    .find(|w| w[1].text == *process && w[2].text == *channel)
                 {
-                    out.at("badShapesLine", Severity::Error, n, Some(&words[0]), format!("duplicate shapes line for process '{}', channel '{}' (first on line {first})", words[1].text, words[2].text));
+                    out.error("badShapesLine", &words[0], format!("duplicate shapes line for process '{process}', channel '{channel}' (first on line {})", first[0].line));
                     continue;
                 }
-                shapes.push((n, words));
+                shapes.push(words);
             }
             "observation" | "Observation" => {
-                let mut values = Vec::new();
-                for w in &words[1..] {
-                    values.push(number_at(&mut out, n, w, "an observation").unwrap_or(f64::NAN));
-                }
-                if let Some((at, i)) = imax {
-                    if values.len() as i64 != i {
-                        out.at(
-                            "headerCount",
-                            Severity::Error,
-                            n,
-                            Some(&words[0]),
-                            format!("{} observations but imax {i} (line {at})", values.len()),
-                        );
-                    }
+                card.observation = words[1..]
+                    .iter()
+                    .map(|w| number_at(&mut out, w, "an observation").unwrap_or(f64::NAN))
+                    .collect();
+                card.observation_at = Some((n, words[1..].iter().map(|w| w.columns()).collect()));
+                if let Some((at, i)) = imax.filter(|&(_, i)| entries as i64 != i) {
+                    let message = format!("{entries} observations but imax {i} (line {at})");
+                    out.error("headerCount", &words[0], message);
                 }
                 if !binline.is_empty() {
-                    if binline.len() != values.len() {
-                        out.at(
+                    let bins = binline.len();
+                    if bins != entries {
+                        out.error(
                             "columnCount",
-                            Severity::Error,
-                            n,
-                            Some(&words[0]),
+                            &words[0],
                             format!(
-                                "{} observations for the {} bins of the bin line above",
-                                values.len(),
-                                binline.len()
+                                "{entries} observations for the {bins} bins of the bin line above"
                             ),
                         );
                     }
-                    card.bins = binline.iter().map(|w| w.text.clone()).collect();
+                    card.bins = binline.drain(..).map(|w| w.text).collect();
                     bins_declared = true;
-                    binline.clear();
                 }
-                card.observation = values;
-                card.observation_at = Some((n, words[1..].iter().map(|w| w.columns()).collect()));
             }
             "bin" => {
                 binline = words[1..].to_vec();
                 for w in &binline {
                     if w.text.starts_with(|c: char| c.is_ascii_digit()) {
-                        out.at(
+                        out.error(
                             "badBinName",
-                            Severity::Error,
-                            n,
-                            Some(w),
+                            w,
                             format!(
                                 "bin '{}' starts with a digit, which Combine refuses",
                                 w.text
@@ -364,25 +314,19 @@ pub fn read(
                 }
             }
             "process" => {
-                if process_names.is_none() {
-                    if binline.len() != words.len() - 1 {
-                        out.at(
+                let mut ids = words[1..].to_vec();
+                let Some(names) = &mut process_names else {
+                    let bins = binline.len();
+                    if bins != entries {
+                        out.error(
                             "columnCount",
-                            Severity::Error,
-                            n,
-                            Some(&words[0]),
-                            format!(
-                                "{} processes for the {} entries of the bin line",
-                                words.len() - 1,
-                                binline.len()
-                            ),
+                            &words[0],
+                            format!("{entries} processes for the {bins} entries of the bin line"),
                         );
                     }
-                    process_names = Some((n, words[1..].to_vec()));
+                    process_names = Some(ids);
                     continue;
-                }
-                let (mut names_at, mut names) = process_names.clone().unwrap();
-                let (mut ids_at, mut ids) = (n, words[1..].to_vec());
+                };
                 let integer = |w: &Word| {
                     w.text
                         .strip_prefix('-')
@@ -390,117 +334,81 @@ pub fn read(
                         .starts_with(|c: char| c.is_ascii_digit())
                 };
                 if names.first().is_some_and(integer) && !ids.first().is_some_and(integer) {
-                    std::mem::swap(&mut names, &mut ids);
-                    std::mem::swap(&mut names_at, &mut ids_at);
+                    std::mem::swap(names, &mut ids);
                 }
-                if ids.len() != names.len() {
-                    out.at(
+                let (first, second) = (names.len(), ids.len());
+                if first != second {
+                    out.error(
                         "columnCount",
-                        Severity::Error,
-                        n,
-                        Some(&words[0]),
-                        format!(
-                            "the two process lines have {} and {} entries",
-                            names.len(),
-                            ids.len()
-                        ),
+                        &words[0],
+                        format!("the two process lines have {first} and {second} entries"),
                     );
                 }
-                process_names = Some((names_at, names));
-                process_ids = Some((ids_at, ids));
+                process_ids = Some(ids);
             }
             "rate" => {
-                let (Some((_, names)), Some((ids_at, ids))) = (&process_names, &process_ids) else {
-                    out.at(
+                rate_at = Some(index);
+                let (Some(names), Some(ids)) = (&process_names, &process_ids) else {
+                    out.error(
                         "missingLine",
-                        Severity::Error,
-                        n,
-                        Some(&words[0]),
-                        "the rate line needs the two process lines (names and indices) before it"
-                            .into(),
+                        &words[0],
+                        "the rate line needs the two process lines (names and indices) before it",
                     );
-                    rate_at = Some(index);
                     break;
                 };
-                let width = binline.len().min(names.len()).min(ids.len());
-                if words.len() - 1 != binline.len().min(names.len()) {
-                    out.at(
+                let expected = binline.len().min(names.len());
+                if entries != expected {
+                    out.error(
                         "columnCount",
-                        Severity::Error,
-                        n,
-                        Some(&words[0]),
-                        format!(
-                            "{} rates for {} (bin, process) entries",
-                            words.len() - 1,
-                            binline.len().min(names.len())
-                        ),
+                        &words[0],
+                        format!("{entries} rates for {expected} (bin, process) entries"),
                     );
                 }
-                let mut signal_of: HashMap<String, (bool, usize)> = HashMap::new();
-                for k in 0..width.min(words.len() - 1) {
-                    let id = match ids[k].text.parse::<i64>() {
-                        Ok(id) => id,
-                        Err(_) => {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                *ids_at,
-                                Some(&ids[k]),
-                                format!("process index '{}' is not an integer", ids[k].text),
-                            );
-                            continue;
-                        }
+                let mut signal_of: HashMap<&str, bool> = HashMap::new();
+                for k in 0..entries.min(expected).min(ids.len()) {
+                    let (bin, process, rate) = (&binline[k].text, &names[k].text, &words[k + 1]);
+                    let Ok(id) = ids[k].text.parse::<i64>() else {
+                        let message = format!("process index '{}' is not an integer", ids[k].text);
+                        out.error("badNumber", &ids[k], message);
+                        continue;
                     };
-                    let rate = number_at(
-                        &mut out,
-                        n,
-                        &words[k + 1],
-                        &format!("the rate of {} in {}", names[k].text, binline[k].text),
-                    )
-                    .unwrap_or(f64::NAN);
-                    let (b, p) = (binline[k].text.clone(), names[k].text.clone());
                     let signal = id <= 0;
-                    match signal_of.get(&p) {
-                        Some(&(s, _)) if s != signal => out.at(
+                    let value =
+                        number_at(&mut out, rate, &format!("the rate of {process} in {bin}"));
+                    if *signal_of.entry(process).or_insert(signal) != signal {
+                        out.error(
                             "signalBackgroundConflict",
-                            Severity::Error,
-                            *ids_at,
-                            Some(&ids[k]),
-                            format!("process {p} is signal in some bins and background in others"),
-                        ),
-                        _ => {
-                            signal_of.entry(p.clone()).or_insert((signal, k));
-                        }
+                            &ids[k],
+                            format!(
+                                "process {process} is signal in some bins and background in others"
+                            ),
+                        );
                     }
                     card.cells.push(Cell {
-                        bin: b,
-                        process: p,
+                        bin: bin.clone(),
+                        process: process.clone(),
                         signal,
-                        rate,
-                        line: n,
-                        columns: words[k + 1].columns(),
+                        rate: value.unwrap_or(f64::NAN),
+                        at: rate.into(),
                         shaped: false,
                     });
                 }
-                rate_at = Some(index);
                 break;
             }
             _ => unreachable!(),
         }
     }
     let Some(rate_index) = rate_at else {
-        let missing: Vec<&str> = [
-            ("observation", !card.observation.is_empty() || bins_declared),
-            ("process", process_ids.is_some()),
-            ("rate", false),
-        ]
-        .iter()
-        .filter(|(_, ok)| !ok)
-        .map(|(k, _)| *k)
-        .collect();
-        out.findings.push(Finding::new(
+        let mut missing = Vec::new();
+        if card.observation.is_empty() && !bins_declared {
+            missing.push("observation");
+        }
+        if process_ids.is_none() {
+            missing.push("process");
+        }
+        missing.push("rate");
+        out.push(Finding::error(
             "missingLine",
-            Severity::Error,
             format!(
                 "no bin/process/process/rate block: missing {}",
                 missing.join(", ")
@@ -518,20 +426,16 @@ pub fn read(
         }
     }
     if bins_declared {
-        for c in &card.cells {
-            if !card.bins.contains(&c.bin) {
-                out.at(
-                    "unknownName",
-                    Severity::Error,
-                    c.line,
-                    None,
-                    format!(
-                        "bin {} of the process block is not among the declared bins ({})",
-                        c.bin,
-                        card.bins.join(", ")
-                    ),
-                );
-            }
+        for c in card.cells.iter().filter(|c| !card.bins.contains(&c.bin)) {
+            out.error(
+                "unknownName",
+                c.at.line,
+                format!(
+                    "bin {} of the process block is not among the declared bins ({})",
+                    c.bin,
+                    card.bins.join(", ")
+                ),
+            );
         }
     } else {
         for c in &card.cells {
@@ -539,65 +443,45 @@ pub fn read(
                 card.bins.push(c.bin.clone());
             }
         }
-        if card.observation.is_empty() {
-            out.findings.push(Finding::new("notSupportedByHepCombine", Severity::Info, "the card has no observation line: Combine accepts that (toys or Asimov only); hep-combine needs one"));
-        } else if card.observation.len() != card.bins.len() {
-            if let Some((l, _)) = card.observation_at {
-                out.at(
-                    "columnCount",
-                    Severity::Error,
-                    l,
-                    None,
-                    format!(
-                        "{} observations for {} bins",
-                        card.observation.len(),
-                        card.bins.len()
-                    ),
-                );
+        let (observations, bins) = (card.observation.len(), card.bins.len());
+        if observations == 0 {
+            out.push(Finding::info("notSupportedByHepCombine", "the card has no observation line: Combine accepts that (toys or Asimov only); hep-combine needs one"));
+        } else if observations != bins {
+            if let Some((line, _)) = card.observation_at {
+                let message = format!("{observations} observations for {bins} bins");
+                out.error("columnCount", line, message);
             }
         }
     }
-    if let Some((at, i)) = imax {
-        if card.bins.len() as i64 != i {
-            out.at(
-                "headerCount",
-                Severity::Error,
-                at,
-                None,
-                format!("imax {i}, but the card has {} bins", card.bins.len()),
-            );
-        }
+    if let Some((at, i)) = imax.filter(|&(_, i)| card.bins.len() as i64 != i) {
+        let message = format!("imax {i}, but the card has {} bins", card.bins.len());
+        out.error("headerCount", at, message);
     }
-    if let Some((at, j)) = jmax {
-        if processes.len() as i64 != j + 1 {
-            out.at("headerCount", Severity::Error, at, None, format!("jmax {j}, but the card has {} processes (jmax counts the processes after the first)", processes.len()));
-        }
+    if let Some((at, j)) = jmax.filter(|&(_, j)| processes.len() as i64 != j + 1) {
+        out.error("headerCount", at, format!("jmax {j}, but the card has {} processes (jmax counts the processes after the first)", processes.len()));
     }
     if !card.cells.is_empty() && !card.cells.iter().any(|c| c.signal) {
-        out.at(
+        out.error(
             "noSignal",
-            Severity::Error,
-            card.cells[0].line,
-            None,
-            "no signal process (index <= 0): Combine stops unless run with --allowNoSignal".into(),
+            card.cells[0].at.line,
+            "no signal process (index <= 0): Combine stops unless run with --allowNoSignal",
         );
     }
     let mut seen: HashMap<(&str, &str), usize> = HashMap::new();
     for (i, c) in card.cells.iter().enumerate() {
-        if let Some(&first) = seen.get(&(c.bin.as_str(), c.process.as_str())) {
-            out.findings.push(Finding::new("duplicateCell", Severity::Error, format!("({}, {}) appears twice in the process block (entries {} and {}): Combine keeps the last of them, hep-combine stops", c.bin, c.process, first + 1, i + 1)).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns));
-        } else {
-            seen.insert((c.bin.as_str(), c.process.as_str()), i);
+        let first = *seen.entry((&c.bin, &c.process)).or_insert(i);
+        if first != i {
+            out.push(Finding::error("duplicateCell", format!("({}, {}) appears twice in the process block (entries {} and {}): Combine keeps the last of them, hep-combine stops", c.bin, c.process, first + 1, i + 1)).cell(&c.bin, &c.process).at(c.at));
         }
     }
 
     // ---- nuisances and directives (parseCard's second loop) ----
-    let n_cells = card.cells.len();
+    // the pdf and the line that first declared each nuisance
     let mut pdf_of: HashMap<String, (String, usize)> = HashMap::new();
     let mut groups: HashMap<String, usize> = HashMap::new();
-    let mut group_members: Vec<(usize, String, Word)> = Vec::new();
-    let mut params: Vec<(usize, Word)> = Vec::new();
-    let mut auto_lines: Vec<(usize, String, Option<bool>, i64)> = Vec::new();
+    let mut group_members: Vec<(String, Word)> = Vec::new();
+    let mut params: Vec<Word> = Vec::new();
+    let mut auto_lines: Vec<AutoLine> = Vec::new();
     // parseCard appends every line of entries to ret.systs, effect or not, and every param and constr line; its
     // cleanup drops a line with no effect and lowers the declared count with it, so kmax must count them all
     let mut kmax_count: i64 = 0;
@@ -611,547 +495,138 @@ pub fn read(
             continue;
         }
         let (stripped, had_comment) = strip_comment(raw);
-        let words = split(stripped, python_space);
-        if words.len() == 1 {
-            out.at(
-                "ignoredLine",
-                Severity::Warning,
-                n,
-                Some(&words[0]),
-                format!(
-                    "'{}' alone on a line: Combine skips it, hep-combine stops on it",
-                    words[0].text
-                ),
-            );
-            continue;
-        }
-        if words.is_empty() {
-            continue;
-        }
-        if had_comment {
-            out.at("inlineComment", Severity::Warning, n, None, "an inline comment: Combine and hep-combine strip it, but CombineHarvester (ValidateDatacards.py) does not, and skips this line or stops on it".into());
-        }
-        let mut name = words[0].text.clone();
-        if let Some(base) = name.strip_suffix("[nofloat]") {
-            name = base.to_string();
-        }
-        let pdf = words[1].text.as_str();
-        if let Some((other, first)) = pdf_of.get(&name) {
-            let lnn_vs_shape =
-                (other == "lnN" && pdf == "shape") || (other == "shape" && pdf == "lnN");
-            if lnn_vs_shape {
-                out.at("mixedNuisanceTypes", Severity::Error, n, Some(&words[1]), format!("{name} is {other} on line {first} and {pdf} here: Combine refuses lnN and shape for one nuisance (use shape?)"));
-            } else if is_entry_pdf(pdf) && is_entry_pdf(other) {
-                if other == pdf {
-                    out.at("duplicateNuisance", Severity::Warning, n, Some(&words[0]), format!("{name} is declared again (first on line {first}); keep one line per nuisance"));
-                } else {
-                    out.at(
-                        "mixedNuisanceTypes",
-                        Severity::Warning,
-                        n,
-                        Some(&words[1]),
-                        format!("{name} is {other} on line {first} and {pdf} here"),
-                    );
-                }
-            }
-        }
-        let (args_n, numbers): (usize, &[Word]) = match pdf {
-            p if is_entry_pdf(p) && !matches!(p, "gmN" | "unif" | "dFD" | "dFD2") => {
-                (0, &words[2..])
-            }
-            "gmN" => {
-                // (Python's int() of the word, and a count: Combine stops at 2.0 as at 2.5)
-                match words.get(2).map(|w| w.text.parse::<i64>()) {
-                    Some(Ok(count)) if count >= 0 => {}
-                    _ => out.at(
-                        "badNumber",
-                        Severity::Error,
-                        n,
-                        words.get(2).or(Some(&words[1])),
-                        format!("gmN {name}: N must be a whole number, 0 or more"),
+        let words = split(stripped, n, python_space);
+        let (first, pdf_word) = match &words[..] {
+            [] => continue,
+            [word] => {
+                out.warning(
+                    "ignoredLine",
+                    word,
+                    format!(
+                        "'{}' alone on a line: Combine skips it, hep-combine stops on it",
+                        word.text
                     ),
-                }
-                (1, words.get(3..).unwrap_or(&[]))
-            }
-            "unif" => (2, words.get(4..).unwrap_or(&[])),
-            "dFD" | "dFD2" => (1, words.get(3..).unwrap_or(&[])),
-            _ => (0, &[][..]),
-        };
-        let _ = args_n;
-        match pdf {
-            p if is_entry_pdf(p) => {}
-            "constr" => {
-                kmax_count += 1;
-                if words.len() < 4 || words.len() > 5 {
-                    out.at(
-                        "badSyntax",
-                        Severity::Error,
-                        n,
-                        Some(&words[1]),
-                        format!(
-                            "constr {name}: expected '<name> constr <formula> [<args>] <delta>'"
-                        ),
-                    );
-                } else {
-                    let delta_word = words.last().unwrap();
-                    let raw_delta = if let Some((_, rest)) = delta_word.text.split_once('[') {
-                        rest.strip_suffix(']').unwrap_or(rest)
-                    } else {
-                        delta_word.text.as_str()
-                    };
-                    match raw_delta.parse::<f64>() {
-                        Ok(v) if !v.is_finite() => {
-                            out.at(
-                                "nonFinite",
-                                Severity::Error,
-                                n,
-                                Some(delta_word),
-                                format!("constr {name}: delta is {}", delta_word.text),
-                            );
-                        }
-                        Ok(v) if v <= 0.0 => {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                Some(delta_word),
-                                format!(
-                                    "constr {name}: delta must be > 0, got {}",
-                                    delta_word.text
-                                ),
-                            );
-                        }
-                        Err(_) => {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                Some(delta_word),
-                                format!(
-                                    "constr {name}: '{}' is not a valid positive delta",
-                                    delta_word.text
-                                ),
-                            );
-                        }
-                        Ok(_) => {}
-                    }
-                }
-                existing.insert(name.clone());
-                card.names.push((name, n));
+                );
                 continue;
             }
+            [first, second, ..] => (first, second),
+        };
+        if had_comment {
+            out.warning("inlineComment", n, "an inline comment: Combine and hep-combine strip it, but CombineHarvester (ValidateDatacards.py) does not, and skips this line or stops on it");
+        }
+        let name = first.text.strip_suffix("[nofloat]").unwrap_or(&first.text);
+        let pdf = pdf_word.text.as_str();
+        if let Some((other, line)) = pdf_of.get(name) {
+            if matches!((other.as_str(), pdf), ("lnN", "shape") | ("shape", "lnN")) {
+                out.error("mixedNuisanceTypes", pdf_word, format!("{name} is {other} on line {line} and {pdf} here: Combine refuses lnN and shape for one nuisance (use shape?)"));
+            } else if is_entry_pdf(pdf) && other == pdf {
+                out.warning("duplicateNuisance", first, format!("{name} is declared again (first on line {line}); keep one line per nuisance"));
+            } else if is_entry_pdf(pdf) {
+                let message = format!("{name} is {other} on line {line} and {pdf} here");
+                out.warning("mixedNuisanceTypes", pdf_word, message);
+            }
+        }
+        if is_entry_pdf(pdf) {
+            kmax_count += 1;
+            pdf_of
+                .entry(name.to_string())
+                .or_insert((pdf.to_string(), n));
+            card.names.push((name.to_string(), n));
+            let nuisance = read_entries(&mut out, &card.cells, name, &words, &mut gamma_bumped);
+            card.nuisances.push(nuisance);
+            continue;
+        }
+        match pdf {
+            "constr" => {
+                kmax_count += 1;
+                check_constr(&mut out, name, &words);
+            }
             "discrete" => {
-                if words.len() != 2 {
-                    out.at(
+                if let Some(extra) = words.get(2) {
+                    out.error(
                         "badSyntax",
-                        Severity::Error,
-                        n,
-                        words.get(2),
+                        extra,
                         format!(
                             "discrete {name}: expected '<name> discrete' with no extra arguments"
                         ),
                     );
                 }
-                existing.insert(name.clone());
-                card.names.push((name, n));
-                continue;
-            }
-            "edit" => {
-                kmax_unknown = true;
-                let word_strs: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
-                let place = format!("{path}:{n}");
-                match crate::cards::nuisance_edit::parse_edit_words(&word_strs, &place) {
-                    Ok(edit) => {
-                        for created in edit.created_names() {
-                            existing.insert(created.to_string());
-                        }
-                    }
-                    Err(e) => {
-                        out.at(
-                            "badSyntax",
-                            Severity::Error,
-                            n,
-                            words.get(2).or(Some(&words[1])),
-                            e.0,
-                        );
-                    }
-                }
-                continue;
             }
             "param" => {
-                if words.len() < 4 {
-                    out.at(
-                        "badSyntax",
-                        Severity::Error,
-                        n,
-                        Some(&words[1]),
-                        format!("param {name} needs a mean and a sigma"),
-                    );
-                } else {
-                    for w in &words[2..4] {
-                        let ok = match w.text.split_once('/') {
-                            Some((a, b)) => a.parse::<f64>().is_ok() && b.parse::<f64>().is_ok(),
-                            None => w.text.parse::<f64>().is_ok(),
-                        };
-                        if !ok {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                Some(w),
-                                format!("param {name}: '{}' is not a number", w.text),
-                            );
-                        }
-                    }
-                }
                 kmax_count += 1;
-                existing.insert(name.clone());
-                params.push((n, words[0].clone()));
-                if let Some((other, first)) = pdf_of.get(&name) {
-                    if is_entry_pdf(other) {
-                        out.at(
-                            "mixedNuisanceTypes",
-                            Severity::Warning,
-                            n,
-                            Some(&words[0]),
-                            format!("{name} is {other} on line {first} and also has a param line"),
-                        );
+                params.push(first.clone());
+                if words.len() < 4 {
+                    let message = format!("param {name} needs a mean and a sigma");
+                    out.error("badSyntax", pdf_word, message);
+                }
+                for w in words.get(2..4).unwrap_or(&[]) {
+                    let (a, b) = w.text.split_once('/').unwrap_or((&w.text, "0"));
+                    if a.parse::<f64>().is_err() || b.parse::<f64>().is_err() {
+                        let message = format!("param {name}: '{}' is not a number", w.text);
+                        out.error("badNumber", w, message);
                     }
                 }
-                card.names.push((name, n));
-                continue;
-            }
-            "flatParam" => {
-                existing.insert(name.clone());
-                card.names.push((name, n));
-                continue;
-            }
-            "extArg" => {
-                if words.get(2).is_some_and(|w| w.text.contains(".root:")) {
-                    out.at("notSupportedByHepCombine", Severity::Info, n, Some(&words[2]), format!("extArg {name} from a RooWorkspace is valid for Combine but not supported by hep-combine"));
-                }
-                existing.insert(name.clone());
-                card.names.push((name, n));
-                continue;
-            }
-            "rateParam" => {
-                existing.insert(name.clone());
-                card.names.push((name.clone(), n));
-                if words.len() < 5 || words.len() > 6 {
-                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), format!("rateParam {name}: expected <name> rateParam <channel> <process> <initial value> [range], or a formula and its arguments"));
-                    continue;
-                }
-                let (b, p) = (&words[2], &words[3]);
-                if words[4].text.contains(".root") && words[4].text.contains(':') {
-                    out.at("notSupportedByHepCombine", Severity::Info, n, Some(&words[4]), format!("rateParam {name} from a RooWorkspace is valid for Combine but not supported by hep-combine"));
-                } else if words[4].text.parse::<f64>().is_err()
-                    && words
-                        .get(5)
-                        .is_none_or(|w| w.text.contains('[') && w.text.contains(']'))
-                {
-                    // the value of a line of five words, and of a line that ends in a range, is a number to Combine
-                    out.at("badSyntax", Severity::Error, n, Some(&words[4]), format!("rateParam {name}: \"{}\" is not a number, and a formula needs its arguments after it (Combine: could not convert string to float)", words[4].text));
-                }
-                if b.text.contains('*') || p.text.contains('*') {
-                    let found = card
-                        .cells
-                        .iter()
-                        .any(|c| fnmatch(&p.text, &c.process) && fnmatch(&b.text, &c.bin))
-                        || processes.iter().any(|pr| fnmatch(&p.text, pr))
-                            && card.bins.iter().any(|bn| fnmatch(&b.text, bn));
-                    if !found {
-                        out.at("unknownName", Severity::Error, n, Some(&words[2]), format!("rateParam {name} with process '{}' bin '{}' doesn't match anything", p.text, b.text));
-                    }
-                } else if !card.bins.contains(&b.text) || !processes.contains(&p.text) {
-                    let w = if !card.bins.contains(&b.text) { b } else { p };
-                    out.at(
-                        "unknownName",
-                        Severity::Error,
-                        n,
-                        Some(w),
-                        format!(
-                            "rateParam {name}: no such channel/process '{}/{}'",
-                            b.text, p.text
-                        ),
+                if let Some((other, line)) = pdf_of.get(name) {
+                    out.warning(
+                        "mixedNuisanceTypes",
+                        first,
+                        format!("{name} is {other} on line {line} and also has a param line"),
                     );
-                } else if !card
-                    .cells
-                    .iter()
-                    .any(|c| c.bin == b.text && c.process == p.text)
-                {
-                    out.at("unknownName", Severity::Warning, n, Some(p), format!("rateParam {name}: process {} has no entry in bin {}, so it scales nothing there", p.text, b.text));
+                }
+            }
+            "flatParam" => {}
+            "extArg" => {
+                if let Some(w) = words.get(2).filter(|w| w.text.contains(".root:")) {
+                    out.info("notSupportedByHepCombine", w, format!("extArg {name} from a RooWorkspace is valid for Combine but not supported by hep-combine"));
+                }
+            }
+            "rateParam" => check_rate_param(&mut out, &card, &processes, name, &words),
+            "edit" => {
+                kmax_unknown = true;
+                let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+                match parse_edit_words(&texts, &format!("{path}:{n}")) {
+                    Ok(edit) => existing.extend(edit.created_names().iter().map(|x| x.to_string())),
+                    Err(e) => out.error("badSyntax", words.get(2).unwrap_or(pdf_word), e.0),
                 }
                 continue;
             }
             "group" => {
-                let rest = &words[2..];
-                let Some(tok) = rest.first() else {
-                    out.at(
-                        "badSyntax",
-                        Severity::Error,
-                        n,
-                        Some(&words[1]),
-                        format!("group {name}: empty line after 'group'"),
-                    );
+                let Some(operator) = words.get(2) else {
+                    let message = format!("group {name}: empty line after 'group'");
+                    out.error("badSyntax", pdf_word, message);
                     continue;
                 };
-                match tok.text.as_str() {
-                    "=" => {
-                        if let Some(first) = groups.get(&name) {
-                            out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name} is defined again with '=' (first on line {first}); use '+=' to add to it"));
-                        }
-                        groups.entry(name.clone()).or_insert(n);
+                let mut members = &words[3..];
+                match (operator.text.as_str(), groups.get(name)) {
+                    ("=", Some(line)) => out.error("badSyntax", operator, format!("group {name} is defined again with '=' (first on line {line}); use '+=' to add to it")),
+                    ("=", None) => {
+                        groups.insert(name.to_string(), n);
                     }
-                    "+=" => {
-                        if !groups.contains_key(&name) {
-                            out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: '+=' before the group is defined"));
-                        }
+                    ("+=", Some(_)) => {}
+                    ("+=", None) => out.error("badSyntax", operator, format!("group {name}: '+=' before the group is defined")),
+                    (other, _) => {
+                        out.error("badSyntax", operator, format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{other}' (hep-combine accepts it)"));
+                        members = &words[2..];
                     }
-                    _ => out.at("badSyntax", Severity::Error, n, Some(tok), format!("group {name}: the first thing after 'group' must be '=' or '+=', not '{}' (hep-combine accepts it)", tok.text)),
                 }
-                let members = if matches!(tok.text.as_str(), "=" | "+=") {
-                    &rest[1..]
-                } else {
-                    rest
-                };
-                group_members.extend(members.iter().map(|w| (n, name.clone(), w.clone())));
+                group_members.extend(members.iter().map(|w| (name.to_string(), w.clone())));
                 continue;
             }
             "autoMCStats" => {
-                if words.len() > 5 {
-                    out.at("badSyntax", Severity::Error, n, Some(&words[1]), "autoMCStats takes: channel autoMCStats threshold [include-signal] [hist-mode]".into());
-                    continue;
-                }
-                let threshold = words.get(2).and_then(parse_f64);
-                if threshold.is_none() {
-                    out.at(
-                        "badNumber",
-                        Severity::Error,
-                        n,
-                        words.get(2).or(Some(&words[1])),
-                        "autoMCStats needs a numeric threshold".into(),
-                    );
-                }
-                let include = match words.get(3) {
-                    Some(w) => match w.text.parse::<i64>() {
-                        Ok(v) => Some(v != 0),
-                        Err(_) => {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                Some(w),
-                                format!(
-                                    "autoMCStats include-signal '{}' is not an integer",
-                                    w.text
-                                ),
-                            );
-                            None
-                        }
-                    },
-                    None => Some(false),
-                };
-                let mode = match words.get(4) {
-                    Some(w) => w.text.parse::<i64>().unwrap_or_else(|_| {
-                        out.at(
-                            "badNumber",
-                            Severity::Error,
-                            n,
-                            Some(w),
-                            format!("autoMCStats hist-mode '{}' is not an integer", w.text),
-                        );
-                        1
-                    }),
-                    None => 1,
-                };
-                if words[0].text.contains('*') {
-                    if !card.bins.iter().any(|b| fnmatch(&words[0].text, b)) {
-                        out.at(
-                            "unknownName",
-                            Severity::Warning,
-                            n,
-                            Some(&words[0]),
-                            format!("autoMCStats pattern '{}' matches no channel", words[0].text),
-                        );
-                    }
-                } else if !card.bins.contains(&words[0].text) {
-                    out.at(
-                        "unknownName",
-                        Severity::Error,
-                        n,
-                        Some(&words[0]),
-                        format!("autoMCStats: no such channel '{}'", words[0].text),
-                    );
-                }
-                if words[0].text != "*" && words[0].text.contains('*') {
-                    out.at("officialToolReadsDifferently", Severity::Info, n, Some(&words[0]), format!("autoMCStats '{}': CombineHarvester takes the channel literally (only '*' means every channel), so ValidateDatacards.py makes no autoMCStats checks for these channels", words[0].text));
-                }
-                if let (Some(t), Some(inc)) = (threshold, include) {
-                    card.auto.push((words[0].text.clone(), t, inc));
-                }
-                auto_lines.push((n, words[0].text.clone(), include, mode));
+                auto_lines.extend(read_auto_mc_stats(&mut out, &mut card, &words));
                 continue;
             }
             _ => {
-                out.at(
-                    "unknownDirective",
-                    Severity::Error,
-                    n,
-                    Some(&words[1]),
-                    format!("unsupported pdf or directive '{pdf}' ({name})"),
-                );
+                let message = format!("unsupported pdf or directive '{pdf}' ({name})");
+                out.error("unknownDirective", pdf_word, message);
                 continue;
             }
         }
-        // a line of entries
-        pdf_of.entry(name.clone()).or_insert((pdf.to_string(), n));
-        card.names.push((name.clone(), n));
-        if numbers.len() < n_cells {
-            out.at(
-                "nuisanceColumnCount",
-                Severity::Error,
-                n,
-                Some(&words[0]),
-                format!(
-                    "{name} has {} entries for {n_cells} (bin, process) entries",
-                    numbers.len()
-                ),
-            );
-        } else if numbers.len() > n_cells {
-            out.at(
-                "nuisanceColumnCount",
-                Severity::Warning,
-                n,
-                Some(&numbers[n_cells]),
-                format!("{name} has {} entries for {n_cells} (bin, process) entries: Combine ignores the extra ones, CombineHarvester (ValidateDatacards.py) skips the whole line, hep-combine stops", numbers.len()),
-            );
-        }
-        kmax_count += 1;
-        let mut entries = vec![None; n_cells];
-        for (k, w) in numbers.iter().enumerate().take(n_cells) {
-            let cell = &card.cells[k];
-            let entry = if let Some((a, b)) = w.text.split_once('/') {
-                if !matches!(pdf, "lnN" | "lnU") && !pdf.contains('?') {
-                    out.at("badNumber", Severity::Error, n, Some(w), format!("{name}: asymmetric entries are allowed only for log-normals, not {pdf}"));
-                }
-                match (a.parse::<f64>(), b.parse::<f64>()) {
-                    (Ok(a), Ok(b)) => {
-                        if !a.is_finite() || !b.is_finite() {
-                            out.at(
-                                "nonFinite",
-                                Severity::Error,
-                                n,
-                                Some(w),
-                                format!(
-                                    "{name}: the entry for {} in {} is {}",
-                                    cell.process, cell.bin, w.text
-                                ),
-                            );
-                        }
-                        if a <= 0.0 || b <= 0.0 {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                Some(w),
-                                format!(
-                                    "{name}: '{}' on ({}, {}) would give NaN (kappas must be > 0)",
-                                    w.text, cell.bin, cell.process
-                                ),
-                            );
-                        }
-                        Some(Entry::Asym(a, b))
-                    }
-                    _ => {
-                        out.at(
-                            "badNumber",
-                            Severity::Error,
-                            n,
-                            Some(w),
-                            format!("{name}: '{}' is not a number", w.text),
-                        );
-                        None
-                    }
-                }
-            } else if w.text.chars().all(|c| c == '-') {
-                None
-            } else {
-                match w.text.parse::<f64>() {
-                    Ok(v) => {
-                        if !v.is_finite() {
-                            out.at(
-                                "nonFinite",
-                                Severity::Error,
-                                n,
-                                Some(w),
-                                format!(
-                                    "{name}: the entry for {} in {} is {}",
-                                    cell.process, cell.bin, w.text
-                                ),
-                            );
-                        }
-                        if v < 0.0 && !matches!(pdf, "trG" | "dFD" | "dFD2") {
-                            out.at("badNumber", Severity::Error, n, Some(w), format!("{name}: '{}' on ({}, {}) would give NaN (entries must be >= 0)", w.text, cell.bin, cell.process));
-                        }
-                        if pdf == "gmN" && cell.rate == 0.0 && v != 0.0 {
-                            gamma_bumped.insert(k); // Combine sets such a rate to 1e-6
-                        }
-                        (v != 0.0).then_some(Entry::Value(v))
-                    }
-                    Err(_) => {
-                        out.at(
-                            "badNumber",
-                            Severity::Error,
-                            n,
-                            Some(w),
-                            format!("{name}: '{}' is not a number", w.text),
-                        );
-                        None
-                    }
-                }
-            };
-            entries[k] = entry;
-        }
-        if pdf == "gmN" {
-            if let Some(Ok(big_n)) = words.get(2).map(|w| w.text.parse::<f64>()) {
-                for (k, e) in entries.iter().enumerate() {
-                    if let Some(Entry::Value(alpha)) = e {
-                        let rate = card.cells[k].rate;
-                        if (alpha * big_n - rate).abs() > (0.05 * rate.max(1.0)).max(*alpha)
-                            && rate != 0.0
-                        {
-                            out.at(
-                                "badNumber",
-                                Severity::Error,
-                                n,
-                                numbers.get(k),
-                                format!(
-                                    "gmN {name}: alpha x N = {} but the rate of ({}, {}) is {}",
-                                    g(alpha * big_n, 6),
-                                    card.cells[k].bin,
-                                    card.cells[k].process,
-                                    g(rate, 6)
-                                ),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        card.nuisances.push(Nuisance {
-            line: n,
-            name,
-            pdf: pdf.to_string(),
-            columns: words[0].columns(),
-            entries,
-            short: numbers.len() < n_cells,
-            effective: false,
-        });
+        existing.insert(name.to_string());
+        card.names.push((name.to_string(), n));
     }
     for k in gamma_bumped {
-        if card.cells[k].rate == 0.0 {
-            card.cells[k].rate = 1e-6;
-        }
+        card.cells[k].rate = 1e-6;
     }
     for nu in &mut card.nuisances {
         nu.effective = nu.entries.iter().zip(&card.cells).any(|(e, c)| {
@@ -1170,60 +645,50 @@ pub fn read(
     // channels with nothing (or no background) in them
     for b in &card.bins {
         let in_bin: Vec<&Cell> = card.cells.iter().filter(|c| &c.bin == b).collect();
-        if in_bin.iter().all(|c| c.rate == 0.0) {
-            out.findings.push(
-                Finding::new(
-                    "emptyChannel",
-                    Severity::Error,
-                    format!("channel {b} has no process contributing to it (every rate is 0)"),
-                )
-                .channel(b),
-            );
+        let message = if in_bin.iter().all(|c| c.rate == 0.0) {
+            format!("channel {b} has no process contributing to it (every rate is 0)")
         } else if in_bin.iter().all(|c| c.rate == 0.0 || c.signal) {
-            out.findings.push(Finding::new("emptyChannel", Severity::Error, format!("channel {b} has no background contributing to it: Combine stops unless run with --allowNoBackground")).channel(b));
-        }
+            format!("channel {b} has no background contributing to it: Combine stops unless run with --allowNoBackground")
+        } else {
+            continue;
+        };
+        out.push(Finding::error("emptyChannel", message).channel(b));
     }
-    if let Some((at, k)) = kmax {
-        if !kmax_unknown && kmax_count != k {
-            out.at("headerCount", Severity::Error, at, None, format!("kmax {k}, but Combine counts {kmax_count}: every line of entries (with an effect or not) and every param and constr line"));
-        }
+    if let Some((at, k)) = kmax.filter(|&(_, k)| !kmax_unknown && kmax_count != k) {
+        out.error("headerCount", at, format!("kmax {k}, but Combine counts {kmax_count}: every line of entries (with an effect or not) and every param and constr line"));
     }
     // ModelTools.doNuisancesGroups: a member must be a nuisance Combine keeps, or a param, constr, flatParam, extArg,
     // discrete or rateParam
-    for (n, group, w) in &group_members {
-        if !existing.contains(&w.text) {
-            let why = if card.nuisances.iter().any(|x| x.name == w.text) {
-                " (it has no effect, so Combine drops it)"
-            } else {
-                ""
-            };
-            out.at("unknownName", Severity::Error, *n, Some(w), format!("group {group} names {}, which does not exist{why}: Combine stops ('Nuisance group refers to nuisance ... but it does not exist')", w.text));
-        }
+    for (group, w) in group_members
+        .iter()
+        .filter(|(_, w)| !existing.contains(&w.text))
+    {
+        let why = if card.nuisances.iter().any(|x| x.name == w.text) {
+            " (it has no effect, so Combine drops it)"
+        } else {
+            ""
+        };
+        out.error("unknownName", w, format!("group {group} names {}, which does not exist{why}: Combine stops ('Nuisance group refers to nuisance ... but it does not exist')", w.text));
     }
-    mixed_morphing(&mut card, !shapes.is_empty(), &mut out);
+    if !shapes.is_empty() {
+        mixed_morphing(&card, &mut out);
+    }
     // the signal strength scales the signal of every card: a param line on it is its constraint
-    let used: HashSet<&str> = std::iter::once("r")
-        .chain(card.nuisances.iter().map(|x| x.name.as_str()))
-        .chain(
-            card.names
-                .iter()
-                .filter(|(_, l)| params.iter().all(|(pl, _)| pl != l))
-                .map(|(n, _)| n.as_str()),
-        )
-        .collect();
-    for (n, w) in &params {
-        if !used.contains(w.text.as_str()) {
-            out.at(
-                "unknownName",
-                Severity::Warning,
-                *n,
-                Some(w),
-                format!(
-                    "param {} constrains a parameter that nothing in the card uses",
-                    w.text
-                ),
-            );
-        }
+    let used = |name: &str| {
+        name == "r"
+            || card.nuisances.iter().any(|nu| nu.name == name)
+            || (card.names.iter())
+                .any(|(other, line)| other == name && params.iter().all(|w| w.line != *line))
+    };
+    for w in params.iter().filter(|w| !used(&w.text)) {
+        out.warning(
+            "unknownName",
+            w,
+            format!(
+                "param {} constrains a parameter that nothing in the card uses",
+                w.text
+            ),
+        );
     }
 
     // ---- the shapes files (ShapeTools.py) ----
@@ -1231,6 +696,273 @@ pub fn read(
         check_shapes(path, o, &shapes, &mut card, &auto_lines, files, &mut out);
     }
     card
+}
+
+/// An autoMCStats line: its channel (or pattern) and its hist-mode.
+struct AutoLine {
+    channel: Word,
+    mode: i64,
+}
+
+/// `name constr formula [args] delta`: the delta (alone or in brackets) must be a positive number.
+fn check_constr(out: &mut Out, name: &str, words: &[Word]) {
+    if !(4..=5).contains(&words.len()) {
+        out.error(
+            "badSyntax",
+            &words[1],
+            format!("constr {name}: expected '<name> constr <formula> [<args>] <delta>'"),
+        );
+        return;
+    }
+    let word = &words[words.len() - 1];
+    let delta = &word.text;
+    let number = match delta.split_once('[') {
+        Some((_, rest)) => rest.strip_suffix(']').unwrap_or(rest),
+        None => delta,
+    };
+    let (rule, message) = match number.parse::<f64>() {
+        Err(_) => (
+            "badNumber",
+            format!("constr {name}: '{delta}' is not a valid positive delta"),
+        ),
+        Ok(v) if !v.is_finite() => ("nonFinite", format!("constr {name}: delta is {delta}")),
+        Ok(v) if v <= 0.0 => (
+            "badNumber",
+            format!("constr {name}: delta must be > 0, got {delta}"),
+        ),
+        Ok(_) => return,
+    };
+    out.error(rule, word, message);
+}
+
+/// `name rateParam channel process value [range]`, or a formula and its arguments.
+fn check_rate_param(out: &mut Out, card: &Card, processes: &[String], name: &str, words: &[Word]) {
+    if !(5..=6).contains(&words.len()) {
+        out.error("badSyntax", &words[1], format!("rateParam {name}: expected <name> rateParam <channel> <process> <initial value> [range], or a formula and its arguments"));
+        return;
+    }
+    let value = &words[4];
+    let is_range = |w: &Word| w.text.contains('[') && w.text.contains(']');
+    if value.text.contains(".root") && value.text.contains(':') {
+        out.info("notSupportedByHepCombine", value, format!("rateParam {name} from a RooWorkspace is valid for Combine but not supported by hep-combine"));
+    } else if value.text.parse::<f64>().is_err() && words.get(5).is_none_or(is_range) {
+        // the value of a line of five words, and of a line that ends in a range, is a number to Combine
+        out.error("badSyntax", value, format!("rateParam {name}: \"{}\" is not a number, and a formula needs its arguments after it (Combine: could not convert string to float)", value.text));
+    }
+    let (b, p) = (&words[2].text, &words[3].text);
+    if b.contains('*') || p.contains('*') {
+        let mut cells = card.cells.iter();
+        if !cells.any(|c| fnmatch(p, &c.process) && fnmatch(b, &c.bin))
+            && !(processes.iter().any(|x| fnmatch(p, x)) && card.bins.iter().any(|x| fnmatch(b, x)))
+        {
+            out.error(
+                "unknownName",
+                &words[2],
+                format!("rateParam {name} with process '{p}' bin '{b}' doesn't match anything"),
+            );
+        }
+    } else if !card.bins.contains(b) || !processes.contains(p) {
+        let unknown = if card.bins.contains(b) {
+            &words[3]
+        } else {
+            &words[2]
+        };
+        out.error(
+            "unknownName",
+            unknown,
+            format!("rateParam {name}: no such channel/process '{b}/{p}'"),
+        );
+    } else if !card.cells.iter().any(|c| c.bin == *b && c.process == *p) {
+        out.warning(
+            "unknownName",
+            &words[3],
+            format!(
+                "rateParam {name}: process {p} has no entry in bin {b}, so it scales nothing there"
+            ),
+        );
+    }
+}
+
+/// `channel autoMCStats threshold [include-signal] [hist-mode]`.
+fn read_auto_mc_stats(out: &mut Out, card: &mut Card, words: &[Word]) -> Option<AutoLine> {
+    if words.len() > 5 {
+        out.error(
+            "badSyntax",
+            &words[1],
+            "autoMCStats takes: channel autoMCStats threshold [include-signal] [hist-mode]",
+        );
+        return None;
+    }
+    let threshold = words.get(2).and_then(|w| w.text.parse::<f64>().ok());
+    if threshold.is_none() {
+        let place = words.get(2).unwrap_or(&words[1]);
+        out.error("badNumber", place, "autoMCStats needs a numeric threshold");
+    }
+    let mut integer = |k: usize, what: &str, default: i64| {
+        let Some(w) = words.get(k) else {
+            return Some(default);
+        };
+        let value = w.text.parse::<i64>().ok();
+        if value.is_none() {
+            let message = format!("autoMCStats {what} '{}' is not an integer", w.text);
+            out.error("badNumber", w, message);
+        }
+        value
+    };
+    let include_signal = integer(3, "include-signal", 0).map(|v| v != 0);
+    let mode = integer(4, "hist-mode", 1).unwrap_or(1);
+    let channel = &words[0];
+    if channel.text.contains('*') {
+        if !card.bins.iter().any(|b| fnmatch(&channel.text, b)) {
+            let message = format!("autoMCStats pattern '{}' matches no channel", channel.text);
+            out.warning("unknownName", channel, message);
+        }
+        if channel.text != "*" {
+            out.info("officialToolReadsDifferently", channel, format!("autoMCStats '{}': CombineHarvester takes the channel literally (only '*' means every channel), so ValidateDatacards.py makes no autoMCStats checks for these channels", channel.text));
+        }
+    } else if !card.bins.contains(&channel.text) {
+        let message = format!("autoMCStats: no such channel '{}'", channel.text);
+        out.error("unknownName", channel, message);
+    }
+    if let (Some(threshold), Some(include_signal)) = (threshold, include_signal) {
+        card.auto
+            .push((channel.text.clone(), threshold, include_signal));
+    }
+    Some(AutoLine {
+        channel: channel.clone(),
+        mode,
+    })
+}
+
+/// A nuisance line with an entry per cell. A cell with rate 0 and a gmN entry goes into `gamma_bumped`: Combine sets
+/// its rate to 1e-6.
+fn read_entries(
+    out: &mut Out,
+    cells: &[Cell],
+    name: &str,
+    words: &[Word],
+    gamma_bumped: &mut HashSet<usize>,
+) -> Nuisance {
+    let pdf = words[1].text.as_str();
+    let numbers = match pdf {
+        "gmN" | "dFD" | "dFD2" => words.get(3..),
+        "unif" => words.get(4..),
+        _ => words.get(2..),
+    }
+    .unwrap_or(&[]);
+    if pdf == "gmN" {
+        // (Python's int() of the word, and a count: Combine stops at 2.0 as at 2.5)
+        let count = words.get(2).and_then(|w| w.text.parse::<i64>().ok());
+        if count.is_none_or(|count| count < 0) {
+            let place = words.get(2).unwrap_or(&words[1]);
+            let message = format!("gmN {name}: N must be a whole number, 0 or more");
+            out.error("badNumber", place, message);
+        }
+    }
+    let (given, wanted) = (numbers.len(), cells.len());
+    if given < wanted {
+        out.error(
+            "nuisanceColumnCount",
+            &words[0],
+            format!("{name} has {given} entries for {wanted} (bin, process) entries"),
+        );
+    } else if given > wanted {
+        out.warning("nuisanceColumnCount", &numbers[wanted], format!("{name} has {given} entries for {wanted} (bin, process) entries: Combine ignores the extra ones, CombineHarvester (ValidateDatacards.py) skips the whole line, hep-combine stops"));
+    }
+    let mut entries = vec![None; wanted];
+    for (k, (w, cell)) in numbers.iter().zip(cells).enumerate() {
+        let text = w.text.as_str();
+        if text.chars().all(|c| c == '-') {
+            continue;
+        }
+        let asymmetric = text.split_once('/');
+        if asymmetric.is_some() && !matches!(pdf, "lnN" | "lnU") && !pdf.contains('?') {
+            out.error(
+                "badNumber",
+                w,
+                format!("{name}: asymmetric entries are allowed only for log-normals, not {pdf}"),
+            );
+        }
+        let parsed = match asymmetric {
+            Some((down, up)) => match (down.parse::<f64>(), up.parse::<f64>()) {
+                (Ok(down), Ok(up)) => Some(Entry::Asym(down, up)),
+                _ => None,
+            },
+            None => text.parse::<f64>().ok().map(Entry::Value),
+        };
+        let Some(entry) = parsed else {
+            out.error("badNumber", w, format!("{name}: '{text}' is not a number"));
+            continue;
+        };
+        let (finite, refused) = match entry {
+            Entry::Asym(down, up) => (
+                down.is_finite() && up.is_finite(),
+                (down <= 0.0 || up <= 0.0).then_some("kappas must be > 0"),
+            ),
+            Entry::Value(v) => (
+                v.is_finite(),
+                (v < 0.0 && !matches!(pdf, "trG" | "dFD" | "dFD2"))
+                    .then_some("entries must be >= 0"),
+            ),
+        };
+        if !finite {
+            out.error(
+                "nonFinite",
+                w,
+                format!(
+                    "{name}: the entry for {} in {} is {text}",
+                    cell.process, cell.bin
+                ),
+            );
+        }
+        if let Some(why) = refused {
+            out.error(
+                "badNumber",
+                w,
+                format!(
+                    "{name}: '{text}' on ({}, {}) would give NaN ({why})",
+                    cell.bin, cell.process
+                ),
+            );
+        }
+        if entry == Entry::Value(0.0) {
+            continue;
+        }
+        if pdf == "gmN" && cell.rate == 0.0 && matches!(entry, Entry::Value(_)) {
+            gamma_bumped.insert(k);
+        }
+        entries[k] = Some(entry);
+    }
+    if let Some(count) = words.get(2).filter(|_| pdf == "gmN") {
+        let count = count.text.parse::<f64>().unwrap_or(f64::NAN);
+        for ((entry, cell), w) in entries.iter().zip(cells).zip(numbers) {
+            let Some(Entry::Value(alpha)) = entry else {
+                continue;
+            };
+            let (events, rate) = (alpha * count, cell.rate);
+            if rate != 0.0 && (events - rate).abs() > (0.05 * rate.max(1.0)).max(*alpha) {
+                out.error(
+                    "badNumber",
+                    w,
+                    format!(
+                        "gmN {name}: alpha x N = {} but the rate of ({}, {}) is {}",
+                        g(events, 6),
+                        cell.bin,
+                        cell.process,
+                        g(rate, 6)
+                    ),
+                );
+            }
+        }
+    }
+    Nuisance {
+        name: name.to_string(),
+        at: (&words[0]).into(),
+        pdf: pdf.to_string(),
+        entries,
+        short: given < wanted,
+        effective: false,
+    }
 }
 
 /// `getShape`'s file and object names for the rule `words` (`shapes p c file hist [syst]`).
@@ -1276,136 +1008,127 @@ fn absolute_hint(file: &str) -> &'static str {
     }
 }
 
-fn check_shapes(
-    path: &str,
-    o: &Options,
-    shapes: &[(usize, Vec<Word>)],
-    card: &mut Card,
-    auto_lines: &[(usize, String, Option<bool>, i64)],
-    files: &mut Files,
-    out: &mut Out,
-) {
-    let base = Path::new(path)
-        .parent()
-        .unwrap_or(Path::new(""))
-        .to_path_buf();
-    let rules: Vec<(String, String)> = shapes
-        .iter()
-        .map(|(_, w)| (w[1].text.clone(), w[2].text.clone()))
-        .collect();
-    let mut reported_files: HashSet<PathBuf> = HashSet::new();
-    let mut reported_ws: HashSet<usize> = HashSet::new();
-    let mut missing_ws_files: HashSet<PathBuf> = HashSet::new();
-    let hist_mode = |channel: &str| {
-        auto_lines
-            .iter()
-            .rev()
-            .find(|(_, pat, _, _)| fnmatch(pat, channel))
-            .map(|a| a.3)
-    };
+/// Fetches the objects the shapes lines point to, reporting each file that does not open once.
+struct Fetcher<'a> {
+    files: &'a mut Files,
+    base: PathBuf,
+    reported: HashSet<PathBuf>,
+}
 
-    // fetch one object: None (with a finding) when it cannot be had
-    let mut fetch = |files: &mut Files,
-                     out: &mut Out,
-                     rule: usize,
-                     file: &str,
-                     object: &str,
-                     what: &str,
-                     f: &dyn Fn(Finding) -> Finding|
-     -> Option<H> {
-        let (line, words) = &shapes[rule];
-        let full = shapes_path(&base, file);
-        match files.get(&full, object) {
-            Fetched::Hist(h) => Some(h),
+impl Fetcher<'_> {
+    /// `object` of `file`, given by the shapes line `words`; `None` (with a finding, completed by `label`) when it
+    /// cannot be had.
+    fn get(
+        &mut self,
+        out: &mut Out,
+        words: &[Word],
+        file: &str,
+        object: &str,
+        what: &str,
+        label: impl Fn(Finding) -> Finding,
+    ) -> Option<H> {
+        let full = shapes_path(&self.base, file);
+        match self.files.get(&full, object) {
+            Fetched::Hist(h) => return Some(h),
             Fetched::NoFile(e) => {
-                if reported_files.insert(full.clone()) {
-                    let hint = absolute_hint(file);
-                    let exists = full.exists();
-                    let why = if exists {
+                if self.reported.insert(full.clone()) {
+                    let why = if full.exists() {
                         format!("it does not open as a ROOT file ({e})")
                     } else {
                         "it does not exist".to_string()
                     };
-                    out.findings.push(
-                        Finding::new(
-                            "missingFile",
-                            Severity::Error,
-                            format!("shapes file {}: {why}.{hint}", full.display()),
-                        )
-                        .line(*line)
-                        .columns(words[3].columns()),
+                    out.error(
+                        "missingFile",
+                        &words[3],
+                        format!(
+                            "shapes file {}: {why}.{}",
+                            full.display(),
+                            absolute_hint(file)
+                        ),
                     );
                 }
-                None
             }
             Fetched::Missing => {
-                out.findings.push(f(Finding::new(
-                    "missingHistogram",
-                    Severity::Error,
-                    format!("{what}: no {object} in {}", full.display()),
-                )
-                .line(*line)
-                .columns(words[4.min(words.len() - 1)].columns())));
-                None
+                let message = format!("{what}: no {object} in {}", full.display());
+                let place = &words[4.min(words.len() - 1)];
+                out.push(label(Finding::error("missingHistogram", message).at(place)));
             }
             Fetched::Unreadable(e) => {
-                out.findings.push(f(Finding::new(
-                    "missingHistogram",
-                    Severity::Error,
-                    format!("{what}: {object} in {} cannot be read: {e}", full.display()),
-                )
-                .line(*line)));
-                None
+                let message = format!("{what}: {object} in {} cannot be read: {e}", full.display());
+                out.push(label(
+                    Finding::error("missingHistogram", message).at(words[0].line),
+                ));
             }
         }
+        None
+    }
+}
+
+fn check_shapes(
+    path: &str,
+    o: &Options,
+    shapes: &[Vec<Word>],
+    card: &mut Card,
+    auto_lines: &[AutoLine],
+    files: &mut Files,
+    out: &mut Out,
+) {
+    let base = Path::new(path).parent().unwrap_or(Path::new(""));
+    let mut fetcher = Fetcher {
+        files,
+        base: base.to_path_buf(),
+        reported: HashSet::new(),
+    };
+    let rules: Vec<(String, String)> = shapes
+        .iter()
+        .map(|w| (w[1].text.clone(), w[2].text.clone()))
+        .collect();
+    let mut reported_ws: HashSet<usize> = HashSet::new();
+    let mut missing_ws_files: HashSet<PathBuf> = HashSet::new();
+    // the last autoMCStats line that covers the channel
+    let auto_line = |channel: &str| {
+        auto_lines
+            .iter()
+            .rfind(|line| fnmatch(&line.channel.text, channel))
     };
 
     // nominal templates of every (channel, process) with a rate, and data_obs
     let mut nominal: Vec<Option<H>> = vec![None; card.cells.len()];
     let mut data: Vec<Option<H>> = vec![None; card.bins.len()];
-    let has_obs = !card.observation.is_empty();
-    let targets: Vec<(Option<usize>, String, String)> = (0..card.bins.len())
-        .filter(|_| has_obs)
-        .map(|j| (None, card.bins[j].clone(), "data_obs".to_string()))
-        .chain(
-            card.cells
+    let mut targets: Vec<(Option<usize>, String, String)> = Vec::new();
+    if !card.observation.is_empty() {
+        targets.extend(
+            card.bins
                 .iter()
-                .enumerate()
-                .filter(|(_, c)| c.rate != 0.0)
-                .map(|(i, c)| (Some(i), c.bin.clone(), c.process.clone())),
-        )
-        .collect();
+                .map(|b| (None, b.clone(), "data_obs".into())),
+        );
+    }
+    for (i, c) in card.cells.iter().enumerate().filter(|(_, c)| c.rate != 0.0) {
+        targets.push((Some(i), c.bin.clone(), c.process.clone()));
+    }
     let mut fake_auto: Vec<String> = Vec::new();
     for (cell, channel, process) in targets {
+        let label = |f: Finding| f.cell(&channel, &process);
         let Some(rule) = resolve(&rules, &process, &channel) else {
-            let mut f = Finding::new(
-                "noShapesRule",
-                Severity::Error,
-                format!("no shapes line covers {process} in {channel}"),
-            )
-            .channel(&channel)
-            .process(&process);
+            let message = format!("no shapes line covers {process} in {channel}");
+            let mut f = label(Finding::error("noShapesRule", message));
             if let Some(i) = cell {
-                f = f.line(card.cells[i].line).columns(card.cells[i].columns);
+                f = f.at(card.cells[i].at);
             }
-            out.findings.push(f);
+            out.push(f);
             continue;
         };
-        let words = &shapes[rule].1;
+        let words = &shapes[rule];
         if words.len() == 4 {
             // FAKE: a channel without histograms. Combine stops where an autoMCStats line covers one
             if cell.is_some() && !fake_auto.contains(&channel) {
-                if let Some((line, ..)) = auto_lines
-                    .iter()
-                    .rev()
-                    .find(|(_, pattern, _, _)| fnmatch(pattern, &channel))
-                {
+                if let Some(auto) = auto_line(&channel) {
                     fake_auto.push(channel.clone());
                     let message = format!("autoMCStats on channel {channel}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each");
-                    out.findings.push(
-                        Finding::new("autoMcStatsWithoutHistograms", Severity::Error, message)
+                    out.push(
+                        Finding::error("autoMcStatsWithoutHistograms", message)
                             .channel(&channel)
-                            .line(*line),
+                            .at(auto.channel.line),
                     );
                 }
             }
@@ -1414,220 +1137,184 @@ fn check_shapes(
         if let Some(i) = cell {
             card.cells[i].shaped = true;
         }
-        if words[4].text.contains(':') {
-            // a RooWorkspace (or a data frame): what it holds is not read here, but Combine opens the file whatever it
-            // holds, and stops when it is not there ("Failed to open file")
-            let Some((file, _)) = names(words, &process, &channel, None, &o.mass) else {
-                continue;
-            };
-            let full = shapes_path(&base, &file);
-            if !full.exists() && missing_ws_files.insert(full.clone()) {
-                out.findings.push(
-                    Finding::new(
-                        "missingFile",
-                        Severity::Error,
-                        format!(
-                            "shapes file {}: it does not exist.{}",
-                            full.display(),
-                            absolute_hint(&file)
-                        ),
-                    )
-                    .line(shapes[rule].0)
-                    .columns(words[3].columns()),
-                );
-            }
-            if reported_ws.insert(rule) {
-                out.findings.push(Finding::new("notSupportedByHepCombine", Severity::Info, format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by hep-combine; they are not checked here", words[4].text)).line(shapes[rule].0).columns(words[4].columns()));
-            }
-            continue;
-        }
         let Some((file, object)) = names(words, &process, &channel, None, &o.mass) else {
             continue;
         };
+        if words[4].text.contains(':') {
+            // a RooWorkspace (or a data frame): what it holds is not read here, but Combine opens the file whatever it
+            // holds, and stops when it is not there ("Failed to open file")
+            let full = shapes_path(base, &file);
+            if !full.exists() && missing_ws_files.insert(full.clone()) {
+                out.error(
+                    "missingFile",
+                    &words[3],
+                    format!(
+                        "shapes file {}: it does not exist.{}",
+                        full.display(),
+                        absolute_hint(&file)
+                    ),
+                );
+            }
+            if reported_ws.insert(rule) {
+                out.info("notSupportedByHepCombine", &words[4], format!("shapes from a RooWorkspace ({}) are valid for Combine but not supported by hep-combine; they are not checked here", words[4].text));
+            }
+            continue;
+        }
         let what = format!("{process} in {channel}");
-        let label = |f: Finding| f.channel(&channel).process(&process);
-        if let Some(h) = fetch(files, out, rule, &file, &object, &what, &label) {
-            card.hists.push(Loaded {
-                channel: channel.clone(),
-                process: process.clone(),
-                nuisance: None,
-                variation: None,
-                object: object.clone(),
-                h: h.clone(),
-            });
-            match cell {
-                Some(i) => nominal[i] = Some(h),
-                None => {
-                    if let Some(j) = card.bins.iter().position(|b| *b == channel) {
-                        data[j] = Some(h);
-                    }
+        let Some(h) = fetcher.get(out, words, &file, &object, &what, label) else {
+            continue;
+        };
+        match cell {
+            Some(i) => nominal[i] = Some(h.clone()),
+            None => {
+                if let Some(j) = card.bins.iter().position(|b| *b == channel) {
+                    data[j] = Some(h.clone());
                 }
             }
         }
+        card.hists.push(Loaded {
+            channel,
+            process,
+            nuisance: None,
+            variation: None,
+            object,
+            h,
+        });
     }
 
     // bin counts within each channel
-    for (j, b) in card.bins.iter().enumerate() {
-        let mut counts: Vec<(String, usize)> = Vec::new();
-        if let Some(h) = &data[j] {
-            counts.push(("data_obs".into(), h.nbins()));
+    for (b, data) in card.bins.iter().zip(&data) {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        counts.extend(data.as_ref().map(|h| ("data_obs", h.nbins())));
+        for (c, h) in card.cells.iter().zip(&nominal).filter(|(c, _)| &c.bin == b) {
+            counts.extend(h.as_ref().map(|h| (c.process.as_str(), h.nbins())));
         }
-        for (i, c) in card.cells.iter().enumerate() {
-            if &c.bin == b {
-                if let Some(h) = &nominal[i] {
-                    counts.push((c.process.clone(), h.nbins()));
-                }
-            }
-        }
-        if let Some((_, first)) = counts.first() {
-            if counts.iter().any(|(_, k)| k != first) {
-                let list: Vec<String> = counts.iter().map(|(p, k)| format!("{p} {k}")).collect();
-                out.findings.push(Finding::new("binCountMismatch", Severity::Error, format!("channel {b}: the templates have different numbers of bins ({}); Combine builds a workspace anyway, hep-combine stops, and the inputs disagree on the binning", list.join(", "))).channel(b));
-            }
+        if counts.windows(2).any(|pair| pair[0].1 != pair[1].1) {
+            let list: Vec<String> = counts.iter().map(|(p, k)| format!("{p} {k}")).collect();
+            out.push(Finding::error("binCountMismatch", format!("channel {b}: the templates have different numbers of bins ({}); Combine builds a workspace anyway, hep-combine stops, and the inputs disagree on the binning", list.join(", "))).channel(b));
         }
     }
 
     // normalisations (prepareAllShapes, getExtraNorm)
-    for (i, c) in card.cells.iter_mut().enumerate() {
-        let Some(h) = &nominal[i] else { continue };
+    for (c, h) in card.cells.iter_mut().zip(&nominal) {
+        let Some(h) = h else { continue };
         let norm = h.integral();
-        if norm != 0.0 {
-            if c.rate == -1.0 {
-                c.rate = norm;
-            } else if c.rate > 0.0 && (norm - c.rate).abs() > 0.01 * c.rate.max(1.0) {
-                out.findings.push(
-                    Finding::new("rateMismatch", Severity::Error, format!("{} in {}: rate {} in the card, but the histogram's integral is {} (Combine allows 1%)", c.process, c.bin, g(c.rate, 6), g(norm, 6)))
-                        .channel(&c.bin)
-                        .process(&c.process)
-                        .line(c.line)
-                        .columns(c.columns)
-                        .number("rate", c.rate)
-                        .number("integral", norm),
-                );
+        let (process, channel, rate) = (&c.process, &c.bin, g(c.rate, 6));
+        if norm == 0.0 {
+            if auto_line(channel).is_none_or(|line| line.mode != 2) {
+                out.push(Finding::error("nullNorm", format!("{process} in {channel}: rate {rate} in the card, but its histogram is empty (Combine stops: 'Null norm')")).cell(channel, process).at(c.at));
             }
-        } else if hist_mode(&c.bin) != Some(2) {
-            out.findings.push(
-                Finding::new("nullNorm", Severity::Error, format!("{} in {}: rate {} in the card, but its histogram is empty (Combine stops: 'Null norm')", c.process, c.bin, g(c.rate, 6))).channel(&c.bin).process(&c.process).line(c.line).columns(c.columns),
+        } else if c.rate == -1.0 {
+            c.rate = norm;
+        } else if c.rate > 0.0 && (norm - c.rate).abs() > 0.01 * c.rate.max(1.0) {
+            out.push(
+                Finding::error("rateMismatch", format!("{process} in {channel}: rate {rate} in the card, but the histogram's integral is {} (Combine allows 1%)", g(norm, 6)))
+                    .cell(channel, process)
+                    .at(c.at)
+                    .number("rate", c.rate)
+                    .number("integral", norm),
             );
         }
     }
-    for (j, b) in card.bins.iter().enumerate() {
-        let Some(h) = &data[j] else { continue };
-        let norm = h.integral();
-        let Some(&obs) = card.observation.get(j) else {
+    for (j, (b, h)) in card.bins.iter().zip(&data).enumerate() {
+        let (Some(h), Some(obs)) = (h, card.observation.get_mut(j)) else {
             continue;
         };
-        let bad = (obs == 0.0 && norm > 0.01) || (obs > 0.0 && (norm / obs - 1.0).abs() > 0.005);
-        if obs == -1.0 {
-            card.observation[j] = norm;
-        } else if bad {
-            let mut f = Finding::new("observationMismatch", Severity::Error, format!("channel {b}: observation {} in the card, but data_obs has {} (Combine allows 0.5%)", g(obs, 6), g(norm, 6))).channel(b).number("observation", obs).number("integral", norm);
-            if let Some((l, cols)) = &card.observation_at {
-                f = f.line(*l);
-                if let Some(c) = cols.get(j) {
-                    f = f.columns(*c);
-                }
+        let norm = h.integral();
+        if *obs == -1.0 {
+            *obs = norm;
+        } else if (*obs == 0.0 && norm > 0.01) || (*obs > 0.0 && (norm / *obs - 1.0).abs() > 0.005)
+        {
+            let mut f = Finding::error("observationMismatch", format!("channel {b}: observation {} in the card, but data_obs has {} (Combine allows 0.5%)", g(*obs, 6), g(norm, 6))).channel(b).number("observation", *obs).number("integral", norm);
+            if let Some((line, columns)) = &card.observation_at {
+                f = f.at(*line);
+                f.at.columns = columns.get(j).copied();
             }
-            out.findings.push(f);
+            out.push(f);
         }
     }
 
     // shape nuisances: the Up and Down templates of every entry
-    for k in 0..card.nuisances.len() {
-        let nu = card.nuisances[k].clone();
-        if !nu.pdf.starts_with("shape") {
-            continue;
-        }
-        for (i, e) in nu.entries.iter().enumerate() {
-            if e.is_none() || card.cells.get(i).is_none_or(|c| c.rate == 0.0) {
+    for nu in card
+        .nuisances
+        .iter()
+        .filter(|nu| nu.pdf.starts_with("shape"))
+    {
+        for ((entry, cell), nominal) in nu.entries.iter().zip(&card.cells).zip(&nominal) {
+            if entry.is_none() || cell.rate == 0.0 {
                 continue;
             }
-            let (channel, process) = (card.cells[i].bin.clone(), card.cells[i].process.clone());
-            let Some(rule) = resolve(&rules, &process, &channel) else {
+            let (channel, process, name) = (&cell.bin, &cell.process, &nu.name);
+            let Some(rule) = resolve(&rules, process, channel) else {
                 continue;
             };
-            let words = &shapes[rule].1;
+            let words = &shapes[rule];
             if words.len() == 4 || words[4].text.contains(':') {
                 continue;
             }
+            let label = |f: Finding| f.cell(channel, process).nuisance(name);
             let optional = nu.pdf.ends_with('?');
             if words.len() < 6 {
                 if !optional {
-                    out.findings.push(
-                        Finding::new("missingHistogram", Severity::Error, format!("{}: the shapes line for {process} in {channel} (line {}) has no systematic pattern, so Combine cannot find its Up/Down templates", nu.name, shapes[rule].0))
-                            .channel(&channel)
-                            .process(&process)
-                            .nuisance(&nu.name)
-                            .line(nu.line),
-                    );
+                    out.push(label(Finding::error("missingHistogram", format!("{name}: the shapes line for {process} in {channel} (line {}) has no systematic pattern, so Combine cannot find its Up/Down templates", words[0].line)).at(nu.at.line)));
                 }
                 continue;
             }
-            let mut varied: Vec<(&'static str, Option<H>)> = Vec::new();
+            let mut varied: Vec<(&'static str, H)> = Vec::new();
             for variation in ["Up", "Down"] {
-                let syst = format!("{}{variation}", nu.name);
-                let Some((file, object)) = names(words, &process, &channel, Some(&syst), &o.mass)
+                let syst = format!("{name}{variation}");
+                let Some((file, object)) = names(words, process, channel, Some(&syst), &o.mass)
                 else {
                     continue;
                 };
-                let full = shapes_path(&base, &file);
                 // isShapeSystematic looks at the Up template only: without it shape? is an lnN; with it, Down must exist
-                if optional
-                    && variation == "Up"
-                    && !matches!(files.get(&full, &object), Fetched::Hist(_))
-                {
-                    break;
+                if optional && variation == "Up" {
+                    let full = shapes_path(base, &file);
+                    if !matches!(fetcher.files.get(&full, &object), Fetched::Hist(_)) {
+                        break;
+                    }
                 }
-                let what = format!("{} {variation} for {process} in {channel}", nu.name);
-                let (c, p, name) = (channel.clone(), process.clone(), nu.name.clone());
-                let label = move |f: Finding| f.channel(&c).process(&p).nuisance(&name);
-                let h = fetch(files, out, rule, &file, &object, &what, &label);
-                if let Some(h) = &h {
-                    card.hists.push(Loaded {
-                        channel: card.cells[i].bin.clone(),
-                        process: card.cells[i].process.clone(),
-                        nuisance: Some(nu.name.clone()),
-                        variation: Some(variation),
-                        object: object.clone(),
-                        h: h.clone(),
-                    });
-                }
-                varied.push((variation, h));
+                let what = format!("{name} {variation} for {process} in {channel}");
+                let Some(h) = fetcher.get(out, words, &file, &object, &what, label) else {
+                    continue;
+                };
+                varied.push((variation, h.clone()));
+                card.hists.push(Loaded {
+                    channel: channel.clone(),
+                    process: process.clone(),
+                    nuisance: Some(name.clone()),
+                    variation: Some(variation),
+                    object,
+                    h,
+                });
             }
-            let (channel, process) = (&card.cells[i].bin, &card.cells[i].process);
-            let Some(nom) = nominal.get(i).and_then(|o| o.as_ref()) else {
-                continue;
-            };
+            let Some(nominal) = nominal else { continue };
             for (variation, h) in &varied {
-                let Some(h) = h else { continue };
-                if h.class != nom.class {
-                    out.findings.push(
-                        Finding::new(
-                            "shapeTypeMismatch",
-                            Severity::Error,
-                            format!("{} {variation} for {process} in {channel} is a {}, the nominal a {} (Combine stops: 'Mismatched shape types')", nu.name, h.class.name(), nom.class.name()),
-                        )
-                        .channel(channel)
-                        .process(process)
-                        .nuisance(&nu.name)
-                        .line(nu.line),
-                    );
+                let report = |rule, message: String| {
+                    let what = format!("{name} {variation} for {process} in {channel}");
+                    let finding = Finding::error(rule, format!("{what} {message}"));
+                    label(finding.at(nu.at.line))
+                };
+                if h.class != nominal.class {
+                    out.push(report(
+                        "shapeTypeMismatch",
+                        format!(
+                            "is a {}, the nominal a {} (Combine stops: 'Mismatched shape types')",
+                            h.class.name(),
+                            nominal.class.name()
+                        ),
+                    ));
                 }
-                if h.nbins() != nom.nbins() {
-                    out.findings.push(
-                        Finding::new("binCountMismatch", Severity::Error, format!("{} {variation} for {process} in {channel} has {} bins, the nominal {}; Combine builds a workspace anyway, hep-combine stops, and the inputs disagree on the binning", nu.name, h.nbins(), nom.nbins())).channel(channel).process(process).nuisance(&nu.name).line(nu.line),
-                    );
+                if h.nbins() != nominal.nbins() {
+                    out.push(report("binCountMismatch", format!("has {} bins, the nominal {}; Combine builds a workspace anyway, hep-combine stops, and the inputs disagree on the binning", h.nbins(), nominal.nbins())));
                 }
                 let norm = h.integral();
-                if nom.integral() != 0.0 && (norm.is_nan() || norm <= 0.0) {
-                    out.findings.push(
-                        Finding::new("badVariationNorm", Severity::Error, format!("{} {variation} for {process} in {channel} has integral {} (Combine stops: 'Bogus norm'; it must be positive)", nu.name, g(norm, 6)))
-                            .channel(channel)
-                            .process(process)
-                            .nuisance(&nu.name)
-                            .line(nu.line)
-                            .number("integral", norm),
+                if nominal.integral() != 0.0 && (norm.is_nan() || norm <= 0.0) {
+                    let message = format!(
+                        "has integral {} (Combine stops: 'Bogus norm'; it must be positive)",
+                        g(norm, 6)
                     );
+                    out.push(report("badVariationNorm", message).number("integral", norm));
                 }
             }
         }
@@ -1637,44 +1324,23 @@ fn check_shapes(
 /// `ShapeTools.getPdf`: the shape nuisances Combine keeps that act on one (channel, process) must use one morphing
 /// algorithm, their pdf with `?` and then one trailing `U` removed (`shape` = `shape?` = `shapeU`; `shapeN2` differs).
 /// A `shape?` line counts even when it has no templates.
-fn mixed_morphing(card: &mut Card, has_shapes: bool, out: &mut Out) {
-    if !has_shapes {
-        return;
-    }
-    let algorithm = |pdf: &str| {
-        let p = pdf.replace('?', "");
-        p.strip_suffix('U').map(str::to_string).unwrap_or(p)
+fn mixed_morphing(card: &Card, out: &mut Out) {
+    let algorithm = |nu: &Nuisance| {
+        let pdf = nu.pdf.replace('?', "");
+        pdf.strip_suffix('U').map(str::to_string).unwrap_or(pdf)
     };
-    for (i, c) in card.cells.iter().enumerate() {
-        if c.rate == 0.0 {
+    for (i, c) in card.cells.iter().enumerate().filter(|(_, c)| c.rate != 0.0) {
+        let mut on_cell = card.nuisances.iter().filter(|nu| {
+            nu.effective
+                && nu.pdf.starts_with("shape")
+                && matches!(nu.entries.get(i), Some(Some(_)))
+        });
+        let Some(first) = on_cell.next() else {
             continue;
-        }
-        let mut first: Option<(&str, String)> = None;
-        for nu in card.nuisances.iter().filter(|x| {
-            x.effective
-                && x.pdf.starts_with("shape")
-                && x.entries.get(i).is_some_and(|e| e.is_some())
-        }) {
-            let a = algorithm(&nu.pdf);
-            match &first {
-                None => first = Some((nu.name.as_str(), a)),
-                Some((other, b)) if *b != a => {
-                    out.findings.push(
-                        Finding::new(
-                            "mixedMorphing",
-                            Severity::Error,
-                            format!("{} on {} in {} morphs with {}, but {other} already asked for {b}: Combine stops ('One can use only one morphing algorithm for a given shape')", nu.name, c.process, c.bin, nu.pdf),
-                        )
-                        .channel(&c.bin)
-                        .process(&c.process)
-                        .nuisance(&nu.name)
-                        .line(nu.line)
-                        .columns(nu.columns),
-                    );
-                    break;
-                }
-                _ => {}
-            }
+        };
+        let asked = algorithm(first);
+        if let Some(nu) = on_cell.find(|nu| algorithm(nu) != asked) {
+            out.push(Finding::error("mixedMorphing", format!("{} on {} in {} morphs with {}, but {} already asked for {asked}: Combine stops ('One can use only one morphing algorithm for a given shape')", nu.name, c.process, c.bin, nu.pdf, first.name)).cell(&c.bin, &c.process).nuisance(&nu.name).at(nu.at));
         }
     }
 }
