@@ -78,17 +78,20 @@ struct GradientLine<'a, F> {
 impl<F: FnMut(&[f64]) -> (f64, Vec<f64>)> GradientLine<'_, F> {
     /// The gradient with the coordinate at `value`, if it and the function are finite there.
     fn gradient(&mut self, value: f64) -> Option<Vec<f64>> {
-        let at_x = self.at_x;
-        let mut evaluate = || {
-            self.point[self.i] = value;
-            let (f, gradient) = (self.fg)(&self.point);
-            (f.is_finite() && gradient.iter().all(|g| g.is_finite())).then_some(gradient)
-        };
-        if value == self.x {
-            at_x.get_or_init(evaluate).clone()
-        } else {
-            evaluate()
+        let is_at_x = value == self.x;
+        if let Some(known) = self.at_x.get().filter(|_| is_at_x) {
+            return known.clone();
         }
+        self.point[self.i] = value;
+        let (f, gradient) = (self.fg)(&self.point);
+        let is_finite = f.is_finite() && gradient.iter().all(|g| g.is_finite());
+        let found = is_finite.then_some(gradient);
+        if is_at_x {
+            // Not `get_or_init`: a function that runs in parallel itself can take up another coordinate while it waits,
+            // which would then wait for this one forever.
+            let _ = self.at_x.set(found.clone());
+        }
+        found
     }
 
     /// The difference quotient of the gradient between two values.
