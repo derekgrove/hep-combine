@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// The arguments are the keywords of the Python functions.
+#![allow(clippy::too_many_arguments)]
 //! Python bindings for `hep-combine` built with PyO3 `0.30.1`.
 //!
 //! Kept in a standalone package (`bindings/python/`) so the core `hep-combine` crate remains
@@ -9,32 +11,21 @@
 //! provenance-stamped schema with `None` for non-finite/undefined values (`CLI-06`, `CLI-08`,
 //! `CLI-20`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use pyo3::exceptions::{PyNotImplementedError, PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
 use ::hep_combine::api::{
-    assess_asymptotic_validity as rust_api_asymptotic_validity,
-    asymptotic_limits as rust_api_limits, diagnostics as rust_api_diagnostics,
-    envelope_scan as rust_api_envelope_scan,
-    expected_significance_gradient as rust_api_expected_significance_gradient,
-    export_hs3_with_profile as rust_api_export_hs3_with_profile,
-    export_pyhf as rust_api_export_pyhf, fit as rust_api_fit,
-    fit_poi_gradient as rust_api_fit_poi_gradient, goodness_of_fit as rust_api_goodness_of_fit,
-    hybrid_limits as rust_api_hybrid_limits, impacts as rust_api_impacts,
-    load_binned as rust_load_binned, load_binned_hs3 as rust_load_binned_hs3,
-    load_binned_hs3_json as rust_load_binned_hs3_json, load_workspace as rust_load_workspace,
-    profile_scan as rust_api_profile_scan, signal_grid as rust_api_signal_grid,
-    significance as rust_api_significance, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm,
-    ApiLimitRule, ApiTestStat, ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig,
-    FitOptions, FitSummary, GofConfig, HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig,
-    SignalGridOptions, SignalPointSpec, SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
+    self, to_json_pretty, ApiEnvelopeStrategy, ApiGofAlgorithm, ApiLimitRule, ApiTestStat,
+    ApiToyMode, BinnedModel, DiagnosticsConfig, EnvelopeConfig, FitOptions, FitSummary, GofConfig,
+    HybridConfig, ImpactsConfig, LimitsConfig, ScanConfig, SignalGridOptions, SignalPointSpec,
+    SignificanceConfig, WorkspaceLoadOptions, WorkspaceModel,
 };
 use ::hep_combine::cards::tools::{
-    apply_rebin_map as rust_apply_rebin_map, auto_rebin_histogram as rust_auto_rebin, card_to_csv,
-    card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions, RebinnedHistogram,
+    self, card_to_csv, card_to_records_json, AutoRebinOptions, MergeDirection, PruneOptions,
+    RebinnedHistogram,
 };
 use ::hep_combine::discrete::{
     run_bias_study_typed, BiasStudyConfig, DiscreteModel, EnvelopeStrategy,
@@ -44,6 +35,7 @@ use ::hep_combine::fit::HessianMethod;
 use ::hep_combine::hs3::{export_workspace_to_hs3_json_with_profile, Hs3ExportProfile};
 use ::hep_combine::html_viewer::render_datacard_viewer_html;
 use ::hep_combine::likelihood::AsymptoticValidityOptions;
+use ::hep_combine::model::Model;
 use ::hep_combine::multidim::{multi_dim_fit_typed, MultiDimAlgo, MultiDimOptions};
 use ::hep_combine::provenance::sha256_file;
 use ::hep_combine::signal_grid::{load_signal_grid_json, parse_signal_grid_json};
@@ -59,16 +51,26 @@ fn combine_err_to_py(err: CombineError) -> PyErr {
             PyValueError::new_err(msg)
         }
         CombineError::Unsupported(_) => PyNotImplementedError::new_err(msg),
-        CombineError::Numerical(_)
-        | CombineError::RootData(_)
-        | CombineError::Datacard(_)
-        | CombineError::Other(_) => PyRuntimeError::new_err(msg),
+        // Numerical, RootData, Datacard, Other
         _ => PyRuntimeError::new_err(msg),
     }
 }
 
-/// Convert a JSON string produced by `hep_combine::api` into a native Python dict/value via stdlib `json.loads`.
-fn json_str_to_py<'py>(py: Python<'py>, json_text: &str) -> PyResult<Bound<'py, PyAny>> {
+/// Run `work` without the GIL and map its error to a Python exception.
+fn detached<T: Send>(
+    py: Python<'_>,
+    work: impl FnOnce() -> Result<T, CombineError> + Send,
+) -> PyResult<T> {
+    py.detach(work).map_err(combine_err_to_py)
+}
+
+/// Run `work` without the GIL and turn the JSON text it returns into a native Python dict/value via
+/// stdlib `json.loads`.
+fn json_of<'py>(
+    py: Python<'py>,
+    work: impl FnOnce() -> Result<String, CombineError> + Send,
+) -> PyResult<Bound<'py, PyAny>> {
+    let json_text = detached(py, work)?;
     py.import("json")?.call_method1("loads", (json_text,))
 }
 
@@ -76,21 +78,13 @@ fn finite_opt(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-fn parse_fixed_btree(fixed: Option<HashMap<String, f64>>) -> PyResult<BTreeMap<String, f64>> {
-    match fixed {
-        Some(map) => {
-            let mut out = BTreeMap::new();
-            for (name, val) in map {
-                if !val.is_finite() {
-                    return Err(PyValueError::new_err(format!(
-                        "fixed parameter '{name}' must be finite, got {val}"
-                    )));
-                }
-                out.insert(name, val);
-            }
-            Ok(out)
-        }
-        None => Ok(BTreeMap::new()),
+fn finite_values(fixed: Option<BTreeMap<String, f64>>) -> PyResult<BTreeMap<String, f64>> {
+    let fixed = fixed.unwrap_or_default();
+    match fixed.iter().find(|(_, val)| !val.is_finite()) {
+        Some((name, val)) => Err(PyValueError::new_err(format!(
+            "fixed parameter '{name}' must be finite, got {val}"
+        ))),
+        None => Ok(fixed),
     }
 }
 
@@ -108,8 +102,7 @@ fn parse_hs3_profile(profile: &str) -> PyResult<Hs3ExportProfile> {
 }
 
 fn parse_engine_strategy(strategy: &str) -> PyResult<EnvelopeStrategy> {
-    let api_strat = ApiEnvelopeStrategy::parse(strategy).map_err(combine_err_to_py)?;
-    match api_strat {
+    match ApiEnvelopeStrategy::parse(strategy).map_err(combine_err_to_py)? {
         ApiEnvelopeStrategy::Auto => Ok(EnvelopeStrategy::Auto),
         ApiEnvelopeStrategy::Exhaustive => Ok(EnvelopeStrategy::Exhaustive),
         ApiEnvelopeStrategy::CoordDescent => Ok(EnvelopeStrategy::CoordDescent),
@@ -143,47 +136,114 @@ fn build_workspace_load_options(
     strict: bool,
 ) -> WorkspaceLoadOptions {
     let mut opts = WorkspaceLoadOptions::default().with_strict(strict);
-    if let Some(n) = ws_name {
-        opts = opts.with_workspace_name(n);
-    }
-    if let Some(p) = pdf_name {
-        opts = opts.with_pdf_name(p);
-    }
-    if let Some(d) = data_name {
-        opts = opts.with_data_name(d);
-    }
-    if let Some(ps) = pois {
-        opts = opts.with_pois(ps);
-    }
-    if let Some(m) = mass {
-        opts = opts.with_mass(m);
-    }
-    if let Some(snap) = apply_snapshot {
-        opts = opts.with_apply_snapshot(snap);
-    }
+    opts.workspace_name = ws_name;
+    opts.pdf_name = pdf_name;
+    opts.data_name = data_name;
+    opts.pois = pois;
+    opts.mass = mass;
+    opts.apply_snapshot = apply_snapshot;
     opts
+}
+
+fn fit_options(
+    fixed: Option<BTreeMap<String, f64>>,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+    include_covariance: bool,
+) -> PyResult<FitOptions> {
+    let mut opts = FitOptions::default()
+        .with_fixed_map(finite_values(fixed)?)
+        .with_include_covariance(include_covariance);
+    opts.r_min = r_min;
+    opts.r_max = r_max;
+    Ok(opts)
+}
+
+fn limits_config(
+    cl: f64,
+    qtilde: bool,
+    rule: &str,
+    blind: bool,
+    expected_only: bool,
+    observed_only: bool,
+    signal_for_expected: f64,
+    r_min: Option<f64>,
+) -> PyResult<LimitsConfig> {
+    let rule = ApiLimitRule::parse(rule).map_err(combine_err_to_py)?;
+    let mut cfg = LimitsConfig::default()
+        .with_cl(cl)
+        .with_blind(blind)
+        .with_qtilde(qtilde)
+        .with_rule(rule)
+        .with_signal_for_expected(signal_for_expected)
+        .with_expected_only(expected_only)
+        .with_observed_only(observed_only);
+    cfg.r_min = r_min;
+    Ok(cfg)
+}
+
+fn significance_config(
+    expected: bool,
+    expect_signal: f64,
+    uncapped: bool,
+    null_signal: f64,
+    r_min: Option<f64>,
+) -> SignificanceConfig {
+    let mut cfg = SignificanceConfig::default()
+        .with_expected(expected)
+        .with_expect_signal(expect_signal)
+        .with_uncapped(uncapped)
+        .with_null_signal(null_signal);
+    cfg.r_min = r_min;
+    cfg
+}
+
+fn scan_config(
+    poi: Option<String>,
+    points: usize,
+    r_min: Option<f64>,
+    r_max: Option<f64>,
+    align_edges: bool,
+    fast_scan: bool,
+) -> ScanConfig {
+    let mut cfg = ScanConfig::default()
+        .with_points(points)
+        .with_align_edges(align_edges)
+        .with_fast_scan(fast_scan);
+    cfg.poi = poi;
+    cfg.r_min = r_min;
+    cfg.r_max = r_max;
+    cfg
+}
+
+fn validity_options(
+    toy_check_count: Option<usize>,
+    always_run_toy_check: bool,
+    seed: u64,
+) -> AsymptoticValidityOptions {
+    AsymptoticValidityOptions::default()
+        .with_toy_check_count(toy_check_count)
+        .with_always_run_toy_check(always_run_toy_check)
+        .with_toy_seed(seed)
 }
 
 fn parse_py_signal_points(
     py: Python<'_>,
     points: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<SignalPointSpec>> {
-    if let Ok(text) = points.extract::<String>() {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with('[') || trimmed.starts_with('{') {
-            return parse_signal_grid_json(&text)
-                .map_err(|e| combine_err_to_py(CombineError::from(e)));
+    let specs = if let Ok(text) = points.extract::<String>() {
+        if text.trim_start().starts_with(['[', '{']) {
+            parse_signal_grid_json(&text)
+        } else {
+            load_signal_grid_json(&text)
         }
-        return load_signal_grid_json(&text).map_err(|e| combine_err_to_py(CombineError::from(e)));
-    }
-    let json_text: String = py
-        .import("json")?
-        .call_method1("dumps", (points,))?
-        .extract()?;
-    parse_signal_grid_json(&json_text).map_err(|e| combine_err_to_py(CombineError::from(e)))
+    } else {
+        let json = py.import("json")?.call_method1("dumps", (points,))?;
+        parse_signal_grid_json(&json.extract::<String>()?)
+    };
+    specs.map_err(|e| combine_err_to_py(CombineError::from(e)))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_signal_grid_options(
     compute_limits: bool,
     compute_significance: bool,
@@ -232,14 +292,56 @@ fn rebinned_to_dict<'py>(
     hist: &RebinnedHistogram,
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("edges", hist.edges.clone())?;
-    d.set_item("counts", hist.counts.clone())?;
-    d.set_item("sumw2", hist.sumw2.clone())?;
+    d.set_item("edges", &hist.edges)?;
+    d.set_item("counts", &hist.counts)?;
+    d.set_item("sumw2", &hist.sumw2)?;
     d.set_item("rel_errors", hist.rel_errors())?;
-    d.set_item("merge_map", hist.merge_map.clone())?;
-    d.set_item("groups", hist.groups.clone())?;
+    d.set_item("merge_map", &hist.merge_map)?;
+    d.set_item("groups", &hist.groups)?;
     d.set_item("n_bins", hist.n_bins())?;
     Ok(d)
+}
+
+/// The point `params` stands for: `None` is the model's initial point, a mapping changes some of its
+/// values, and a sequence gives all of them.
+fn parameter_point(model: &Model, params: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<f64>> {
+    let Some(params) = params else {
+        return Ok(model.initial.clone());
+    };
+    if let Ok(map) = params.extract::<BTreeMap<String, f64>>() {
+        let mut point = model.initial.clone();
+        for (name, val) in map {
+            if !val.is_finite() {
+                return Err(PyValueError::new_err(format!(
+                    "parameter '{name}' must be finite, got {val}"
+                )));
+            }
+            let idx = model
+                .index(&name)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown parameter '{name}'")))?;
+            point[idx] = val;
+        }
+        return Ok(point);
+    }
+    let point: Vec<f64> = params.extract().map_err(|_| {
+        PyValueError::new_err(
+            "params must be None, a mapping of {name: float}, or a sequence of floats",
+        )
+    })?;
+    if point.len() != model.names.len() {
+        return Err(PyValueError::new_err(format!(
+            "params length {} does not match model parameter count {}",
+            point.len(),
+            model.names.len()
+        )));
+    }
+    if let Some((i, v)) = point.iter().enumerate().find(|(_, v)| !v.is_finite()) {
+        return Err(PyValueError::new_err(format!(
+            "params[{i}] ('{}') must be finite, got {v}",
+            model.names[i]
+        )));
+    }
+    Ok(point)
 }
 
 // ============================================================================
@@ -252,6 +354,17 @@ fn rebinned_to_dict<'py>(
 #[derive(Clone)]
 pub struct PyFitResult {
     inner: FitSummary,
+}
+
+impl PyFitResult {
+    fn from_fit(
+        py: Python<'_>,
+        fit: impl FnOnce() -> Result<FitSummary, CombineError> + Send,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: detached(py, fit)?,
+        })
+    }
 }
 
 #[pymethods]
@@ -345,21 +458,18 @@ impl PyFitResult {
     /// at the fit optimum.
     #[getter]
     fn kink_sites<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let json_str = to_json_pretty(&self.inner.kink_sites).map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || to_json_pretty(&self.inner.kink_sites))
     }
 
     /// Deterministic run provenance dictionary.
     #[getter]
     fn provenance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let json_str = to_json_pretty(&self.inner.provenance).map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || to_json_pretty(&self.inner.provenance))
     }
 
     /// Convert this fit result into a plain Python dictionary matching the unified `api_fit` schema.
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let json_str = to_json_pretty(&self.inner).map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || to_json_pretty(&self.inner))
     }
 
     /// Format a human-readable parameter table (optionally limited to the `top` largest shifts).
@@ -400,6 +510,17 @@ pub struct PyModel {
     inner: BinnedModel,
 }
 
+impl PyModel {
+    fn loaded(
+        py: Python<'_>,
+        load: impl FnOnce() -> Result<BinnedModel, CombineError> + Send,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: detached(py, load)?,
+        })
+    }
+}
+
 #[pymethods]
 impl PyModel {
     /// Load a CMS Combine datacard from `path` (expanding ROOT shapes when needed with `$MASS = mass`
@@ -407,12 +528,7 @@ impl PyModel {
     #[classmethod]
     #[pyo3(signature = (path, *, mass = "120"))]
     fn load(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str, mass: &str) -> PyResult<Self> {
-        let path_owned = path.to_string();
-        let mass_owned = mass.to_string();
-        let inner = py
-            .detach(move || rust_load_binned(&path_owned, &mass_owned))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || api::load_binned(path, mass))
     }
 
     /// Parse an in-memory CMS Combine datacard string and build its counting likelihood model.
@@ -424,69 +540,42 @@ impl PyModel {
         text: &str,
         name: &str,
     ) -> PyResult<Self> {
-        let text_owned = text.to_string();
-        let name_owned = name.to_string();
-        let inner = py
-            .detach(move || BinnedModel::from_text(&name_owned, &text_owned))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || BinnedModel::from_text(name, text))
     }
 
     /// Load a binned HistFactory HS3 `v0.2` JSON file from `path` with SHA-256 provenance.
     #[classmethod]
     #[pyo3(signature = (path))]
     fn load_hs3(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str) -> PyResult<Self> {
-        let path_owned = path.to_string();
-        let inner = py
-            .detach(move || rust_load_binned_hs3(&path_owned))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || api::load_binned_hs3(path))
     }
 
     /// Parse an in-memory binned HistFactory HS3 `v0.2` JSON string into a `Model`.
     #[classmethod]
     #[pyo3(signature = (json_str))]
     fn from_hs3_json(_cls: &Bound<'_, PyType>, py: Python<'_>, json_str: &str) -> PyResult<Self> {
-        let owned = json_str.to_string();
-        let inner = py
-            .detach(move || rust_load_binned_hs3_json(&owned))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || api::load_binned_hs3_json(json_str))
     }
 
     /// Run a maximum-likelihood fit via `hep_combine::api::fit` on the held model.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
     fn fit(
         &self,
         py: Python<'_>,
-        fixed: Option<HashMap<String, f64>>,
+        fixed: Option<BTreeMap<String, f64>>,
         r_min: Option<f64>,
         r_max: Option<f64>,
         starts: usize,
         seed: u64,
         include_covariance: bool,
     ) -> PyResult<PyFitResult> {
-        let mut opts = FitOptions::default()
-            .with_fixed_map(parse_fixed_btree(fixed)?)
+        let opts = fit_options(fixed, r_min, r_max, include_covariance)?
             .with_starts(starts)
-            .with_seed(seed)
-            .with_include_covariance(include_covariance);
-        if let Some(lo) = r_min {
-            opts = opts.with_r_min(lo);
-        }
-        if let Some(hi) = r_max {
-            opts = opts.with_r_max(hi);
-        }
-        let bm = &self.inner;
-        let summary = py
-            .detach(move || rust_api_fit(bm, &opts))
-            .map_err(combine_err_to_py)?;
-        Ok(PyFitResult { inner: summary })
+            .with_seed(seed);
+        PyFitResult::from_fit(py, || api::fit(&self.inner, &opts))
     }
 
     /// Compute asymptotic upper limits (`AsymptoticLimits`) via `hep_combine::api::asymptotic_limits`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
     fn limits<'py>(
         &self,
@@ -500,26 +589,19 @@ impl PyModel {
         signal_for_expected: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let parsed_rule = ApiLimitRule::parse(rule).map_err(combine_err_to_py)?;
-        let mut cfg = LimitsConfig::default()
-            .with_cl(cl)
-            .with_blind(blind)
-            .with_qtilde(qtilde)
-            .with_rule(parsed_rule)
-            .with_signal_for_expected(signal_for_expected)
-            .with_expected_only(expected_only)
-            .with_observed_only(observed_only);
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_limits(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = limits_config(
+            cl,
+            qtilde,
+            rule,
+            blind,
+            expected_only,
+            observed_only,
+            signal_for_expected,
+            r_min,
+        )?;
+        json_of(py, || {
+            to_json_pretty(&api::asymptotic_limits(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
@@ -533,27 +615,14 @@ impl PyModel {
         null_signal: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = SignificanceConfig::default()
-            .with_expected(expected)
-            .with_expect_signal(expect_signal)
-            .with_uncapped(uncapped)
-            .with_null_signal(null_signal);
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_significance(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
+        json_of(py, || {
+            to_json_pretty(&api::significance(&self.inner, &cfg)?)
+        })
     }
 
     /// Run `FitDiagnostics` (pre/post-fit yields, pulls, intervals, and saturated chi2) via
     /// `hep_combine::api::diagnostics`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, toys = 0, seed = 1, skip_sb = false, robust_hesse = false, do95 = false, init_from_bonly = false, r_min = None))]
     fn diagnostics<'py>(
         &self,
@@ -573,17 +642,8 @@ impl PyModel {
             .with_robust_hesse(robust_hesse)
             .with_do95(do95)
             .with_init_from_bonly(init_from_bonly);
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_diagnostics(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        cfg.r_min = r_min;
+        json_of(py, || to_json_pretty(&api::diagnostics(&self.inner, &cfg)?))
     }
 
     /// Compute exact profile-likelihood nuisance impacts via `hep_combine::api::impacts`.
@@ -596,31 +656,18 @@ impl PyModel {
         nuisances: Option<Vec<String>>,
         expect_signal: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = ImpactsConfig::default().with_r_min(r_min);
-        if let Some(p) = poi {
-            cfg = cfg.with_poi(p);
-        }
-        if let Some(ns) = nuisances {
-            cfg = cfg.with_nuisances(ns);
-        }
-        if let Some(es) = expect_signal {
-            cfg = cfg.with_expect_signal(es);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_impacts(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let mut cfg = ImpactsConfig::default()
+            .with_r_min(r_min)
+            .with_nuisances(nuisances.unwrap_or_default());
+        cfg.poi = poi;
+        cfg.expect_signal = expect_signal;
+        json_of(py, || to_json_pretty(&api::impacts(&self.inner, &cfg)?))
     }
 
     /// Run a shared-background multi-signal hypothesis grid scan on this loaded model.
     ///
     /// `points` may be a Python `list[dict]`, a `dict` with `"points"`, a JSON string, or a path
     /// to a JSON file containing signal point specifications.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (
         points,
         *,
@@ -666,18 +713,12 @@ impl PyModel {
             uncapped,
             parallel,
         )?;
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || -> Result<String, CombineError> {
-                let summary = rust_api_signal_grid(bm, &specs, &opts)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || {
+            to_json_pretty(&api::signal_grid(&self.inner, &specs, &opts)?)
+        })
     }
 
     /// Compute a 1D profiled `2 * Delta NLL` scan on `poi` (default: primary POI), releasing the GIL.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
     fn profile_scan<'py>(
         &self,
@@ -689,32 +730,14 @@ impl PyModel {
         align_edges: bool,
         fast_scan: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = ScanConfig::default()
-            .with_points(points)
-            .with_align_edges(align_edges)
-            .with_fast_scan(fast_scan);
-        if let Some(p) = poi {
-            cfg = cfg.with_poi(p);
-        }
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        if let Some(hi) = r_max {
-            cfg = cfg.with_r_max(hi);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_profile_scan(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = scan_config(poi, points, r_min, r_max, align_edges, fast_scan);
+        json_of(py, || {
+            to_json_pretty(&api::profile_scan(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute toy-calibrated Goodness-of-Fit (`saturated`, `KS`, or `AD`) via
     /// `hep_combine::api::goodness_of_fit`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, algorithm = "saturated", toys = 100, seed = 1, toy_mode = "frequentist", fixed_r = None, mass = 120.0))]
     fn goodness_of_fit<'py>(
         &self,
@@ -734,21 +757,13 @@ impl PyModel {
             .with_seed(seed)
             .with_toy_mode(parsed_mode)
             .with_mass(mass);
-        if let Some(r) = fixed_r {
-            cfg = cfg.with_fixed_r(r);
-        }
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_goodness_of_fit(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        cfg.fixed_r = fixed_r;
+        json_of(py, || {
+            to_json_pretty(&api::goodness_of_fit(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute toy-based `HybridNew` upper limits via `hep_combine::api::hybrid_limits`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, test_stat = "lhc", toy_mode = "frequentist", rule = "CLs", cl = 0.95, toys_per_point = 200, seed = 123456, r_abs_acc = 0.0, r_rel_acc = 0.05, cls_acc = 0.005, expected_quantiles = None, r_min = 0.0, r_max = 20.0, max_iters = 30))]
     fn hybrid_limits<'py>(
         &self,
@@ -784,34 +799,22 @@ impl PyModel {
             .with_r_min(r_min)
             .with_r_max(r_max)
             .with_max_iters(max_iters);
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_hybrid_limits(bm, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || {
+            to_json_pretty(&api::hybrid_limits(&self.inner, &cfg)?)
+        })
     }
 
     /// Export this binned model to schema-valid ATLAS/HEPData `pyhf` `v1.0.0` JSON.
     fn export_pyhf(&self, py: Python<'_>) -> PyResult<String> {
-        let bm = &self.inner;
-        py.detach(move || rust_api_export_pyhf(bm))
-            .map_err(combine_err_to_py)
+        detached(py, || api::export_pyhf(&self.inner))
     }
 
     /// Export this binned model to HS3 `v0.2` JSON (`"portable_exact"` default, `"compact_approx"`,
     /// or `"legacy_inline"`).
     #[pyo3(signature = (*, name = "model", profile = "portable_exact"))]
     fn export_hs3(&self, py: Python<'_>, name: &str, profile: &str) -> PyResult<String> {
-        let prof = parse_hs3_profile(profile)?;
-        let name_owned = name.to_string();
-        let bm = &self.inner;
-        let out = py
-            .detach(move || rust_api_export_hs3_with_profile(bm, &name_owned, prof))
-            .map_err(combine_err_to_py)?;
-        Ok(out.json)
+        let (json, _) = self.export_hs3_with_warnings(py, name, profile)?;
+        Ok(json)
     }
 
     /// Export this binned model to HS3 `v0.2` JSON and return `(json_str, warnings)`.
@@ -823,11 +826,7 @@ impl PyModel {
         profile: &str,
     ) -> PyResult<(String, Vec<String>)> {
         let prof = parse_hs3_profile(profile)?;
-        let name_owned = name.to_string();
-        let bm = &self.inner;
-        let out = py
-            .detach(move || rust_api_export_hs3_with_profile(bm, &name_owned, prof))
-            .map_err(combine_err_to_py)?;
+        let out = detached(py, || api::export_hs3_with_profile(&self.inner, name, prof))?;
         Ok((out.json, out.warnings))
     }
 
@@ -848,49 +847,8 @@ impl PyModel {
             )));
         }
         let model = self.inner.inner();
-        let p_vec: Vec<f64> = match params {
-            None => model.initial.clone(),
-            Some(obj) => {
-                if let Ok(map) = obj.extract::<HashMap<String, f64>>() {
-                    let mut p = model.initial.clone();
-                    for (name, val) in map {
-                        if !val.is_finite() {
-                            return Err(PyValueError::new_err(format!(
-                                "parameter '{name}' must be finite, got {val}"
-                            )));
-                        }
-                        let idx = model.index(&name).ok_or_else(|| {
-                            PyValueError::new_err(format!("unknown parameter '{name}'"))
-                        })?;
-                        p[idx] = val;
-                    }
-                    p
-                } else {
-                    let seq: Vec<f64> = obj.extract().map_err(|_| {
-                        PyValueError::new_err(
-                            "params must be None, a mapping of {name: float}, or a sequence of floats",
-                        )
-                    })?;
-                    if seq.len() != model.names.len() {
-                        return Err(PyValueError::new_err(format!(
-                            "params length {} does not match model parameter count {}",
-                            seq.len(),
-                            model.names.len()
-                        )));
-                    }
-                    if let Some((i, &v)) = seq.iter().enumerate().find(|(_, v)| !v.is_finite()) {
-                        return Err(PyValueError::new_err(format!(
-                            "params[{i}] ('{}') must be finite, got {v}",
-                            model.names[i]
-                        )));
-                    }
-                    seq
-                }
-            }
-        };
-        let sites = py.detach(move || model.kink_report(&p_vec, tol));
-        let json_str = to_json_pretty(&sites).map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let point = parameter_point(model, params)?;
+        json_of(py, || to_json_pretty(&model.kink_report(&point, tol)))
     }
 
     /// Compute 1D profile-likelihood 68% (and optional 95%) intervals (`MultiDimFit --algo singles`).
@@ -907,20 +865,15 @@ impl PyModel {
             .with_parameters(pois.unwrap_or_default())
             .with_do_95(do_95)
             .with_float_other_pois(float_other_pois);
-        let model = self.inner.inner();
-        let res = py
-            .detach(move || multi_dim_fit_typed(model, &opts, &::hep_combine::quiet))
-            .map_err(|e| combine_err_to_py(CombineError::from(e)))?;
+        let res = detached(py, || {
+            let quiet = &::hep_combine::quiet;
+            Ok(multi_dim_fit_typed(self.inner.inner(), &opts, quiet)?)
+        })?;
 
         let d = PyDict::new(py);
-        d.set_item("poi_names", res.poi_names.clone())?;
-        let best_vals: Vec<Option<f64>> = res
-            .best_poi_values
-            .iter()
-            .copied()
-            .map(finite_opt)
-            .collect();
-        d.set_item("best_poi_values", best_vals)?;
+        d.set_item("poi_names", res.poi_names)?;
+        let best: Vec<_> = res.best_poi_values.into_iter().map(finite_opt).collect();
+        d.set_item("best_poi_values", best)?;
         d.set_item("best_nll", finite_opt(res.best_nll))?;
         d.set_item("converged", res.best_fit.converged)?;
 
@@ -934,18 +887,17 @@ impl PyModel {
             entry.set_item("err_lo_68", finite_opt(iv.err_lo_68))?;
             entry.set_item("err_hi_68", finite_opt(iv.err_hi_68))?;
             entry.set_item("hesse_err", finite_opt(iv.hesse_err))?;
-            let iv95 = iv
-                .interval_95
-                .and_then(|(lo, hi)| (lo.is_finite() && hi.is_finite()).then_some((lo, hi)));
-            entry.set_item("interval_95", iv95)?;
+            let finite = |&(lo, hi): &(f64, f64)| lo.is_finite() && hi.is_finite();
+            entry.set_item("interval_95", iv.interval_95.filter(finite))?;
             entry.set_item("hit_lo_bound", iv.hit_lo_bound)?;
             entry.set_item("hit_hi_bound", iv.hit_hi_bound)?;
             ivs.append(entry)?;
         }
         d.set_item("intervals", ivs)?;
-        let prov_json = to_json_pretty(&self.inner.provenance_for("multidim_singles"))
-            .map_err(combine_err_to_py)?;
-        d.set_item("provenance", json_str_to_py(py, &prov_json)?)?;
+        let provenance = json_of(py, || {
+            to_json_pretty(&self.inner.provenance_for("multidim_singles"))
+        })?;
+        d.set_item("provenance", provenance)?;
         Ok(d)
     }
 
@@ -1033,19 +985,8 @@ impl PyModel {
             .with_drop_empty_systematics(drop_empty_systematics)
             .with_drop_zero_rate_backgrounds(drop_zero_rate_backgrounds)
             .with_min_rate(min_rate);
-        let bm = &self.inner;
-        let (pruned_binned, summary) = py
-            .detach(move || -> Result<(BinnedModel, String), CombineError> {
-                let (pruned, report) = bm.prune(&opts)?;
-                Ok((pruned, report.summary()))
-            })
-            .map_err(combine_err_to_py)?;
-        Ok((
-            Self {
-                inner: pruned_binned,
-            },
-            summary,
-        ))
+        let (inner, report) = detached(py, || self.inner.prune(&opts))?;
+        Ok((Self { inner }, report.summary()))
     }
 
     /// Compute exact implicit-differentiation gradients `d(expected significance)/d(yield)` on
@@ -1056,14 +997,10 @@ impl PyModel {
         py: Python<'py>,
         expect_signal: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || -> Result<String, CombineError> {
-                let sens = rust_api_expected_significance_gradient(bm, expect_signal)?;
-                Ok(sens.to_json().to_string())
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || {
+            let sensitivity = api::expected_significance_gradient(&self.inner, expect_signal)?;
+            Ok(sensitivity.to_json().to_string())
+        })
     }
 
     /// Compute exact implicit-differentiation gradients `d(poi_hat)/d(n_obs)` and
@@ -1074,14 +1011,10 @@ impl PyModel {
         py: Python<'py>,
         poi_name: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || -> Result<String, CombineError> {
-                let sens = rust_api_fit_poi_gradient(bm, poi_name.as_deref())?;
-                Ok(sens.to_json().to_string())
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, || {
+            let sensitivity = api::fit_poi_gradient(&self.inner, poi_name.as_deref())?;
+            Ok(sensitivity.to_json().to_string())
+        })
     }
 
     /// Assess whether asymptotic Wilks/Wald approximations are reliable for this model,
@@ -1094,18 +1027,11 @@ impl PyModel {
         always_run_toy_check: bool,
         seed: u64,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let opts = AsymptoticValidityOptions::default()
-            .with_toy_check_count(toy_check_count)
-            .with_always_run_toy_check(always_run_toy_check)
-            .with_toy_seed(seed);
-        let bm = &self.inner;
-        let json_str = py
-            .detach(move || -> Result<String, CombineError> {
-                let score = rust_api_asymptotic_validity(bm, &opts)?;
-                Ok(score.to_json().to_string())
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let opts = validity_options(toy_check_count, always_run_toy_check, seed);
+        json_of(py, || {
+            let validity = api::assess_asymptotic_validity(&self.inner, &opts)?;
+            Ok(validity.to_json().to_string())
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -1132,32 +1058,24 @@ pub struct PyWorkspace {
 }
 
 impl PyWorkspace {
-    fn resolve_workspace(
+    fn loaded(
+        py: Python<'_>,
+        load: impl FnOnce() -> Result<WorkspaceModel, CombineError> + Send,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: detached(py, load)?,
+        })
+    }
+
+    /// This workspace, compiled again when `overrides` asks for something.
+    fn with_overrides(
         &self,
-        pdf_name: Option<String>,
-        data_name: Option<String>,
-        pois: Option<Vec<String>>,
-        mass: Option<f64>,
-        apply_snapshot: Option<String>,
+        overrides: &WorkspaceLoadOptions,
     ) -> Result<WorkspaceModel, CombineError> {
-        let has_override = pdf_name.is_some()
-            || data_name.is_some()
-            || pois.is_some()
-            || mass.is_some()
-            || apply_snapshot.is_some();
-        if !has_override {
+        if *overrides == WorkspaceLoadOptions::default() {
             return Ok(self.inner.clone());
         }
-        let opts = build_workspace_load_options(
-            None,
-            pdf_name,
-            data_name,
-            pois,
-            mass,
-            apply_snapshot,
-            false,
-        );
-        self.inner.recompile(&opts)
+        self.inner.recompile(overrides)
     }
 }
 
@@ -1166,7 +1084,6 @@ impl PyWorkspace {
     /// Load and compile any supported workspace file (`.root` `RooWorkspace`, `.toml`, `.json`,
     /// or HS3 `.hs3`), storing its SHA-256 provenance digest and honoring `apply_snapshot`.
     #[classmethod]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (path, *, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
     fn load_workspace(
         _cls: &Bound<'_, PyType>,
@@ -1180,7 +1097,6 @@ impl PyWorkspace {
         apply_snapshot: Option<String>,
         strict: bool,
     ) -> PyResult<Self> {
-        let path_owned = path.to_string();
         let opts = build_workspace_load_options(
             ws_name,
             pdf_name,
@@ -1190,15 +1106,11 @@ impl PyWorkspace {
             apply_snapshot,
             strict,
         );
-        let inner = py
-            .detach(move || rust_load_workspace(&path_owned, &opts))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || api::load_workspace(path, &opts))
     }
 
     /// Parse and compile an in-memory declarative TOML workspace string.
     #[classmethod]
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (text, *, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
     fn from_toml(
         _cls: &Bound<'_, PyType>,
@@ -1211,7 +1123,6 @@ impl PyWorkspace {
         apply_snapshot: Option<String>,
         strict: bool,
     ) -> PyResult<Self> {
-        let text_owned = text.to_string();
         let opts = build_workspace_load_options(
             None,
             pdf_name,
@@ -1221,10 +1132,7 @@ impl PyWorkspace {
             apply_snapshot,
             strict,
         );
-        let inner = py
-            .detach(move || WorkspaceModel::from_toml(&text_owned, &opts))
-            .map_err(combine_err_to_py)?;
-        Ok(Self { inner })
+        Self::loaded(py, || WorkspaceModel::from_toml(text, &opts))
     }
 
     /// Workspace name decoded from the input file.
@@ -1283,12 +1191,10 @@ impl PyWorkspace {
     fn export_hs3_json(&self, py: Python<'_>, profile: Option<&str>) -> PyResult<String> {
         let graph = self.inner.graph();
         match profile {
-            None => py
-                .detach(move || export_hs3_json_typed(graph))
-                .map_err(|e| combine_err_to_py(CombineError::from(e))),
+            None => detached(py, || Ok(export_hs3_json_typed(graph)?)),
             Some(p) => {
                 let prof = parse_hs3_profile(p)?;
-                py.detach(move || export_workspace_to_hs3_json_with_profile(graph, prof))
+                py.detach(|| export_workspace_to_hs3_json_with_profile(graph, prof))
                     .map_err(|msg| {
                         if msg.contains("RooMultiPdf") || msg.contains("no normative HS3") {
                             PyNotImplementedError::new_err(msg)
@@ -1306,35 +1212,22 @@ impl PyWorkspace {
     fn fit(
         &self,
         py: Python<'_>,
-        fixed: Option<HashMap<String, f64>>,
+        fixed: Option<BTreeMap<String, f64>>,
         r_min: Option<f64>,
         r_max: Option<f64>,
         include_covariance: bool,
     ) -> PyResult<PyFitResult> {
-        let mut opts = FitOptions::default()
-            .with_fixed_map(parse_fixed_btree(fixed)?)
-            .with_include_covariance(include_covariance);
-        if let Some(lo) = r_min {
-            opts = opts.with_r_min(lo);
-        }
-        if let Some(hi) = r_max {
-            opts = opts.with_r_max(hi);
-        }
-        let ws = &self.inner;
-        let summary = py
-            .detach(move || rust_api_fit(ws, &opts))
-            .map_err(combine_err_to_py)?;
-        Ok(PyFitResult { inner: summary })
+        let opts = fit_options(fixed, r_min, r_max, include_covariance)?;
+        PyFitResult::from_fit(py, || api::fit(&self.inner, &opts))
     }
 
     /// Run an unbinned/binned/hybrid parametric (or `RooMultiPdf` discrete-profiled) fit via
     /// `hep_combine::api::fit`, honoring optional compilation overrides and `apply_snapshot`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, fixed = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, r_min = None, r_max = None, include_covariance = true))]
     fn parametric_fit(
         &self,
         py: Python<'_>,
-        fixed: Option<HashMap<String, f64>>,
+        fixed: Option<BTreeMap<String, f64>>,
         pdf_name: Option<String>,
         data_name: Option<String>,
         pois: Option<Vec<String>>,
@@ -1344,26 +1237,20 @@ impl PyWorkspace {
         r_max: Option<f64>,
         include_covariance: bool,
     ) -> PyResult<PyFitResult> {
-        let mut fit_opts = FitOptions::default()
-            .with_fixed_map(parse_fixed_btree(fixed)?)
-            .with_include_covariance(include_covariance);
-        if let Some(lo) = r_min {
-            fit_opts = fit_opts.with_r_min(lo);
-        }
-        if let Some(hi) = r_max {
-            fit_opts = fit_opts.with_r_max(hi);
-        }
-        let summary = py
-            .detach(move || -> Result<FitSummary, CombineError> {
-                let ws = self.resolve_workspace(pdf_name, data_name, pois, mass, apply_snapshot)?;
-                rust_api_fit(&ws, &fit_opts)
-            })
-            .map_err(combine_err_to_py)?;
-        Ok(PyFitResult { inner: summary })
+        let opts = fit_options(fixed, r_min, r_max, include_covariance)?;
+        let overrides = build_workspace_load_options(
+            None,
+            pdf_name,
+            data_name,
+            pois,
+            mass,
+            apply_snapshot,
+            false,
+        );
+        PyFitResult::from_fit(py, || api::fit(&self.with_overrides(&overrides)?, &opts))
     }
 
     /// Compute asymptotic upper limits via `hep_combine::api::asymptotic_limits`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
     fn limits<'py>(
         &self,
@@ -1377,26 +1264,19 @@ impl PyWorkspace {
         signal_for_expected: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let parsed_rule = ApiLimitRule::parse(rule).map_err(combine_err_to_py)?;
-        let mut cfg = LimitsConfig::default()
-            .with_cl(cl)
-            .with_blind(blind)
-            .with_qtilde(qtilde)
-            .with_rule(parsed_rule)
-            .with_signal_for_expected(signal_for_expected)
-            .with_expected_only(expected_only)
-            .with_observed_only(observed_only);
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        let ws = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_limits(ws, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = limits_config(
+            cl,
+            qtilde,
+            rule,
+            blind,
+            expected_only,
+            observed_only,
+            signal_for_expected,
+            r_min,
+        )?;
+        json_of(py, || {
+            to_json_pretty(&api::asymptotic_limits(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute profile-likelihood discovery significance via `hep_combine::api::significance`.
@@ -1410,27 +1290,14 @@ impl PyWorkspace {
         null_signal: f64,
         r_min: Option<f64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = SignificanceConfig::default()
-            .with_expected(expected)
-            .with_expect_signal(expect_signal)
-            .with_uncapped(uncapped)
-            .with_null_signal(null_signal);
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        let ws = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_significance(ws, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
+        json_of(py, || {
+            to_json_pretty(&api::significance(&self.inner, &cfg)?)
+        })
     }
 
     /// Compute a 1D profiled `2 * Delta NLL` scan via `hep_combine::api::profile_scan`
     /// (automatically using discrete profiling when `has_multipdf` is true).
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, poi = None, points = 25, r_min = None, r_max = None, align_edges = true, fast_scan = false))]
     fn profile_scan<'py>(
         &self,
@@ -1442,31 +1309,13 @@ impl PyWorkspace {
         align_edges: bool,
         fast_scan: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut cfg = ScanConfig::default()
-            .with_points(points)
-            .with_align_edges(align_edges)
-            .with_fast_scan(fast_scan);
-        if let Some(p) = poi {
-            cfg = cfg.with_poi(p);
-        }
-        if let Some(lo) = r_min {
-            cfg = cfg.with_r_min(lo);
-        }
-        if let Some(hi) = r_max {
-            cfg = cfg.with_r_max(hi);
-        }
-        let ws = &self.inner;
-        let json_str = py
-            .detach(move || {
-                let summary = rust_api_profile_scan(ws, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        let cfg = scan_config(poi, points, r_min, r_max, align_edges, fast_scan);
+        json_of(py, || {
+            to_json_pretty(&api::profile_scan(&self.inner, &cfg)?)
+        })
     }
 
     /// Run a 1D `RooMultiPdf` discrete-profiling envelope scan via `hep_combine::api::envelope_scan`.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, poi = None, points = None, n_points = 21, min_val = None, max_val = None, fixed = None, strategy = "auto", pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
     fn envelope_scan<'py>(
         &self,
@@ -1476,7 +1325,7 @@ impl PyWorkspace {
         n_points: usize,
         min_val: Option<f64>,
         max_val: Option<f64>,
-        fixed: Option<HashMap<String, f64>>,
+        fixed: Option<BTreeMap<String, f64>>,
         strategy: &str,
         pdf_name: Option<String>,
         data_name: Option<String>,
@@ -1486,49 +1335,34 @@ impl PyWorkspace {
         let strat = ApiEnvelopeStrategy::parse(strategy).map_err(combine_err_to_py)?;
         let mut cfg = EnvelopeConfig::default()
             .with_n_points(n_points)
-            .with_fixed_map(parse_fixed_btree(fixed)?)
+            .with_fixed_map(finite_values(fixed)?)
             .with_strategy(strat);
-        if let Some(p) = poi.clone() {
-            cfg = cfg.with_poi(p);
+        cfg.points = points;
+        cfg.min_val = min_val;
+        cfg.max_val = max_val;
+        let mut overrides = build_workspace_load_options(
+            None,
+            pdf_name,
+            data_name,
+            None,
+            mass,
+            apply_snapshot,
+            false,
+        );
+        if overrides != WorkspaceLoadOptions::default() {
+            overrides.pois = poi.clone().map(|p| vec![p]);
         }
-        if let Some(pts) = points {
-            cfg = cfg.with_points(pts);
-        }
-        if let Some(lo) = min_val {
-            cfg = cfg.with_min_val(lo);
-        }
-        if let Some(hi) = max_val {
-            cfg = cfg.with_max_val(hi);
-        }
-
-        let recompile_pois = if pdf_name.is_some()
-            || data_name.is_some()
-            || mass.is_some()
-            || apply_snapshot.is_some()
-        {
-            poi.map(|p| vec![p])
-        } else {
-            None
+        cfg.poi = poi;
+        let scan = || {
+            to_json_pretty(&api::envelope_scan(
+                &self.with_overrides(&overrides)?,
+                &cfg,
+            )?)
         };
-
-        let json_str = py
-            .detach(move || -> Result<String, CombineError> {
-                let ws = self.resolve_workspace(
-                    pdf_name,
-                    data_name,
-                    recompile_pois,
-                    mass,
-                    apply_snapshot,
-                )?;
-                let summary = rust_api_envelope_scan(&ws, &cfg)?;
-                to_json_pretty(&summary)
-            })
-            .map_err(combine_err_to_py)?;
-        json_str_to_py(py, &json_str)
+        json_of(py, scan)
     }
 
     /// Run a single-command discrete-profiling bias study over frequentist toys.
-    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (*, n_toys = 50, injected_signals = None, fit_fixed_combos = true, seed = 42, pull_threshold = 0.14, strategy = "auto", poi = None, pdf_name = None, data_name = None, mass = None, apply_snapshot = None))]
     fn bias_study<'py>(
         &self,
@@ -1554,36 +1388,27 @@ impl PyWorkspace {
             .with_seed(seed)
             .with_strategy(strat)
             .with_pull_threshold(pull_threshold);
-        let recompile_pois = poi.map(|p| vec![p]);
-
-        let (res, prov) = py
-            .detach(
-                move || -> Result<
-                    (
-                        ::hep_combine::discrete::BiasStudyResult,
-                        ::hep_combine::provenance::RunProvenance,
-                    ),
-                    CombineError,
-                > {
-                    let ws = self.resolve_workspace(
-                        pdf_name,
-                        data_name,
-                        recompile_pois,
-                        mass,
-                        apply_snapshot,
-                    )?;
-                    if !ws.has_multipdf() {
-                        return Err(CombineError::Unsupported(
-                            "workspace has no RooMultiPdf discrete slots for bias_study".into(),
-                        ));
-                    }
-                    let dm = DiscreteModel::from_compiled_typed(ws.compiled())?;
-                    let bias = run_bias_study_typed(&dm, &cfg, &::hep_combine::quiet)?;
-                    let prov = ws.provenance_for("bias_study").with_seed(seed);
-                    Ok((bias, prov))
-                },
-            )
-            .map_err(combine_err_to_py)?;
+        let pois = poi.map(|p| vec![p]);
+        let overrides = build_workspace_load_options(
+            None,
+            pdf_name,
+            data_name,
+            pois,
+            mass,
+            apply_snapshot,
+            false,
+        );
+        let (res, prov) = detached(py, || {
+            let ws = self.with_overrides(&overrides)?;
+            if !ws.has_multipdf() {
+                return Err(CombineError::Unsupported(
+                    "workspace has no RooMultiPdf discrete slots for bias_study".into(),
+                ));
+            }
+            let dm = DiscreteModel::from_compiled_typed(ws.compiled())?;
+            let bias = run_bias_study_typed(&dm, &cfg, &::hep_combine::quiet)?;
+            Ok((bias, ws.provenance_for("bias_study").with_seed(seed)))
+        })?;
 
         let d = PyDict::new(py);
         d.set_item("poi", &res.poi)?;
@@ -1613,8 +1438,8 @@ impl PyWorkspace {
             cells.append(entry)?;
         }
         d.set_item("cells", cells)?;
-        let prov_json = to_json_pretty(&prov).map_err(combine_err_to_py)?;
-        d.set_item("provenance", json_str_to_py(py, &prov_json)?)?;
+        let provenance = json_of(py, || to_json_pretty(&prov))?;
+        d.set_item("provenance", provenance)?;
         Ok(d)
     }
 
@@ -1634,10 +1459,19 @@ impl PyWorkspace {
 // Top-Level Module Functions & `hep_combine::api` Facade Helpers
 // ============================================================================
 
+/// The JSON that `work` makes of the datacard at `path`, as a Python value.
+fn on_card<'py>(
+    py: Python<'py>,
+    path: &str,
+    mass: &str,
+    work: impl FnOnce(&BinnedModel) -> Result<String, CombineError> + Send,
+) -> PyResult<Bound<'py, PyAny>> {
+    json_of(py, || work(&api::load_binned(path, mass)?))
+}
+
 /// Load and compile any supported workspace file (`.root` `RooWorkspace`, `.toml`, `.json`,
 /// or HS3 `.hs3`), storing its SHA-256 provenance digest and honoring `apply_snapshot`.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, *, ws_name = None, pdf_name = None, data_name = None, pois = None, mass = None, apply_snapshot = None, strict = false))]
 fn load_workspace(
     py: Python<'_>,
@@ -1650,7 +1484,6 @@ fn load_workspace(
     apply_snapshot: Option<String>,
     strict: bool,
 ) -> PyResult<PyWorkspace> {
-    let path_owned = path.to_string();
     let opts = build_workspace_load_options(
         ws_name,
         pdf_name,
@@ -1660,53 +1493,33 @@ fn load_workspace(
         apply_snapshot,
         strict,
     );
-    let inner = py
-        .detach(move || rust_load_workspace(&path_owned, &opts))
-        .map_err(combine_err_to_py)?;
-    Ok(PyWorkspace { inner })
+    PyWorkspace::loaded(py, || api::load_workspace(path, &opts))
 }
 
 /// Run a maximum-likelihood fit via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, *, mass = "120", fixed = None, r_min = None, r_max = None, starts = 0, seed = 1, include_covariance = true))]
 fn api_fit<'py>(
     py: Python<'py>,
     path: &str,
     mass: &str,
-    fixed: Option<HashMap<String, f64>>,
+    fixed: Option<BTreeMap<String, f64>>,
     r_min: Option<f64>,
     r_max: Option<f64>,
     starts: usize,
     seed: u64,
     include_covariance: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let path_owned = path.to_string();
-    let mass_owned = mass.to_string();
-    let mut opts = FitOptions::default()
-        .with_fixed_map(parse_fixed_btree(fixed)?)
+    let opts = fit_options(fixed, r_min, r_max, include_covariance)?
         .with_starts(starts)
-        .with_seed(seed)
-        .with_include_covariance(include_covariance);
-    if let Some(lo) = r_min {
-        opts = opts.with_r_min(lo);
-    }
-    if let Some(hi) = r_max {
-        opts = opts.with_r_max(hi);
-    }
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let summary = rust_api_fit(&model, &opts)?;
-            to_json_pretty(&summary)
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+        .with_seed(seed);
+    on_card(py, path, mass, |model| {
+        to_json_pretty(&api::fit(model, &opts)?)
+    })
 }
 
 /// Compute asymptotic CLs/Pmu upper limits via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, *, mass = "120", cl = 0.95, qtilde = true, rule = "CLs", blind = false, expected_only = false, observed_only = false, signal_for_expected = 0.0, r_min = None))]
 fn api_limits<'py>(
     py: Python<'py>,
@@ -1721,33 +1534,23 @@ fn api_limits<'py>(
     signal_for_expected: f64,
     r_min: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let parsed_rule = ApiLimitRule::parse(rule).map_err(combine_err_to_py)?;
-    let path_owned = path.to_string();
-    let mass_owned = mass.to_string();
-    let mut cfg = LimitsConfig::default()
-        .with_cl(cl)
-        .with_blind(blind)
-        .with_qtilde(qtilde)
-        .with_rule(parsed_rule)
-        .with_signal_for_expected(signal_for_expected)
-        .with_expected_only(expected_only)
-        .with_observed_only(observed_only);
-    if let Some(lo) = r_min {
-        cfg = cfg.with_r_min(lo);
-    }
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let summary = rust_api_limits(&model, &cfg)?;
-            to_json_pretty(&summary)
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+    let cfg = limits_config(
+        cl,
+        qtilde,
+        rule,
+        blind,
+        expected_only,
+        observed_only,
+        signal_for_expected,
+        r_min,
+    )?;
+    on_card(py, path, mass, |model| {
+        to_json_pretty(&api::asymptotic_limits(model, &cfg)?)
+    })
 }
 
 /// Compute profile-likelihood discovery significance via `hep_combine::api` and return a structured dict with provenance.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (path, *, mass = "120", expected = false, expect_signal = 1.0, uncapped = false, null_signal = 0.0, r_min = None))]
 fn api_significance<'py>(
     py: Python<'py>,
@@ -1759,38 +1562,21 @@ fn api_significance<'py>(
     null_signal: f64,
     r_min: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let path_owned = path.to_string();
-    let mass_owned = mass.to_string();
-    let mut cfg = SignificanceConfig::default()
-        .with_expected(expected)
-        .with_expect_signal(expect_signal)
-        .with_uncapped(uncapped)
-        .with_null_signal(null_signal);
-    if let Some(lo) = r_min {
-        cfg = cfg.with_r_min(lo);
-    }
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let summary = rust_api_significance(&model, &cfg)?;
-            to_json_pretty(&summary)
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+    let cfg = significance_config(expected, expect_signal, uncapped, null_signal, r_min);
+    on_card(py, path, mass, |model| {
+        to_json_pretty(&api::significance(model, &cfg)?)
+    })
 }
 
 /// Compute the FIPS 180-4 lowercase hexadecimal SHA-256 provenance digest of the file at `path`.
 #[pyfunction]
 fn provenance_sha256(py: Python<'_>, path: &str) -> PyResult<String> {
-    let path_owned = path.to_string();
-    py.detach(move || sha256_file(&path_owned))
-        .map_err(combine_err_to_py)
+    detached(py, || sha256_file(path))
 }
 
 /// Automatically rebin a histogram until every bin satisfies `count >= min_yield` and
 /// `sqrt(sumw2) / count <= max_rel_err` (respecting `min_bins`).
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (edges, counts, sumw2, *, min_yield = 0.0, max_rel_err = 0.3, min_bins = 1, direction = "high_to_low"))]
 fn auto_rebin<'py>(
     py: Python<'py>,
@@ -1808,7 +1594,8 @@ fn auto_rebin<'py>(
         .with_max_rel_err(max_rel_err)
         .with_min_bins(min_bins)
         .with_direction(dir);
-    let res = rust_auto_rebin(&edges, &counts, &sumw2, &opts).map_err(PyValueError::new_err)?;
+    let res = tools::auto_rebin_histogram(&edges, &counts, &sumw2, &opts)
+        .map_err(PyValueError::new_err)?;
     rebinned_to_dict(py, &res)
 }
 
@@ -1821,8 +1608,8 @@ fn apply_rebin_map<'py>(
     sumw2: Vec<f64>,
     merge_map: Vec<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let res =
-        rust_apply_rebin_map(&edges, &counts, &sumw2, &merge_map).map_err(PyValueError::new_err)?;
+    let res = tools::apply_rebin_map(&edges, &counts, &sumw2, &merge_map)
+        .map_err(PyValueError::new_err)?;
     rebinned_to_dict(py, &res)
 }
 
@@ -1831,7 +1618,6 @@ fn apply_rebin_map<'py>(
 /// `points_json_or_list` may be a Python `list[dict]`, a `dict` with `"points"`, a JSON string,
 /// or a filesystem path to a signal-grid JSON file.
 #[pyfunction]
-#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
     card_path,
     points_json_or_list,
@@ -1880,16 +1666,9 @@ fn signal_grid<'py>(
         uncapped,
         parallel,
     )?;
-    let path_owned = card_path.to_string();
-    let mass_owned = mass.to_string();
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let summary = rust_api_signal_grid(&model, &specs, &opts)?;
-            to_json_pretty(&summary)
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+    on_card(py, card_path, mass, |model| {
+        to_json_pretty(&api::signal_grid(model, &specs, &opts)?)
+    })
 }
 
 /// Compute exact `d(expected significance)/d(yield)` arrays for a datacard (`Wave 5 R&D`).
@@ -1901,16 +1680,11 @@ fn expected_significance_gradient<'py>(
     expect_signal: f64,
     mass: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let path_owned = card_path.to_string();
-    let mass_owned = mass.to_string();
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let sens = rust_api_expected_significance_gradient(&model, expect_signal)?;
-            Ok(sens.to_json().to_string())
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+    on_card(py, card_path, mass, |model| {
+        Ok(api::expected_significance_gradient(model, expect_signal)?
+            .to_json()
+            .to_string())
+    })
 }
 
 /// Assess asymptotic validity for a datacard (`Wave 5 R&D`).
@@ -1924,42 +1698,26 @@ fn asymptotic_validity<'py>(
     seed: u64,
     mass: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let path_owned = card_path.to_string();
-    let mass_owned = mass.to_string();
-    let opts = AsymptoticValidityOptions::default()
-        .with_toy_check_count(toy_check_count)
-        .with_always_run_toy_check(always_run_toy_check)
-        .with_toy_seed(seed);
-    let json_str = py
-        .detach(move || -> Result<String, CombineError> {
-            let model = rust_load_binned(&path_owned, &mass_owned)?;
-            let score = rust_api_asymptotic_validity(&model, &opts)?;
-            Ok(score.to_json().to_string())
-        })
-        .map_err(combine_err_to_py)?;
-    json_str_to_py(py, &json_str)
+    let opts = validity_options(toy_check_count, always_run_toy_check, seed);
+    on_card(py, card_path, mass, |model| {
+        Ok(api::assess_asymptotic_validity(model, &opts)?
+            .to_json()
+            .to_string())
+    })
 }
 
 /// Load a binned HistFactory HS3 `v0.2` JSON file from `path` into a [`PyModel`].
 #[pyfunction]
 #[pyo3(signature = (path))]
 fn load_binned_hs3(py: Python<'_>, path: &str) -> PyResult<PyModel> {
-    let path_owned = path.to_string();
-    let inner = py
-        .detach(move || rust_load_binned_hs3(&path_owned))
-        .map_err(combine_err_to_py)?;
-    Ok(PyModel { inner })
+    PyModel::loaded(py, || api::load_binned_hs3(path))
 }
 
 /// Parse an in-memory binned HistFactory HS3 `v0.2` JSON string into a [`PyModel`].
 #[pyfunction]
 #[pyo3(signature = (json_str))]
 fn load_binned_hs3_json(py: Python<'_>, json_str: &str) -> PyResult<PyModel> {
-    let owned = json_str.to_string();
-    let inner = py
-        .detach(move || rust_load_binned_hs3_json(&owned))
-        .map_err(combine_err_to_py)?;
-    Ok(PyModel { inner })
+    PyModel::loaded(py, || api::load_binned_hs3_json(json_str))
 }
 
 /// Native PyO3 extension module `_hep_combine` re-exported by `hep_combine`.
