@@ -370,1210 +370,180 @@ pub fn canonical_method_name(method: &str) -> Option<&'static str> {
     }
 }
 
+/// The option table from rows of `long short? Kind(VALUE_NAME) [Methods] help aliases?`; `[]` is an option of every
+/// method.
+macro_rules! combine_options {
+    ($(
+        $long:literal $($short:literal)? $kind:ident $(($value_name:literal))? [$($method:ident),*] $help:literal
+        $(aliases $($alias:literal)+)?;
+    )*) => {
+        &[$(CombineOptionSpec {
+            long: $long,
+            short: first(&[$($short)?]),
+            kind: OptionKind::$kind,
+            value_name: concat!($($value_name)?),
+            methods: &[$(stringify!($method)),*],
+            help: $help,
+            aliases: &[$($($alias),+)?],
+        }),*]
+    };
+}
+
+const fn first(words: &[&'static str]) -> Option<&'static str> {
+    match words {
+        [word, ..] => Some(word),
+        [] => None,
+    }
+}
+
 /// Complete table of CMS Combine front-end options supported by `hep-combine combine`.
 ///
 /// Drives Boost-compatible prefix resolution (`resolve_long_option`), repeatability checks,
 /// short-flag mapping, and method-filtered `-h` / `--help` rendering.
-pub const COMBINE_OPTIONS: &[CombineOptionSpec] = &[
+pub const COMBINE_OPTIONS: &[CombineOptionSpec] = combine_options! {
     // --- Core / Global Options ---
-    CombineOptionSpec {
-        long: "--help",
-        short: Some("-h"),
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Print option help (filtered by -M <method> when given) and exit",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--method",
-        short: Some("-M"),
-        kind: OptionKind::Value,
-        value_name: "METHOD",
-        methods: &[],
-        help: "Statistical method (default: AsymptoticLimits)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--datacard",
-        short: Some("-d"),
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &[],
-        help: "Datacard (.txt), pyhf/binned HS3 (.json), or workspace (.root/.toml/.json/.hs3)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--workspaceName",
-        short: Some("-w"),
-        kind: OptionKind::Value,
-        value_name: "NAME",
-        methods: &[],
-        help: "RooWorkspace key override for workspace inputs",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--dataset",
-        short: Some("-D"),
-        kind: OptionKind::Value,
-        value_name: "NAME",
-        methods: &[],
-        help: "Dataset name override for workspace inputs",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--name",
-        short: Some("-n"),
-        kind: OptionKind::Value,
-        value_name: "NAME",
-        methods: &[],
-        help: "Name tag embedded in output ROOT filenames (default: Test)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--mass",
-        short: Some("-m"),
-        kind: OptionKind::Value,
-        value_name: "MASS",
-        methods: &[],
-        help: "Mass value for $MASS substitution, filename mH tag, and mh branch (default: 120)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--seed",
-        short: Some("-s"),
-        kind: OptionKind::Value,
-        value_name: "SEED",
-        methods: &[],
-        help: "RNG seed (default: 123456; -1 draws a random system seed)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toys",
-        short: Some("-t"),
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &[],
-        help: "Number of toys (N > 0) or Asimov dataset (-1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--expectSignal",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &[],
-        help: "Signal strength for toy or Asimov dataset generation",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toysFrequentist",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Generate toys/Asimov from post-fit nuisances (frequentist mode; prefix --toysFreq)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toysNoSystematics",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Generate toys without fluctuating constrained nuisance parameters",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toysPriorPredictive",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Generate toys by sampling nuisances from their priors",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--bypassFrequentistFit",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Skip conditional nuisance fit when generating frequentist toys/Asimov",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveToys",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Save generated toys in output ROOT (toys/toy_N) + sidecar JSON and include seed in filename",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toysFile",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &[],
-        help: "Replay saved toy(s) from .toys.json or GenerateOnly .root file",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--pickToy",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "K",
-        methods: &[],
-        help: "Select 1-based toy index K from --toysFile",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cl",
-        short: Some("-C"),
-        kind: OptionKind::Value,
-        value_name: "CL",
-        methods: &[],
-        help: "Confidence level in (0, 1) (default: 0.95)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--rMin",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &[],
-        help: "Lower bound of primary POI r (negative values supported)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--rMax",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &[],
-        help: "Upper bound of primary POI r",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--setParameters",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Set parameter values: a=1,rgx{b.*}=2 (strict bounds per Combine v10.5.1+)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--setParameterRanges",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Set parameter ranges: a=0,2:rgx{b.*}=-1,1 (supports prop_bin*)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--freezeParameters",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Freeze parameters (allConstrainedNuisances, rgx{}, var{}, prop_bin*, discrete indices)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--floatParameters",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Float parameters (all, rgx{}, var{}, literal names)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--freezeNuisanceGroups",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "GROUPS",
-        methods: &[],
-        help: "Freeze named nuisance groups (supports ^grp complement and autoMCStats)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--freezeWithAttributes",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ATTRS",
-        methods: &[],
-        help: "Freeze nuisances carrying specified datacard attributes",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--floatAllNuisances",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &[],
-        help: "Float all constrained nuisances (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--redefineSignalPOIs",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "POIS",
-        methods: &[],
-        help: "Promote comma-separated parameter(s) to signal POIs",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--physicsModel",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "MODEL",
-        methods: &[],
-        help: "Built-in Combine PhysicsModel (also via -P <model>)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--physics-model-file",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &[],
-        help: "Declarative TOML/JSON PhysicsModel specification file",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--PO",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "OPT",
-        methods: &[],
-        help: "PhysicsModel option (repeatable, as text2workspace --PO)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--channel-masks",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Honor mask_<channel>=0|1 (and globs) in --setParameters",
-        aliases: &["--channelMasks"],
-    },
-    CombineOptionSpec {
-        long: "--saveWorkspace",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Save companion workspace snapshot (.snapshot.json)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--snapshotName",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "NAME",
-        methods: &[],
-        help: "Workspace snapshot name to load or label",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--snapshotFile",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &[],
-        help: "Explicit path to a saved .snapshot.json file",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--overrideSnapshotMass",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Keep CLI -m mass instead of the mass stored in the loaded snapshot",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--trackParameters",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Store trackedParam_* branches in the output limit TTree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--trackErrors",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Store trackedError_* branches in the output limit TTree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--keyword-value",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "KEY=VAL",
-        methods: &[],
-        help: "Substitute $KEY macros in datacard and append KEYVAL to output filename",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--X-rtd",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "NAME[=VAL]",
-        methods: &[],
-        help: "Runtime define (OPTIMIZE_BOUNDS, UNBOUND_GAUSSIANS, REMOVE_CONSTANT_ZERO_POINT, GENTLE_LEE, longName, ...)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--X-assign-flatParam-prior",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Assign uniform prior to bounded flatParam parameters",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--quirks",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "MODE",
-        methods: &[],
-        help: "Combine quirk policy: strict (default), safe (statistically exact), or list",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--systematics",
-        short: Some("-S"),
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &[],
-        help: "Include systematic uncertainties (0 freezes all constrained nuisances; default: 1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--combine-filenames",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Write CMS Combine filenames (higgsCombine*.root / fitDiagnostics*.root) instead of hepCombine* / hepFitDiagnostics*",
-        aliases: &["--combineFilenames", "--higgsCombineName"],
-    },
-    CombineOptionSpec {
-        long: "--verbose",
-        short: Some("-v"),
-        kind: OptionKind::Value,
-        value_name: "LEVEL",
-        methods: &[],
-        help: "Verbosity level (parsed for Combine parity)",
-        aliases: &[],
-    },
+    "--help" "-h" Flag [] "Print option help (filtered by -M <method> when given) and exit";
+    "--method" "-M" Value("METHOD") [] "Statistical method (default: AsymptoticLimits)";
+    "--datacard" "-d" Value("FILE") [] "Datacard (.txt), pyhf/binned HS3 (.json), or workspace (.root/.toml/.json/.hs3)";
+    "--workspaceName" "-w" Value("NAME") [] "RooWorkspace key override for workspace inputs";
+    "--dataset" "-D" Value("NAME") [] "Dataset name override for workspace inputs";
+    "--name" "-n" Value("NAME") [] "Name tag embedded in output ROOT filenames (default: Test)";
+    "--mass" "-m" Value("MASS") [] "Mass value for $MASS substitution, filename mH tag, and mh branch (default: 120)";
+    "--seed" "-s" Value("SEED") [] "RNG seed (default: 123456; -1 draws a random system seed)";
+    "--toys" "-t" Value("N") [] "Number of toys (N > 0) or Asimov dataset (-1)";
+    "--expectSignal" Value("R") [] "Signal strength for toy or Asimov dataset generation";
+    "--toysFrequentist" Flag [] "Generate toys/Asimov from post-fit nuisances (frequentist mode; prefix --toysFreq)";
+    "--toysNoSystematics" Flag [] "Generate toys without fluctuating constrained nuisance parameters";
+    "--toysPriorPredictive" Flag [] "Generate toys by sampling nuisances from their priors";
+    "--bypassFrequentistFit" Flag [] "Skip conditional nuisance fit when generating frequentist toys/Asimov";
+    "--saveToys" Flag [] "Save generated toys in output ROOT (toys/toy_N) + sidecar JSON and include seed in filename";
+    "--toysFile" Value("FILE") [] "Replay saved toy(s) from .toys.json or GenerateOnly .root file";
+    "--pickToy" Value("K") [] "Select 1-based toy index K from --toysFile";
+    "--cl" "-C" Value("CL") [] "Confidence level in (0, 1) (default: 0.95)";
+    "--rMin" Value("R") [] "Lower bound of primary POI r (negative values supported)";
+    "--rMax" Value("R") [] "Upper bound of primary POI r";
+    "--setParameters" Value("SPEC") [] "Set parameter values: a=1,rgx{b.*}=2 (strict bounds per Combine v10.5.1+)";
+    "--setParameterRanges" Value("SPEC") [] "Set parameter ranges: a=0,2:rgx{b.*}=-1,1 (supports prop_bin*)";
+    "--freezeParameters" Value("SPEC") [] "Freeze parameters (allConstrainedNuisances, rgx{}, var{}, prop_bin*, discrete indices)";
+    "--floatParameters" Value("SPEC") [] "Float parameters (all, rgx{}, var{}, literal names)";
+    "--freezeNuisanceGroups" Value("GROUPS") [] "Freeze named nuisance groups (supports ^grp complement and autoMCStats)";
+    "--freezeWithAttributes" Value("ATTRS") [] "Freeze nuisances carrying specified datacard attributes";
+    "--floatAllNuisances" BoolArg("0|1") [] "Float all constrained nuisances (0|1)";
+    "--redefineSignalPOIs" Value("POIS") [] "Promote comma-separated parameter(s) to signal POIs";
+    "--physicsModel" Value("MODEL") [] "Built-in Combine PhysicsModel (also via -P <model>)";
+    "--physics-model-file" Value("FILE") [] "Declarative TOML/JSON PhysicsModel specification file";
+    "--PO" MultiValue("OPT") [] "PhysicsModel option (repeatable, as text2workspace --PO)";
+    "--channel-masks" Flag [] "Honor mask_<channel>=0|1 (and globs) in --setParameters" aliases "--channelMasks";
+    "--saveWorkspace" Flag [] "Save companion workspace snapshot (.snapshot.json)";
+    "--snapshotName" Value("NAME") [] "Workspace snapshot name to load or label";
+    "--snapshotFile" Value("FILE") [] "Explicit path to a saved .snapshot.json file";
+    "--overrideSnapshotMass" Flag [] "Keep CLI -m mass instead of the mass stored in the loaded snapshot";
+    "--trackParameters" Value("SPEC") [] "Store trackedParam_* branches in the output limit TTree";
+    "--trackErrors" Value("SPEC") [] "Store trackedError_* branches in the output limit TTree";
+    "--keyword-value" MultiValue("KEY=VAL") [] "Substitute $KEY macros in datacard and append KEYVAL to output filename";
+    "--X-rtd" MultiValue("NAME[=VAL]") [] "Runtime define (OPTIMIZE_BOUNDS, UNBOUND_GAUSSIANS, REMOVE_CONSTANT_ZERO_POINT, GENTLE_LEE, longName, ...)";
+    "--X-assign-flatParam-prior" Flag [] "Assign uniform prior to bounded flatParam parameters";
+    "--quirks" Value("MODE") [] "Combine quirk policy: strict (default), safe (statistically exact), or list";
+    "--systematics" "-S" BoolArg("0|1") [] "Include systematic uncertainties (0 freezes all constrained nuisances; default: 1)";
+    "--combine-filenames" Flag [] "Write CMS Combine filenames (higgsCombine*.root / fitDiagnostics*.root) instead of hepCombine* / hepFitDiagnostics*" aliases "--combineFilenames" "--higgsCombineName";
+    "--verbose" "-v" Value("LEVEL") [] "Verbosity level (parsed for Combine parity)";
     // --- CascadeMinimizer / Ignored-with-validation Global Options ---
-    CombineOptionSpec {
-        long: "--cminDefaultMinimizerType",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "TYPE",
-        methods: &[],
-        help: "Default minimizer type (Minuit, Minuit2, GSLMultiMin; validated for Combine parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminDefaultMinimizerAlgo",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ALGO",
-        methods: &[],
-        help: "Default minimizer algorithm (validated for Combine parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminDefaultMinimizerStrategy",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &[],
-        help: "Minimizer strategy integer (parsed for Combine parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminDefaultMinimizerTolerance",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "TOL",
-        methods: &[],
-        help: "Minimizer tolerance (default: 0.1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminFallbackAlgo",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "SPEC",
-        methods: &[],
-        help: "Fallback minimizer Type[,Algo],strategy[:tol] (repeatable; validated for parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminDiscreteMinTol",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "TOL",
-        methods: &[],
-        help: "Discrete-profiling minimization tolerance",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--cminPreScan",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Minimizer pre-scan flag (accepted for Combine parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--keepFailures",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &[],
-        help: "Keep failed fit points flag (accepted for Combine parity)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--stepSize",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "VAL",
-        methods: &[],
-        help: "Crossing search initial step size hint (fraction of error/range)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--setRobustFitTolerance",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "TOL",
-        methods: &[],
-        help: "Robust-fit crossing solver tolerance",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--setCrossingTolerance",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "TOL",
-        methods: &[],
-        help: "Profile-likelihood interval crossing tolerance",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--minos",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "MODE",
-        methods: &["FitDiagnostics", "MultiDimFit"],
-        help: "Profile-likelihood interval mode: none|poi|all (default: poi)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--startFromPreFit",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["FitDiagnostics", "MultiDimFit"],
-        help: "Start fits/scans from pre-fit parameter defaults (0|1)",
-        aliases: &[],
-    },
+    "--cminDefaultMinimizerType" Value("TYPE") [] "Default minimizer type (Minuit, Minuit2, GSLMultiMin; validated for Combine parity)";
+    "--cminDefaultMinimizerAlgo" Value("ALGO") [] "Default minimizer algorithm (validated for Combine parity)";
+    "--cminDefaultMinimizerStrategy" Value("N") [] "Minimizer strategy integer (parsed for Combine parity)";
+    "--cminDefaultMinimizerTolerance" Value("TOL") [] "Minimizer tolerance (default: 0.1)";
+    "--cminFallbackAlgo" MultiValue("SPEC") [] "Fallback minimizer Type[,Algo],strategy[:tol] (repeatable; validated for parity)";
+    "--cminDiscreteMinTol" Value("TOL") [] "Discrete-profiling minimization tolerance";
+    "--cminPreScan" Flag [] "Minimizer pre-scan flag (accepted for Combine parity)";
+    "--keepFailures" Flag [] "Keep failed fit points flag (accepted for Combine parity)";
+    "--stepSize" Value("VAL") [] "Crossing search initial step size hint (fraction of error/range)";
+    "--setRobustFitTolerance" Value("TOL") [] "Robust-fit crossing solver tolerance";
+    "--setCrossingTolerance" Value("TOL") [] "Profile-likelihood interval crossing tolerance";
+    "--minos" Value("MODE") [FitDiagnostics, MultiDimFit] "Profile-likelihood interval mode: none|poi|all (default: poi)";
+    "--startFromPreFit" BoolArg("0|1") [FitDiagnostics, MultiDimFit] "Start fits/scans from pre-fit parameter defaults (0|1)";
     // --- AsymptoticLimits Options ---
-    CombineOptionSpec {
-        long: "--run",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "MODE",
-        methods: &["AsymptoticLimits"],
-        help: "Which limits to compute: both|observed|expected|blind (default: both)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--noFitAsimov",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["AsymptoticLimits"],
-        help: "Generate expected-limit Asimov dataset at pre-fit nuisances",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--rAbsAcc",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ACC",
-        methods: &["AsymptoticLimits", "HybridNew", "FeldmanCousins"],
-        help: "Absolute accuracy on r (AsymptoticLimits: 0.0005, HybridNew/FC: 0.0)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--rRelAcc",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ACC",
-        methods: &["AsymptoticLimits", "HybridNew", "FeldmanCousins"],
-        help: "Relative accuracy on r (AsymptoticLimits: 0.005, HybridNew: 0.05, FC: 0.01)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--qtilde",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["AsymptoticLimits"],
-        help: "Use bounded LHC q_tilde_mu (1, default) or unbounded ATLAS q_mu (0)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--rule",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "RULE",
-        methods: &["AsymptoticLimits", "HybridNew"],
-        help: "Exclusion rule: CLs (default) or Pmu (CLsplusb refused; see quirk Q003)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--signalStrengthForExpected",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &["AsymptoticLimits"],
-        help: "Signal strength injected in the expected-limit Asimov dataset (default: 0)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--singlePoint",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &["AsymptoticLimits", "HybridNew", "FeldmanCousins"],
-        help: "Evaluate hypothesis test / CLs at a single signal strength R",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--getLimitFromGrid",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "FILE",
-        methods: &["AsymptoticLimits"],
-        help: "Interpolate asymptotic limits from saved single-point grid JSON file(s)",
-        aliases: &[],
-    },
+    "--run" Value("MODE") [AsymptoticLimits] "Which limits to compute: both|observed|expected|blind (default: both)";
+    "--noFitAsimov" Flag [AsymptoticLimits] "Generate expected-limit Asimov dataset at pre-fit nuisances";
+    "--rAbsAcc" Value("ACC") [AsymptoticLimits, HybridNew, FeldmanCousins] "Absolute accuracy on r (AsymptoticLimits: 0.0005, HybridNew/FC: 0.0)";
+    "--rRelAcc" Value("ACC") [AsymptoticLimits, HybridNew, FeldmanCousins] "Relative accuracy on r (AsymptoticLimits: 0.005, HybridNew: 0.05, FC: 0.01)";
+    "--qtilde" BoolArg("0|1") [AsymptoticLimits] "Use bounded LHC q_tilde_mu (1, default) or unbounded ATLAS q_mu (0)";
+    "--rule" Value("RULE") [AsymptoticLimits, HybridNew] "Exclusion rule: CLs (default) or Pmu (CLsplusb refused; see quirk Q003)";
+    "--signalStrengthForExpected" Value("R") [AsymptoticLimits] "Signal strength injected in the expected-limit Asimov dataset (default: 0)";
+    "--singlePoint" Value("R") [AsymptoticLimits, HybridNew, FeldmanCousins] "Evaluate hypothesis test / CLs at a single signal strength R";
+    "--getLimitFromGrid" MultiValue("FILE") [AsymptoticLimits] "Interpolate asymptotic limits from saved single-point grid JSON file(s)";
     // --- Significance Options ---
-    CombineOptionSpec {
-        long: "--uncapped",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["Significance"],
-        help: "Signed significance allowing negative Z on deficits (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--pvalue",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["Significance", "HybridNew"],
-        help: "Report and store one-sided background p-value in the limit tree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--signalForSignificance",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &["Significance"],
-        help: "Null-hypothesis signal strength mu0 tested against (default: 0)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--useMinos",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["Significance"],
-        help: "Zero-token switch matching Combine Significance.cc:67",
-        aliases: &[],
-    },
+    "--uncapped" BoolArg("0|1") [Significance] "Signed significance allowing negative Z on deficits (0|1)";
+    "--pvalue" Flag [Significance, HybridNew] "Report and store one-sided background p-value in the limit tree";
+    "--signalForSignificance" Value("R") [Significance] "Null-hypothesis signal strength mu0 tested against (default: 0)";
+    "--useMinos" Flag [Significance] "Zero-token switch matching Combine Significance.cc:67";
     // --- FitDiagnostics Options ---
-    CombineOptionSpec {
-        long: "--saveShapes",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Write pre-fit and post-fit shape histograms into hepFitDiagnostics*.root",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveWithUncertainties",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Propagate correlated nuisance uncertainties to saved shape histograms",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--numToysForShapes",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["FitDiagnostics"],
-        help: "Number of toys for shape uncertainty propagation (default: 2000)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--skipSBFit",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Skip the signal+background fit",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--skipBOnlyFit",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Skip the background-only fit",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--robustFit",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["FitDiagnostics", "MultiDimFit"],
-        help: "Search profile-likelihood crossings directly for POI uncertainties (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--robustHesse",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["FitDiagnostics"],
-        help: "Compute robust Hessian covariance matrix (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--robustHesseSave",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &["FitDiagnostics"],
-        help: "Save robust Hessian result JSON to FILE",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--robustHesseLoad",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &["FitDiagnostics"],
-        help: "Load robust Hessian covariance JSON from FILE instead of recomputing",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--do95",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["FitDiagnostics", "MultiDimFit"],
-        help: "Also compute 95% CL profile-likelihood intervals (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveNormalizations",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Accept Combine --saveNormalizations (notes RooArgSet omission on stderr)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--savePredictionsPerToy",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Save per-toy yield predictions",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--initFromBonly",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "Initialize the S+B fit from the B-only fit minimum",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--deepest",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "hep-combine extension: multi-start search for deepest global minimum",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--runawayScan",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "hep-combine extension: opt-in scan for deeper autoMCStats runaway background-only minima",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--noRunawayScan",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FitDiagnostics"],
-        help: "hep-combine extension: disable runaway-minimum diagnostic scan (already off by default)",
-        aliases: &[],
-    },
+    "--saveShapes" Flag [FitDiagnostics] "Write pre-fit and post-fit shape histograms into hepFitDiagnostics*.root";
+    "--saveWithUncertainties" Flag [FitDiagnostics] "Propagate correlated nuisance uncertainties to saved shape histograms";
+    "--numToysForShapes" Value("N") [FitDiagnostics] "Number of toys for shape uncertainty propagation (default: 2000)";
+    "--skipSBFit" Flag [FitDiagnostics] "Skip the signal+background fit";
+    "--skipBOnlyFit" Flag [FitDiagnostics] "Skip the background-only fit";
+    "--robustFit" BoolArg("0|1") [FitDiagnostics, MultiDimFit] "Search profile-likelihood crossings directly for POI uncertainties (0|1)";
+    "--robustHesse" BoolArg("0|1") [FitDiagnostics] "Compute robust Hessian covariance matrix (0|1)";
+    "--robustHesseSave" Value("FILE") [FitDiagnostics] "Save robust Hessian result JSON to FILE";
+    "--robustHesseLoad" Value("FILE") [FitDiagnostics] "Load robust Hessian covariance JSON from FILE instead of recomputing";
+    "--do95" BoolArg("0|1") [FitDiagnostics, MultiDimFit] "Also compute 95% CL profile-likelihood intervals (0|1)";
+    "--saveNormalizations" Flag [FitDiagnostics] "Accept Combine --saveNormalizations (notes RooArgSet omission on stderr)";
+    "--savePredictionsPerToy" Flag [FitDiagnostics] "Save per-toy yield predictions";
+    "--initFromBonly" Flag [FitDiagnostics] "Initialize the S+B fit from the B-only fit minimum";
+    "--deepest" Flag [FitDiagnostics] "hep-combine extension: multi-start search for deepest global minimum";
+    "--runawayScan" Flag [FitDiagnostics] "hep-combine extension: opt-in scan for deeper autoMCStats runaway background-only minima";
+    "--noRunawayScan" Flag [FitDiagnostics] "hep-combine extension: disable runaway-minimum diagnostic scan (already off by default)";
     // --- MultiDimFit Options ---
-    CombineOptionSpec {
-        long: "--algo",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ALGO",
-        methods: &["MultiDimFit"],
-        help: "Algorithm: none|singles|grid|cross|contour2d|random|fixed|fromfile|impact|mus",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--parameters",
-        short: Some("-P"),
-        kind: OptionKind::MultiValue,
-        value_name: "POI",
-        methods: &["MultiDimFit"],
-        help: "POI(s) to scan or fit (repeatable or comma-separated)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--points",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["MultiDimFit", "FeldmanCousins"],
-        help: "Number of scan points (MultiDimFit default: 50; FeldmanCousins default: 21)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--gridPoints",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N1,N2",
-        methods: &["MultiDimFit"],
-        help: "Explicit per-axis point counts for multi-D grid scans",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--alignEdges",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["MultiDimFit"],
-        help: "Place grid points directly on [min, max] edges (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--squareDistPoiStep",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["MultiDimFit"],
-        help: "Use quadratic point spacing denser near the best fit",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--firstPoint",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["MultiDimFit"],
-        help: "0-based inclusive start index for sliced grid evaluation",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--lastPoint",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "M",
-        methods: &["MultiDimFit"],
-        help: "0-based inclusive end index for sliced grid evaluation",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--floatOtherPOIs",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["MultiDimFit"],
-        help: "Float unselected model POIs during scan (0|1; see quirk Q012)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fastScan",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["MultiDimFit"],
-        help: "Hold nuisances fixed at global best fit without re-profiling at each point",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--skipInitialFit",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["MultiDimFit"],
-        help: "Skip initial global fit and reference deltaNLL to model initial values",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fixedPointPOIs",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "SPEC",
-        methods: &["MultiDimFit"],
-        help: "POI coordinates for --algo fixed (p1=v1,p2=v2)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fromfile",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &["MultiDimFit"],
-        help: "CSV coordinate file for --algo fromfile",
-        aliases: &["--fromFile"],
-    },
-    CombineOptionSpec {
-        long: "--autoBoundsPOIs",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "POIS",
-        methods: &["MultiDimFit"],
-        help: "Auto-expand lower/upper bounds for POIs fitted near a boundary",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--autoMaxPOIs",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "POIS",
-        methods: &["MultiDimFit"],
-        help: "Auto-expand upper bound for POIs fitted near the upper boundary",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveNLL",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["MultiDimFit", "FitDiagnostics"],
-        help: "Store nll and nll0 branches in output limit TTree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveInactivePOI",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["MultiDimFit"],
-        help: "Save inactive model POI branches into the output limit TTree (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveSpecifiedNuis",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "LIST",
-        methods: &["MultiDimFit"],
-        help: "Save specified nuisance parameter branch(es) directly into the limit TTree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveSpecifiedFunc",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "LIST",
-        methods: &["MultiDimFit"],
-        help: "Save specified formula/function branch(es) directly into the limit TTree",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveSpecifiedIndex",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "LIST",
-        methods: &["MultiDimFit"],
-        help: "Save specified discrete index branch(es) directly into the limit TTree",
-        aliases: &[],
-    },
+    "--algo" Value("ALGO") [MultiDimFit] "Algorithm: none|singles|grid|cross|contour2d|random|fixed|fromfile|impact|mus";
+    "--parameters" "-P" MultiValue("POI") [MultiDimFit] "POI(s) to scan or fit (repeatable or comma-separated)";
+    "--points" Value("N") [MultiDimFit, FeldmanCousins] "Number of scan points (MultiDimFit default: 50; FeldmanCousins default: 21)";
+    "--gridPoints" Value("N1,N2") [MultiDimFit] "Explicit per-axis point counts for multi-D grid scans";
+    "--alignEdges" BoolArg("0|1") [MultiDimFit] "Place grid points directly on [min, max] edges (0|1)";
+    "--squareDistPoiStep" Flag [MultiDimFit] "Use quadratic point spacing denser near the best fit";
+    "--firstPoint" Value("N") [MultiDimFit] "0-based inclusive start index for sliced grid evaluation";
+    "--lastPoint" Value("M") [MultiDimFit] "0-based inclusive end index for sliced grid evaluation";
+    "--floatOtherPOIs" BoolArg("0|1") [MultiDimFit] "Float unselected model POIs during scan (0|1; see quirk Q012)";
+    "--fastScan" Flag [MultiDimFit] "Hold nuisances fixed at global best fit without re-profiling at each point";
+    "--skipInitialFit" Flag [MultiDimFit] "Skip initial global fit and reference deltaNLL to model initial values";
+    "--fixedPointPOIs" Value("SPEC") [MultiDimFit] "POI coordinates for --algo fixed (p1=v1,p2=v2)";
+    "--fromfile" Value("FILE") [MultiDimFit] "CSV coordinate file for --algo fromfile" aliases "--fromFile";
+    "--autoBoundsPOIs" Value("POIS") [MultiDimFit] "Auto-expand lower/upper bounds for POIs fitted near a boundary";
+    "--autoMaxPOIs" Value("POIS") [MultiDimFit] "Auto-expand upper bound for POIs fitted near the upper boundary";
+    "--saveNLL" Flag [MultiDimFit, FitDiagnostics] "Store nll and nll0 branches in output limit TTree";
+    "--saveInactivePOI" BoolArg("0|1") [MultiDimFit] "Save inactive model POI branches into the output limit TTree (0|1)";
+    "--saveSpecifiedNuis" MultiValue("LIST") [MultiDimFit] "Save specified nuisance parameter branch(es) directly into the limit TTree";
+    "--saveSpecifiedFunc" MultiValue("LIST") [MultiDimFit] "Save specified formula/function branch(es) directly into the limit TTree";
+    "--saveSpecifiedIndex" MultiValue("LIST") [MultiDimFit] "Save specified discrete index branch(es) directly into the limit TTree";
     // --- GoodnessOfFit Options ---
-    CombineOptionSpec {
-        long: "--algorithm",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ALGO",
-        methods: &["GoodnessOfFit"],
-        help: "GoF test statistic: saturated|KS|AD (prefix --algo accepted)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fixedSignalStrength",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "R",
-        methods: &["GoodnessOfFit", "ChannelCompatibilityCheck"],
-        help: "Hold signal strength r fixed during GoF / CCC fits",
-        aliases: &[],
-    },
+    "--algorithm" Value("ALGO") [GoodnessOfFit] "GoF test statistic: saturated|KS|AD (prefix --algo accepted)";
+    "--fixedSignalStrength" Value("R") [GoodnessOfFit, ChannelCompatibilityCheck] "Hold signal strength r fixed during GoF / CCC fits";
     // --- HybridNew / FeldmanCousins Options ---
-    CombineOptionSpec {
-        long: "--LHCmode",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "MODE",
-        methods: &["HybridNew"],
-        help: "Preset mode: LHC-limits|LHC-significance|LHC-feldman-cousins",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--testStat",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "STAT",
-        methods: &["HybridNew"],
-        help: "Test statistic: LHC|LHCFC|Profile|LEP|TEV|MLZ",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--frequentist",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["HybridNew"],
-        help: "Use frequentist post-fit toy generation (equivalent to --toysFrequentist)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--generateNuisances",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["HybridNew"],
-        help: "Fluctuate nuisances/global observables in HybridNew toys (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fitNuisances",
-        short: None,
-        kind: OptionKind::BoolArg,
-        value_name: "0|1",
-        methods: &["HybridNew"],
-        help: "Profile nuisances when evaluating HybridNew test statistics (0|1)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fork",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["HybridNew", "FeldmanCousins"],
-        help: "Number of parallel worker threads for toy evaluation (0 = default pool)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--toysH",
-        short: Some("-T"),
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["HybridNew", "FeldmanCousins"],
-        help: "Number of toys per hypothesis test point (default: 500)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--clsAcc",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "ACC",
-        methods: &["HybridNew"],
-        help: "Target absolute accuracy on CLs during adaptive search (default: 0.005)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--fullBToys",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["HybridNew"],
-        help: "Generate full B-only toy distribution at each tested point",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveHybridResult",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["HybridNew"],
-        help: "Save hypothesis-test grid points alongside output ROOT file",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveGrid",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "FILE",
-        methods: &["HybridNew"],
-        help: "Write merged HybridNew grid JSON to FILE",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--readHybridResults",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["HybridNew"],
-        help: "Compute limit from merged --grid files without running new toys",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--grid",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "FILE",
-        methods: &["HybridNew"],
-        help: "Input HybridNew grid JSON / ROOT file (repeatable or comma-separated)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--expectedFromGrid",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "Q",
-        methods: &["HybridNew"],
-        help: "Compute blinded expected quantile Q in (0,1) (adds quantQ. to filename)",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--significance",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["HybridNew"],
-        help: "Compute toy-based discovery significance",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--lowerLimit",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["FeldmanCousins"],
-        help: "Report lower limit instead of upper limit in FeldmanCousins",
-        aliases: &[],
-    },
+    "--LHCmode" Value("MODE") [HybridNew] "Preset mode: LHC-limits|LHC-significance|LHC-feldman-cousins";
+    "--testStat" Value("STAT") [HybridNew] "Test statistic: LHC|LHCFC|Profile|LEP|TEV|MLZ";
+    "--frequentist" Flag [HybridNew] "Use frequentist post-fit toy generation (equivalent to --toysFrequentist)";
+    "--generateNuisances" BoolArg("0|1") [HybridNew] "Fluctuate nuisances/global observables in HybridNew toys (0|1)";
+    "--fitNuisances" BoolArg("0|1") [HybridNew] "Profile nuisances when evaluating HybridNew test statistics (0|1)";
+    "--fork" Value("N") [HybridNew, FeldmanCousins] "Number of parallel worker threads for toy evaluation (0 = default pool)";
+    "--toysH" "-T" Value("N") [HybridNew, FeldmanCousins] "Number of toys per hypothesis test point (default: 500)";
+    "--clsAcc" Value("ACC") [HybridNew] "Target absolute accuracy on CLs during adaptive search (default: 0.005)";
+    "--fullBToys" Flag [HybridNew] "Generate full B-only toy distribution at each tested point";
+    "--saveHybridResult" Flag [HybridNew] "Save hypothesis-test grid points alongside output ROOT file";
+    "--saveGrid" Value("FILE") [HybridNew] "Write merged HybridNew grid JSON to FILE";
+    "--readHybridResults" Flag [HybridNew] "Compute limit from merged --grid files without running new toys";
+    "--grid" MultiValue("FILE") [HybridNew] "Input HybridNew grid JSON / ROOT file (repeatable or comma-separated)";
+    "--expectedFromGrid" Value("Q") [HybridNew] "Compute blinded expected quantile Q in (0,1) (adds quantQ. to filename)";
+    "--significance" Flag [HybridNew] "Compute toy-based discovery significance";
+    "--lowerLimit" Flag [FeldmanCousins] "Report lower limit instead of upper limit in FeldmanCousins";
     // --- Bayesian / MCMC Options ---
-    CombineOptionSpec {
-        long: "--prior",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "PRIOR",
-        methods: &["BayesianSimple", "BayesianToyMC", "MarkovChainMC"],
-        help: "POI prior: flat|jeffreys|log-uniform",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--tries",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["BayesianToyMC", "MarkovChainMC"],
-        help: "Number of Monte Carlo integration tries or independent chains",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--iterations",
-        short: Some("-i"),
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["MarkovChainMC"],
-        help: "Number of MCMC iterations per chain",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--burnInSteps",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "N",
-        methods: &["MarkovChainMC"],
-        help: "Number of initial MCMC burn-in steps to discard",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--proposal",
-        short: None,
-        kind: OptionKind::Value,
-        value_name: "PROP",
-        methods: &["MarkovChainMC"],
-        help: "MCMC proposal kernel: ortho|mh|hmc",
-        aliases: &[],
-    },
-    CombineOptionSpec {
-        long: "--saveChain",
-        short: None,
-        kind: OptionKind::Flag,
-        value_name: "",
-        methods: &["MarkovChainMC"],
-        help: "Write MCMC chain diagnostics sidecar JSON",
-        aliases: &[],
-    },
+    "--prior" Value("PRIOR") [BayesianSimple, BayesianToyMC, MarkovChainMC] "POI prior: flat|jeffreys|log-uniform";
+    "--tries" Value("N") [BayesianToyMC, MarkovChainMC] "Number of Monte Carlo integration tries or independent chains";
+    "--iterations" "-i" Value("N") [MarkovChainMC] "Number of MCMC iterations per chain";
+    "--burnInSteps" Value("N") [MarkovChainMC] "Number of initial MCMC burn-in steps to discard";
+    "--proposal" Value("PROP") [MarkovChainMC] "MCMC proposal kernel: ortho|mh|hmc";
+    "--saveChain" Flag [MarkovChainMC] "Write MCMC chain diagnostics sidecar JSON";
     // --- ChannelCompatibilityCheck Options ---
-    CombineOptionSpec {
-        long: "--group",
-        short: None,
-        kind: OptionKind::MultiValue,
-        value_name: "NAME=PAT",
-        methods: &["ChannelCompatibilityCheck"],
-        help: "Channel group specification NAME=PATTERN (repeatable)",
-        aliases: &[],
-    },
-];
+    "--group" MultiValue("NAME=PAT") [ChannelCompatibilityCheck] "Channel group specification NAME=PATTERN (repeatable)";
+};
 
 /// Resolve a long option (exact name or unambiguous Boost `allow_guessing` prefix) against `table`.
 ///
@@ -1615,43 +585,44 @@ pub fn resolve_long_option_for_method<'a>(
     }
 
     // 1. Exact match on canonical long name or exact-only alias always wins.
-    for spec in table {
-        if spec.long == normalized || spec.aliases.contains(&normalized.as_str()) {
-            return Ok(spec);
-        }
+    if let Some(spec) = table
+        .iter()
+        .find(|spec| spec.long == normalized || spec.aliases.contains(&normalized.as_str()))
+    {
+        return Ok(spec);
     }
 
     // 2. If a known method is active, check unambiguous prefix among options in scope for that method.
+    let candidates: Vec<&'a CombineOptionSpec> = table
+        .iter()
+        .filter(|spec| spec.long.starts_with(&normalized))
+        .collect();
     if let Some(canon_method) = method.and_then(canonical_method_name) {
-        let scoped: Vec<&'a CombineOptionSpec> = table
+        let scoped = candidates
             .iter()
-            .filter(|spec| {
-                spec.applies_to(Some(canon_method)) && spec.long.starts_with(&normalized)
-            })
+            .copied()
+            .filter(|spec| spec.applies_to(Some(canon_method)))
             .collect();
-        match scoped.len() {
-            1 => return Ok(scoped[0]),
-            n if n > 1 => {
-                return Err(PrefixError::Ambiguous {
-                    prefix: prefix.to_string(),
-                    candidates: scoped.into_iter().map(|s| s.long).collect(),
-                });
-            }
-            _ => {}
+        match only_candidate(prefix, scoped) {
+            Err(PrefixError::Unknown(_)) => {}
+            decided => return decided,
         }
     }
 
     // 3. Fall back to prefix matching across the full option table.
-    let matches: Vec<&'a CombineOptionSpec> = table
-        .iter()
-        .filter(|spec| spec.long.starts_with(&normalized))
-        .collect();
-    match matches.len() {
-        0 => Err(PrefixError::Unknown(prefix.to_string())),
-        1 => Ok(matches[0]),
+    only_candidate(prefix, candidates)
+}
+
+fn only_candidate<'a>(
+    prefix: &str,
+    candidates: Vec<&'a CombineOptionSpec>,
+) -> Result<&'a CombineOptionSpec, PrefixError> {
+    match candidates[..] {
+        [] => Err(PrefixError::Unknown(prefix.to_string())),
+        [spec] => Ok(spec),
         _ => Err(PrefixError::Ambiguous {
             prefix: prefix.to_string(),
-            candidates: matches.into_iter().map(|s| s.long).collect(),
+            candidates: candidates.into_iter().map(|spec| spec.long).collect(),
         }),
     }
 }
@@ -1664,36 +635,37 @@ pub fn resolve_short_option<'a>(
     table.iter().find(|spec| spec.short == Some(short))
 }
 
-fn format_option_line(spec: &CombineOptionSpec) -> String {
-    let flag_col = match (spec.short, spec.value_name.is_empty()) {
-        (Some(s), true) => format!("{s}, {}", spec.long),
-        (Some(s), false) => format!("{s}, {} {}", spec.long, spec.value_name),
-        (None, true) => spec.long.to_string(),
-        (None, false) => format!("{} {}", spec.long, spec.value_name),
-    };
-    format!("  {flag_col:<38} {}\n", spec.help)
+/// The option as help shows it, `-n, --name NAME`, with `separator` after the short form.
+fn format_flag(spec: &CombineOptionSpec, separator: &str) -> String {
+    let short = spec.short.map(|s| format!("{s}{separator}"));
+    let flag = format!(
+        "{}{} {}",
+        short.unwrap_or_default(),
+        spec.long,
+        spec.value_name
+    );
+    flag.trim_end().to_string()
+}
+
+fn format_option_lines<'a>(specs: impl Iterator<Item = &'a CombineOptionSpec>) -> String {
+    specs
+        .map(|spec| format!("  {:<38} {}\n", format_flag(spec, ", "), spec.help))
+        .collect()
 }
 
 /// Format a compact one-line summary of the options scoped to `method`.
 fn format_method_summary_line(method: &str, table: &[CombineOptionSpec]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for spec in table {
-        if !spec.methods.contains(&method) {
-            continue;
-        }
-        let token = match (spec.short, spec.value_name.is_empty()) {
-            (Some(s), true) => format!("[{s}|{}]", spec.long),
-            (Some(s), false) => format!("[{s}|{} {}]", spec.long, spec.value_name),
-            (None, true) => format!("[{}]", spec.long),
-            (None, false) => format!("[{} {}]", spec.long, spec.value_name),
-        };
-        parts.push(token);
-    }
-    if parts.is_empty() {
-        format!("  -M {method:<24} (uses common options below)\n")
+    let parts: Vec<String> = table
+        .iter()
+        .filter(|spec| spec.methods.contains(&method))
+        .map(|spec| format!("[{}]", format_flag(spec, "|")))
+        .collect();
+    let options = if parts.is_empty() {
+        "(uses common options below)".to_string()
     } else {
-        format!("  -M {method:<24} {}\n", parts.join(" "))
-    }
+        parts.join(" ")
+    };
+    format!("  -M {method:<24} {options}\n")
 }
 
 /// Dynamically render table-driven `-h` / `--help` output for `hep-combine combine`.
@@ -1704,51 +676,39 @@ fn format_method_summary_line(method: &str, table: &[CombineOptionSpec]) -> Stri
 /// - When `method` is `None` or an unknown method name, prints the full overview across all 12
 ///   methods plus the common options table.
 pub fn format_combine_help(method: Option<&str>, table: &[CombineOptionSpec]) -> String {
-    let mut out = String::new();
-    if let Some(canon) = method.and_then(canonical_method_name) {
-        out.push_str(&format!(
-            "usage: combine -M {canon} <datacard> [options]      (hep-combine combine ..., or a link to hep-combine named combine)\n\n"
-        ));
-        let method_opts: Vec<&CombineOptionSpec> = table
-            .iter()
-            .filter(|s| s.methods.contains(&canon))
-            .collect();
-        out.push_str(&format!("{canon} options:\n"));
-        if method_opts.is_empty() {
-            out.push_str("  (no method-specific options; uses common options below)\n");
-        } else {
-            for spec in method_opts {
-                out.push_str(&format_option_line(spec));
-            }
-        }
-        out.push_str("\nCommon options (available with every method):\n");
-        for spec in table.iter().filter(|s| s.methods.is_empty()) {
-            out.push_str(&format_option_line(spec));
-        }
-        out.push_str(
-            "\nUnambiguous prefixes of long options are accepted (Boost program_options rules).\n\
-             Pass `--quirks list` to inspect CMS Combine compatibility quirks or `--quirks safe` for statistically exact defaults.\n",
-        );
-        return out;
-    }
-
-    out.push_str(
-        "usage: combine -M <method> <datacard> [options]      (hep-combine combine ..., or a link to hep-combine named combine)\n\n",
+    let canon = method.and_then(canonical_method_name);
+    let mut out = format!(
+        "usage: combine -M {} <datacard> [options]      (hep-combine combine ..., or a link to hep-combine named combine)\n\n",
+        canon.unwrap_or("<method>")
     );
-    out.push_str("Combine v11.1.0 (+ main PR #1209 & 684754e) command line, for twelve methods:\n");
-    out.push_str("(Pass `-M <method> -h` for method-filtered option details.)\n\n");
-    for &m in CANONICAL_METHODS {
-        out.push_str(&format_method_summary_line(m, table));
+    if let Some(canon) = canon {
+        out.push_str(&format!("{canon} options:\n"));
+        let options = format_option_lines(table.iter().filter(|s| s.methods.contains(&canon)));
+        out.push_str(if options.is_empty() {
+            "  (no method-specific options; uses common options below)\n"
+        } else {
+            &options
+        });
+    } else {
+        out.push_str(
+            "Combine v11.1.0 (+ main PR #1209 & 684754e) command line, for twelve methods:\n\
+             (Pass `-M <method> -h` for method-filtered option details.)\n\n",
+        );
+        for &m in CANONICAL_METHODS {
+            out.push_str(&format_method_summary_line(m, table));
+        }
     }
     out.push_str("\nCommon options (available with every method):\n");
-    for spec in table.iter().filter(|s| s.methods.is_empty()) {
-        out.push_str(&format_option_line(spec));
-    }
+    out.push_str(&format_option_lines(
+        table.iter().filter(|s| s.methods.is_empty()),
+    ));
     out.push_str(
         "\nUnambiguous prefixes of long options are accepted (Boost program_options rules).\n\
-         Pass `--quirks list` to inspect CMS Combine compatibility quirks or `--quirks safe` for statistically exact defaults.\n\
-         What is not supported stops the run and says so.\n",
+         Pass `--quirks list` to inspect CMS Combine compatibility quirks or `--quirks safe` for statistically exact defaults.\n",
     );
+    if canon.is_none() {
+        out.push_str("What is not supported stops the run and says so.\n");
+    }
     out
 }
 
