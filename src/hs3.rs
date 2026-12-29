@@ -22,14 +22,15 @@ use serde_json::{json, Map, Value};
 
 use crate::datacard::{AutoMcStats, Datacard, Effect, Gamma, LogNormal, Param, RateParam};
 use crate::error::{EngineError, EngineResult};
-use crate::formula::{CmpOp, Expr, LogicOp};
+use crate::formula::Expr;
 use crate::model::{
     CellStat, Constraint, Formula, FormulaConstraint, LnNColumn, McStatModel, Model, ModelOverlay,
     ModelStructure, Morph, Template, TemplateMode, YieldExpr, YieldScale,
 };
 use crate::workspace::declarative::schema::{
-    scan_formula_ident, PdfKind, HS3_DIST_BIFURCATED_GAUSSIAN, HS3_DIST_GAUSSIAN, HS3_DIST_GENERIC,
-    HS3_DIST_HISTFACTORY, HS3_DIST_LOGNORMAL, HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
+    comparison_symbol, logic_symbol, scan_formula_ident, PdfKind, HS3_DIST_BIFURCATED_GAUSSIAN,
+    HS3_DIST_GAUSSIAN, HS3_DIST_GENERIC, HS3_DIST_HISTFACTORY, HS3_DIST_LOGNORMAL,
+    HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
 };
 
 pub use crate::workspace::declarative::schema::{
@@ -128,58 +129,19 @@ enum Hs3BinnedDistRole {
     Unsupported,
 }
 
-#[deny(clippy::wildcard_enum_match_arm)]
 fn classify_binned_dist_role(raw_type: &str) -> Hs3BinnedDistRole {
-    let Some(kind) = resolve_hs3_dist_kind(raw_type) else {
-        return Hs3BinnedDistRole::Unsupported;
-    };
-    match kind {
-        Hs3DistKind::HistFactory => Hs3BinnedDistRole::HistFactoryChannel,
-        Hs3DistKind::LogNormal => Hs3BinnedDistRole::LogNormalConstraint,
-        Hs3DistKind::Parametric(pk) => match pk {
-            PdfKind::Gaussian => Hs3BinnedDistRole::GaussianConstraint,
-            PdfKind::BifurGauss => Hs3BinnedDistRole::BifurGaussConstraint,
-            PdfKind::Poisson => Hs3BinnedDistRole::PoissonConstraint,
-            PdfKind::Lognormal => Hs3BinnedDistRole::LogNormalConstraint,
-            PdfKind::GenericPdf => Hs3BinnedDistRole::GenericConstraint,
-            PdfKind::CrystalBall
-            | PdfKind::DoubleCrystalBall
-            | PdfKind::Voigtian
-            | PdfKind::BreitWigner
-            | PdfKind::Landau
-            | PdfKind::Argus
-            | PdfKind::Exponential
-            | PdfKind::SumExp
-            | PdfKind::PowerLaw
-            | PdfKind::Laurent
-            | PdfKind::Dijet
-            | PdfKind::Bernstein
-            | PdfKind::Chebychev
-            | PdfKind::Polynomial
-            | PdfKind::HistPdf
-            | PdfKind::ParametricShapeBinPdf
-            | PdfKind::AddPdf
-            | PdfKind::ExtendPdf
-            | PdfKind::ProdPdf
-            | PdfKind::Simultaneous
-            | PdfKind::MultiPdf
-            | PdfKind::Uniform
-            | PdfKind::Gamma
-            | PdfKind::ParametricHist
-            | PdfKind::RealSumPdf
-            | PdfKind::FftConv
-            | PdfKind::FastVerticalInterpHistPdf2D
-            | PdfKind::ModZ
-            | PdfKind::SumTwoExp
-            | PdfKind::Novosibirsk
-            | PdfKind::Johnson
-            | PdfKind::ExpPdf
-            | PdfKind::PowerLawPdf
-            | PdfKind::FastVerticalInterpHistPdf
-            | PdfKind::VerticalInterpPdf
-            | PdfKind::MultiVarGaussian
-            | PdfKind::Unsupported => Hs3BinnedDistRole::Unsupported,
-        },
+    match resolve_hs3_dist_kind(raw_type) {
+        Some(Hs3DistKind::HistFactory) => Hs3BinnedDistRole::HistFactoryChannel,
+        Some(Hs3DistKind::LogNormal | Hs3DistKind::Parametric(PdfKind::Lognormal)) => {
+            Hs3BinnedDistRole::LogNormalConstraint
+        }
+        Some(Hs3DistKind::Parametric(PdfKind::Gaussian)) => Hs3BinnedDistRole::GaussianConstraint,
+        Some(Hs3DistKind::Parametric(PdfKind::BifurGauss)) => {
+            Hs3BinnedDistRole::BifurGaussConstraint
+        }
+        Some(Hs3DistKind::Parametric(PdfKind::Poisson)) => Hs3BinnedDistRole::PoissonConstraint,
+        Some(Hs3DistKind::Parametric(PdfKind::GenericPdf)) => Hs3BinnedDistRole::GenericConstraint,
+        Some(Hs3DistKind::Parametric(_)) | None => Hs3BinnedDistRole::Unsupported,
     }
 }
 
@@ -196,45 +158,22 @@ fn is_histfactory_dist(d: &Value) -> bool {
 /// Serialize a [`crate::formula::Expr`] back to canonical text parseable by [`crate::formula::parse`].
 #[deny(clippy::wildcard_enum_match_arm)]
 fn expr_to_string(expr: &Expr) -> String {
+    let text = expr_to_string;
     match expr {
-        Expr::Number(v) => {
-            if v.is_sign_negative() {
-                format!("({v})")
-            } else {
-                v.to_string()
-            }
-        }
+        Expr::Number(v) if v.is_sign_negative() => format!("({v})"),
+        Expr::Number(v) => v.to_string(),
         Expr::Arg(i) => format!("@{i}"),
-        Expr::Neg(e) => format!("(-({}))", expr_to_string(e)),
-        Expr::Not(e) => format!("(!({}))", expr_to_string(e)),
-        Expr::Binary(op, a, b) => format!("(({}) {op} ({}))", expr_to_string(a), expr_to_string(b)),
+        Expr::Neg(e) => format!("(-({}))", text(e)),
+        Expr::Not(e) => format!("(!({}))", text(e)),
+        Expr::Binary(op, a, b) => format!("(({}) {op} ({}))", text(a), text(b)),
         Expr::Compare(op, a, b) => {
-            let sym = match op {
-                CmpOp::Lt => "<",
-                CmpOp::Le => "<=",
-                CmpOp::Gt => ">",
-                CmpOp::Ge => ">=",
-                CmpOp::Eq => "==",
-                CmpOp::Ne => "!=",
-            };
-            format!("(({}) {sym} ({}))", expr_to_string(a), expr_to_string(b))
+            format!("(({}) {} ({}))", text(a), comparison_symbol(op), text(b))
         }
-        Expr::Logic(op, a, b) => {
-            let sym = match op {
-                LogicOp::And => "&&",
-                LogicOp::Or => "||",
-            };
-            format!("(({}) {sym} ({}))", expr_to_string(a), expr_to_string(b))
-        }
-        Expr::Ternary(c, t, f) => format!(
-            "(({}) ? ({}) : ({}))",
-            expr_to_string(c),
-            expr_to_string(t),
-            expr_to_string(f)
-        ),
+        Expr::Logic(op, a, b) => format!("(({}) {} ({}))", text(a), logic_symbol(op), text(b)),
+        Expr::Ternary(c, t, f) => format!("(({}) ? ({}) : ({}))", text(c), text(t), text(f)),
         Expr::Call(name, args) => {
-            let inner: Vec<String> = args.iter().map(expr_to_string).collect();
-            format!("{name}({})", inner.join(", "))
+            let args: Vec<String> = args.iter().map(text).collect();
+            format!("{name}({})", args.join(", "))
         }
     }
 }
@@ -306,33 +245,16 @@ fn fmt_portable_f64(x: f64) -> String {
 }
 
 fn normalize_portable_call_name(raw: &str) -> String {
-    let stripped = raw
-        .strip_prefix("TMath::")
-        .or_else(|| raw.strip_prefix("tmath::"))
-        .or_else(|| raw.strip_prefix("std::"))
+    let stripped = ["TMath::", "tmath::", "std::"]
+        .iter()
+        .find_map(|namespace| raw.strip_prefix(namespace))
         .unwrap_or(raw);
-    match stripped.to_ascii_lowercase().as_str() {
-        "power" | "pow" => "pow".to_string(),
-        "ln" | "log" => "log".to_string(),
-        "log10" => "log10".to_string(),
-        "fabs" | "abs" => "abs".to_string(),
-        "exp" => "exp".to_string(),
-        "sqrt" => "sqrt".to_string(),
-        "min" => "min".to_string(),
-        "max" => "max".to_string(),
-        "sin" => "sin".to_string(),
-        "cos" => "cos".to_string(),
-        "tan" => "tan".to_string(),
-        "asin" => "asin".to_string(),
-        "acos" => "acos".to_string(),
-        "atan" => "atan".to_string(),
-        "atan2" => "atan2".to_string(),
-        "sinh" => "sinh".to_string(),
-        "cosh" => "cosh".to_string(),
-        "tanh" => "tanh".to_string(),
-        "erf" => "erf".to_string(),
-        "erfc" => "erfc".to_string(),
-        other => other.to_string(),
+    let name = stripped.to_ascii_lowercase();
+    match name.as_str() {
+        "power" => "pow".to_string(),
+        "ln" => "log".to_string(),
+        "fabs" => "abs".to_string(),
+        _ => name,
     }
 }
 
@@ -344,54 +266,41 @@ fn expr_to_portable_string(
     param_names: &[String],
     ctx: &str,
 ) -> Result<String, String> {
+    let text = |e: &Expr| expr_to_portable_string(e, param_names, ctx);
+    let unsupported = |what: &str, advice: &str| {
+        Err(format!(
+            "{ctx}: {what} not supported in portable HS3 v0.2 expressions ({advice})"
+        ))
+    };
+    const USE_LEGACY: &str = "use Hs3ExportProfile::LegacyInline for legacy Combine syntax";
+    const BRANCH_FREE: &str =
+        "rewrite branch-free with abs/min/max or use Hs3ExportProfile::LegacyInline";
     match expr {
-        Expr::Number(v) => {
-            if !v.is_finite() {
-                return Err(format!("{ctx}: non-finite constant in portable HS3 expression"));
-            }
-            Ok(fmt_portable_f64(*v))
-        }
+        Expr::Number(v) if v.is_finite() => Ok(fmt_portable_f64(*v)),
+        Expr::Number(_) => Err(format!(
+            "{ctx}: non-finite constant in portable HS3 expression"
+        )),
         Expr::Arg(i) => param_names.get(*i).cloned().ok_or_else(|| {
             format!(
                 "{ctx}: positional argument @{i} out of bounds for {} parameter(s)",
                 param_names.len()
             )
         }),
-        Expr::Neg(e) => Ok(format!("(-({}))", expr_to_portable_string(e, param_names, ctx)?)),
-        Expr::Not(_) => Err(format!(
-            "{ctx}: logical '!' operator is not supported in portable HS3 v0.2 expressions \
-             (use Hs3ExportProfile::LegacyInline for legacy Combine syntax)"
-        )),
-        Expr::Binary('^', a, b) => Ok(format!(
-            "pow({}, {})",
-            expr_to_portable_string(a, param_names, ctx)?,
-            expr_to_portable_string(b, param_names, ctx)?
-        )),
-        Expr::Binary(op, a, b) => Ok(format!(
-            "({} {op} {})",
-            expr_to_portable_string(a, param_names, ctx)?,
-            expr_to_portable_string(b, param_names, ctx)?
-        )),
-        Expr::Compare(_, _, _) => Err(format!(
-            "{ctx}: comparison operators (<, <=, >, >=, ==, !=) are not supported in portable HS3 v0.2 expressions \
-             (rewrite branch-free with abs/min/max or use Hs3ExportProfile::LegacyInline)"
-        )),
-        Expr::Logic(_, _, _) => Err(format!(
-            "{ctx}: logical operators (&&, ||) are not supported in portable HS3 v0.2 expressions \
-             (use Hs3ExportProfile::LegacyInline for legacy Combine syntax)"
-        )),
-        Expr::Ternary(_, _, _) => Err(format!(
-            "{ctx}: ternary conditional (?:) is not supported in portable HS3 v0.2 expressions \
-             (rewrite branch-free with abs/min/max or use Hs3ExportProfile::LegacyInline)"
-        )),
+        Expr::Neg(e) => Ok(format!("(-({}))", text(e)?)),
+        Expr::Binary('^', a, b) => Ok(format!("pow({}, {})", text(a)?, text(b)?)),
+        Expr::Binary(op, a, b) => Ok(format!("({} {op} {})", text(a)?, text(b)?)),
         Expr::Call(name, args) => {
-            let norm = normalize_portable_call_name(name);
-            let mut inner = Vec::with_capacity(args.len());
-            for a in args {
-                inner.push(expr_to_portable_string(a, param_names, ctx)?);
-            }
-            Ok(format!("{norm}({})", inner.join(", ")))
+            let args: Result<Vec<String>, String> = args.iter().map(text).collect();
+            let name = normalize_portable_call_name(name);
+            Ok(format!("{name}({})", args?.join(", ")))
         }
+        Expr::Not(_) => unsupported("logical '!' operator is", USE_LEGACY),
+        Expr::Logic(_, _, _) => unsupported("logical operators (&&, ||) are", USE_LEGACY),
+        Expr::Compare(_, _, _) => unsupported(
+            "comparison operators (<, <=, >, >=, ==, !=) are",
+            BRANCH_FREE,
+        ),
+        Expr::Ternary(_, _, _) => unsupported("ternary conditional (?:) is", BRANCH_FREE),
     }
 }
 

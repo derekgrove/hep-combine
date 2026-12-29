@@ -18,6 +18,7 @@ use std::collections::HashSet;
 
 use serde_json::Value as JsonValue;
 
+use crate::formula::{CmpOp, LogicOp};
 use crate::workspace::graph::{RooFuncDef, RooPdfDef};
 
 /// Canonical HS3 specification version emitted by both parametric and binned exporters.
@@ -1392,6 +1393,25 @@ pub fn classify_hs3_dialect(root: &JsonValue) -> Hs3Dialect {
 // =============================================================================
 // Shared Formula Identifier Scanner (`PHYS-26` deduplication)
 // =============================================================================
+
+/// How formulas write a comparison.
+pub(crate) fn comparison_symbol(op: &CmpOp) -> &'static str {
+    match op {
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+        CmpOp::Eq => "==",
+        CmpOp::Ne => "!=",
+    }
+}
+
+pub(crate) fn logic_symbol(op: &LogicOp) -> &'static str {
+    match op {
+        LogicOp::And => "&&",
+        LogicOp::Or => "||",
+    }
+}
 
 /// Scan an identifier starting at `start` in `bytes`, allowing C++ `::` namespace separators
 /// (e.g. `TMath::Power`) while NEVER swallowing a single ternary `:` operator.

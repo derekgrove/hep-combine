@@ -11,6 +11,7 @@ use std::path::Path;
 
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
+use crate::formula::Expr;
 use crate::workspace::graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef,
     RooVarDef, RooWorkspaceGraph,
@@ -18,7 +19,10 @@ use crate::workspace::graph::{
 
 use super::node_args::{func_args, pdf_args, ArgKind};
 use super::read_nodes::{parse_hs3_axis_names, read_function, read_pdf};
-use super::schema::{resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind, PdfKind, HS3_VERSION};
+use super::schema::{
+    comparison_symbol, logic_symbol, resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind,
+    PdfKind, HS3_VERSION,
+};
 use super::toml_io::{
     default_model_name, finalize_dataset, load_csv_dataset, load_root_tree_dataset,
     parse_decl_category, parse_inline_cat_columns, parse_named_ranges_map, read_fit_ranges,
@@ -1254,78 +1258,26 @@ fn put_bounds_and_binning(object: &mut TableWriter, var: &RooVarDef) -> Result<(
     Ok(())
 }
 
-fn format_portable_expr_named(
-    expr: &crate::formula::Expr,
-    dependents: &[String],
-) -> Option<String> {
-    use crate::formula::{CmpOp, Expr, LogicOp};
-    match expr {
-        Expr::Number(v) => {
-            if v.is_sign_negative() {
-                Some(format!("({v})"))
-            } else {
-                Some(v.to_string())
-            }
-        }
-        Expr::Arg(i) => dependents.get(*i).cloned(),
-        Expr::Neg(e) => Some(format!(
-            "(-({}))",
-            format_portable_expr_named(e, dependents)?
-        )),
-        Expr::Not(e) => Some(format!(
-            "(!({}))",
-            format_portable_expr_named(e, dependents)?
-        )),
-        Expr::Binary('^', a, b) => Some(format!(
-            "pow({}, {})",
-            format_portable_expr_named(a, dependents)?,
-            format_portable_expr_named(b, dependents)?
-        )),
-        Expr::Binary(op, a, b) => Some(format!(
-            "({} {op} {})",
-            format_portable_expr_named(a, dependents)?,
-            format_portable_expr_named(b, dependents)?
-        )),
+fn format_portable_expr_named(expr: &Expr, dependents: &[String]) -> Option<String> {
+    let text = |e: &Expr| format_portable_expr_named(e, dependents);
+    Some(match expr {
+        Expr::Number(v) if v.is_sign_negative() => format!("({v})"),
+        Expr::Number(v) => v.to_string(),
+        Expr::Arg(i) => dependents.get(*i)?.clone(),
+        Expr::Neg(e) => format!("(-({}))", text(e)?),
+        Expr::Not(e) => format!("(!({}))", text(e)?),
+        Expr::Binary('^', a, b) => format!("pow({}, {})", text(a)?, text(b)?),
+        Expr::Binary(op, a, b) => format!("({} {op} {})", text(a)?, text(b)?),
         Expr::Compare(op, a, b) => {
-            let sym = match op {
-                CmpOp::Lt => "<",
-                CmpOp::Le => "<=",
-                CmpOp::Gt => ">",
-                CmpOp::Ge => ">=",
-                CmpOp::Eq => "==",
-                CmpOp::Ne => "!=",
-            };
-            Some(format!(
-                "({} {sym} {})",
-                format_portable_expr_named(a, dependents)?,
-                format_portable_expr_named(b, dependents)?
-            ))
+            format!("({} {} {})", text(a)?, comparison_symbol(op), text(b)?)
         }
-        Expr::Logic(op, a, b) => {
-            let sym = match op {
-                LogicOp::And => "&&",
-                LogicOp::Or => "||",
-            };
-            Some(format!(
-                "({} {sym} {})",
-                format_portable_expr_named(a, dependents)?,
-                format_portable_expr_named(b, dependents)?
-            ))
-        }
-        Expr::Ternary(c, t, f) => Some(format!(
-            "(({}) ? ({}) : ({}))",
-            format_portable_expr_named(c, dependents)?,
-            format_portable_expr_named(t, dependents)?,
-            format_portable_expr_named(f, dependents)?
-        )),
+        Expr::Logic(op, a, b) => format!("({} {} {})", text(a)?, logic_symbol(op), text(b)?),
+        Expr::Ternary(c, t, f) => format!("(({}) ? ({}) : ({}))", text(c)?, text(t)?, text(f)?),
         Expr::Call(name, args) => {
-            let mut inner = Vec::with_capacity(args.len());
-            for a in args {
-                inner.push(format_portable_expr_named(a, dependents)?);
-            }
-            Some(format!("{name}({})", inner.join(", ")))
+            let args: Option<Vec<String>> = args.iter().map(text).collect();
+            format!("{name}({})", args?.join(", "))
         }
-    }
+    })
 }
 
 /// Rewrite positional `@0`, `@1`, ... placeholders to named dependent identifiers (and `^` to
@@ -1339,36 +1291,20 @@ pub(super) fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String])
             }
         }
     }
-    if dependents.is_empty() || !expr.contains('@') {
-        return expr.to_string();
-    }
-    let bytes = expr.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 16);
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'@' {
-            let start = i + 1;
-            let mut end = start;
-            while end < len && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > start {
-                if let Ok(idx) = expr[start..end].parse::<usize>() {
-                    if let Some(dep_name) = dependents.get(idx) {
-                        out.push_str(dep_name);
-                        i = end;
-                        continue;
-                    }
-                }
+    let mut pieces = expr.split('@');
+    let mut out = pieces.next().unwrap_or("").to_string();
+    for piece in pieces {
+        let n_digits = piece.bytes().take_while(u8::is_ascii_digit).count();
+        let (index, rest) = piece.split_at(n_digits);
+        let name = index.parse().ok().and_then(|i: usize| dependents.get(i));
+        match name {
+            Some(name) => out += name,
+            None => {
+                out.push('@');
+                out += index;
             }
         }
-        if let Some(ch) = expr[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        out += rest;
     }
     out
 }
