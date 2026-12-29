@@ -11,7 +11,7 @@
 
 use std::f64::consts::PI;
 use std::ops::{Add, Mul, Sub};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use super::leaf::{domain_1d, Draws, LeafPdf};
 use super::{sorted_unique, zeros_if, Pdf, PreparedPdf, PreparedScratch};
@@ -150,29 +150,7 @@ impl FftPlan {
 }
 
 /// Process-wide cache of radix-2 FFT plans indexed by `log2(n)` for `0..=20` (`n <= MAX_FFT_BINS`).
-static FFT_PLANS: [OnceLock<FftPlan>; 21] = [
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-    OnceLock::new(),
-];
+static FFT_PLANS: [OnceLock<FftPlan>; 21] = [const { OnceLock::new() }; 21];
 
 #[inline]
 fn fft_plan(n: usize) -> Option<&'static FftPlan> {
@@ -212,46 +190,38 @@ fn fft_radix2_core(buf: &mut [Complex], inverse: bool) -> Result<(), String> {
         buf.swap(i, j);
     }
 
-    let mut len = 2usize;
-    if !inverse {
-        while len <= n {
-            let half = len >> 1;
-            let tw = &plan.fwd_twiddles[(half - 1)..(len - 1)];
-            let mut start = 0usize;
-            while start < n {
-                for k in 0..half {
-                    let u = buf[start + k];
-                    let v = buf[start + k + half] * tw[k];
-                    buf[start + k] = u + v;
-                    buf[start + k + half] = u - v;
-                }
-                start += len;
-            }
-            len <<= 1;
-        }
-    } else {
-        while len <= n {
-            let half = len >> 1;
-            let tw = &plan.fwd_twiddles[(half - 1)..(len - 1)];
-            let mut start = 0usize;
-            while start < n {
-                for k in 0..half {
-                    let u = buf[start + k];
-                    let v = buf[start + k + half] * tw[k].conj();
-                    buf[start + k] = u + v;
-                    buf[start + k + half] = u - v;
-                }
-                start += len;
-            }
-            len <<= 1;
-        }
+    if inverse {
+        butterflies(buf, plan, Complex::conj);
         let inv_n = 1.0 / (n as f64);
         for c in buf.iter_mut() {
             c.re *= inv_n;
             c.im *= inv_n;
         }
+    } else {
+        butterflies(buf, plan, |twiddle| twiddle);
     }
     Ok(())
+}
+
+/// The stages `len = 2, 4, ..., n` of the transform of the bit-reversed `buf`, with the forward
+/// twiddle factors passed through `direction`.
+#[inline]
+fn butterflies(buf: &mut [Complex], plan: &FftPlan, direction: impl Fn(Complex) -> Complex) {
+    let mut len = 2usize;
+    while len <= buf.len() {
+        let half = len >> 1;
+        let twiddles = &plan.fwd_twiddles[(half - 1)..(len - 1)];
+        for block in buf.chunks_exact_mut(len) {
+            let (even, odd) = block.split_at_mut(half);
+            for ((even, odd), &twiddle) in even.iter_mut().zip(odd).zip(twiddles) {
+                let u = *even;
+                let v = *odd * direction(twiddle);
+                *even = u + v;
+                *odd = u - v;
+            }
+        }
+        len <<= 1;
+    }
 }
 
 /// In-place forward iterative Cooley–Tukey radix-2 complex FFT:
@@ -352,6 +322,18 @@ struct UniformCubicSpline {
     cum_int: Vec<f64>,
 }
 
+/// `a + b*t + c*t^2 + d*t^3`.
+#[inline]
+fn cubic([a, b, c, d]: [f64; 4], t: f64) -> f64 {
+    a + t * (b + t * (c + t * d))
+}
+
+/// Integral of [`cubic`] over `[0, t]`.
+#[inline]
+fn cubic_integral([a, b, c, d]: [f64; 4], t: f64) -> f64 {
+    t * (a + t * (0.5 * b + t * (c / 3.0 + t * (0.25 * d))))
+}
+
 impl UniformCubicSpline {
     /// Solve the strictly diagonally dominant natural cubic spline tridiagonal system for nodal
     /// slopes `m_i = S'(x_i)` on uniform spacing `dx`.
@@ -381,6 +363,35 @@ impl UniformCubicSpline {
         m
     }
 
+    /// Hermite spline through `ys` with the nodal slopes `m`, not normalized.
+    fn from_slopes(x0: f64, dx: f64, ys: &[f64], m: &[f64], (lo, hi): (f64, f64)) -> Self {
+        let inv_dx = 1.0 / dx;
+        let coeffs: Vec<[f64; 4]> = ys
+            .windows(2)
+            .zip(m.windows(2))
+            .map(|(y, m)| {
+                let (c, d) = curvature_coeffs(y, m, inv_dx);
+                [y[0], m[0], c, d]
+            })
+            .collect();
+        let mut cum_int = Vec::with_capacity(ys.len());
+        cum_int.push(0.0);
+        let mut acc = 0.0_f64;
+        for &segment in &coeffs {
+            acc += cubic_integral(segment, dx);
+            cum_int.push(acc);
+        }
+        Self {
+            x0,
+            dx,
+            inv_dx,
+            lo,
+            hi,
+            coeffs,
+            cum_int,
+        }
+    }
+
     /// Fit a natural cubic spline (with local monotone slope clamping only if any segment would
     /// dip below zero) to non-negative uniform samples `ys` starting at `x0` with spacing `dx`,
     /// then normalize it so $\int_{\text{lo}}^{\text{hi}} S(x)\,dx = 1$.
@@ -397,7 +408,6 @@ impl UniformCubicSpline {
         if n < 2 || !dx.is_finite() || dx <= 0.0 || !x0.is_finite() {
             return Err("UniformCubicSpline requires >= 2 finite uniform knots".into());
         }
-        let n_seg = n - 1;
         let inv_dx = 1.0 / dx;
 
         // 1. Solve strictly diagonally dominant natural cubic spline tridiagonal system.
@@ -412,15 +422,9 @@ impl UniformCubicSpline {
                 need_clamp[i] = true;
             }
         }
-        for i in 0..n_seg {
-            let y0 = ys[i];
-            let y1 = ys[i + 1];
-            let m0 = m[i];
-            let m1 = m[i + 1];
-            let delta = (y1 - y0) * inv_dx;
-            let c = (3.0 * delta - 2.0 * m0 - m1) * inv_dx;
-            let d = (m0 + m1 - 2.0 * delta) * inv_dx * inv_dx;
-            if cubic_segment_dips_negative(y0, m0, c, d, dx) {
+        for i in 0..(n - 1) {
+            let (c, d) = curvature_coeffs(&ys[i..], &m[i..], inv_dx);
+            if cubic_segment_dips_negative([ys[i], m[i], c, d], dx) {
                 need_clamp[i] = true;
                 need_clamp[i + 1] = true;
             }
@@ -452,7 +456,7 @@ impl UniformCubicSpline {
                 }
             }
             // Enforce Fritsch-Carlson circle condition alpha^2 + beta^2 <= 9 on clamped segments.
-            for i in 0..n_seg {
+            for i in 0..(n - 1) {
                 if !need_clamp[i] && !need_clamp[i + 1] {
                     continue;
                 }
@@ -482,32 +486,7 @@ impl UniformCubicSpline {
         }
 
         // 3. Assemble segment coefficients and exact cumulative integrals.
-        let mut coeffs = Vec::with_capacity(n_seg);
-        let mut cum_int = Vec::with_capacity(n);
-        cum_int.push(0.0);
-        let mut acc = 0.0_f64;
-        for i in 0..n_seg {
-            let a = ys[i];
-            let b = m[i];
-            let delta = (ys[i + 1] - ys[i]) * inv_dx;
-            let c = (3.0 * delta - 2.0 * m[i] - m[i + 1]) * inv_dx;
-            let d = (m[i] + m[i + 1] - 2.0 * delta) * inv_dx * inv_dx;
-            coeffs.push([a, b, c, d]);
-            let seg_int = dx * (a + dx * (0.5 * b + dx * (c / 3.0 + dx * (0.25 * d))));
-            acc += seg_int;
-            cum_int.push(acc);
-        }
-
-        let mut spline = Self {
-            x0,
-            dx,
-            inv_dx,
-            lo,
-            hi,
-            coeffs,
-            cum_int,
-        };
-
+        let mut spline = Self::from_slopes(x0, dx, ys, &m, (lo, hi));
         let norm = spline.integral(lo, hi);
         if !norm.is_finite() || norm <= 0.0 {
             return Err(format!(
@@ -516,10 +495,7 @@ impl UniformCubicSpline {
         }
         let inv_norm = 1.0 / norm;
         for seg in &mut spline.coeffs {
-            seg[0] *= inv_norm;
-            seg[1] *= inv_norm;
-            seg[2] *= inv_norm;
-            seg[3] *= inv_norm;
+            *seg = seg.map(|coeff| coeff * inv_norm);
         }
         for ci in &mut spline.cum_int {
             *ci *= inv_norm;
@@ -531,58 +507,26 @@ impl UniformCubicSpline {
     /// \frac{1}{Z} S_{\text{raw}}'(x) - \frac{dZ}{Z} p(x)$ on the same uniform grid as
     /// `base_norm` (`PDF-11`: no positivity clamping because derivatives are signed).
     fn build_normalized_deriv(
-        x0: f64,
-        dx: f64,
         dys: &[f64],
-        lo: f64,
-        hi: f64,
         raw_norm: f64,
         base_norm: &Self,
     ) -> Result<Self, String> {
-        let n = dys.len();
-        if n < 2 || n - 1 != base_norm.coeffs.len() {
+        if dys.len() < 2 || dys.len() != base_norm.cum_int.len() {
             return Err("UniformCubicSpline derivative knot length mismatch".into());
         }
-        let n_seg = n - 1;
-        let inv_dx = 1.0 / dx;
-        let m = Self::solve_natural_slopes(dys, inv_dx);
-
-        let mut coeffs = Vec::with_capacity(n_seg);
-        let mut cum_int = Vec::with_capacity(n);
-        cum_int.push(0.0);
-        let mut acc = 0.0_f64;
-        for i in 0..n_seg {
-            let a = dys[i];
-            let b = m[i];
-            let delta = (dys[i + 1] - dys[i]) * inv_dx;
-            let c = (3.0 * delta - 2.0 * m[i] - m[i + 1]) * inv_dx;
-            let d = (m[i] + m[i + 1] - 2.0 * delta) * inv_dx * inv_dx;
-            coeffs.push([a, b, c, d]);
-            let seg_int = dx * (a + dx * (0.5 * b + dx * (c / 3.0 + dx * (0.25 * d))));
-            acc += seg_int;
-            cum_int.push(acc);
-        }
-
-        let mut spline = Self {
-            x0,
-            dx,
-            inv_dx,
-            lo,
-            hi,
-            coeffs,
-            cum_int,
-        };
-        let d_norm = spline.integral_signed(lo, hi);
+        let Self { x0, dx, lo, hi, .. } = *base_norm;
+        let m = Self::solve_natural_slopes(dys, 1.0 / dx);
+        let mut spline = Self::from_slopes(x0, dx, dys, &m, (lo, hi));
         let inv_z = 1.0 / raw_norm;
-        let dz_over_z = d_norm * inv_z;
-        for (seg, base_seg) in spline.coeffs.iter_mut().zip(&base_norm.coeffs) {
-            seg[0] = seg[0] * inv_z - dz_over_z * base_seg[0];
-            seg[1] = seg[1] * inv_z - dz_over_z * base_seg[1];
-            seg[2] = seg[2] * inv_z - dz_over_z * base_seg[2];
-            seg[3] = seg[3] * inv_z - dz_over_z * base_seg[3];
-        }
-        for (ci, &base_ci) in spline.cum_int.iter_mut().zip(&base_norm.cum_int) {
-            *ci = *ci * inv_z - dz_over_z * base_ci;
+        let dz_over_z = spline.integral_signed(lo, hi) * inv_z;
+        let coeffs = spline
+            .coeffs
+            .iter_mut()
+            .flatten()
+            .chain(&mut spline.cum_int);
+        let base_coeffs = base_norm.coeffs.iter().flatten().chain(&base_norm.cum_int);
+        for (coeff, &base) in coeffs.zip(base_coeffs) {
+            *coeff = *coeff * inv_z - dz_over_z * base;
         }
         Ok(spline)
     }
@@ -605,12 +549,7 @@ impl UniformCubicSpline {
     /// Evaluate the normalized convolved density at `x`.
     #[inline]
     fn eval(&self, x: f64) -> f64 {
-        if !x.is_finite() || x < self.lo || x > self.hi {
-            return 0.0;
-        }
-        let (idx, t) = self.locate(x);
-        let [a, b, c, d] = self.coeffs[idx];
-        let val = a + t * (b + t * (c + t * d));
+        let val = self.eval_signed(x);
         if val > 0.0 {
             val
         } else {
@@ -625,8 +564,7 @@ impl UniformCubicSpline {
             return 0.0;
         }
         let (idx, t) = self.locate(x);
-        let [a, b, c, d] = self.coeffs[idx];
-        a + t * (b + t * (c + t * d))
+        cubic(self.coeffs[idx], t)
     }
 
     /// Exact antiderivative $\int_{x_0}^{x} S(u)\,du$.
@@ -641,19 +579,13 @@ impl UniformCubicSpline {
             return self.cum_int[n_seg];
         }
         let (idx, t) = self.locate(x);
-        let [a, b, c, d] = self.coeffs[idx];
-        self.cum_int[idx] + t * (a + t * (0.5 * b + t * (c / 3.0 + t * (0.25 * d))))
+        self.cum_int[idx] + cubic_integral(self.coeffs[idx], t)
     }
 
     /// Exact definite integral $\int_{a}^{b} S(u)\,du$ clipped to `[lo, hi]`.
     #[inline]
     fn integral(&self, a: f64, b: f64) -> f64 {
-        let a_c = a.max(self.lo);
-        let b_c = b.min(self.hi);
-        if b_c <= a_c {
-            return 0.0;
-        }
-        (self.antideriv(b_c) - self.antideriv(a_c)).max(0.0)
+        self.integral_signed(a, b).max(0.0)
     }
 
     /// Exact signed definite integral $\int_{a}^{b} S'(u)\,du$ clipped to `[lo, hi]`.
@@ -692,20 +624,19 @@ impl UniformCubicSpline {
                 .partition_point(|&c| c < target)
                 .saturating_sub(1)
                 .min(n_seg - 1);
-            let [ca, cb, cc, cd] = self.coeffs[idx];
-            let base = self.cum_int[idx];
-            let rem = (target - base).max(0.0);
+            let segment = self.coeffs[idx];
+            let rem = (target - self.cum_int[idx]).max(0.0);
             let mut t_lo = 0.0_f64;
             let mut t_hi = self.dx;
             let mut t = 0.5 * self.dx;
             for _ in 0..12 {
-                let g = t * (ca + t * (0.5 * cb + t * (cc / 3.0 + t * (0.25 * cd)))) - rem;
+                let g = cubic_integral(segment, t) - rem;
                 if g < 0.0 {
                     t_lo = t;
                 } else {
                     t_hi = t;
                 }
-                let gp = (ca + t * (cb + t * (cc + t * cd))).max(0.0);
+                let gp = cubic(segment, t).max(0.0);
                 if g.abs() <= 1e-14 * total || (t_hi - t_lo) <= 1e-13 * self.dx {
                     break;
                 }
@@ -738,11 +669,22 @@ fn clamp_endpoint_slope(slope: f64, delta: f64) -> f64 {
     }
 }
 
-/// Returns `true` if the cubic `a + b*t + c*t^2 + d*t^3` dips below 0 on `(0, h)`.
+/// Coefficients `(c, d)` of the segment between the first two of the uniform samples `ys` with
+/// the nodal slopes `m`.
 #[inline]
-fn cubic_segment_dips_negative(a: f64, b: f64, c: f64, d: f64, h: f64) -> bool {
+fn curvature_coeffs(ys: &[f64], m: &[f64], inv_dx: f64) -> (f64, f64) {
+    let delta = (ys[1] - ys[0]) * inv_dx;
+    let c = (3.0 * delta - 2.0 * m[0] - m[1]) * inv_dx;
+    let d = (m[0] + m[1] - 2.0 * delta) * inv_dx * inv_dx;
+    (c, d)
+}
+
+/// Returns `true` if the cubic with the coefficients `[a, b, c, d]` dips below 0 on `(0, h)`.
+#[inline]
+fn cubic_segment_dips_negative(segment: [f64; 4], h: f64) -> bool {
     // Check interior critical points of S'(t) = b + 2*c*t + 3*d*t^2 = 0.
-    let eval = |t: f64| a + t * (b + t * (c + t * d));
+    let [a, b, c, d] = segment;
+    let eval = |t: f64| cubic(segment, t);
     let tol = -1e-15 * a.abs().max(1.0);
     if d.abs() > 1e-30 {
         let disc = c * c - 3.0 * b * d;
@@ -796,6 +738,16 @@ pub(crate) struct CachedFftEntry {
 }
 
 impl CachedFftEntry {
+    /// Accumulate `term(derivative spline)` for every parameter into `grad_out`.
+    #[inline]
+    fn accum_grad(&self, grad_out: &mut [f64], term: impl Fn(&UniformCubicSpline) -> f64) {
+        for spline in self.grad_splines.iter().flatten() {
+            if let Some(slot) = grad_out.get_mut(spline.param_idx) {
+                *slot += term(&spline.deriv);
+            }
+        }
+    }
+
     /// Evaluate normalized density at `xv` directly from this cached spline (zero lock, zero alloc).
     #[inline]
     pub(crate) fn eval(&self, xv: f64) -> f64 {
@@ -812,27 +764,25 @@ impl CachedFftEntry {
     ) -> f64 {
         let p = self.spline.eval(xv);
         if scale != 0.0 && !grad_out.is_empty() {
-            if let Some(ref gsplines) = self.grad_splines {
-                for gs in gsplines {
-                    if let Some(slot) = grad_out.get_mut(gs.param_idx) {
-                        *slot += scale * gs.deriv.eval_signed(xv);
-                    }
-                }
-            }
+            self.accum_grad(grad_out, |deriv| scale * deriv.eval_signed(xv));
         }
         p
     }
 }
 
+#[derive(Default)]
 struct FftSplineCache {
     inner: Arc<RwLock<Option<Arc<CachedFftEntry>>>>,
 }
 
-impl Default for FftSplineCache {
-    fn default() -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(None)),
-        }
+impl FftSplineCache {
+    fn get(&self) -> Option<Arc<CachedFftEntry>> {
+        let guard = self.inner.read().unwrap_or_else(PoisonError::into_inner);
+        guard.clone()
+    }
+
+    fn set(&self, entry: Arc<CachedFftEntry>) {
+        *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(entry);
     }
 }
 
@@ -840,12 +790,8 @@ impl Clone for FftSplineCache {
     /// Preserve the warm cached FFT spline snapshot across `Clone` in $O(1)$ via `Arc::clone`
     /// while giving each clone its own lock to avoid cross-clone contention (`PDF-11`).
     fn clone(&self) -> Self {
-        let snapshot = match self.inner.read() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
         Self {
-            inner: Arc::new(RwLock::new(snapshot)),
+            inner: Arc::new(RwLock::new(self.get())),
         }
     }
 }
@@ -865,6 +811,114 @@ impl std::fmt::Debug for FftSplineCache {
 // ============================================================================
 // FftConvPdf (RooFFTConvPdf)
 // ============================================================================
+
+/// One factor of the convolution on the FFT grid.
+struct SampledFactor {
+    density: Vec<Complex>,
+    /// Derivatives of the density by the parameters `active`, in their order.
+    derivs: Vec<Vec<f64>>,
+    active: Vec<usize>,
+}
+
+/// Evaluates one factor of the convolution as a function of the convolved observable.
+struct FactorSampler<'a> {
+    pdf: &'a Pdf,
+    /// Set if the integral of the factor depends on the parameters or on observables: it is then
+    /// computed once instead of at every grid knot.
+    prepared: Option<PreparedPdf<'a>>,
+    params: &'a [f64],
+    obs_idx: usize,
+    x: Vec<f64>,
+    /// Parameters to differentiate by; empty if no gradient is wanted.
+    active: Vec<usize>,
+    grad: Vec<f64>,
+    scratch: PreparedScratch,
+}
+
+impl<'a> FactorSampler<'a> {
+    /// `x` holds the observables other than `obs_idx`, `domain` the range of all of them.
+    fn new(
+        pdf: &'a Pdf,
+        obs_idx: usize,
+        x: Vec<f64>,
+        domain: &'a [(f64, f64)],
+        params: &'a [f64],
+        want_grad: bool,
+    ) -> Result<Self, String> {
+        let prepared = if pdf.has_constant_norm(domain.len()) {
+            None
+        } else {
+            Some(pdf.prepare(domain, params, want_grad)?)
+        };
+        let mut active = if want_grad {
+            pdf.active_params()
+        } else {
+            Vec::new()
+        };
+        active.retain(|&idx| idx < params.len());
+        Ok(Self {
+            pdf,
+            prepared,
+            params,
+            obs_idx,
+            x,
+            grad: zeros_if(!active.is_empty(), params.len()),
+            active,
+            scratch: PreparedScratch::new(params.len()),
+        })
+    }
+
+    /// Density at `xv`, zero unless it is positive and finite, and its derivatives in `self.grad`.
+    fn eval(&mut self, xv: f64) -> f64 {
+        self.x[self.obs_idx] = xv;
+        for &idx in &self.active {
+            self.grad[idx] = 0.0;
+        }
+        let density = match &self.prepared {
+            Some(prepared) => prepared
+                .eval_scaled_and_accum_grad(&self.x, 1.0, &mut self.scratch, &mut self.grad)
+                .unwrap_or(0.0),
+            None => self
+                .pdf
+                .eval_unnorm_and_grad(&self.x, self.params, &mut self.grad),
+        };
+        if density.is_finite() && density > 0.0 {
+            return density;
+        }
+        for &idx in &self.active {
+            self.grad[idx] = 0.0;
+        }
+        0.0
+    }
+
+    /// Density and derivatives at `coordinate(k)` for the grid knots `k = 0..n`.
+    fn sample(&mut self, n: usize, coordinate: impl Fn(usize) -> f64) -> SampledFactor {
+        let mut derivs = vec![vec![0.0_f64; n]; self.active.len()];
+        let density = (0..n)
+            .map(|k| {
+                let density = self.eval(coordinate(k));
+                for (grid, &idx) in derivs.iter_mut().zip(&self.active) {
+                    grid[k] = self.grad[idx];
+                }
+                Complex::from_real(density)
+            })
+            .collect();
+        SampledFactor {
+            density,
+            derivs,
+            active: self.active.clone(),
+        }
+    }
+}
+
+#[inline]
+fn finite_or_zero(v: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
 
 /// Numerical 1D FFT convolution PDF (`RooFFTConvPdf`):
 /// $$(f \otimes g)(x) = \frac{1}{Z} \int_{-\infty}^{\infty} f(t)\, g(x - t)\, dt$$
@@ -909,32 +963,27 @@ impl FftConvPdf {
 
     pub fn with_buffer_fraction(mut self, buffer_fraction: f64) -> Self {
         self.buffer_fraction = buffer_fraction;
-        self.cache = FftSplineCache::default();
         self
     }
 
     pub fn with_n_bins(mut self, n_bins: usize) -> Self {
         self.n_bins = n_bins;
-        self.cache = FftSplineCache::default();
         self
     }
 
     pub fn with_buffer_strategy(mut self, buffer_strategy: BufferStrategy) -> Self {
         self.buffer_strategy = buffer_strategy;
-        self.cache = FftSplineCache::default();
         self
     }
 
     pub fn with_shifts(mut self, shift1: f64, shift2: f64) -> Self {
         self.shift1 = shift1;
         self.shift2 = shift2;
-        self.cache = FftSplineCache::default();
         self
     }
 
     pub fn with_norm_domain(mut self, lo: f64, hi: f64) -> Self {
         self.norm_domain = Some((lo, hi));
-        self.cache = FftSplineCache::default();
         self
     }
 
@@ -1018,55 +1067,6 @@ impl FftConvPdf {
         }
     }
 
-    /// Evaluate a child PDF (and optional parameter gradient) at coordinate `xv` on `self.obs_idx`.
-    /// For composite children (`prep = Some(prepared)`), uses the precomputed `PreparedPdf` so
-    /// child normalizations are computed ONCE instead of at every FFT grid knot.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn eval_child_point_and_grad(
-        child: &Pdf,
-        prep: Option<&PreparedPdf<'_>>,
-        obs_idx: usize,
-        x_buf: &mut [f64],
-        xv: f64,
-        params: &[f64],
-        active_child: &[usize],
-        scratch: &mut PreparedScratch,
-        grad_scratch: &mut [f64],
-    ) -> f64 {
-        x_buf[obs_idx] = xv;
-        if grad_scratch.is_empty() {
-            let v = match prep {
-                Some(p) => p.eval(x_buf, scratch).unwrap_or(0.0),
-                None => child.eval_unnorm(x_buf, params),
-            };
-            return if v.is_finite() && v > 0.0 { v } else { 0.0 };
-        }
-        for &idx in active_child {
-            grad_scratch[idx] = 0.0;
-        }
-        let v = match prep {
-            Some(p) => match p.eval_scaled_and_accum_grad(x_buf, 1.0, scratch, grad_scratch) {
-                Ok(val) => val,
-                Err(_) => {
-                    for &idx in active_child {
-                        grad_scratch[idx] = 0.0;
-                    }
-                    0.0
-                }
-            },
-            None => child.eval_unnorm_and_grad(x_buf, params, grad_scratch),
-        };
-        if v.is_finite() && v > 0.0 {
-            v
-        } else {
-            for &idx in active_child {
-                grad_scratch[idx] = 0.0;
-            }
-            0.0
-        }
-    }
-
     /// Build the normalized convolved cubic spline and (when `need_grad == true`) exact analytic
     /// child-derivative convolution splines (`PDF-11`): computes `FFT(f)` and `FFT(g)` ONCE, and
     /// for each active parameter computes `IFFT(FFT(df/dp) * G)` / `IFFT(F * FFT(dg/dp))` instead
@@ -1088,12 +1088,8 @@ impl FftConvPdf {
         }
 
         let n_params = params.len();
-        let active: Vec<usize> = active_params
-            .iter()
-            .copied()
-            .filter(|&idx| idx < n_params)
-            .collect();
-        for &idx in &active {
+        let known_params = || active_params.iter().filter(|&&idx| idx < n_params);
+        for &idx in known_params() {
             if !params[idx].is_finite() {
                 return Err(format!(
                     "FftConvPdf parameter {idx} is non-finite: {}",
@@ -1110,195 +1106,67 @@ impl FftConvPdf {
         let width = b_buf - a_buf;
         let dx = width / (n as f64);
 
-        let max_obs = self.obs_idx.max(
-            self.conditioning_obs_indices()
-                .into_iter()
-                .max()
-                .unwrap_or(0),
-        ) + 1;
-        let mut x_buf = vec![0.0_f64; max_obs];
-        for (i, &v) in cond_x.iter().enumerate().take(max_obs) {
-            x_buf[i] = v;
+        let last_cond_obs = self.conditioning_obs_indices().last().copied();
+        let n_obs = self.obs_idx.max(last_cond_obs.unwrap_or(0)) + 1;
+        let mut x = vec![0.0_f64; n_obs];
+        for (slot, &v) in x.iter_mut().zip(cond_x) {
+            *slot = v;
         }
-
-        let mut phys_dom = vec![(0.0, 1.0); max_obs];
-        phys_dom[self.obs_idx] = (lo, hi);
-        let mut res_dom = vec![(0.0, 1.0); max_obs];
-        res_dom[self.obs_idx] = (-0.5 * width, 0.5 * width);
-
-        let phys_use_norm = !self.physics.has_constant_norm(max_obs);
-        let res_use_norm = !self.resolution.has_constant_norm(max_obs);
-
-        let want_grad = need_grad && !active.is_empty();
-        let prep_phys = if phys_use_norm {
-            Some(self.physics.prepare(&phys_dom, params, want_grad)?)
-        } else {
-            None
+        let domain_with = |range: (f64, f64)| {
+            let mut domain = vec![(0.0, 1.0); n_obs];
+            domain[self.obs_idx] = range;
+            domain
         };
-        let prep_res = if res_use_norm {
-            Some(self.resolution.prepare(&res_dom, params, want_grad)?)
-        } else {
-            None
-        };
-        let mut prep_scratch = PreparedScratch::new(n_params);
-        let phys_active: Vec<usize> = if want_grad {
-            let mut p = self.physics.active_params();
-            p.retain(|&idx| idx < n_params);
-            p
-        } else {
-            Vec::new()
-        };
-        let res_active: Vec<usize> = if want_grad {
-            let mut r = self.resolution.active_params();
-            r.retain(|&idx| idx < n_params);
-            r
-        } else {
-            Vec::new()
-        };
-
-        let mut g_scratch = zeros_if(want_grad, n_params);
 
         // 1. Sample physics PDF (and its active derivatives in one pass) on t_j = a_buf + j * dx - shift1.
-        let mut f_buf = vec![Complex::default(); n];
-        let mut df_grids: Vec<Vec<f64>> = if want_grad && !phys_active.is_empty() {
-            vec![vec![0.0_f64; n]; phys_active.len()]
-        } else {
-            Vec::new()
-        };
-        for (j, slot) in f_buf.iter_mut().enumerate() {
+        let phys_dom = domain_with((lo, hi));
+        let mut sampler = FactorSampler::new(
+            &self.physics,
+            self.obs_idx,
+            x.clone(),
+            &phys_dom,
+            params,
+            need_grad,
+        )?;
+        let mut physics = sampler.sample(n, |j| {
             let t = a_buf + (j as f64) * dx - self.shift1;
-            let t_mapped = self.buffer_strategy.map_coord(t, lo, hi);
-            let gs_slice: &mut [f64] = if df_grids.is_empty() {
-                &mut []
-            } else {
-                &mut g_scratch
-            };
-            let v = Self::eval_child_point_and_grad(
-                &self.physics,
-                prep_phys.as_ref(),
-                self.obs_idx,
-                &mut x_buf,
-                t_mapped,
-                params,
-                &phys_active,
-                &mut prep_scratch,
-                gs_slice,
-            );
-            *slot = Complex::from_real(v);
-            if !df_grids.is_empty() {
-                for (s_idx, &pidx) in phys_active.iter().enumerate() {
-                    let dv = g_scratch[pidx];
-                    df_grids[s_idx][j] = if dv.is_finite() { dv } else { 0.0 };
-                }
-            }
-        }
+            self.buffer_strategy.map_coord(t, lo, hi)
+        });
 
         // 2. Sample resolution PDF (and its active derivatives in one pass) wrapped around zero.
+        let res_dom = domain_with((-0.5 * width, 0.5 * width));
+        let mut sampler = FactorSampler::new(
+            &self.resolution,
+            self.obs_idx,
+            x,
+            &res_dom,
+            params,
+            need_grad,
+        )?;
         let half = n >> 1;
-        let mut g_buf = vec![Complex::default(); n];
-        let mut dg_grids: Vec<Vec<f64>> = if want_grad && !res_active.is_empty() {
-            vec![vec![0.0_f64; n]; res_active.len()]
-        } else {
-            Vec::new()
-        };
-        let mut g_scratch_2 = if !dg_grids.is_empty() {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
-        for (k, slot) in g_buf.iter_mut().enumerate() {
-            let gs_slice: &mut [f64] = if dg_grids.is_empty() {
-                &mut []
+        let at_offset = |offset: f64| offset * dx - self.shift2;
+        let mut resolution = sampler.sample(n, |k| {
+            at_offset(if k <= half {
+                k as f64
             } else {
-                &mut g_scratch
-            };
-            if k < half {
-                let u = (k as f64) * dx - self.shift2;
-                let v = Self::eval_child_point_and_grad(
-                    &self.resolution,
-                    prep_res.as_ref(),
-                    self.obs_idx,
-                    &mut x_buf,
-                    u,
-                    params,
-                    &res_active,
-                    &mut prep_scratch,
-                    gs_slice,
-                );
-                *slot = Complex::from_real(v);
-                if !dg_grids.is_empty() {
-                    for (s_idx, &pidx) in res_active.iter().enumerate() {
-                        let dv = g_scratch[pidx];
-                        dg_grids[s_idx][k] = if dv.is_finite() { dv } else { 0.0 };
-                    }
-                }
-            } else if k == half {
-                let vp = Self::eval_child_point_and_grad(
-                    &self.resolution,
-                    prep_res.as_ref(),
-                    self.obs_idx,
-                    &mut x_buf,
-                    (half as f64) * dx - self.shift2,
-                    params,
-                    &res_active,
-                    &mut prep_scratch,
-                    gs_slice,
-                );
-                let gs2_slice: &mut [f64] = if dg_grids.is_empty() {
-                    &mut []
-                } else {
-                    &mut g_scratch_2
-                };
-                let vm = Self::eval_child_point_and_grad(
-                    &self.resolution,
-                    prep_res.as_ref(),
-                    self.obs_idx,
-                    &mut x_buf,
-                    -(half as f64) * dx - self.shift2,
-                    params,
-                    &res_active,
-                    &mut prep_scratch,
-                    gs2_slice,
-                );
-                *slot = Complex::from_real(0.5 * (vp + vm));
-                if !dg_grids.is_empty() {
-                    for (s_idx, &pidx) in res_active.iter().enumerate() {
-                        let dv = 0.5 * (g_scratch[pidx] + g_scratch_2[pidx]);
-                        dg_grids[s_idx][k] = if dv.is_finite() { dv } else { 0.0 };
-                    }
-                }
-            } else {
-                let u = ((k as isize - n as isize) as f64) * dx - self.shift2;
-                let v = Self::eval_child_point_and_grad(
-                    &self.resolution,
-                    prep_res.as_ref(),
-                    self.obs_idx,
-                    &mut x_buf,
-                    u,
-                    params,
-                    &res_active,
-                    &mut prep_scratch,
-                    gs_slice,
-                );
-                *slot = Complex::from_real(v);
-                if !dg_grids.is_empty() {
-                    for (s_idx, &pidx) in res_active.iter().enumerate() {
-                        let dv = g_scratch[pidx];
-                        dg_grids[s_idx][k] = if dv.is_finite() { dv } else { 0.0 };
-                    }
-                }
-            }
+                k as f64 - n as f64
+            })
+        });
+        // The knot half a period away is reached from both sides.
+        let from_below = sampler.eval(at_offset(-(half as f64)));
+        let density = &mut resolution.density[half].re;
+        *density = 0.5 * (*density + from_below);
+        for (grid, &idx) in resolution.derivs.iter_mut().zip(&resolution.active) {
+            grid[half] = 0.5 * (grid[half] + sampler.grad[idx]);
         }
 
         // 3. Forward FFTs of physics and resolution ONCE.
-        fft_radix2(&mut f_buf)?;
-        fft_radix2(&mut g_buf)?;
+        fft_radix2(&mut physics.density)?;
+        fft_radix2(&mut resolution.density)?;
 
         // 4. Base circular convolution via pointwise product -> IFFT.
-        let mut work = vec![Complex::default(); n];
-        for i in 0..n {
-            work[i] = f_buf[i] * g_buf[i];
-        }
+        let spectra = physics.density.iter().zip(&resolution.density);
+        let mut work: Vec<Complex> = spectra.map(|(&f, &g)| f * g).collect();
         ifft_radix2(&mut work)?;
 
         let i_lo_raw = ((lo - a_buf) / dx).floor() as isize;
@@ -1312,94 +1180,47 @@ impl FftConvPdf {
             (0usize, n + 1, true)
         };
 
-        let mut ys = Vec::with_capacity(n_knots);
-        let mut pos_mask = Vec::with_capacity(n_knots);
-        for m in 0..n_knots {
+        let knot_value = |convolution: &[Complex], m: usize| {
             let idx = if periodic_end { m % n } else { start_idx + m };
-            let r = work[idx].re * dx;
-            if r.is_finite() && r > 0.0 {
-                ys.push(r);
-                pos_mask.push(true);
-            } else {
-                ys.push(0.0);
-                pos_mask.push(false);
-            }
-        }
+            finite_or_zero(convolution[idx].re * dx)
+        };
+        let ys: Vec<f64> = (0..n_knots)
+            .map(|m| knot_value(&work, m).max(0.0))
+            .collect();
 
         let x0 = a_buf + (start_idx as f64) * dx;
         let (spline, raw_norm) = UniformCubicSpline::build_normalized(x0, dx, &ys, lo, hi)?;
 
         // 5. Analytic child-derivative convolutions (PDF-11): 1 forward + 1 inverse FFT per child
         //    dependency instead of 2 full 3-FFT finite-difference convolutions.
-        let grad_splines = if need_grad {
-            let mut out = Vec::with_capacity(active.len());
-            let mut aux_buf: Vec<Complex> = Vec::new();
-            let mut dys = vec![0.0_f64; n_knots];
-
-            for &pidx in &active {
-                let p_slot = phys_active.binary_search(&pidx).ok();
-                let r_slot = res_active.binary_search(&pidx).ok();
-                match (p_slot, r_slot) {
-                    (Some(ps), None) => {
-                        let grid = &df_grids[ps];
-                        for i in 0..n {
-                            work[i] = Complex::from_real(grid[i]);
-                        }
-                        fft_radix2(&mut work)?;
-                        for i in 0..n {
-                            work[i] = work[i] * g_buf[i];
-                        }
-                        ifft_radix2(&mut work)?;
-                    }
-                    (None, Some(rs)) => {
-                        let grid = &dg_grids[rs];
-                        for i in 0..n {
-                            work[i] = Complex::from_real(grid[i]);
-                        }
-                        fft_radix2(&mut work)?;
-                        for i in 0..n {
-                            work[i] = f_buf[i] * work[i];
-                        }
-                        ifft_radix2(&mut work)?;
-                    }
-                    (Some(ps), Some(rs)) => {
-                        if aux_buf.len() != n {
-                            aux_buf.resize(n, Complex::default());
-                        }
-                        let pgrid = &df_grids[ps];
-                        let rgrid = &dg_grids[rs];
-                        for i in 0..n {
-                            work[i] = Complex::from_real(pgrid[i]);
-                            aux_buf[i] = Complex::from_real(rgrid[i]);
-                        }
-                        fft_radix2(&mut work)?;
-                        fft_radix2(&mut aux_buf)?;
-                        for i in 0..n {
-                            work[i] = work[i] * g_buf[i] + f_buf[i] * aux_buf[i];
-                        }
-                        ifft_radix2(&mut work)?;
-                    }
-                    (None, None) => continue,
+        let mut convolved_deriv = |param_idx: usize| -> Result<ParamGradSpline, String> {
+            let mut total = vec![Complex::default(); n];
+            for (factor, other) in [(&physics, &resolution), (&resolution, &physics)] {
+                let Ok(slot) = factor.active.binary_search(&param_idx) else {
+                    continue;
+                };
+                for (dst, &deriv) in work.iter_mut().zip(&factor.derivs[slot]) {
+                    *dst = Complex::from_real(finite_or_zero(deriv));
                 }
-
-                for m in 0..n_knots {
-                    if pos_mask[m] {
-                        let idx = if periodic_end { m % n } else { start_idx + m };
-                        let dr = work[idx].re * dx;
-                        dys[m] = if dr.is_finite() { dr } else { 0.0 };
-                    } else {
-                        dys[m] = 0.0;
-                    }
+                fft_radix2(&mut work)?;
+                for ((dst, &deriv), &spectrum) in total.iter_mut().zip(&work).zip(&other.density) {
+                    *dst = *dst + deriv * spectrum;
                 }
-                let deriv = UniformCubicSpline::build_normalized_deriv(
-                    x0, dx, &dys, lo, hi, raw_norm, &spline,
-                )?;
-                out.push(ParamGradSpline {
-                    param_idx: pidx,
-                    deriv,
-                });
             }
-            Some(out)
+            ifft_radix2(&mut total)?;
+            let dys: Vec<f64> = ys
+                .iter()
+                .enumerate()
+                .map(|(m, &y)| if y > 0.0 { knot_value(&total, m) } else { 0.0 })
+                .collect();
+            Ok(ParamGradSpline {
+                param_idx,
+                deriv: UniformCubicSpline::build_normalized_deriv(&dys, raw_norm, &spline)?,
+            })
+        };
+        let grad_splines = if need_grad {
+            let derivs = known_params().map(|&idx| convolved_deriv(idx));
+            Some(derivs.collect::<Result<_, _>>()?)
         } else {
             None
         };
@@ -1426,44 +1247,17 @@ impl FftConvPdf {
         let key = self.make_key(lo, hi, &active, &cond_obs, cond_x, params);
 
         // Fast path: shared read lock hit (zero contention across Rayon threads).
-        {
-            let guard = match self.cache.inner.read() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if let Some(ref entry) = *guard {
-                if entry.key == key && (!need_grad || entry.grad_splines.is_some()) {
-                    return Ok(Arc::clone(entry));
-                }
+        if let Some(entry) = self.cache.get() {
+            if entry.key == key && (!need_grad || entry.grad_splines.is_some()) {
+                return Ok(entry);
             }
         }
 
         // Slow path: build entry without holding the lock, then populate under a brief write lock.
         let entry =
             Arc::new(self.build_convolved_entry(key, lo, hi, cond_x, params, &active, need_grad)?);
-        let mut guard = match self.cache.inner.write() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        *guard = Some(Arc::clone(&entry));
+        self.cache.set(Arc::clone(&entry));
         Ok(entry)
-    }
-
-    /// Execute `f` with a reference to the cached (or freshly built) `CachedFftEntry`.
-    fn with_cached<T, F>(
-        &self,
-        lo: f64,
-        hi: f64,
-        cond_x: &[f64],
-        params: &[f64],
-        need_grad: bool,
-        f: F,
-    ) -> Result<T, String>
-    where
-        F: FnOnce(&CachedFftEntry) -> Result<T, String>,
-    {
-        let entry = self.ensure_cached_entry(lo, hi, cond_x, params, need_grad)?;
-        f(&entry)
     }
 
     /// Resolve effective normalization domain `(lo, hi)`: prefers `norm_domain` if set, otherwise
@@ -1486,9 +1280,7 @@ impl FftConvPdf {
 
     /// Normalized convolved probability density $p(x; \theta)$ on `domain = (lo, hi)`.
     pub fn density(&self, x: f64, domain: (f64, f64), params: &[f64]) -> Result<f64, String> {
-        self.with_cached(domain.0, domain.1, &[], params, false, |entry| {
-            Ok(entry.spline.eval(x))
-        })
+        self.density_and_grad(x, domain, params, &mut [])
     }
 
     /// Normalized convolved probability density $p(x; \theta)$ and analytic child-derivative
@@ -1501,9 +1293,8 @@ impl FftConvPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let want_grad = !grad_out.is_empty();
-        self.with_cached(domain.0, domain.1, &[], params, want_grad, |entry| {
-            Ok(entry.eval_scaled_and_accum_grad(x, 1.0, grad_out))
-        })
+        let entry = self.ensure_cached_entry(domain.0, domain.1, &[], params, want_grad)?;
+        Ok(entry.eval_scaled_and_accum_grad(x, 1.0, grad_out))
     }
 
     /// Log normalized convolved density $\ln p(x; \theta)$ and gradient $\nabla_\theta \ln p(x; \theta)$
@@ -1546,9 +1337,8 @@ impl FftConvPdf {
         if b <= a {
             return Ok(0.0);
         }
-        self.with_cached(domain.0, domain.1, &[], params, false, |entry| {
-            Ok(entry.spline.integral(a, b))
-        })
+        let entry = self.ensure_cached_entry(domain.0, domain.1, &[], params, false)?;
+        Ok(entry.spline.integral(a, b))
     }
 
     // ------------------------------------------------------------------------
@@ -1574,9 +1364,8 @@ impl FftConvPdf {
             return Ok(0.0);
         }
         let want_grad = !grad_out.is_empty();
-        self.with_cached(lo, hi, x, params, want_grad, |entry| {
-            Ok(entry.eval_scaled_and_accum_grad(xv, 1.0, grad_out))
-        })
+        let entry = self.ensure_cached_entry(lo, hi, x, params, want_grad)?;
+        Ok(entry.eval_scaled_and_accum_grad(xv, 1.0, grad_out))
     }
 
     /// Fallback unnormalized evaluation requiring `norm_domain` to be set.
@@ -1606,19 +1395,11 @@ impl FftConvPdf {
         let full_domain = (a - nlo).abs() <= 1e-12 * (1.0 + nlo.abs())
             && (b - nhi).abs() <= 1e-12 * (1.0 + nhi.abs());
         let want_grad = !grad_out.is_empty() && !full_domain;
-        self.with_cached(nlo, nhi, cond_x, params, want_grad, |entry| {
-            let val = entry.spline.integral(a, b);
-            if want_grad {
-                if let Some(ref gsplines) = entry.grad_splines {
-                    for gs in gsplines {
-                        if let Some(slot) = grad_out.get_mut(gs.param_idx) {
-                            *slot += gs.deriv.integral_signed(a, b);
-                        }
-                    }
-                }
-            }
-            Ok(val)
-        })
+        let entry = self.ensure_cached_entry(nlo, nhi, cond_x, params, want_grad)?;
+        if want_grad {
+            entry.accum_grad(grad_out, |deriv| deriv.integral_signed(a, b));
+        }
+        Ok(entry.spline.integral(a, b))
     }
 
     /// Evaluate the exact normalized convolved density on `domain[self.obs_idx]` and accumulate
@@ -1636,9 +1417,8 @@ impl FftConvPdf {
         }
         let (lo, hi) = domain_1d(domain, self.obs_idx)?;
         let want_grad = !grad_out.is_empty();
-        self.with_cached(lo, hi, x, params, want_grad, |entry| {
-            Ok(entry.eval_scaled_and_accum_grad(xv, 1.0, grad_out))
-        })
+        let entry = self.ensure_cached_entry(lo, hi, x, params, want_grad)?;
+        Ok(entry.eval_scaled_and_accum_grad(xv, 1.0, grad_out))
     }
 
     /// Exact normalized per-bin probabilities and analytic parameter Jacobians over
@@ -1655,26 +1435,13 @@ impl FftConvPdf {
         let lo = edges[0];
         let hi = edges[n_bins];
         let n_params = params.len();
-        self.with_cached(lo, hi, &[], params, n_params > 0, |entry| {
-            let mut probs = Vec::with_capacity(n_bins);
-            let mut grads = Vec::with_capacity(n_bins);
-            for b in 0..n_bins {
-                let a = edges[b];
-                let c = edges[b + 1];
-                let pb = entry.spline.integral(a, c);
-                let mut gb = vec![0.0_f64; n_params];
-                if let Some(ref gsplines) = entry.grad_splines {
-                    for gs in gsplines {
-                        if gs.param_idx < n_params {
-                            gb[gs.param_idx] += gs.deriv.integral_signed(a, c);
-                        }
-                    }
-                }
-                probs.push(pb);
-                grads.push(gb);
-            }
-            Ok((probs, grads))
-        })
+        let entry = self.ensure_cached_entry(lo, hi, &[], params, n_params > 0)?;
+        let bins = edges.windows(2).map(|bin| {
+            let mut grad = vec![0.0_f64; n_params];
+            entry.accum_grad(&mut grad, |deriv| deriv.integral_signed(bin[0], bin[1]));
+            (entry.spline.integral(bin[0], bin[1]), grad)
+        });
+        Ok(bins.unzip())
     }
 
     /// Exact inverse-CDF sampling from the convolved spline on `[lo, hi]`.
@@ -1687,9 +1454,8 @@ impl FftConvPdf {
         n: usize,
         rng: &mut Rng,
     ) -> Result<Vec<f64>, String> {
-        self.with_cached(lo, hi, cond_x, params, false, |entry| {
-            entry.spline.sample_range(lo, hi, n, rng)
-        })
+        let entry = self.ensure_cached_entry(lo, hi, cond_x, params, false)?;
+        entry.spline.sample_range(lo, hi, n, rng)
     }
 
     /// Combine physics peak centres with $\sqrt{\sigma_{\rm phys}^2 + \sigma_{\rm res}^2}$ so
