@@ -9,6 +9,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::formula::Expr;
 use crate::model::{Model, YieldScale};
 
+use super::builder::NameList;
 use super::{
     channels_of, errors_with_bb, expr_to_string, finite_json_bounds, morph_variations,
     nominal_denominator, own_normalisation, Channel, ExportContext, Sample, PYHF_VERSION,
@@ -333,12 +334,6 @@ fn linear_rate_param_formulas(ctx: &ExportContext<'_>) -> EngineResult<Vec<Optio
     Ok(linear)
 }
 
-fn push_unique_name(names: &mut Vec<String>, name: &str) {
-    if !names.iter().any(|known| known == name) {
-        names.push(name.to_string());
-    }
-}
-
 /// The state of a pyhf export while its samples are written.
 struct PyhfExporter<'a> {
     ctx: &'a ExportContext<'a>,
@@ -349,9 +344,9 @@ struct PyhfExporter<'a> {
     /// The channel and process of each `shapesys`, whose names must be unique.
     shapesys_owner: HashMap<String, (String, String)>,
     // Names for the approximation warnings, in the order of their first use.
-    asymmetric_lnn: Vec<String>,
-    staterror_channels: Vec<String>,
-    interpolated_shapes: Vec<String>,
+    asymmetric_lnn: NameList,
+    staterror_channels: NameList,
+    interpolated_shapes: NameList,
 }
 
 /// A shape variation: its parameter's index and name, and the yields at +1 and -1 sigma.
@@ -371,7 +366,7 @@ impl PyhfExporter<'_> {
         is_asymmetric: bool,
     ) {
         if is_asymmetric {
-            push_unique_name(&mut self.asymmetric_lnn, name);
+            self.asymmetric_lnn.add(name);
         }
         self.push_modifier(modifiers, name, "normsys", json!({ "hi": hi, "lo": lo }));
     }
@@ -577,7 +572,7 @@ impl PyhfExporter<'_> {
             }
             let name = model.names.get(m.param).unwrap_or(&m.name);
             if (m.scale - 1.0).abs() > 1e-9 || t.log {
-                push_unique_name(&mut self.interpolated_shapes, name);
+                self.interpolated_shapes.add(name);
             }
             histosys.push((m.param, name.clone(), hi_data, lo_data));
         }
@@ -641,7 +636,7 @@ impl PyhfExporter<'_> {
         // Merged BB-lite (`autoMCStats` Gaussian regime — approximate in pyhf)
         let bb_errors = errors_with_bb(model, channel, &errors);
         if bb_errors.iter().any(|&error| error > 0.0) {
-            push_unique_name(&mut self.staterror_channels, channel.name);
+            self.staterror_channels.add(channel.name);
             let name = format!("staterror_{}", channel.name);
             self.push_modifier(&mut modifiers, &name, "staterror", json!(bb_errors));
         }
@@ -654,22 +649,22 @@ impl PyhfExporter<'_> {
 
     fn warnings(&self) -> Vec<String> {
         let mut warnings: Vec<String> = Vec::new();
-        if !self.asymmetric_lnn.is_empty() {
+        if !self.asymmetric_lnn.names.is_empty() {
             warnings.push(format!(
                 "pyhf approximation: asymmetric lnN systematic(s) [{}] exported as 'normsys' (pyhf uses code4 polynomial interpolation in |alpha|<1 vs Combine's AsymPow log-normal smoothstep in |theta|<0.5)",
-                self.asymmetric_lnn.join(", ")
+                self.asymmetric_lnn.names.join(", ")
             ));
         }
-        if !self.staterror_channels.is_empty() {
+        if !self.staterror_channels.names.is_empty() {
             warnings.push(format!(
                 "pyhf approximation: Gaussian autoMCStats (Barlow-Beeston-lite) in channel(s) [{}] exported as 'staterror' (pyhf fixes relative MC error at nominal yields whereas Combine recomputes T_b(r) dynamically)",
-                self.staterror_channels.join(", ")
+                self.staterror_channels.names.join(", ")
             ));
         }
-        if !self.interpolated_shapes.is_empty() {
+        if !self.interpolated_shapes.names.is_empty() {
             warnings.push(format!(
                 "pyhf approximation: shape systematic(s) [{}] with non-unit morph scale or log-morphing exported as standard 'histosys' (pyhf uses fixed interpcode region 1.0 and additive morphing)",
-                self.interpolated_shapes.join(", ")
+                self.interpolated_shapes.names.join(", ")
             ));
         }
         warnings
@@ -757,9 +752,9 @@ pub fn export_pyhf_json_with_warnings_typed(model: &Model) -> EngineResult<PyhfE
         linear_formulas: linear_rate_param_formulas(&ctx)?,
         emitted_params: HashSet::from([model.poi.clone()]),
         shapesys_owner: HashMap::new(),
-        asymmetric_lnn: Vec::new(),
-        staterror_channels: Vec::new(),
-        interpolated_shapes: Vec::new(),
+        asymmetric_lnn: NameList::default(),
+        staterror_channels: NameList::default(),
+        interpolated_shapes: NameList::default(),
     };
     let mut channels: Vec<Value> = Vec::new();
     let mut observations: Vec<Value> = Vec::new();

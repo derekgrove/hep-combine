@@ -26,7 +26,7 @@ use std::fmt;
 
 use serde_json::{json, Map, Value};
 
-use crate::datacard::{AutoMcStats, Datacard, Effect, Gamma, LogNormal, Param, RateParam};
+use crate::datacard::{Datacard, Effect, Gamma, LogNormal, Param, RateParam};
 use crate::error::{EngineError, EngineResult};
 use crate::formula::Expr;
 use crate::model::{CellStat, Model, Morph, Template, TemplateMode, YieldScale};
@@ -2215,10 +2215,10 @@ pub fn datacard_to_hs3(card: &Datacard, mass: &str, name: &str) -> Result<String
 ///
 /// Preserves bins, observations, processes, yields, signal designations, `lnN` (`normsys`),
 /// `rateParam` (`normfactor`/`shapefactor`/`lumi`), Gaussian `param` constraints, `gmN`
-/// (`shapesys`), `autoMCStats` declarations (`staterror`), and `constants` (`fixed`).
+/// (`shapesys`), and `constants` (`fixed`).
 ///
-/// For `pyhf` workspaces with `histosys` or `staterror` modifiers (which require in-memory
-/// histogram templates / MC errors beyond plain counting text cards), use [`import_pyhf_json`]
+/// Refuses `pyhf` workspaces with `histosys` or `staterror` modifiers (which require in-memory
+/// histogram templates / MC errors beyond plain counting text cards): use [`import_pyhf_json`]
 /// directly to obtain the exact full [`Model`].
 pub fn pyhf_to_datacard(json_str: &str) -> Result<Datacard, String> {
     let model = import_pyhf_json(json_str)?;
@@ -2238,161 +2238,115 @@ pub fn pyhf_to_datacard(json_str: &str) -> Result<Datacard, String> {
                 .into(),
         );
     }
-    let (nom_shapes, _) = nominal_template_shapes(&model);
-
-    let rates: Vec<f64> = (0..model.cells.len())
-        .map(|c| model.rate[c] * nom_shapes[c])
-        .collect();
-
-    let mut signals: HashSet<String> = HashSet::new();
-    for (c, (_, proc_name)) in model.cells.iter().enumerate() {
-        if model.is_signal[c] {
-            signals.insert(proc_name.clone());
-        }
-    }
+    let is_signal_cell = |&(cell, _): &(usize, &(String, String))| model.is_signal[cell];
+    let signal_cells = model.cells.iter().enumerate().filter(is_signal_cell);
+    let signals: HashSet<String> = signal_cells.map(|(_, (_, name))| name.clone()).collect();
 
     // Assign Combine process IDs: <= 0 for signals (0, -1, ...), >= 1 for backgrounds (1, 2, ...)
-    let mut proc_id_map: HashMap<String, i64> = HashMap::new();
-    let mut next_sig_id: i64 = 0;
-    let mut next_bkg_id: i64 = 1;
+    let mut id_of_process: HashMap<&str, i64> = HashMap::new();
+    let (mut next_signal_id, mut next_background_id) = (0, 1);
     let mut process_ids: Vec<i64> = Vec::with_capacity(model.cells.len());
-    for (_, proc_name) in &model.cells {
-        let id = *proc_id_map.entry(proc_name.clone()).or_insert_with(|| {
-            if signals.contains(proc_name) {
-                let v = next_sig_id;
-                next_sig_id -= 1;
-                v
+    for (_, process) in &model.cells {
+        let id = *id_of_process.entry(process).or_insert_with(|| {
+            let (next_id, step) = if signals.contains(process) {
+                (&mut next_signal_id, -1)
             } else {
-                let v = next_bkg_id;
-                next_bkg_id += 1;
-                v
-            }
+                (&mut next_background_id, 1)
+            };
+            let id = *next_id;
+            *next_id += step;
+            id
         });
         process_ids.push(id);
     }
 
     let mut systematics: Vec<String> = Vec::new();
     let mut first_kinds: Vec<String> = Vec::new();
+    let mut add_systematic = |name: &str, kind: &str| {
+        systematics.push(name.to_string());
+        first_kinds.push(kind.to_string());
+    };
 
     // 1. Log-normal systematics (`normsys`)
     let mut lognormals: Vec<LogNormal> = Vec::new();
-    for (k, name) in model.lnn_names.iter().enumerate() {
-        let col = &model.lnn[k];
+    for (k, (name, col)) in model.lnn_names.iter().zip(&model.lnn).enumerate() {
         if col.cells.is_empty() {
             continue;
         }
-        let effects: Vec<Effect> = col
+        let kappas = col.log_hi.iter().zip(&col.log_lo);
+        let effects = col
             .cells
             .iter()
-            .enumerate()
-            .map(|(i, &c)| Effect {
-                cell: c as usize,
-                kappa_down: (-col.log_lo[i]).exp(),
-                kappa_up: col.log_hi[i].exp(),
-            })
-            .collect();
+            .zip(kappas)
+            .map(|(&cell, (hi, lo))| Effect {
+                cell: cell as usize,
+                kappa_down: (-lo).exp(),
+                kappa_up: hi.exp(),
+            });
         let flat = model.is_flat(k);
         lognormals.push(LogNormal {
             name: name.clone(),
-            effects,
+            effects: effects.collect(),
             flat,
         });
-        systematics.push(name.clone());
-        first_kinds.push(if flat { "lnU" } else { "lnN" }.to_string());
+        add_systematic(name, if flat { "lnU" } else { "lnN" });
     }
 
     // 2. Rate parameters & Gaussian constraints (`normfactor`, `shapefactor`, `lumi`)
     let mut rate_params: Vec<RateParam> = Vec::new();
     let mut params: Vec<Param> = Vec::new();
-    for (j, rp_name) in model.rp_names.iter().enumerate() {
-        let p_idx = model.n_lnn + j;
-        let targets: Vec<(String, String)> = model.rate_param_cells[j]
-            .iter()
-            .map(|&c| {
-                (
-                    model.bins[model.cell_bin[c]].clone(),
-                    model.cells[c].1.clone(),
-                )
-            })
-            .collect();
-        let (lo, hi) = model.bounds[p_idx];
-        let bounds = if lo.is_finite() || hi.is_finite() {
-            Some((lo, hi))
-        } else {
-            None
+    for (j, name) in model.rp_names.iter().enumerate() {
+        let index = model.n_lnn + j;
+        let bin_and_process = |&cell: &usize| {
+            let bin = model.bins[model.cell_bin[cell]].clone();
+            (bin, model.cells[cell].1.clone())
         };
+        let (lo, hi) = model.bounds[index];
+        let bounds = (lo.is_finite() || hi.is_finite()).then_some((lo, hi));
         rate_params.push(RateParam {
-            name: rp_name.clone(),
-            targets,
-            initial: model.initial[p_idx],
+            name: name.clone(),
+            targets: model.rate_param_cells[j]
+                .iter()
+                .map(bin_and_process)
+                .collect(),
+            initial: model.initial[index],
             bounds,
         });
-        if let Some(c) = model.constraints.iter().find(|c| c.index == p_idx) {
+        if let Some(c) = model.constraints.iter().find(|c| c.index == index) {
             params.push(Param {
-                name: rp_name.clone(),
+                name: name.clone(),
                 mean: c.mean,
                 sigma_down: c.sigma_down,
                 sigma_up: c.sigma_up,
                 range: bounds,
             });
-            systematics.push(rp_name.clone());
-            first_kinds.push("param".to_string());
+            add_systematic(name, "param");
         }
     }
 
     // 3. Poisson MC-stat / shapesys -> gmN
     let mut gammas: Vec<Gamma> = Vec::new();
-    for &p_idx in &model.poisson {
-        let cs_hits: Vec<(usize, f64)> = model
-            .cell_stats
-            .iter()
-            .filter_map(|cs| {
-                if cs.param == p_idx {
-                    cs.poisson.map(|n_eff| (cs.cell, n_eff))
-                } else {
-                    None
-                }
-            })
+    for &index in &model.poisson {
+        let stats = model.cell_stats.iter().filter(|stat| stat.param == index);
+        let counts: Vec<(usize, f64)> = stats
+            .filter_map(|stat| Some((stat.cell, stat.poisson?)))
             .collect();
-        if cs_hits.is_empty() {
+        let Some(&(_, n)) = counts.first().filter(|(_, n)| *n > 0.0) else {
             continue;
-        }
-        let n_eff = cs_hits[0].1;
-        if n_eff <= 0.0 {
-            continue;
-        }
-        let alphas: Vec<(usize, f64)> = cs_hits
-            .iter()
-            .map(|&(cell, _)| (cell, rates[cell] / n_eff))
-            .collect();
-        let gname = model.names[p_idx].clone();
+        };
+        let name = &model.names[index];
         gammas.push(Gamma {
-            name: gname.clone(),
-            n: n_eff,
-            alphas,
+            name: name.clone(),
+            n,
+            alphas: counts
+                .iter()
+                .map(|&(cell, _)| (cell, model.rate[cell] / n))
+                .collect(),
         });
-        systematics.push(gname);
-        first_kinds.push("gmN".to_string());
+        add_systematic(name, "gmN");
     }
 
-    // 4. Merged BB-lite staterror -> autoMCStats declarations
-    let mut auto_mc_stats: Vec<AutoMcStats> = Vec::new();
-    let mut seen_bb_ch: HashSet<String> = HashSet::new();
-    for (j, &is_bb) in model.bb.iter().enumerate() {
-        if is_bb {
-            let ch = &model.channel_of[j];
-            if seen_bb_ch.insert(ch.clone()) {
-                auto_mc_stats.push(AutoMcStats {
-                    channel: ch.clone(),
-                    threshold: 0.0,
-                    include_signal: true,
-                    hist_mode: 1,
-                });
-            }
-        }
-    }
-
-    // 5. Fixed/constant parameters
+    // 4. Fixed/constant parameters
     let constants: Vec<String> = model
         .constant
         .iter()
@@ -2404,13 +2358,13 @@ pub fn pyhf_to_datacard(json_str: &str) -> Result<Datacard, String> {
         bins: model.structure.bins.clone(),
         observation: model.n_obs,
         cells: model.structure.cells.clone(),
-        rates,
+        rates: model.structure.rate.clone(),
         signals,
         shapes: Vec::new(),
         lognormals,
         rate_params,
         params,
-        auto_mc_stats,
+        auto_mc_stats: Vec::new(),
         gammas,
         shape_systs: Vec::new(),
         formulas: Vec::new(),
