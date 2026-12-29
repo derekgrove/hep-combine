@@ -1,7 +1,9 @@
 //! TOML, HS3 and pyhf models.
 
 use hep_combine::datacard;
-use hep_combine::hs3::{import_model_from_hs3_json, import_pyhf_json, model_to_hs3, model_to_pyhf};
+use hep_combine::hs3::{
+    apply_pyhf_patch, import_model_from_hs3_json, import_pyhf_json, model_to_hs3, model_to_pyhf,
+};
 use hep_combine::model::Model;
 use hep_combine::workspace::declarative::export_declarative_toml;
 use hep_combine::workspace::{export_hs3_json, parse_declarative_toml, parse_hs3_json};
@@ -487,6 +489,32 @@ fn hs3_channel_named_like_a_bin() {
     });
     let model = import_model_from_hs3_json(&doc.to_string()).unwrap();
     assert_eq!(model.cell_bin, [0, 1, 2]);
+}
+
+#[test]
+fn json_patch_edge_cases() {
+    let base = r#"{"a": [1, 2.0, 3], "b": {"x~y/z": 1}}"#;
+    let apply = |patch: Value| apply_pyhf_patch(base, &patch.to_string());
+    // RFC 6902 compares numbers by value.
+    apply(json!([{ "op": "test", "path": "/a", "value": [1.0, 2, 3.0] }])).unwrap();
+    apply(json!([{ "op": "test", "path": "/b/x~0y~1z", "value": 1 }])).unwrap();
+    let doc = apply(json!([{ "op": "add", "path": "/a/3", "value": 4 }])).unwrap();
+    let doc: Value = serde_json::from_str(&doc).unwrap();
+    assert_eq!(doc["a"], json!([1, 2.0, 3, 4]));
+    for patch in [
+        json!([{ "op": "add", "path": "/a/4", "value": 4 }]),
+        json!([{ "op": "remove", "path": "/a/-" }]),
+        json!([{ "op": "remove", "path": "" }]),
+        json!([{ "op": "replace", "path": "/a/01", "value": 0 }]),
+        json!([{ "op": "test", "path": "/a/0", "value": "1" }]),
+        json!([{ "op": "move", "from": "/b", "path": "/b/c" }]),
+        json!([{ "op": "copy", "path": "/c" }]),
+        json!(["add"]),
+        json!({ "patches": [] }),
+        json!(3),
+    ] {
+        assert!(apply(patch.clone()).is_err(), "{patch}");
+    }
 }
 
 /// A workspace whose sample has no events in a bin gives finite numbers in both directions.

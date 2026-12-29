@@ -156,6 +156,23 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
 fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
     for (i, op_val) in ops.iter().enumerate() {
         if !op_val.is_object() {
+            /// Equality as RFC 6902 defines it: numbers are compared by value, so that `1` equals `1.0`.
+            fn is_equal(a: &Value, b: &Value) -> bool {
+                match (a, b) {
+                    (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
+                        x.as_f64() == y.as_f64()
+                    }
+                    (Value::Array(a), Value::Array(b)) => {
+                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| is_equal(a, b))
+                    }
+                    (Value::Object(a), Value::Object(b)) => {
+                        let has_equal = |(key, a)| b.get(key).is_some_and(|b| is_equal(a, b));
+                        a.len() == b.len() && a.iter().all(has_equal)
+                    }
+                    _ => a == b,
+                }
+            }
+
             return Err(format!("apply_pyhf_patch: op[{i}] must be a JSON object"));
         }
         let text = |key: &str| op_val[key].as_str();
@@ -183,7 +200,7 @@ fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
             "test" => {
                 let expected = value()?;
                 let tokens = decode_json_pointer(path)?;
-                if pointer_get(doc, &tokens)? != expected {
+                if !is_equal(pointer_get(doc, &tokens)?, expected) {
                     return Err(format!("apply_pyhf_patch: op[{i}] test failed at '{path}'"));
                 }
             }
