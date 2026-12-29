@@ -5535,7 +5535,7 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         Sample(usize, GroupKey, usize),
         Diagram(usize, usize),
     }
-    let mut sample_groups: [BTreeMap<GroupKey, Vec<Vec<f64>>>; 2] = Default::default();
+    let mut sample_groups: [BTreeMap<GroupKey, Vec<(String, Vec<f64>)>>; 2] = Default::default();
     let mut diagram_groups: [HashSet<GroupKey>; 2] = Default::default();
     let mut templates: Vec<Option<CellTemplate>> = Vec::with_capacity(b.model.cells.len());
     for i in 0..b.model.cells.len() {
@@ -5560,17 +5560,22 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         let group = (channel, hh_final_state_suffix(&process, is_explicit));
         templates.push(Some(match template {
             HhTemplate::Sample(m, point) => {
-                let points = sample_groups[m].entry(group.clone()).or_default();
-                if points.iter().any(|p| same_hh_point(p, &point)) {
-                    return Err(format!(
-                        "HHModel ({}): duplicate {} benchmark coupling point ({}) at process '{process}'",
-                        modes[m].group_label(&group),
-                        modes[m].name,
-                        modes[m].describe(&point)
-                    ));
+                let group_samples = sample_groups[m].entry(group.clone()).or_default();
+                // The bins of a shape card repeat the process: they share its column
+                let known = group_samples.iter().position(|(p, _)| *p == process);
+                let column = known.unwrap_or(group_samples.len());
+                if known.is_none() {
+                    if group_samples.iter().any(|(_, p)| same_hh_point(p, &point)) {
+                        return Err(format!(
+                            "HHModel ({}): duplicate {} benchmark coupling point ({}) at process '{process}'",
+                            modes[m].group_label(&group),
+                            modes[m].name,
+                            modes[m].describe(&point)
+                        ));
+                    }
+                    group_samples.push((process, point));
                 }
-                points.push(point);
-                CellTemplate::Sample(m, group, points.len() - 1)
+                CellTemplate::Sample(m, group, column)
             }
             HhTemplate::Diagram(m, term) => {
                 diagram_groups[m].insert(group);
@@ -5600,8 +5605,9 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
     // 2. Invert ggF (3-term) and VBF (6-term) design matrices per `(channel, final_state)` group.
     let mut inverses: [HashMap<GroupKey, (usize, DMatrix<f64>)>; 2] = Default::default();
     for (m, groups) in sample_groups.into_iter().enumerate() {
-        for (number, (group, points)) in groups.into_iter().enumerate() {
+        for (number, (group, group_samples)) in groups.into_iter().enumerate() {
             let label = modes[m].group_label(&group);
+            let points: Vec<Vec<f64>> = group_samples.into_iter().map(|(_, p)| p).collect();
             let inverse = invert_hh_design_matrix(&modes[m], &points, &label)?;
             inverses[m].insert(group, (number, inverse));
         }

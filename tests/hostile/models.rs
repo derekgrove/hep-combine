@@ -1,8 +1,59 @@
 //! Physics models, shapes, transfer factors and simplified likelihoods.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use hep_combine::datacard;
 use hep_combine::model::Model;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec, PhysicsModelSummary};
+use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
+
+/// A directory of its own for one test, removed again when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "hep_combine_hostile_models_{tag}_{}_{n}",
+            std::process::id()
+        );
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn write(&self, file: &str, text: &str) -> PathBuf {
+        let path = self.0.join(file);
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Write `shapes.root` with one histogram of unit-width bins per `(name, contents)`.
+    fn write_shapes(&self, histograms: &[(&str, &[f64])]) {
+        let mut dir = Directory::new();
+        for &(name, contents) in histograms {
+            let edges = (0..=contents.len()).map(|i| i as f64).collect();
+            let histogram = Histogram::new(HistogramClass::TH1D, name, name, Axis::Variable(edges));
+            dir.add_histogram(histogram.with_values(contents)).unwrap();
+        }
+        let path = self.0.join("shapes.root");
+        dir.write_file(&path, &Options::default()).unwrap();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn load(card: &Path) -> Result<Model, String> {
+    hep_combine::load(card.to_str().unwrap(), "125", &hep_combine::quiet)
+        .map(|(_, model)| model)
+        .map_err(|e| e.to_string())
+}
 
 /// A counting card with one bin, a background and these signal processes at rate 1.
 fn counting_model(signals: &[&str]) -> Model {
@@ -66,5 +117,41 @@ fn hh_samples_at_huge_couplings_are_refused() {
         let samples = format!("ggF_samples=ggHH_a:0,1;ggHH_b:1,1;ggHH_c:{kl},1");
         let error = refused(&signals, "HHModel", &[&samples]);
         assert!(error.contains("infinite or too large"), "{error}");
+    }
+}
+
+/// Every bin of a shape card repeats the benchmark processes; these are not duplicate coupling points.
+#[test]
+fn hh_benchmarks_work_on_shape_cards() {
+    let dir = Scratch::new("hh_bins");
+    dir.write_shapes(&[
+        ("data_obs", &[10.0, 12.0]),
+        ("ggHH_kl_0_kt_1", &[3.0, 1.0]),
+        ("ggHH_kl_1_kt_1", &[1.0, 2.0]),
+        ("ggHH_kl_5_kt_1", &[4.0, 5.0]),
+        ("bkg", &[8.0, 9.0]),
+    ]);
+    let card = dir.write(
+        "card.txt",
+        "imax 1\njmax 3\nkmax 0\nshapes * * shapes.root $PROCESS\nbin ch\nobservation -1\n\
+         bin ch ch ch ch\nprocess ggHH_kl_0_kt_1 ggHH_kl_1_kt_1 ggHH_kl_5_kt_1 bkg\n\
+         process -2 -1 0 1\nrate -1 -1 -1 -1\n",
+    );
+    let mut model = load(&card).unwrap();
+    apply(&mut model, "HHModel", &[]).unwrap();
+    let kl_index = model.index("kl").unwrap();
+    // At a benchmark's own couplings the interpolation gives that benchmark's template
+    for (kl, expected) in [(0.0, [3.0, 1.0]), (1.0, [1.0, 2.0]), (5.0, [4.0, 5.0])] {
+        model.initial[kl_index] = kl;
+        let yields = model.cell_yields(&model.initial);
+        for (bin, expected) in expected.into_iter().enumerate() {
+            let signal =
+                (0..yields.len()).filter(|&c| model.cell_bin[c] == bin && model.is_signal[c]);
+            let total: f64 = signal.map(|c| yields[c]).sum();
+            assert!(
+                (total - expected).abs() < 1e-9,
+                "kl={kl} bin {bin}: {total}"
+            );
+        }
     }
 }
