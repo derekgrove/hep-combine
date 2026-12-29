@@ -313,7 +313,7 @@ impl<'a> Point<'a> {
 
     /// The significances that need the data, from their profile.
     fn significances_with(&mut self, data: &mut Profile<'_>) {
-        let z = self.significance(data);
+        let z = self.significance(data, None);
         self.result.observed_significance = self.finite("observed significance", z);
         let postfit = self.expected_significance(false, Some(data));
         self.result.expected_significance_postfit =
@@ -328,24 +328,34 @@ impl<'a> Point<'a> {
         let opts = &self.opts.significance_options;
         let (asimov, truth) = self.asimov(opts.expect_signal, prefit, data)?;
         let model = significance_range(&asimov.applied_to(self.model), opts)?;
-        let nuisances = self.background(prefit)?.fit.nuisances.as_ref();
+        let background = &self.background(prefit)?.fit;
+        let nuisances = background.nuisances.as_ref();
         let mut profile = fit_asimov(&model, &truth, asimov.is_exact, nuisances)?;
-        let z = self.significance(&mut profile);
+        let z = self.significance(&mut profile, Some(&background.point));
         self.result.eval_count += profile.evaluations();
         z
     }
 
-    fn significance(&mut self, profile: &mut Profile<'_>) -> EngineResult<f64> {
+    /// The significance of the best fit of `profile`. The fit of the null hypothesis starts from the parameters of the
+    /// `background` where the NLL is lower there than near that best fit.
+    fn significance(
+        &mut self,
+        profile: &mut Profile<'_>,
+        background: Option<&[f64]>,
+    ) -> EngineResult<f64> {
         let opts = &self.opts.significance_options;
         let null = opts.signal_for_significance;
-        let start = profile.solution_near(null);
-        if let Ok(fitted) = fit_at(
-            profile.backend(),
-            null,
-            start,
-            profile.metric(),
-            self.one_sided,
-        ) {
+        let model = profile.backend();
+        let nll_from = |start: &[f64]| {
+            let mut point = start.to_vec();
+            point[model.primary_poi()] = null;
+            model.nll(&point)
+        };
+        let near = profile.solution_near(null);
+        let start = background
+            .filter(|background| improves(nll_from(background), nll_from(near), 0.0))
+            .unwrap_or(near);
+        if let Ok(fitted) = fit_at(model, null, start, profile.metric(), self.one_sided) {
             self.result.eval_count += fitted.evaluations;
             profile.remember(null, fitted.nll, &fitted.point);
         }
