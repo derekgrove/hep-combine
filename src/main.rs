@@ -1486,6 +1486,17 @@ fn apply_masks(model: &mut Model, args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The range `bounds` with the ends that `--r-min` and `--r-max` give. `context` opens the message for a range that
+/// is none.
+fn asked_poi_bounds(args: &Args, context: &str, bounds: (f64, f64)) -> Result<(f64, f64), String> {
+    let lo: f64 = args.optional_number("--r-min")?.unwrap_or(bounds.0);
+    let hi: f64 = args.optional_number("--r-max")?.unwrap_or(bounds.1);
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!("{context}invalid POI bounds [{lo}, {hi}]"));
+    }
+    Ok((lo, hi))
+}
+
 /// Set the bounds of the parameter at `poi` to `--r-min` and `--r-max`, where they are given.
 /// `context` opens the message for a range that is none.
 fn apply_poi_bounds(
@@ -1495,16 +1506,10 @@ fn apply_poi_bounds(
     initial: &mut [f64],
     poi: usize,
 ) -> Result<(), String> {
-    let r_min = args.optional_number("--r-min")?;
-    let r_max = args.optional_number("--r-max")?;
-    if r_min.is_none() && r_max.is_none() {
+    if args.get("--r-min").is_none() && args.get("--r-max").is_none() {
         return Ok(());
     }
-    let lo: f64 = r_min.unwrap_or(bounds[poi].0);
-    let hi: f64 = r_max.unwrap_or(bounds[poi].1);
-    if lo.is_nan() || hi.is_nan() || lo > hi {
-        return Err(format!("{context}invalid POI bounds [{lo}, {hi}]"));
-    }
+    let (lo, hi) = asked_poi_bounds(args, context, bounds[poi])?;
     bounds[poi] = (lo, hi);
     initial[poi] = initial[poi].clamp(lo, hi);
     Ok(())
@@ -1688,6 +1693,20 @@ fn split_fix(item: &str) -> Result<(&str, &str), String> {
 fn fix_value(name: &str, raw: &str) -> Result<f64, String> {
     raw.parse()
         .map_err(|_| format!("--fix {name}: not a number: {raw}"))
+}
+
+/// The name and value of every `--fix` of a fit.
+fn fixed_parameters(args: &Args) -> Result<Vec<(String, f64)>, String> {
+    let mut fixed = Vec::new();
+    for item in args.all("--fix") {
+        let (name, raw) = split_fix(item)?;
+        let value = fix_value(name, raw)?;
+        if !value.is_finite() {
+            return Err(format!("--fix {name}: value must be finite, got {value}"));
+        }
+        fixed.push((name.to_string(), value));
+    }
+    Ok(fixed)
 }
 
 /// `points` values from `lo` to `hi`, both included, evenly spaced.
@@ -3276,11 +3295,8 @@ fn contour_cmd(args: &Args) -> Result<u8, String> {
         targets.clone_from(&model.pois);
     }
 
-    let r_min = args.optional_number("--r-min")?;
-    let r_max = args.optional_number("--r-max")?;
     for &idx in &targets {
-        let bounds = &mut model.bounds[idx];
-        *bounds = (r_min.unwrap_or(bounds.0), r_max.unwrap_or(bounds.1));
+        model.bounds[idx] = asked_poi_bounds(args, "contour: ", model.bounds[idx])?;
     }
     if matches!(
         algo,
@@ -5129,15 +5145,7 @@ fn fit_cmd(args: &Args) -> Result<u8, String> {
     apply_model_options(&mut model, args, &print)?;
     apply_primary_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
-    let mut fixed = Vec::new();
-    for item in args.all("--fix") {
-        let (name, raw) = split_fix(item)?;
-        let value = fix_value(name, raw)?;
-        if !value.is_finite() {
-            return Err(format!("--fix {name}: value must be finite, got {value}"));
-        }
-        fixed.push((name.to_string(), value));
-    }
+    let fixed = fixed_parameters(args)?;
     let mut res = hep_combine::fit(&model, &fixed, None, &print)?;
     let starts: usize = args.number("--starts", 0)?;
     if starts > 0 {

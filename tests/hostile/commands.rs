@@ -75,6 +75,22 @@ edges = [100.0, 105.0, 110.0, 115.0, 120.0, 125.0, 130.0, 135.0, 140.0, 145.0, 1
 counts = [30.0, 26.0, 23.0, 20.0, 24.0, 26.0, 18.0, 15.0, 13.0, 11.0, 10.0, 9.0]
 "#;
 
+/// A signal region and a control region with three nuisances.
+const TWO_BIN_CARD: &str = "\
+imax 2
+jmax 1
+kmax 3
+bin SR CR
+observation 12 40
+bin SR SR CR CR
+process sig bkg sig bkg
+process 0 1 0 1
+rate 5 8 0.5 42
+lumi lnN 1.02 1.02 1.02 1.02
+bk lnN - 1.1 - 1.1
+sg lnN 1.05 - 1.05 -
+";
+
 /// A directory of the test's own, in which the program runs.
 struct Scratch(PathBuf);
 
@@ -123,6 +139,17 @@ impl Scratch {
         let run = self.run(line);
         assert_eq!(run.code, Some(0), "{line}: {}{}", run.stdout, run.stderr);
         run
+    }
+
+    /// The run of `line` fails, and says `message`.
+    fn refuses(&self, line: &str, message: &str) {
+        let run = self.run(line);
+        assert!(
+            run.code.is_some_and(|code| code != 0),
+            "{line}: {}",
+            run.stdout
+        );
+        assert!(run.stderr.contains(message), "{line}: {}", run.stderr);
     }
 
     /// A branch of the `limit` tree of `hepCombineTest.<method>.mH120.root`.
@@ -235,4 +262,19 @@ fn a_workspace_scan_holds_the_pois_it_does_not_scan() {
     let (_, exact_nll, exact_quantile) = scan("--floatOtherPOIs 1 --quirks safe");
     assert_eq!(exact_nll, floating_nll);
     assert!(exact_quantile[1] < quantile[1]);
+}
+
+/// `contour` with a range for r that is none ended in a panic.
+#[test]
+fn contour_refuses_a_range_that_is_none() {
+    let scratch = Scratch::with(&[("card.txt", TWO_BIN_CARD)]);
+    for algo in ["grid", "contour2d", "cross", "none"] {
+        for (range, message) in [
+            ("--r-min nan", "contour: invalid POI bounds [NaN, inf]"),
+            ("--r-max -1", "contour: invalid POI bounds [0, -1]"),
+            ("--r-min 3 --r-max 2", "contour: invalid POI bounds [3, 2]"),
+        ] {
+            scratch.refuses(&format!("contour card.txt --algo {algo} {range}"), message);
+        }
+    }
 }
