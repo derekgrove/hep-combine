@@ -14,7 +14,9 @@
 //! - `binned`: [`HistPdf`], [`ParametricShapeBinPdf`] and [`ParametricHistPdf`].
 //! - [`combinators`]: [`AddPdf`], [`ProdPdf`] and [`VerticalInterpPdf`].
 //! - `generic`: [`GenericPdf`], formula densities normalized numerically after a peak search.
-//! - [`ParamRef`] and [`Pdf`]: composable, `Clone + Debug + Send + Sync` AST with zero-allocation
+//! - [`ParamRef`]: parameters as expressions, including interpolated curves (`curve`) and morphed
+//!   template bins (`template_morph`).
+//! - [`Pdf`]: composable, `Clone + Debug + Send + Sync` AST with zero-allocation
 //!   inner-loop gradient evaluation, fast batch log-likelihood evaluation ([`Pdf::eval_log_norm_batch`]),
 //!   exact per-bin integration ([`Pdf::bin_integrals_and_grad`]), and deterministic sampling
 //!   ([`Pdf::sample`]).
@@ -22,14 +24,17 @@
 pub mod analytic;
 mod binned;
 pub mod combinators;
+mod curve;
 pub mod fft_conv;
 pub(crate) mod generic;
 mod hist2d;
 mod leaf;
+mod param_ref;
 mod params;
 mod prepared;
 mod series;
 pub mod special;
+mod template_morph;
 
 pub use analytic::{
     Argus, BifurGauss, BreitWigner, CrystalBall, DoubleCrystalBall, ExpPdf, Exponential, Gamma,
@@ -38,29 +43,23 @@ pub use analytic::{
 };
 pub use binned::{HistInterpolation, HistPdf, ParametricHistPdf, ParametricShapeBinPdf};
 pub use combinators::{AddMode, AddPdf, ProdFactor, ProdPdf, VerticalInterpPdf};
+pub use curve::Spline1DCurve;
 pub use fft_conv::{
     fft_radix2, ifft_radix2, normalize_fft_bins, BufferStrategy, Complex, FftConvPdf,
     DEFAULT_BUFFER_FRACTION, DEFAULT_FFT_BINS, MAX_BUFFER_FRACTION, MAX_FFT_BINS, MIN_FFT_BINS,
 };
-
 pub use generic::{GenericArg, GenericPdf};
 pub use hist2d::FastVerticalInterpHist2DPdf;
+pub use param_ref::{ParamRef, VarBinding};
 pub use prepared::{PreparedPdf, PreparedScratch};
 pub use series::{Bernstein, Chebychev, Dijet, Laurent, SumExp, Uniform};
-
-use std::sync::Arc;
+pub use template_morph::{HorizontalMorphTable, VerticalMorphBin};
 
 use crate::fit::Rng;
-use crate::formula::{Expr, ExprScratch};
-use crate::morph::{
-    horizontal_morph_grid, moment_morph_1d_combine, Extrapolation, MomentMorphMode, Spline1D,
-    Spline1DKind,
-};
 
 use binned::{check_increasing, normalized_bins};
 use leaf::{domain_1d, LeafPdf};
 use params::{match_analytic_leaf, ParamFields, PdfInput};
-use special::smooth_step_and_theta_deriv;
 
 /// Gradient buffer of `n` zeros, or an empty one (no allocation) when no gradient is wanted.
 #[inline]
@@ -151,663 +150,17 @@ pub(crate) fn normalized_value_and_grad(
     value: impl FnOnce(&mut [f64]) -> Result<f64, String>,
     integral: impl FnOnce(&mut [f64]) -> Result<f64, String>,
 ) -> Result<f64, String> {
-    let n = grad_out.len();
-    let mut stack = [0.0_f64; 64];
-    let mut heap;
-    let buffers: &mut [f64] = if 2 * n <= stack.len() {
-        &mut stack[..2 * n]
-    } else {
-        heap = vec![0.0_f64; 2 * n];
-        &mut heap
-    };
-    let (g_val, g_int) = buffers.split_at_mut(n);
-    let val = value(g_val)?;
-    let z = positive_norm(integral(g_int)?, error)?;
-    let p = val / z;
-    let inv_z = 1.0 / z;
-    for ((dst, dv), dz) in grad_out.iter_mut().zip(g_val).zip(g_int) {
-        *dst += (*dv - p * *dz) * inv_z;
-    }
-    Ok(p)
-}
-
-/// Differentiable 1D interpolation curve backing [`ParamRef::Spline1D`] (`RooSpline1D`).
-///
-/// Matches ROOT / GSL `RooSpline1D` domain semantics: arguments strictly outside the knot range
-/// `[x_min, x_max]` evaluate to `NaN` (never silently extrapolated).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Spline1DCurve {
-    /// Smooth cubic / Akima / PCHIP spline backed by [`crate::morph::Spline1D`].
-    Spline(Spline1D),
-    /// Piecewise-linear interpolation (`RooSpline1D` with `type_ == "LINEAR"`).
-    Linear { xs: Vec<f64>, ys: Vec<f64> },
-    /// Exact global degree-$(n-1)$ interpolating polynomial (`RooSpline1D` with
-    /// `type_ == "POLYNOMIAL"`), represented in Leja-ordered Newton divided-difference form
-    /// over normalized coordinates $u = (x - x_{\text{mid}}) / h \in [-1, 1]$ with exact analytic
-    /// Horner derivative.
-    Polynomial {
-        x_min: f64,
-        x_max: f64,
-        x_mid: f64,
-        half_span: f64,
-        /// Leja-ordered normalized knot coordinates $u_i \in [-1, 1]$.
-        us: Vec<f64>,
-        /// Newton divided-difference coefficients matching `us`.
-        dd: Vec<f64>,
-    },
-}
-
-impl Spline1DCurve {
-    /// Construct a 1D interpolation curve matching ROOT/Combine `RooSpline1D` algorithm names
-    /// (`"CSPLINE"`, `"LINEAR"`, `"AKIMA"`, `"PCHIP"`, `"NOTAKNOT"`, `"POLYNOMIAL"`).
-    ///
-    /// Periodic variants (`"CSPLINE_PERIODIC"`, `"AKIMA_PERIODIC"`) are rejected explicitly rather
-    /// than silently falling back to non-periodic splines.
-    pub fn new(xs: &[f64], ys: &[f64], algo: &str) -> Result<Self, String> {
-        let n = xs.len();
-        if n < 2 || ys.len() != n {
-            return Err(format!(
-                "Spline1DCurve::new: need >= 2 knots with matching lengths ({n} vs {})",
-                ys.len()
-            ));
+    with_small_buf::<64, _>(2 * grad_out.len(), |buffers| {
+        let (g_val, g_int) = buffers.split_at_mut(grad_out.len());
+        let val = value(g_val)?;
+        let z = positive_norm(integral(g_int)?, error)?;
+        let p = val / z;
+        let inv_z = 1.0 / z;
+        for ((dst, dv), dz) in grad_out.iter_mut().zip(g_val).zip(g_int) {
+            *dst += (*dv - p * *dz) * inv_z;
         }
-        if xs.iter().any(|v| !v.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
-            return Err("Spline1DCurve::new: knots and values must be finite".into());
-        }
-        for w in xs.windows(2) {
-            if w[1] <= w[0] {
-                return Err(format!(
-                    "Spline1DCurve::new: x-knots must be strictly increasing ({} >= {})",
-                    w[0], w[1]
-                ));
-            }
-        }
-        let kind_upper = algo.trim().to_ascii_uppercase();
-        match kind_upper.as_str() {
-            "LINEAR" => Ok(Self::Linear {
-                xs: xs.to_vec(),
-                ys: ys.to_vec(),
-            }),
-            "" | "CSPLINE" | "CUBIC" | "CUBIC_NATURAL" => Ok(Self::Spline(
-                Spline1D::new(xs, ys, Spline1DKind::CubicNatural)?
-                    .with_extrapolation(Extrapolation::Linear),
-            )),
-            "AKIMA" => Ok(Self::Spline(
-                Spline1D::new(xs, ys, Spline1DKind::Akima)?
-                    .with_extrapolation(Extrapolation::Linear),
-            )),
-            "PCHIP" | "MONOTONE" => Ok(Self::Spline(
-                Spline1D::new(xs, ys, Spline1DKind::Pchip)?
-                    .with_extrapolation(Extrapolation::Linear),
-            )),
-            "NOTAKNOT" | "CUBIC_NOT_A_KNOT" => Ok(Self::Spline(
-                Spline1D::new(xs, ys, Spline1DKind::CubicNotAKnot)?
-                    .with_extrapolation(Extrapolation::Linear),
-            )),
-            "POLYNOMIAL" => {
-                // Global degree-(n-1) polynomial interpolation (GSL / RooSpline1D POLYNOMIAL).
-                const MAX_POLY_KNOTS: usize = 64;
-                if n > MAX_POLY_KNOTS {
-                    return Err(format!(
-                        "Spline1DCurve::new: POLYNOMIAL interpolation supports at most {MAX_POLY_KNOTS} knots, got {n}"
-                    ));
-                }
-                let x_min = xs[0];
-                let x_max = xs[n - 1];
-                let x_mid = 0.5 * (x_min + x_max);
-                let half_span = 0.5 * (x_max - x_min);
-                if !half_span.is_finite() || half_span <= 0.0 {
-                    return Err("Spline1DCurve::new: degenerate knot span for POLYNOMIAL".into());
-                }
-                let u_raw: Vec<f64> = xs.iter().map(|&xv| (xv - x_mid) / half_span).collect();
-                // Leja ordering minimizes rounding amplification in Newton divided differences
-                // while producing the exact same unique interpolating polynomial.
-                let mut used = vec![false; n];
-                let mut order = Vec::with_capacity(n);
-                order.push(0);
-                used[0] = true;
-                for _ in 1..n {
-                    let mut best_i = None;
-                    let mut best_score = f64::NEG_INFINITY;
-                    for i in 0..n {
-                        if used[i] {
-                            continue;
-                        }
-                        let mut log_prod = 0.0_f64;
-                        for &j in &order {
-                            log_prod += (u_raw[i] - u_raw[j]).abs().ln();
-                        }
-                        if log_prod > best_score {
-                            best_score = log_prod;
-                            best_i = Some(i);
-                        }
-                    }
-                    let chosen = best_i.ok_or_else(|| {
-                        "Spline1DCurve::new: failed to construct Leja knot ordering".to_string()
-                    })?;
-                    used[chosen] = true;
-                    order.push(chosen);
-                }
-                let us: Vec<f64> = order.iter().map(|&i| u_raw[i]).collect();
-                let mut dd: Vec<f64> = order.iter().map(|&i| ys[i]).collect();
-                for j in 1..n {
-                    for i in (j..n).rev() {
-                        let denom = us[i] - us[i - j];
-                        if denom == 0.0 {
-                            return Err(
-                                "Spline1DCurve::new: coincident knots in POLYNOMIAL interpolation"
-                                    .into(),
-                            );
-                        }
-                        dd[i] = (dd[i] - dd[i - 1]) / denom;
-                    }
-                }
-                if dd.iter().any(|v| !v.is_finite()) {
-                    return Err(
-                        "Spline1DCurve::new: non-finite divided differences in POLYNOMIAL interpolation"
-                            .into(),
-                    );
-                }
-                Ok(Self::Polynomial {
-                    x_min,
-                    x_max,
-                    x_mid,
-                    half_span,
-                    us,
-                    dd,
-                })
-            }
-            "CSPLINE_PERIODIC" | "AKIMA_PERIODIC" => Err(format!(
-                "unsupported RooSpline1D periodic interpolation type '{kind_upper}': periodic boundary splines are not implemented"
-            )),
-            other => Err(format!(
-                "unsupported RooSpline1D interpolation type '{other}'"
-            )),
-        }
-    }
-
-    /// Evaluate value $S(x)$, returning `NaN` if `x` is outside `[x_min, x_max]` (matching RooFit/GSL).
-    #[inline]
-    pub fn eval(&self, x: f64) -> f64 {
-        self.eval_and_deriv(x).0
-    }
-
-    /// Checked evaluation returning an explicit `Err` when `x` is non-finite or outside `[x_min, x_max]`.
-    pub fn try_eval_and_deriv(&self, x: f64) -> Result<(f64, f64), String> {
-        let (x_min, x_max) = self.domain();
-        if !x.is_finite() || x < x_min || x > x_max {
-            return Err(format!(
-                "RooSpline1D argument {x} is outside knot domain [{x_min}, {x_max}]"
-            ));
-        }
-        Ok(self.eval_and_deriv(x))
-    }
-
-    /// Evaluate both value and exact first derivative `(S(x), S'(x))`.
-    /// Returns `(NaN, NaN)` when `x` is non-finite or strictly outside `[x_min, x_max]`
-    /// (matching ROOT/GSL `RooSpline1D` out-of-range semantics).
-    pub fn eval_and_deriv(&self, x: f64) -> (f64, f64) {
-        if !x.is_finite() {
-            return (f64::NAN, f64::NAN);
-        }
-        let (x_min, x_max) = self.domain();
-        if x < x_min || x > x_max {
-            return (f64::NAN, f64::NAN);
-        }
-        match self {
-            Self::Spline(s) => s.eval_and_deriv(x),
-            Self::Linear { xs, ys } => {
-                let n = xs.len();
-                if n < 2 {
-                    return (ys.first().copied().unwrap_or(0.0), 0.0);
-                }
-                let seg = if x <= xs[0] {
-                    0
-                } else if x >= xs[n - 1] {
-                    n - 2
-                } else {
-                    let pos = xs.partition_point(|&xk| xk <= x);
-                    pos.saturating_sub(1).min(n - 2)
-                };
-                let h = xs[seg + 1] - xs[seg];
-                let slope = (ys[seg + 1] - ys[seg]) / h;
-                (ys[seg] + slope * (x - xs[seg]), slope)
-            }
-            Self::Polynomial {
-                x_mid,
-                half_span,
-                us,
-                dd,
-                ..
-            } => {
-                let n = dd.len();
-                let u = (x - x_mid) / half_span;
-                let mut val = dd[n - 1];
-                let mut dval_du = 0.0_f64;
-                for i in (0..n - 1).rev() {
-                    let du = u - us[i];
-                    dval_du = dval_du * du + val;
-                    val = val * du + dd[i];
-                }
-                (val, dval_du / half_span)
-            }
-        }
-    }
-
-    /// Knot domain `(x_min, x_max)`.
-    pub fn domain(&self) -> (f64, f64) {
-        match self {
-            Self::Spline(s) => s.domain(),
-            Self::Linear { xs, .. } => (
-                xs.first().copied().unwrap_or(0.0),
-                xs.last().copied().unwrap_or(0.0),
-            ),
-            Self::Polynomial { x_min, x_max, .. } => (*x_min, *x_max),
-        }
-    }
-}
-
-/// Smooth $C^2$ vertical-morphing bin expression matching CMS Combine `CMSHistFunc` (`QuadLinear`)
-/// and `RooParametricHist` morphing:
-/// $$v(\theta) = \text{scale} \cdot \max\!\left(\text{floor},\; v_0 + \sum_k \frac{\theta_k}{2}\bigl(\Delta_k + h(\theta_k / s)\,\Sigma_k\bigr)\right)$$
-/// where $h(u) = \frac{1}{8} u (3 u^4 - 10 u^2 + 15)$ for $|u| < 1$ and $\operatorname{sgn}(u)$ for $|u| \ge 1$.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VerticalMorphBin {
-    pub nominal: f64,
-    /// `(theta_ref, diff = up - down, sum = up + down - 2*nominal)` per active morphing nuisance.
-    pub morphs: Vec<(ParamRef, f64, f64)>,
-    /// Smooth transition half-width (`vsmooth_par_`, typically `1.0`).
-    pub smooth_region: f64,
-    /// Lower crop floor before scaling (`1e-9` for `CMSHistFunc`, `0.0` or `-inf` for log-morph).
-    pub floor: f64,
-    /// Constant multiplier converting density to bin integral (e.g. bin width or `1.0`).
-    pub scale: f64,
-}
-
-impl VerticalMorphBin {
-    /// Bin density before the floor and the scale.
-    #[inline]
-    fn raw_at(&self, x: &[f64], params: &[f64]) -> f64 {
-        let mut v = self.nominal;
-        for (theta_ref, diff, sum) in &self.morphs {
-            let th = theta_ref.eval_at(x, params);
-            let (h, _) = smooth_step_and_theta_deriv(th, self.smooth_region);
-            v += 0.5 * th * (diff + h * sum);
-        }
-        v
-    }
-
-    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
-        self.raw_at(x, params).max(self.floor) * self.scale
-    }
-
-    pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
-        let mut scratch = ExprScratch::new();
-        self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut scratch);
-    }
-
-    pub fn accum_grad_at_with_scratch(
-        &self,
-        x: &[f64],
-        params: &[f64],
-        adjoint: f64,
-        grad_out: &mut [f64],
-        scratch: &mut ExprScratch,
-    ) {
-        if adjoint == 0.0 || grad_out.is_empty() {
-            return;
-        }
-        let v = self.raw_at(x, params);
-        if !v.is_finite() || v <= self.floor {
-            return;
-        }
-        let adj = adjoint * self.scale;
-        for (theta_ref, diff, sum) in &self.morphs {
-            let th = theta_ref.eval_at(x, params);
-            let (_, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
-            let dv_dth = 0.5 * (diff + d_th_h * sum);
-            if dv_dth != 0.0 && dv_dth.is_finite() {
-                theta_ref.accum_grad_at_with_scratch(x, params, adj * dv_dth, grad_out, scratch);
-            }
-        }
-    }
-}
-
-/// Shared 1D horizontal (+ optional vertical) template morphing table backing
-/// [`ParamRef::HorizontalMorph`] (`CMSHistFunc` horizontal morphing, `WS-04`).
-///
-/// Reuses [`crate::morph::horizontal_morph_grid`] (`htype == 1`, CDF-quantile `th1fmorph`) and
-/// [`crate::morph::moment_morph_1d`] (`htype == 2`, `RooMomentMorph`), plus nearest-point lookup
-/// (`htype == 0`), with exact analytic implicit-function-theorem derivatives with respect to
-/// `hmorph` and optional vertical morphing nuisances.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HorizontalMorphTable {
-    /// Strictly increasing bin edges (length `n_bins + 1`).
-    pub bin_edges: Vec<f64>,
-    /// Horizontal morphing parameter reference (e.g. `MH`).
-    pub hmorph: ParamRef,
-    /// Strictly increasing grid points matching `templates.len()` (`>= 2`).
-    pub hpoints: Vec<f64>,
-    /// Per-grid-point nominal bin counts (`templates[hp][b] >= 0`, integral-conserving count units).
-    pub templates: Vec<Vec<f64>>,
-    /// Optional vertical morphing nuisance parameters (`vmorphs_`).
-    pub vmorphs: Vec<ParamRef>,
-    /// Optional per-grid-point per-vmorph `(down_counts, up_counts)` templates.
-    pub vmorph_templates: Vec<Vec<(Vec<f64>, Vec<f64>)>>,
-    /// Horizontal morph mode (`0 = Closest`, `1 = Integral` CDF-quantile, `2 = Moment`).
-    pub htype: i32,
-    /// Moment morph mode (`0 = Linear`, `1 = NonLinear`, `2 = NonLinearPosFractions`,
-    /// `3 = NonLinearLinFractions`, `4 = SineLinear`).
-    pub mtype: i32,
-    /// Vertical morph mode (`0 = QuadLinear`, `1 = LogQuadLinear`).
-    pub vtype: i32,
-    /// Vertical smooth half-width (`vsmooth_par_`).
-    pub vsmooth_par: f64,
-    /// Lower crop floor before scaling (`1e-9` for `CMSHistFunc`).
-    pub floor: f64,
-    /// Per-bin scale converting counts to output units (e.g. `1.0 / width[b]` or `1.0`).
-    pub bin_scales: Vec<f64>,
-}
-
-impl HorizontalMorphTable {
-    fn moment_mode(&self) -> MomentMorphMode {
-        match self.mtype {
-            1 => MomentMorphMode::NonLinear,
-            2 => MomentMorphMode::NonLinearPosFractions,
-            3 => MomentMorphMode::NonLinearLinFractions,
-            4 => MomentMorphMode::SineLinear,
-            _ => MomentMorphMode::Linear,
-        }
-    }
-
-    /// Horizontally morph a single template family across `self.hpoints` at `hval`, returning
-    /// `(counts, d_counts_dh)`.
-    fn morph_horizontal_single(
-        &self,
-        tpls: &[Vec<f64>],
-        hval: f64,
-    ) -> Result<(Vec<f64>, Vec<f64>), String> {
-        let n_hp = self.hpoints.len();
-        if n_hp == 0 || tpls.len() != n_hp {
-            return Err("HorizontalMorphTable has empty or mismatched templates".into());
-        }
-        let nb = self.bin_edges.len().saturating_sub(1);
-        if n_hp == 1 || self.htype == 0 {
-            // Closest grid point: Combine takes the upper grid point on an exact midpoint tie (`<=`).
-            let mut best = 0usize;
-            let mut best_dist = (hval - self.hpoints[0]).abs();
-            for (k, &hp) in self.hpoints.iter().enumerate().skip(1) {
-                let d = (hval - hp).abs();
-                if d <= best_dist {
-                    best_dist = d;
-                    best = k;
-                }
-            }
-            return Ok((tpls[best].clone(), vec![0.0; nb]));
-        }
-        match self.htype {
-            2 => moment_morph_1d_combine(
-                &self.bin_edges,
-                tpls,
-                &self.hpoints,
-                hval,
-                self.moment_mode(),
-            ),
-            _ => horizontal_morph_grid(&self.bin_edges, tpls, &self.hpoints, hval),
-        }
-    }
-
-    /// Combine `CMSHistFunc::updateCache` order of operations:
-    /// 1. Horizontally morph nominal and every `(down, up)` variation template in count space.
-    /// 2. Convert to output density units (`bin_scales`).
-    /// 3. Apply vertical morphing (`QuadLinear` or `LogQuadLinear`) to the horizontally morphed
-    ///    `(N, D_k, U_k)` densities, propagating exact analytic derivatives w.r.t. `hval` and
-    ///    every vertical nuisance `thetas[k]`.
-    #[allow(clippy::type_complexity)]
-    fn eval_densities_and_derivs(
-        &self,
-        hval: f64,
-        thetas: &[f64],
-        want_grad: bool,
-    ) -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>), String> {
-        let n_hp = self.hpoints.len();
-        if n_hp == 0 || self.templates.len() != n_hp {
-            return Err("HorizontalMorphTable has empty or mismatched templates".into());
-        }
-        let nb = self.bin_edges.len().saturating_sub(1);
-        // Horizontally morph a template family to `(density, d density / d hval)` per bin.
-        let morph_to_density = |tpls: &[Vec<f64>]| -> Result<(Vec<f64>, Vec<f64>), String> {
-            let (counts, dcounts_dh) = self.morph_horizontal_single(tpls, hval)?;
-            let to_density = |per_bin: &[f64]| -> Vec<f64> {
-                (0..nb)
-                    .map(|b| {
-                        let scale = self.bin_scales.get(b).copied().unwrap_or(1.0);
-                        per_bin.get(b).copied().unwrap_or(0.0) * scale
-                    })
-                    .collect()
-            };
-            Ok((to_density(&counts), to_density(&dcounts_dh)))
-        };
-        let (nom_d, dnom_dh) = morph_to_density(&self.templates)?;
-
-        let n_vm = thetas
-            .len()
-            .min(self.vmorph_templates.first().map_or(0, Vec::len));
-        if n_vm == 0 || self.vmorph_templates.len() != n_hp {
-            return Ok((nom_d, dnom_dh, Vec::new()));
-        }
-
-        // Horizontally morph each vertical morph's down and up templates first.
-        let mut dn_d: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
-        let mut ddn_dh: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
-        let mut up_d: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
-        let mut dup_dh: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
-        for k in 0..n_vm {
-            let (dn_tpls, up_tpls): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (0..n_hp)
-                .map(|hp| match self.vmorph_templates[hp].get(k) {
-                    Some((dn, up)) => (dn.clone(), up.clone()),
-                    None => (self.templates[hp].clone(), self.templates[hp].clone()),
-                })
-                .unzip();
-            let (dn, ddn) = morph_to_density(&dn_tpls)?;
-            let (up, dup) = morph_to_density(&up_tpls)?;
-            dn_d.push(dn);
-            ddn_dh.push(ddn);
-            up_d.push(up);
-            dup_dh.push(dup);
-        }
-
-        let smooth_pairs: Vec<(f64, f64)> = thetas[..n_vm]
-            .iter()
-            .map(|&th| smooth_step_and_theta_deriv(th, self.vsmooth_par))
-            .collect();
-        let zero_rows = || vec![zeros_if(want_grad, nb); if want_grad { n_vm } else { 0 }];
-        let mut out = vec![0.0_f64; nb];
-        let mut dout_dh = zeros_if(want_grad, nb);
-        let mut dout_dth = zero_rows();
-
-        if self.vtype == 1 {
-            // LogQuadLinear in density units with sum-of-densities integral conservation
-            // (matching Combine `CMSHistFunc::updateCache` `FastTemplate::Integral()`).
-            let nom_sum: f64 = nom_d.iter().copied().sum();
-            let dnom_sum_dh: f64 = if want_grad {
-                dnom_dh.iter().copied().sum()
-            } else {
-                0.0
-            };
-            let mut raw = vec![0.0_f64; nb];
-            let mut draw_dh = zeros_if(want_grad, nb);
-            let mut draw_dth = zero_rows();
-            let mut raw_sum = 0.0_f64;
-            let mut draw_sum_dh = 0.0_f64;
-            let mut draw_sum_dth = zeros_if(want_grad, n_vm);
-
-            for b in 0..nb {
-                let n0 = nom_d[b];
-                if n0 <= 0.0 {
-                    continue;
-                }
-                let dn0 = dnom_dh[b];
-                let mut log_v = n0.ln();
-                let mut dlog_dh = if want_grad { dn0 / n0 } else { 0.0 };
-                for (k, (&th, &(h, d_th_h))) in thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
-                {
-                    let d0 = dn_d[k][b];
-                    let u0 = up_d[k][b];
-                    let hi = if u0 > 0.0 { (u0 / n0).ln() } else { 0.0 };
-                    let lo = if d0 > 0.0 { (d0 / n0).ln() } else { 0.0 };
-                    log_v += 0.5 * th * ((hi - lo) + h * (hi + lo));
-                    if want_grad {
-                        let w_u = 0.5 * th * (1.0 + h);
-                        let w_d = 0.5 * th * (h - 1.0);
-                        if u0 > 0.0 && w_u != 0.0 {
-                            dlog_dh += w_u * (dup_dh[k][b] / u0 - dn0 / n0);
-                        }
-                        if d0 > 0.0 && w_d != 0.0 {
-                            dlog_dh += w_d * (ddn_dh[k][b] / d0 - dn0 / n0);
-                        }
-                        draw_dth[k][b] = 0.5 * ((hi - lo) + d_th_h * (hi + lo));
-                    }
-                }
-                let eb = log_v.clamp(-700.0, 700.0).exp();
-                raw[b] = eb;
-                raw_sum += eb;
-                if want_grad {
-                    let dr = eb * dlog_dh;
-                    draw_dh[b] = dr;
-                    draw_sum_dh += dr;
-                    for k in 0..n_vm {
-                        let dt = eb * draw_dth[k][b];
-                        draw_dth[k][b] = dt;
-                        draw_sum_dth[k] += dt;
-                    }
-                }
-            }
-
-            let scale = if raw_sum > 0.0 {
-                nom_sum / raw_sum
-            } else {
-                1.0
-            };
-            for b in 0..nb {
-                let vb = raw[b] * scale;
-                out[b] = vb;
-                if want_grad && raw_sum > 0.0 {
-                    dout_dh[b] =
-                        (draw_dh[b] * nom_sum + raw[b] * dnom_sum_dh - vb * draw_sum_dh) / raw_sum;
-                    for k in 0..n_vm {
-                        dout_dth[k][b] =
-                            (draw_dth[k][b] * nom_sum - vb * draw_sum_dth[k]) / raw_sum;
-                    }
-                }
-            }
-        } else {
-            // QuadLinear vertical morphing in density units.
-            for b in 0..nb {
-                let n0 = nom_d[b];
-                let mut v = n0;
-                let mut dv_dh = if want_grad { dnom_dh[b] } else { 0.0 };
-                for (k, (&th, &(h, d_th_h))) in thetas[..n_vm].iter().zip(&smooth_pairs).enumerate()
-                {
-                    let d0 = dn_d[k][b];
-                    let u0 = up_d[k][b];
-                    let hi = u0 - n0;
-                    let lo = d0 - n0;
-                    v += 0.5 * th * ((hi - lo) + h * (hi + lo));
-                    if want_grad {
-                        let w_u = 0.5 * th * (1.0 + h);
-                        let w_d = 0.5 * th * (h - 1.0);
-                        dv_dh +=
-                            w_u * (dup_dh[k][b] - dnom_dh[b]) + w_d * (ddn_dh[k][b] - dnom_dh[b]);
-                        dout_dth[k][b] = 0.5 * ((hi - lo) + d_th_h * (hi + lo));
-                    }
-                }
-                out[b] = v;
-                if want_grad {
-                    dout_dh[b] = dv_dh;
-                }
-            }
-        }
-        Ok((out, dout_dh, dout_dth))
-    }
-
-    /// Evaluate bin `bin_idx` value in scaled output units.
-    pub fn eval_bin(&self, bin_idx: usize, x: &[f64], params: &[f64]) -> f64 {
-        let hval = self.hmorph.eval_at(x, params);
-        if !hval.is_finite() {
-            return f64::NAN;
-        }
-        let thetas: Vec<f64> = self.vmorphs.iter().map(|r| r.eval_at(x, params)).collect();
-        if thetas.iter().any(|v| !v.is_finite()) {
-            return f64::NAN;
-        }
-        let Ok((dens, _, _)) = self.eval_densities_and_derivs(hval, &thetas, false) else {
-            return f64::NAN;
-        };
-        dens.get(bin_idx).copied().unwrap_or(0.0).max(self.floor)
-    }
-
-    /// Accumulate `adjoint * d(bin_value)/d(params)` into `grad_out`.
-    pub fn accum_grad_bin(
-        &self,
-        bin_idx: usize,
-        x: &[f64],
-        params: &[f64],
-        adjoint: f64,
-        grad_out: &mut [f64],
-    ) {
-        if adjoint == 0.0 || grad_out.is_empty() {
-            return;
-        }
-        let hval = self.hmorph.eval_at(x, params);
-        if !hval.is_finite() {
-            return;
-        }
-        let thetas: Vec<f64> = self.vmorphs.iter().map(|r| r.eval_at(x, params)).collect();
-        if thetas.iter().any(|v| !v.is_finite()) {
-            return;
-        }
-        let Ok((dens, ddens_dh, ddens_dth)) = self.eval_densities_and_derivs(hval, &thetas, true)
-        else {
-            return;
-        };
-        let val = dens.get(bin_idx).copied().unwrap_or(0.0);
-        if !val.is_finite() || val <= self.floor {
-            return;
-        }
-        let dh = ddens_dh.get(bin_idx).copied().unwrap_or(0.0);
-        if dh != 0.0 && dh.is_finite() {
-            self.hmorph.accum_grad_at(x, params, adjoint * dh, grad_out);
-        }
-        for (k, vm_ref) in self.vmorphs.iter().enumerate() {
-            if let Some(row) = ddens_dth.get(k) {
-                let dv = row.get(bin_idx).copied().unwrap_or(0.0);
-                if dv != 0.0 && dv.is_finite() {
-                    vm_ref.accum_grad_at(x, params, adjoint * dv, grad_out);
-                }
-            }
-        }
-    }
-}
-
-/// Binding for a variable slot `@k` inside [`ParamRef::MixedExpr`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VarBinding {
-    /// Global parameter `params[idx]`.
-    Param(usize),
-    /// Conditioning observable `x[obs_idx]`.
-    Obs(usize),
-}
-
-impl VarBinding {
-    #[inline]
-    fn value(self, x: &[f64], params: &[f64]) -> f64 {
-        let (values, idx) = match self {
-            Self::Param(idx) => (params, idx),
-            Self::Obs(idx) => (x, idx),
-        };
-        value_or_nan(values, idx)
-    }
+        Ok(p)
+    })
 }
 
 /// `values[idx]`, or NaN for an index the caller did not supply.
@@ -828,591 +181,6 @@ fn with_small_buf<const STACK: usize, R>(n: usize, f: impl FnOnce(&mut [f64]) ->
         &mut heap_buf
     };
     f(buf)
-}
-
-/// Evaluate `expr` with `n_args` arguments, the `k`-th being `arg(k)`.
-#[inline]
-fn eval_expr(expr: &Expr, n_args: usize, arg: impl Fn(usize) -> f64) -> f64 {
-    with_small_buf::<16, _>(n_args, |args| {
-        for (k, slot) in args.iter_mut().enumerate() {
-            *slot = arg(k);
-        }
-        expr.eval_value(args)
-    })
-}
-
-/// Evaluate `expr` at the arguments `arg(k)`, passing every non-zero partial derivative to
-/// `chain(k, d expr / d arg_k, scratch)`.
-#[inline]
-fn for_each_expr_partial(
-    expr: &Expr,
-    n_args: usize,
-    arg: impl Fn(usize) -> f64,
-    scratch: &mut ExprScratch,
-    mut chain: impl FnMut(usize, f64, &mut ExprScratch),
-) -> f64 {
-    with_small_buf::<16, _>(n_args, |args| {
-        for (k, slot) in args.iter_mut().enumerate() {
-            *slot = arg(k);
-        }
-        with_small_buf::<16, _>(n_args, |partials| {
-            let value = expr.eval_grad_into(args, scratch, partials);
-            for (k, &partial) in partials.iter().enumerate() {
-                if partial != 0.0 {
-                    chain(k, partial, scratch);
-                }
-            }
-            value
-        })
-    })
-}
-
-/// Reference to a PDF shape or normalization parameter.
-///
-/// Supports constants, direct global parameter indices, derived parameter formulas
-/// (`mean = MH + dm`, `sigma = s0 * (1 + unc)`), and conditioning observables (`sigma = dm4l`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum ParamRef {
-    /// Constant fixed value.
-    Const(f64),
-    /// Direct reference to `params[idx]`.
-    Param(usize),
-    /// Derived parameter expression `expr(@0, @1, ...)` where `@k` binds to `params[indices[k]]`.
-    Expr(Expr, Vec<usize>),
-    /// Direct reference to a conditioning observable `x[obs_idx]` (e.g. per-event mass error $\sigma_m$).
-    Obs(usize),
-    /// Expression combining parameters and conditioning observables.
-    MixedExpr(Expr, Vec<VarBinding>),
-    /// Smooth 1D spline $S(\text{arg})$ backed by [`Spline1DCurve`] (`RooSpline1D`).
-    Spline1D(Box<Spline1DCurve>, Box<ParamRef>),
-    /// Differentiable `Expr` evaluated over arbitrary child [`ParamRef`]s (enables composing
-    /// `Spline1D`, vertical morphs, products, sums, and formulas to arbitrary depth).
-    CompositeExpr(Expr, Vec<ParamRef>),
-    /// Smooth $C^2$ vertical-morphing bin expression (`CMSHistFunc` / `RooParametricHist`).
-    VerticalMorph(Box<VerticalMorphBin>),
-    /// Flat clamped sum $\sum_k \max(t_k, \text{min\_val})$ (total bin yield matching
-    /// [`ParametricHistPdf`]'s per-bin underflow floor without deep AST nesting).
-    SumClamped { terms: Vec<ParamRef>, min_val: f64 },
-    /// Quadrature error sum $\sqrt{\sum_k (c_k e_k)^2}$ (`CMSHistErrorPropagator` Barlow-Beeston
-    /// total bin MC-stat error, `NaN`-free when all $c_k e_k = 0$).
-    QuadSum(Vec<(ParamRef, f64)>),
-    /// Horizontal (+ optional vertical) morphed bin entry backed by [`HorizontalMorphTable`]
-    /// (`CMSHistFunc` horizontal morphing, `WS-04`).
-    HorizontalMorph(Arc<HorizontalMorphTable>, usize),
-    /// Differentiable normalization integral ratio
-    /// $\frac{\sum_j \int_{N_j} g(x;\theta)\,dx}{\sum_m \int_{D_m} g(x;\theta)\,dx}$
-    /// (`WS-08`: `RooExtendPdf::_rangeName` and `RooAddPdf::_refCoefRangeName`).
-    PdfIntegralRatio {
-        pdf: Box<Pdf>,
-        num_ranges: Vec<Vec<(f64, f64)>>,
-        den_ranges: Vec<Vec<(f64, f64)>>,
-    },
-}
-
-impl ParamRef {
-    /// Parse and validate a [`ParamRef::Expr`] from formula text and parameter index bindings.
-    pub fn from_expr_str(text: &str, param_indices: Vec<usize>) -> Result<Self, String> {
-        let expr = crate::formula::parse(text)?;
-        expr.check()?;
-        if let Some(max_a) = expr.max_arg() {
-            if max_a >= param_indices.len() {
-                return Err(format!(
-                    "ParamRef expression references @{max_a} but only {} parameter indices provided",
-                    param_indices.len()
-                ));
-            }
-        }
-        Ok(Self::Expr(expr, param_indices))
-    }
-
-    /// Whether `f` holds for any direct child expression, stopping at the first one. The PDF of
-    /// a [`ParamRef::PdfIntegralRatio`] is not an expression and is not visited.
-    fn any_child(&self, f: &mut impl FnMut(&Self) -> bool) -> bool {
-        match self {
-            Self::Const(_)
-            | Self::Param(_)
-            | Self::Expr(_, _)
-            | Self::Obs(_)
-            | Self::MixedExpr(_, _)
-            | Self::PdfIntegralRatio { .. } => false,
-            Self::Spline1D(_, arg) => f(arg),
-            Self::CompositeExpr(_, children) => children.iter().any(f),
-            Self::VerticalMorph(vm) => vm.morphs.iter().any(|(r, _, _)| f(r)),
-            Self::SumClamped { terms, .. } => terms.iter().any(f),
-            Self::QuadSum(terms) => terms.iter().any(|(r, _)| f(r)),
-            Self::HorizontalMorph(tbl, _) => f(&tbl.hmorph) || tbl.vmorphs.iter().any(f),
-        }
-    }
-
-    /// Whether this expression reads an observable index satisfying `pred` (zero heap
-    /// allocations). An integral ratio conditioned on any observable counts for every `pred`.
-    fn any_obs(&self, pred: &impl Fn(usize) -> bool) -> bool {
-        match self {
-            Self::Obs(oi) => pred(*oi),
-            Self::MixedExpr(_, bindings) => bindings
-                .iter()
-                .any(|b| matches!(b, VarBinding::Obs(oi) if pred(*oi))),
-            Self::PdfIntegralRatio {
-                pdf,
-                num_ranges,
-                den_ranges,
-            } => pdf.integral_uses_cond_obs(min_range_dims(num_ranges, den_ranges)),
-            _ => self.any_child(&mut |child| child.any_obs(pred)),
-        }
-    }
-
-    /// Whether this parameter expression depends on any observable coordinate `x[...]`
-    /// (zero heap allocations).
-    pub fn uses_obs(&self) -> bool {
-        self.any_obs(&|_| true)
-    }
-
-    /// Whether this parameter expression depends on any observable index other than `target_obs`
-    /// (zero heap allocations).
-    pub(crate) fn has_obs_other_than(&self, target_obs: usize) -> bool {
-        self.any_obs(&|oi| oi != target_obs)
-    }
-
-    /// Whether this `ParamRef` is a compound (non-trivial) observable-independent expression
-    /// that can be hoisted once per parameter point inside [`PreparedPdf`].
-    #[inline]
-    pub(crate) fn is_hoistable_compound(&self) -> bool {
-        !matches!(self, Self::Const(_) | Self::Param(_)) && !self.uses_obs()
-    }
-
-    /// Evaluate a non-observable-dependent parameter reference.
-    #[inline]
-    pub fn eval(&self, params: &[f64]) -> f64 {
-        self.eval_at(&[], params)
-    }
-
-    /// Evaluate value and exact sparse gradient `(param_idx, dp/dtheta)` with respect to `params`.
-    pub fn eval_grad(&self, params: &[f64]) -> (f64, Vec<(usize, f64)>) {
-        match self {
-            Self::Const(v) => (*v, Vec::new()),
-            Self::Param(i) => (value_or_nan(params, *i), vec![(*i, 1.0)]),
-            Self::Expr(expr, indices) => {
-                let args: Vec<f64> = indices.iter().map(|&i| value_or_nan(params, i)).collect();
-                let (val, g) = expr.eval_grad(&args);
-                let sparse = indices.iter().copied().zip(g).collect();
-                (val, sparse)
-            }
-            Self::Obs(_) => (f64::NAN, Vec::new()),
-            Self::MixedExpr(expr, bindings) => {
-                let args: Vec<f64> = bindings.iter().map(|b| b.value(&[], params)).collect();
-                let (val, g) = expr.eval_grad(&args);
-                let sparse = bindings
-                    .iter()
-                    .zip(g)
-                    .filter_map(|(b, d)| match b {
-                        VarBinding::Param(i) => Some((*i, d)),
-                        VarBinding::Obs(_) => None,
-                    })
-                    .collect();
-                (val, sparse)
-            }
-            Self::Spline1D(_, _)
-            | Self::CompositeExpr(_, _)
-            | Self::VerticalMorph(_)
-            | Self::SumClamped { .. }
-            | Self::QuadSum(_)
-            | Self::HorizontalMorph(_, _)
-            | Self::PdfIntegralRatio { .. } => {
-                let val = self.eval_at(&[], params);
-                let mut active = Vec::new();
-                self.collect_params(&mut active);
-                let mut dense = vec![0.0_f64; params.len()];
-                self.accum_grad_at(&[], params, 1.0, &mut dense);
-                let sparse = sorted_unique(active)
-                    .into_iter()
-                    .filter_map(|i| dense.get(i).copied().map(|g| (i, g)))
-                    .collect();
-                (val, sparse)
-            }
-        }
-    }
-
-    /// Evaluate parameter value given event observables `x` and global `params` (zero heap allocations
-    /// for `Const`, `Param`, `Obs`, and expressions with up to 16 arguments).
-    #[inline]
-    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
-        match self {
-            Self::Const(v) => *v,
-            Self::Param(i) => value_or_nan(params, *i),
-            Self::Obs(oi) => value_or_nan(x, *oi),
-            _ => self.eval_compound(x, params),
-        }
-    }
-
-    /// [`Self::eval_at`] of derived parameters. Kept out of line so that evaluating a constant,
-    /// a parameter or an observable costs no more than reading it.
-    #[inline(never)]
-    fn eval_compound(&self, x: &[f64], params: &[f64]) -> f64 {
-        match self {
-            Self::Const(_) | Self::Param(_) | Self::Obs(_) => self.eval_at(x, params),
-            Self::Expr(expr, indices) => {
-                eval_expr(expr, indices.len(), |k| value_or_nan(params, indices[k]))
-            }
-            Self::MixedExpr(expr, bindings) => {
-                eval_expr(expr, bindings.len(), |k| bindings[k].value(x, params))
-            }
-            Self::Spline1D(curve, arg) => {
-                let xv = arg.eval_at(x, params);
-                curve.eval(xv)
-            }
-            Self::CompositeExpr(expr, children) => {
-                eval_expr(expr, children.len(), |k| children[k].eval_at(x, params))
-            }
-            Self::VerticalMorph(vm) => vm.eval_at(x, params),
-            Self::SumClamped { terms, min_val } => {
-                let mut total = 0.0_f64;
-                for t in terms {
-                    total += t.eval_at(x, params);
-                }
-                if total.is_finite() {
-                    total.max(*min_val)
-                } else {
-                    *min_val
-                }
-            }
-            Self::QuadSum(terms) => {
-                let mut sum2 = 0.0_f64;
-                for (c_ref, err) in terms {
-                    let v = c_ref.eval_at(x, params) * (*err);
-                    sum2 += v * v;
-                }
-                sum2.max(0.0).sqrt()
-            }
-            Self::HorizontalMorph(tbl, bin_idx) => tbl.eval_bin(*bin_idx, x, params),
-            Self::PdfIntegralRatio {
-                pdf,
-                num_ranges,
-                den_ranges,
-            } => {
-                if let Some(ratio) =
-                    pdf_integral_ratio_1d_composite(pdf, num_ranges, den_ranges, params, None)
-                {
-                    return ratio;
-                }
-                let integral_over = |ranges| sum_of_integrals(pdf, x, ranges, params, &mut []);
-                match (integral_over(num_ranges), integral_over(den_ranges)) {
-                    (Some(num), Some(den)) if den > 0.0 && den.is_finite() && num.is_finite() => {
-                        num / den
-                    }
-                    _ => f64::NAN,
-                }
-            }
-        }
-    }
-
-    /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` (zero allocations for
-    /// `Const`, `Param`, and `Obs`).
-    #[inline]
-    pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
-        self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut ExprScratch::new());
-    }
-
-    /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` using a reusable
-    /// [`ExprScratch`] workspace so `Expr`, `MixedExpr`, `CompositeExpr`, `Spline1D`,
-    /// `VerticalMorph`, `SumClamped`, and `QuadSum` (up to 16 arguments/terms) perform zero
-    /// per-event heap allocations.
-    #[inline]
-    pub fn accum_grad_at_with_scratch(
-        &self,
-        x: &[f64],
-        params: &[f64],
-        adjoint: f64,
-        grad_out: &mut [f64],
-        scratch: &mut ExprScratch,
-    ) {
-        match self {
-            Self::Const(_) | Self::Obs(_) => {}
-            Self::Param(i) => {
-                if let Some(slot) = grad_out.get_mut(*i) {
-                    *slot += adjoint;
-                }
-            }
-            _ => self.accum_compound_grad(x, params, adjoint, grad_out, scratch),
-        }
-    }
-
-    /// [`Self::accum_grad_at_with_scratch`] of derived parameters, out of line like
-    /// [`Self::eval_compound`].
-    #[inline(never)]
-    fn accum_compound_grad(
-        &self,
-        x: &[f64],
-        params: &[f64],
-        adjoint: f64,
-        grad_out: &mut [f64],
-        scratch: &mut ExprScratch,
-    ) {
-        if adjoint == 0.0 || grad_out.is_empty() {
-            return;
-        }
-        match self {
-            Self::Const(_) | Self::Param(_) | Self::Obs(_) => {
-                self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
-            }
-            Self::Expr(expr, indices) => {
-                for_each_expr_partial(
-                    expr,
-                    indices.len(),
-                    |k| value_or_nan(params, indices[k]),
-                    scratch,
-                    |k, partial, _| {
-                        if let Some(slot) = grad_out.get_mut(indices[k]) {
-                            *slot += adjoint * partial;
-                        }
-                    },
-                );
-            }
-            Self::MixedExpr(expr, bindings) => {
-                for_each_expr_partial(
-                    expr,
-                    bindings.len(),
-                    |k| bindings[k].value(x, params),
-                    scratch,
-                    |k, partial, _| {
-                        if let VarBinding::Param(idx) = bindings[k] {
-                            if let Some(slot) = grad_out.get_mut(idx) {
-                                *slot += adjoint * partial;
-                            }
-                        }
-                    },
-                );
-            }
-            Self::Spline1D(curve, arg) => {
-                let xv = arg.eval_at(x, params);
-                let (_, deriv) = curve.eval_and_deriv(xv);
-                if deriv != 0.0 && deriv.is_finite() {
-                    arg.accum_grad_at_with_scratch(x, params, adjoint * deriv, grad_out, scratch);
-                }
-            }
-            Self::CompositeExpr(expr, children) => {
-                for_each_expr_partial(
-                    expr,
-                    children.len(),
-                    |k| children[k].eval_at(x, params),
-                    scratch,
-                    |k, partial, scratch| {
-                        if partial.is_finite() {
-                            let adjoint = adjoint * partial;
-                            children[k]
-                                .accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
-                        }
-                    },
-                );
-            }
-            Self::VerticalMorph(vm) => {
-                vm.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
-            }
-            Self::SumClamped { terms, min_val } => {
-                let mut total = 0.0_f64;
-                for t in terms {
-                    total += t.eval_at(x, params);
-                }
-                if total.is_finite() && total > *min_val {
-                    for t in terms {
-                        t.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
-                    }
-                }
-            }
-            Self::QuadSum(terms) => with_small_buf::<16, _>(terms.len(), |vals| {
-                let mut sum2 = 0.0_f64;
-                for (val, (c_ref, err)) in vals.iter_mut().zip(terms) {
-                    *val = c_ref.eval_at(x, params);
-                    let v = *val * (*err);
-                    sum2 += v * v;
-                }
-                if sum2 > 0.0 && sum2.is_finite() {
-                    let inv_s = adjoint / sum2.sqrt();
-                    for ((c_ref, err), &c) in terms.iter().zip(vals.iter()) {
-                        let fac = inv_s * c * (*err) * (*err);
-                        if fac != 0.0 && fac.is_finite() {
-                            c_ref.accum_grad_at_with_scratch(x, params, fac, grad_out, scratch);
-                        }
-                    }
-                }
-            }),
-            Self::HorizontalMorph(tbl, bin_idx) => {
-                tbl.accum_grad_bin(*bin_idx, x, params, adjoint, grad_out);
-            }
-            Self::PdfIntegralRatio {
-                pdf,
-                num_ranges,
-                den_ranges,
-            } => {
-                if pdf_integral_ratio_1d_composite(
-                    pdf,
-                    num_ranges,
-                    den_ranges,
-                    params,
-                    Some((adjoint, grad_out)),
-                )
-                .is_some()
-                {
-                    return;
-                }
-                let ng = grad_out.len();
-                let mut g_num = vec![0.0_f64; ng];
-                let mut g_den = vec![0.0_f64; ng];
-                let Some(num) = sum_of_integrals(pdf, x, num_ranges, params, &mut g_num) else {
-                    return;
-                };
-                let Some(den) = sum_of_integrals(pdf, x, den_ranges, params, &mut g_den) else {
-                    return;
-                };
-                if den > 0.0 && den.is_finite() && num.is_finite() {
-                    let inv_den = 1.0 / den;
-                    accum_ratio_grad(num * inv_den, inv_den, &g_num, &g_den, adjoint, grad_out);
-                }
-            }
-        }
-    }
-
-    /// Push all global parameter indices referenced by this parameter expression.
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Param(i) => out.push(*i),
-            Self::Expr(_, indices) => out.extend_from_slice(indices),
-            Self::MixedExpr(_, bindings) => out.extend(bindings.iter().filter_map(|b| match b {
-                VarBinding::Param(i) => Some(*i),
-                VarBinding::Obs(_) => None,
-            })),
-            Self::PdfIntegralRatio { pdf, .. } => pdf.collect_params(out),
-            _ => {
-                self.any_child(&mut |child| {
-                    child.collect_params(out);
-                    false
-                });
-            }
-        }
-    }
-
-    /// Push all conditioning observable indices referenced by this parameter expression.
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Obs(oi) => out.push(*oi),
-            Self::MixedExpr(_, bindings) => out.extend(bindings.iter().filter_map(|b| match b {
-                VarBinding::Param(_) => None,
-                VarBinding::Obs(oi) => Some(*oi),
-            })),
-            Self::PdfIntegralRatio {
-                pdf,
-                num_ranges,
-                den_ranges,
-            } => pdf.collect_cond_obs(min_range_dims(num_ranges, den_ranges), out),
-            _ => {
-                self.any_child(&mut |child| {
-                    child.collect_obs(out);
-                    false
-                });
-            }
-        }
-    }
-}
-
-/// Number of observables covered by every integration range of a [`ParamRef::PdfIntegralRatio`].
-fn min_range_dims(num_ranges: &[Vec<(f64, f64)>], den_ranges: &[Vec<(f64, f64)>]) -> usize {
-    num_ranges
-        .iter()
-        .chain(den_ranges)
-        .map(Vec::len)
-        .min()
-        .unwrap_or(0)
-}
-
-/// Sum of the integrals of `pdf` over `ranges`, accumulating their gradients into `grad_out`;
-/// `None` when any of them fails or is not finite.
-fn sum_of_integrals(
-    pdf: &Pdf,
-    x: &[f64],
-    ranges: &[Vec<(f64, f64)>],
-    params: &[f64],
-    grad_out: &mut [f64],
-) -> Option<f64> {
-    let mut total = 0.0_f64;
-    for domain in ranges {
-        match pdf.integral_and_grad_at(x, domain, params, grad_out) {
-            Ok(v) if v.is_finite() => total += v,
-            _ => return None,
-        }
-    }
-    Some(total)
-}
-
-/// Accumulate `adjoint * d(num / den)`, skipping zero and non-finite entries.
-fn accum_ratio_grad(
-    ratio: f64,
-    inv_den: f64,
-    g_num: &[f64],
-    g_den: &[f64],
-    adjoint: f64,
-    grad_out: &mut [f64],
-) {
-    for ((dst, dn), dd) in grad_out.iter_mut().zip(g_num).zip(g_den) {
-        let dg = (dn - ratio * dd) * inv_den;
-        if dg != 0.0 && dg.is_finite() {
-            *dst += adjoint * dg;
-        }
-    }
-}
-
-/// Evaluate `int_{num} p / int_{den} p` (and optional gradient accumulation) for 1D self-normalizing
-/// PDFs (`Add`, `SumTwoExp`, `FftConv`) by normalizing on the bounding hull of `num_ranges` and
-/// `den_ranges` via [`Pdf::range_fraction_and_grad`]. Returns `None` for non-1D, conditional, or
-/// standard unnormalized leaf PDFs so callers use the direct integral ratio path.
-fn pdf_integral_ratio_1d_composite(
-    pdf: &Pdf,
-    num_ranges: &[Vec<(f64, f64)>],
-    den_ranges: &[Vec<(f64, f64)>],
-    params: &[f64],
-    grad_accum: Option<(f64, &mut [f64])>,
-) -> Option<f64> {
-    if !matches!(pdf, Pdf::Add(_) | Pdf::SumTwoExp(_) | Pdf::FftConv(_)) {
-        return None;
-    }
-    if pdf.integral_uses_cond_obs(1) {
-        return None;
-    }
-    if num_ranges.is_empty()
-        || den_ranges.is_empty()
-        || num_ranges.iter().any(|d| d.len() != 1)
-        || den_ranges.iter().any(|d| d.len() != 1)
-    {
-        return None;
-    }
-    let num_1d: Vec<(f64, f64)> = num_ranges.iter().map(|d| d[0]).collect();
-    let den_1d: Vec<(f64, f64)> = den_ranges.iter().map(|d| d[0]).collect();
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &(a, b) in num_1d.iter().chain(den_1d.iter()) {
-        if !a.is_finite() || !b.is_finite() || b <= a {
-            return Some(f64::NAN);
-        }
-        lo = lo.min(a);
-        hi = hi.max(b);
-    }
-    let hull = [(lo, hi)];
-    let want_grad = grad_accum.is_some();
-    let (num, g_num) = match pdf.range_fraction_and_grad(&hull, &num_1d, params, want_grad) {
-        Ok(v) => v,
-        Err(_) => return Some(f64::NAN),
-    };
-    let (den, g_den) = match pdf.range_fraction_and_grad(&hull, &den_1d, params, want_grad) {
-        Ok(v) => v,
-        Err(_) => return Some(f64::NAN),
-    };
-    if !num.is_finite() || !den.is_finite() || den <= 0.0 {
-        return Some(f64::NAN);
-    }
-    let inv_den = 1.0 / den;
-    let ratio = num * inv_den;
-    if let Some((adjoint, grad_out)) = grad_accum {
-        accum_ratio_grad(ratio, inv_den, &g_num, &g_den, adjoint, grad_out);
-    }
-    Some(ratio)
 }
 
 /// Composable differentiable probability density function AST matching CMS Combine / RooFit.
@@ -1587,14 +355,12 @@ impl Pdf {
                     p.eval_norm_and_grad(x, domain, params, grad_out)
                 }
             }
-            Self::FftConv(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
-            Self::ModZ(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
-            Self::SumTwoExp(p) => p.eval_norm_and_grad(x, domain, params, grad_out),
-            _ => {
-                // For any 1D analytic PDF whose parameters reference conditioning obs via ParamRef::Obs,
-                // `integral_and_grad_at(x, domain, ...)` integrates ONLY over self.obs_idx while keeping x fixed!
-                self.eval_leaf_norm_and_grad(x, domain, params, grad_out)
+            Self::FftConv(_) | Self::ModZ(_) | Self::SumTwoExp(_) => {
+                self.eval_norm_and_grad(x, domain, params, grad_out)
             }
+            // For any 1D analytic PDF whose parameters reference conditioning obs via ParamRef::Obs,
+            // `integral_and_grad_at(x, domain, ...)` integrates ONLY over self.obs_idx while keeping x fixed!
+            _ => self.eval_leaf_norm_and_grad(x, domain, params, grad_out),
         }
     }
 
@@ -1736,76 +502,35 @@ impl Pdf {
             ));
         }
 
-        // Clip sub_ranges to [d_lo, d_hi], sort, and merge overlaps.
-        let mut clipped: Vec<(f64, f64)> = Vec::with_capacity(sub_ranges.len());
-        for &(a, b) in sub_ranges {
-            let lo = a.max(d_lo);
-            let hi = b.min(d_hi);
-            if lo.is_finite() && hi.is_finite() && hi > lo {
-                clipped.push((lo, hi));
-            }
-        }
-        clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
-        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(clipped.len());
-        for (lo, hi) in clipped {
-            if let Some(last) = merged.last_mut() {
-                if lo <= last.1 {
-                    if hi > last.1 {
-                        last.1 = hi;
-                    }
-                    continue;
-                }
-            }
-            merged.push((lo, hi));
-        }
-
-        let n_params = params.len();
-        if merged.is_empty() {
-            return Ok((0.0, zeros_if(want_grad, n_params)));
-        }
+        let merged = merge_ranges(sub_ranges, d_lo, d_hi);
+        let mut grad = zeros_if(want_grad, params.len());
         let tol = 1e-12 * (d_hi - d_lo).max(1.0);
-        if merged.len() == 1
-            && (merged[0].0 - d_lo).abs() <= tol
-            && (merged[0].1 - d_hi).abs() <= tol
-        {
-            return Ok((1.0, zeros_if(want_grad, n_params)));
+        match merged[..] {
+            [] => return Ok((0.0, grad)),
+            [(lo, hi)] if (lo - d_lo).abs() <= tol && (hi - d_hi).abs() <= tol => {
+                return Ok((1.0, grad));
+            }
+            _ => {}
         }
 
         // Exact 1D path via bin_integrals_opt_grad: handles AddPdf, SumTwoExp, FftConv,
         // ParametricHist, GenericPdf, HistPdf, and every analytic PDF consistently!
         if full_domain.len() == 1 {
-            let mut pts = Vec::with_capacity(2 + 2 * merged.len());
-            pts.push(d_lo);
-            pts.push(d_hi);
-            for &(lo, hi) in &merged {
-                pts.push(lo);
-                pts.push(hi);
-            }
-            pts.sort_by(f64::total_cmp);
-            let mut edges: Vec<f64> = Vec::with_capacity(pts.len());
-            for p in pts {
-                if let Some(&prev) = edges.last() {
-                    if (p - prev).abs() <= tol {
-                        continue;
-                    }
-                }
-                edges.push(p);
-            }
+            let ends = merged.iter().flat_map(|&(lo, hi)| [lo, hi]);
+            let mut edges: Vec<f64> = [d_lo, d_hi].into_iter().chain(ends).collect();
+            edges.sort_by(f64::total_cmp);
+            edges.dedup_by(|p, prev| (*p - *prev).abs() <= tol);
             if edges.len() < 2 {
-                return Ok((1.0, zeros_if(want_grad, n_params)));
+                return Ok((1.0, grad));
             }
             let (probs, grads) = self.bin_integrals_opt_grad(&edges, params, want_grad)?;
             let mut frac = 0.0_f64;
-            let mut grad = zeros_if(want_grad, n_params);
-            for b in 0..(edges.len() - 1) {
-                let mid = 0.5 * (edges[b] + edges[b + 1]);
-                let active = merged.iter().any(|&(lo, hi)| mid >= lo && mid <= hi);
-                if active {
+            for (b, bin) in edges.windows(2).enumerate() {
+                let mid = 0.5 * (bin[0] + bin[1]);
+                if merged.iter().any(|&(lo, hi)| mid >= lo && mid <= hi) {
                     frac += probs[b];
                     if want_grad {
-                        for (dst, &src) in grad.iter_mut().zip(&grads[b]) {
-                            *dst += src;
-                        }
+                        add_scaled(&mut grad, 1.0, &grads[b]);
                     }
                 }
             }
@@ -1814,7 +539,7 @@ impl Pdf {
 
         // Multi-dimensional path (domain.len() >= 2): integrate unnormalized density over
         // each U_m = [lo_m, hi_m] x domain[1..] and divide by full-domain integral Z_D.
-        let mut g_full = zeros_if(want_grad, n_params);
+        let mut g_full = zeros_if(want_grad, params.len());
         let z_full = self.integral_and_grad(full_domain, params, &mut g_full)?;
         if !z_full.is_finite() || z_full <= 0.0 {
             return Err(format!(
@@ -1822,22 +547,16 @@ impl Pdf {
             ));
         }
         let mut z_sub = 0.0_f64;
-        let mut g_sub = zeros_if(want_grad, n_params);
         let mut sub_dom = full_domain.to_vec();
         for &(lo, hi) in &merged {
             sub_dom[0] = (lo, hi);
-            let zi = self.integral_and_grad(&sub_dom, params, &mut g_sub)?;
-            z_sub += zi;
+            z_sub += self.integral_and_grad(&sub_dom, params, &mut grad)?;
         }
         let inv_full = 1.0 / z_full;
         let frac = z_sub * inv_full;
-        let grad = if want_grad {
-            (0..n_params)
-                .map(|j| (g_sub[j] - frac * g_full[j]) * inv_full)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        for (d_sub, d_full) in grad.iter_mut().zip(&g_full) {
+            *d_sub = (*d_sub - frac * d_full) * inv_full;
+        }
         Ok((frac, grad))
     }
 
@@ -2399,6 +1118,21 @@ impl Pdf {
             false
         });
     }
+}
+
+/// `ranges` clipped to `[d_lo, d_hi]`, in increasing order, with overlapping ones joined.
+fn merge_ranges(ranges: &[(f64, f64)], d_lo: f64, d_hi: f64) -> Vec<(f64, f64)> {
+    let clipped = ranges.iter().map(|&(a, b)| (a.max(d_lo), b.min(d_hi)));
+    let mut clipped: Vec<(f64, f64)> = clipped.filter(|(lo, hi)| hi > lo).collect();
+    clipped.sort_by(|x, y| x.0.total_cmp(&y.0));
+    clipped.dedup_by(|next, joined| {
+        let overlaps = next.0 <= joined.1;
+        if overlaps {
+            joined.1 = joined.1.max(next.1);
+        }
+        overlaps
+    });
+    clipped
 }
 
 /// Validate batch event columns and optional weights, returning the event count.

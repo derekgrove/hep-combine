@@ -5,11 +5,12 @@ use crate::error::{EngineError, EngineResult};
 use crate::formula::{Expr, ExprScratch};
 
 use super::leaf::domain_1d;
+use super::param_ref::{eval_expr, for_each_expr_partial};
 use super::special::{
     adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
     graded_mesh_edges_params, QuadConfig, QuadError,
 };
-use super::{eval_expr, for_each_expr_partial, sorted_unique, value_or_nan, ActiveGrad, ParamRef};
+use super::{sorted_unique, value_or_nan, ActiveGrad, ParamRef};
 
 pub(super) fn quad_error_to_engine(err: QuadError, context: String) -> EngineError {
     match err {
