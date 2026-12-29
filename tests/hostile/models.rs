@@ -172,3 +172,29 @@ fn floating_br_remap_targets_have_a_fixed_poi_order() {
         assert_eq!(summary.pois, ["r_hzg", "r_hss", "r_hcc", "r_htt", "r_hbb"],);
     }
 }
+
+#[test]
+fn malformed_expressions_and_exponents_are_refused() {
+    // `)` before `(` used to slice the text backwards
+    let map = "map=.*/sig:r2=expr::r2)x(";
+    let error = refused(&["sig"], "multiSignalModel", &[map]);
+    assert!(error.contains("missing ')'"), "{error}");
+
+    let dir = Scratch::new("malformed");
+    let scaling = dir.write(
+        "scaling.json",
+        r#"[{"channel":"ch","process":"sig","parameters":["expr::a)x("],"scaling":[[1]]}]"#,
+    );
+    let option = format!("scalingData={}", scaling.display());
+    let error = refused(&["sig"], "interferenceModel", &[&option]);
+    assert!(error.contains("bad expr"), "{error}");
+
+    // 10^exponent must stay a finite, non-zero number
+    let table = dir.write(
+        "eft.json",
+        r#"{"pois":[{"name":"cG","exponent":2147483648}],"bins":[{"name":"b","linear":{"cG":1}}]}"#,
+    );
+    let option = format!("paramFile={}", table.display());
+    let error = refused(&["ggH_hgg"], "stxs_eft", &[&option]);
+    assert!(error.contains("exponent 2147483648"), "{error}");
+}

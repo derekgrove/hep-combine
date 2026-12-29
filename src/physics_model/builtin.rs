@@ -370,9 +370,8 @@ fn parse_combine_factory_or_named_expr(
         return compile_named_expr(trimmed, &HashMap::new(), model);
     };
     let missing = |c: char| format!("malformed RooFit factory expr '{raw}': missing '{c}'");
-    let open = rest.find('(').ok_or_else(|| missing('('))?;
-    let close = rest.rfind(')').ok_or_else(|| missing(')'))?;
-    let (formula, arg_names) = split_quoted_formula(rest[open + 1..close].trim())?;
+    let inner = inside_parentheses(rest).map_err(missing)?;
+    let (formula, arg_names) = split_quoted_formula(inner.trim())?;
     let args = split_list(&arg_names, ',')
         .map(|a| {
             model
@@ -384,6 +383,13 @@ fn parse_combine_factory_or_named_expr(
         .map_err(|e| format!("failed to parse factory formula '{formula}': {e}"))?;
     expr.check()?;
     Ok((expr, args))
+}
+
+/// The text between the first `(` and the last `)` after it, or the parenthesis that is missing.
+fn inside_parentheses(text: &str) -> Result<&str, char> {
+    let (_, rest) = text.split_once('(').ok_or('(')?;
+    let (inner, _) = rest.rsplit_once(')').ok_or(')')?;
+    Ok(inner)
 }
 
 /// Split `"formula", arg0, arg1` into the formula and the argument list.
@@ -686,10 +692,8 @@ fn apply_interference_json(
 
 /// Convert RooFit's `expr::name("formula", arg0, ...)` into the formula with the arguments' names for its `@i`.
 fn named_formula_of_factory(text: &str) -> Result<String, String> {
-    let bad = || format!("bad expr '{text}'");
-    let open = text.find('(').ok_or_else(bad)?;
-    let close = text.rfind(')').ok_or_else(bad)?;
-    let (mut formula, args) = split_quoted_formula(&text[open + 1..close])?;
+    let inner = inside_parentheses(text).map_err(|_| format!("bad expr '{text}'"))?;
+    let (mut formula, args) = split_quoted_formula(inner)?;
     let names: Vec<&str> = split_list(&args, ',').collect();
     // from the last, so that `@1` does not replace part of `@10`
     for (slot, name) in names.iter().enumerate().rev() {
@@ -3197,11 +3201,17 @@ fn parse_eft_poi(idx: usize, value: &Value) -> Result<EftPoiSpec, String> {
         Some([lo, hi]) => (bound(lo, "lower")?, bound(hi, "upper")?),
         Some(_) => return Err(format!("STXS/EFT: poi[{idx}] bounds must have 2 entries")),
     };
+    let exponent = p.get("exponent").and_then(Value::as_i64).unwrap_or(0);
+    if !(-300..=300).contains(&exponent) {
+        return Err(format!(
+            "STXS/EFT: exponent {exponent} of {name} is not between -300 and 300"
+        ));
+    }
     Ok(EftPoiSpec {
         name: name.to_string(),
         initial: p.get("initial").and_then(Value::as_f64).unwrap_or(0.0),
         bounds,
-        exponent: p.get("exponent").and_then(Value::as_i64).unwrap_or(0) as i32,
+        exponent: exponent as i32,
     })
 }
 
