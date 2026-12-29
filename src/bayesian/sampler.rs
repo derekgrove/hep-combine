@@ -5,16 +5,17 @@ use nalgebra::{DMatrix, DVector};
 use super::target::{State, Target};
 use super::{McmcOptions, ProposalKind};
 use crate::fit::Rng;
-use crate::matrix::columns;
 use crate::model::NllScratch;
 use crate::toys::derive_toy_seed;
 
 /// The mass matrix `M` of the trajectories: the Hessian at the maximum, with its eigenvalues within limits. The steps
 /// of the random walk have the covariance `M^-1`.
 pub(super) struct Mass {
-    /// The eigenvectors of `M`.
+    /// The eigenvectors of `M`, as the columns of a matrix and as the rows of another.
     axes: DMatrix<f64>,
+    to_axes: DMatrix<f64>,
     eigenvalues: DVector<f64>,
+    inverses: DVector<f64>,
 }
 
 impl Mass {
@@ -23,56 +24,44 @@ impl Mass {
         let is_finite = hessian.iter().all(|x| x.is_finite());
         let eigen = is_finite.then(|| hessian.clone().symmetric_eigen());
         let largest = |values: &DVector<f64>| values.iter().copied().fold(0.0, f64::max);
-        match eigen.filter(|eigen| largest(&eigen.eigenvalues) > 1e-8) {
-            Some(eigen) => {
+        let (axes, eigenvalues) = match eigen {
+            Some(eigen) if largest(&eigen.eigenvalues) > 1e-8 => {
                 let lowest = (largest(&eigen.eigenvalues) * 1e-4).max(1e-3);
-                Mass {
-                    axes: eigen.eigenvectors,
-                    eigenvalues: eigen.eigenvalues.map(|x| x.max(lowest)),
-                }
+                (eigen.eigenvectors, eigen.eigenvalues.map(|x| x.max(lowest)))
             }
-            None => Mass {
-                axes: DMatrix::identity(n, n),
-                eigenvalues: DVector::repeat(n, 1.0),
-            },
+            _ => (DMatrix::identity(n, n), DVector::repeat(n, 1.0)),
+        };
+        Mass {
+            to_axes: axes.transpose(),
+            axes,
+            inverses: eigenvalues.map(|x| 1.0 / x),
+            eigenvalues,
         }
-    }
-
-    /// A random vector of width `width(eigenvalue)` along each axis.
-    fn random(&self, rng: &mut Rng, width: impl Fn(f64) -> f64) -> DVector<f64> {
-        &self.axes * self.eigenvalues.map(|x| width(x) * rng.normal(0.0, 1.0))
     }
 
     /// Random momenta, with covariance `M`.
     fn random_momenta(&self, rng: &mut Rng) -> DVector<f64> {
-        self.random(rng, f64::sqrt)
+        &self.axes * self.eigenvalues.map(|x| x.sqrt() * rng.normal(0.0, 1.0))
     }
 
     /// A random step, with covariance `M^-1`.
     fn random_step(&self, rng: &mut Rng) -> DVector<f64> {
-        self.random(rng, |x| 1.0 / x.sqrt())
-    }
-
-    /// The parts of the momenta along each axis, with the inverse of the eigenvalue there.
-    fn along_axes<'a>(
-        &'a self,
-        momenta: &'a DVector<f64>,
-    ) -> impl Iterator<Item = (f64, f64)> + 'a {
-        let part = move |axis: &[f64]| axis.iter().zip(momenta).map(|(a, p)| a * p).sum();
-        let inverses = self.eigenvalues.iter().map(|x| 1.0 / x);
-        columns(&self.axes).map(part).zip(inverses)
+        &self.axes
+            * self
+                .eigenvalues
+                .map(|x| 1.0 / x.sqrt() * rng.normal(0.0, 1.0))
     }
 
     /// `M^-1 p`
     fn velocities(&self, momenta: &DVector<f64>) -> DVector<f64> {
-        let parts = self.along_axes(momenta).map(|(p, inverse)| p * inverse);
-        &self.axes * DVector::from_iterator(momenta.len(), parts)
+        &self.axes * (&self.to_axes * momenta).component_mul(&self.inverses)
     }
 
     /// `p^T M^-1 p / 2`
     fn kinetic_energy(&self, momenta: &DVector<f64>) -> f64 {
-        let parts = self.along_axes(momenta);
-        0.5 * parts.map(|(p, inverse)| p * p * inverse).sum::<f64>()
+        let along_axes = &self.to_axes * momenta;
+        let terms = along_axes.iter().zip(&self.inverses);
+        0.5 * terms.map(|(p, inverse)| p * p * inverse).sum::<f64>()
     }
 }
 
