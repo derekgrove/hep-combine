@@ -5,12 +5,13 @@ use std::f64::consts::PI;
 
 use statrs::function::gamma::{digamma, gamma_lr, gamma_ur, ln_gamma};
 
+use super::params::ParamFields;
 use super::special::{
     adaptive_integrate_vec, erf_diff, erf_inv, exp_integral_and_deriv, faddeeva_and_deriv,
     gauss_legendre_32, graded_mesh_edges_params, landau_pdf_and_deriv, landau_pdf_deriv_cdf,
     smooth_step_and_theta_deriv, QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
 };
-use super::{validate_batch_columns, zeros_if, ParamRef};
+use super::{normalized_value_and_grad, with_small_buf, ParamRef};
 use crate::fit::Rng;
 
 /// Helper to read `domain[obs_idx]` and validate `lo < hi` with finite bounds.
@@ -170,17 +171,6 @@ impl Gaussian {
             }
             Ok(out)
         }
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.sigma.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.sigma.collect_obs(out);
     }
 
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
@@ -407,21 +397,6 @@ impl CrystalBall {
         Ok(z)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.sigma.collect_params(out);
-        self.alpha.collect_params(out);
-        self.n.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.sigma.collect_obs(out);
-        self.alpha.collect_obs(out);
-        self.n.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let mu = self.mean.eval_at(cond_x, params);
         let s = self.sigma.eval_at(cond_x, params).abs();
@@ -629,25 +604,6 @@ impl DoubleCrystalBall {
                 .accum_grad_at(cond_x, params, sigma * d_nr, grad_out);
         }
         Ok(z)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.sigma.collect_params(out);
-        self.alpha_l.collect_params(out);
-        self.n_l.collect_params(out);
-        self.alpha_r.collect_params(out);
-        self.n_r.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.sigma.collect_obs(out);
-        self.alpha_l.collect_obs(out);
-        self.n_l.collect_obs(out);
-        self.alpha_r.collect_obs(out);
-        self.n_r.collect_obs(out);
     }
 
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
@@ -894,19 +850,6 @@ impl Voigtian {
         Ok(z)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.width.collect_params(out);
-        self.sigma.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.width.collect_obs(out);
-        self.sigma.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let mu = self.mean.eval_at(cond_x, params);
         let w = self.width.eval_at(cond_x, params).abs();
@@ -1025,17 +968,6 @@ impl BreitWigner {
         }
         Ok(out)
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.width.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.width.collect_obs(out);
-    }
 }
 
 // ============================================================================
@@ -1101,17 +1033,6 @@ impl Landau {
             self.sigma.accum_grad_at(cond_x, params, dsigma, grad_out);
         }
         Ok(z)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mpv.collect_params(out);
-        self.sigma.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mpv.collect_obs(out);
-        self.sigma.collect_obs(out);
     }
 
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
@@ -1384,19 +1305,6 @@ impl Argus {
         Ok(z)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.m0.collect_params(out);
-        self.c.collect_params(out);
-        self.p.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.m0.collect_obs(out);
-        self.c.collect_obs(out);
-        self.p.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let m0 = self.m0.eval_at(cond_x, params);
         vec![m0 * 0.99, m0 * 0.999, m0]
@@ -1469,15 +1377,6 @@ impl Exponential {
             return Err(format!("Exponential lambda is non-finite: {lam}"));
         }
         Ok(sample_exponential_1d(lam, lo, hi, n, rng))
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.lambda.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.lambda.collect_obs(out);
     }
 }
 
@@ -1571,21 +1470,6 @@ impl SumExp {
         }
         Ok(total)
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for (c, l) in &self.terms {
-            c.collect_params(out);
-            l.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for (c, l) in &self.terms {
-            c.collect_obs(out);
-            l.collect_obs(out);
-        }
-    }
 }
 
 // ============================================================================
@@ -1661,15 +1545,6 @@ impl PowerLaw {
             *v = v.exp().clamp(lo, hi);
         }
         Ok(out)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.alpha.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.alpha.collect_obs(out);
     }
 }
 
@@ -1816,19 +1691,6 @@ impl Bernstein {
         }
         Ok(total)
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for c in &self.coeffs {
-            c.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for c in &self.coeffs {
-            c.collect_obs(out);
-        }
-    }
 }
 
 // ============================================================================
@@ -1938,19 +1800,6 @@ impl Chebychev {
         }
         Ok(total)
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for c in &self.coeffs {
-            c.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for c in &self.coeffs {
-            c.collect_obs(out);
-        }
-    }
 }
 
 // ============================================================================
@@ -2047,19 +1896,6 @@ impl Laurent {
             }
         }
         Ok(total)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for c in &self.coeffs {
-            c.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for c in &self.coeffs {
-            c.collect_obs(out);
-        }
     }
 }
 
@@ -2220,19 +2056,6 @@ impl Dijet {
             let xv = lt.exp();
             Self::eval_raw(xv, self.sqrt_s, &pv[..np]) * xv
         }))
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for p in &self.params {
-            p.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for p in &self.params {
-            p.collect_obs(out);
-        }
     }
 }
 
@@ -2434,19 +2257,6 @@ impl BifurGauss {
         Ok(left_draws)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-        self.sigma_l.collect_params(out);
-        self.sigma_r.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
-        self.sigma_l.collect_obs(out);
-        self.sigma_r.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let mu = self.mean.eval_at(cond_x, params);
         let sl = self.sigma_l.eval_at(cond_x, params).abs();
@@ -2524,10 +2334,6 @@ impl Uniform {
             out.push(lo + rng.uniform() * span);
         }
         Ok(out)
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.extend_from_slice(&self.obs_indices);
     }
 }
 
@@ -2723,19 +2529,6 @@ impl Gamma {
         Ok(z)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.gamma.collect_params(out);
-        self.beta.collect_params(out);
-        self.mu.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.gamma.collect_obs(out);
-        self.beta.collect_obs(out);
-        self.mu.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let gamma = self.gamma.eval_at(cond_x, params);
         let beta = self.beta.eval_at(cond_x, params).abs();
@@ -2899,15 +2692,6 @@ impl Poisson {
             self.mean.accum_grad_at(cond_x, params, ext[0], grad_out);
         }
         Ok(z)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mean.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mean.collect_obs(out);
     }
 
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
@@ -3255,16 +3039,54 @@ impl FastVerticalInterpHist2DPdf {
         Some(pos.saturating_sub(1).min(nb - 1))
     }
 
+    /// `(ix, iy)` of the bin containing the event `x`, if any.
+    #[inline]
+    pub(crate) fn find_bin(&self, x: &[f64]) -> Option<(usize, usize)> {
+        Some((
+            Self::find_axis_bin(&self.x_edges, obs_val(x, self.obs_x))?,
+            Self::find_axis_bin(&self.y_edges, obs_val(x, self.obs_y))?,
+        ))
+    }
+
+    /// `(0.5 * th, h(th/s), 0.5 * d(th * h(th/s))/dth)` for one morph nuisance value.
+    #[inline]
+    fn morph_factor(&self, theta: f64) -> (f64, f64, f64) {
+        let (h, d_th_h) = smooth_step_and_theta_deriv(theta, self.smooth_region);
+        (0.5 * theta, h, d_th_h)
+    }
+
+    /// Bin `bin_idx` morphed from `nominal` (the nominal bin value or its logarithm).
+    #[inline]
+    pub(crate) fn morphed_bin(
+        &self,
+        nominal: f64,
+        bin_idx: usize,
+        factors: &[(f64, f64, f64)],
+    ) -> f64 {
+        let mut v = nominal;
+        for (k, &(half_th, h, _)) in factors.iter().enumerate() {
+            v += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
+        }
+        v
+    }
+
+    /// Derivative of [`Self::morphed_bin`] with respect to nuisance `k`.
+    #[inline]
+    pub(crate) fn dbin_dtheta(
+        &self,
+        k: usize,
+        bin_idx: usize,
+        (_, _, d_th_h): (f64, f64, f64),
+    ) -> f64 {
+        0.5 * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx])
+    }
+
     #[inline]
     pub(crate) fn eval_morph_factors(&self, x: &[f64], params: &[f64]) -> Vec<(f64, f64, f64)> {
-        // Returns `(0.5 * th, h(th/s), 0.5 * d(th * h(th/s))/dth)` per morph nuisance.
-        let mut out = Vec::with_capacity(self.morph_params.len());
-        for p in &self.morph_params {
-            let th = p.eval_at(x, params);
-            let (h, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
-            out.push((0.5 * th, h, d_th_h));
-        }
-        out
+        self.morph_params
+            .iter()
+            .map(|p| self.morph_factor(p.eval_at(x, params)))
+            .collect()
     }
 
     /// Evaluate unnormalized morphed bin value `u_b(theta)` and accumulate
@@ -3280,68 +3102,50 @@ impl FastVerticalInterpHist2DPdf {
         grad_out: &mut [f64],
     ) -> f64 {
         let n0 = self.nominal[bin_idx];
-        if self.smooth_algo < 0 {
-            let mut log_v = if n0 > 0.0 { n0.ln() } else { -999.0 };
-            for (k, &(half_th, h, _)) in factors.iter().enumerate() {
-                log_v += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
-            }
+        // `adjoint` with respect to the morphed bin (or its logarithm); zero where the value
+        // does not react to the nuisances.
+        let (val, adjoint) = if self.smooth_algo < 0 {
+            let log_n0 = if n0 > 0.0 { n0.ln() } else { -999.0 };
+            let log_v = self.morphed_bin(log_n0, bin_idx, factors);
             let val = if log_v < -745.0 {
                 0.0
             } else {
                 log_v.min(700.0).exp()
             };
-            if !grad_out.is_empty() && adjoint != 0.0 && val > 0.0 && val.is_finite() {
-                let adj_v = adjoint * val;
-                for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                    let dl_dth =
-                        0.5 * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
-                    if dl_dth != 0.0 && dl_dth.is_finite() {
-                        self.morph_params[k].accum_grad_at(x, params, adj_v * dl_dth, grad_out);
-                    }
-                }
-            }
-            val
+            let differentiable = val > 0.0 && val.is_finite();
+            (val, if differentiable { adjoint * val } else { 0.0 })
         } else {
-            let mut raw = n0;
-            for (k, &(half_th, h, _)) in factors.iter().enumerate() {
-                raw += half_th * (self.morph_diffs[k][bin_idx] + h * self.morph_sums[k][bin_idx]);
-            }
+            let raw = self.morphed_bin(n0, bin_idx, factors);
             let floor = self.min_bin_density;
             let val = if raw.is_finite() {
                 raw.max(floor)
             } else {
                 floor
             };
-            if !grad_out.is_empty() && adjoint != 0.0 && raw.is_finite() && raw > floor {
-                for (k, &(_, _, d_th_h)) in factors.iter().enumerate() {
-                    let dv_dth =
-                        0.5 * (self.morph_diffs[k][bin_idx] + d_th_h * self.morph_sums[k][bin_idx]);
-                    if dv_dth != 0.0 && dv_dth.is_finite() {
-                        self.morph_params[k].accum_grad_at(x, params, adjoint * dv_dth, grad_out);
-                    }
+            let above_floor = raw.is_finite() && raw > floor;
+            (val, if above_floor { adjoint } else { 0.0 })
+        };
+        if !grad_out.is_empty() && adjoint != 0.0 {
+            for (k, &factor) in factors.iter().enumerate() {
+                let deriv = self.dbin_dtheta(k, bin_idx, factor);
+                if deriv != 0.0 && deriv.is_finite() {
+                    self.morph_params[k].accum_grad_at(x, params, adjoint * deriv, grad_out);
                 }
             }
-            val
         }
+        val
     }
 
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let xv = obs_val(x, self.obs_x);
-        let yv = obs_val(x, self.obs_y);
-        let (Some(ix), Some(iy)) = (
-            Self::find_axis_bin(&self.x_edges, xv),
-            Self::find_axis_bin(&self.y_edges, yv),
-        ) else {
+        let Some((ix, iy)) = self.find_bin(x) else {
             return 0.0;
         };
         let nm = self.morph_params.len();
         let mut stack_f = [(0.0_f64, 0.0_f64, 0.0_f64); 16];
         let heap_f;
         let factors: &[(f64, f64, f64)] = if nm <= stack_f.len() {
-            for (k, p) in self.morph_params.iter().enumerate() {
-                let th = p.eval_at(x, params);
-                let (h, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
-                stack_f[k] = (0.5 * th, h, d_th_h);
+            for (factor, p) in stack_f.iter_mut().zip(&self.morph_params) {
+                *factor = self.morph_factor(p.eval_at(x, params));
             }
             &stack_f[..nm]
         } else {
@@ -3408,24 +3212,12 @@ impl FastVerticalInterpHist2DPdf {
         if self.conditional {
             return self.eval_x_slice_norm_and_grad(x, domain, params, grad_out);
         }
-        let want_grad = !grad_out.is_empty();
-        let mut gx = zeros_if(want_grad, grad_out.len());
-        let mut gz = zeros_if(want_grad, grad_out.len());
-        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
-        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!(
-                "FastVerticalInterpHist2DPdf has non-positive 2D normalization integral {z}"
-            ));
-        }
-        let prob = val / z;
-        if want_grad {
-            let inv_z = 1.0 / z;
-            for i in 0..grad_out.len() {
-                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
-            }
-        }
-        Ok(prob)
+        normalized_value_and_grad(
+            grad_out,
+            "FastVerticalInterpHist2DPdf has non-positive 2D normalization integral",
+            |g| Ok(self.eval_unnorm_and_grad(x, params, g)),
+            |g| self.integral_and_grad_at(x, domain, params, g),
+        )
     }
 
     /// Conditional $p(y \mid x; \theta)$ normalized along `y` over `domain[obs_y]` for the `x`-bin
@@ -3439,61 +3231,32 @@ impl FastVerticalInterpHist2DPdf {
     ) -> Result<f64, String> {
         self.validate()?;
         let (y_lo, y_hi) = domain_1d(domain, self.obs_y)?;
-        let xv = obs_val(x, self.obs_x);
-        let yv = obs_val(x, self.obs_y);
-        let (Some(ix), Some(iy)) = (
-            Self::find_axis_bin(&self.x_edges, xv),
-            Self::find_axis_bin(&self.y_edges, yv),
-        ) else {
+        let Some((ix, iy)) = self.find_bin(x) else {
             return Ok(0.0);
         };
         let ny = self.ny();
         let offs = ix * ny;
         let factors = self.eval_morph_factors(x, params);
-        let want_grad = !grad_out.is_empty();
-        let mut gx = zeros_if(want_grad, grad_out.len());
-        let mut gz = zeros_if(want_grad, grad_out.len());
-        let val = self.eval_bin_unnorm_and_accum(offs + iy, x, params, &factors, 1.0, &mut gx);
-        let mut z_slice = 0.0_f64;
-        for jy in 0..ny {
-            let oy = (self.y_edges[jy + 1].min(y_hi) - self.y_edges[jy].max(y_lo)).max(0.0);
-            if oy <= 0.0 {
-                continue;
-            }
-            let uj = self.eval_bin_unnorm_and_accum(offs + jy, x, params, &factors, oy, &mut gz);
-            z_slice += uj * oy;
-        }
-        if !z_slice.is_finite() || z_slice <= 0.0 {
-            return Err(format!(
-                "FastVerticalInterpHist2DPdf conditional x-slice {ix} has non-positive integral {z_slice}"
-            ));
-        }
-        let prob = val / z_slice;
-        if want_grad {
-            let inv_z = 1.0 / z_slice;
-            for i in 0..grad_out.len() {
-                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
-            }
-        }
-        Ok(prob)
-    }
-
-    /// Fast batch log-likelihood evaluation delegating to [`super::PreparedPdf`] (`PDF-17`).
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let n_events = validate_batch_columns(columns, weights)?;
-        let prep =
-            super::PreparedPdf::prepare_fast_interp_2d(self, domain, params, !grad_out.is_empty())?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
+        let bin = |iy: usize, adjoint: f64, g: &mut [f64]| {
+            self.eval_bin_unnorm_and_accum(offs + iy, x, params, &factors, adjoint, g)
+        };
+        normalized_value_and_grad(
+            grad_out,
+            format_args!(
+                "FastVerticalInterpHist2DPdf conditional x-slice {ix} has non-positive integral"
+            ),
+            |g| Ok(bin(iy, 1.0, g)),
+            |g| {
+                let mut z_slice = 0.0_f64;
+                for jy in 0..ny {
+                    let oy = (self.y_edges[jy + 1].min(y_hi) - self.y_edges[jy].max(y_lo)).max(0.0);
+                    if oy > 0.0 {
+                        z_slice += bin(jy, oy, g) * oy;
+                    }
+                }
+                Ok(z_slice)
+            },
+        )
     }
 
     /// Exact normalized 2D per-bin probabilities $P_{ix,iy}(\theta)$ (in `ix * ny + iy` order)
@@ -3733,20 +3496,6 @@ impl FastVerticalInterpHist2DPdf {
             Vec::new()
         }
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for p in &self.morph_params {
-            p.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_x);
-        out.push(self.obs_y);
-        for p in &self.morph_params {
-            p.collect_obs(out);
-        }
-    }
 }
 
 // ============================================================================
@@ -3804,15 +3553,24 @@ impl ModZPdf {
         }
     }
 
-    /// Evaluate `(val, dg_da, dg_db, dg_dc, dg_dm, dg_dw, bern_basis_times_base)` at scalar `xv`.
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) const NORM_ERROR: &'static str = "ModZPdf has non-positive normalization integral";
+
+    /// The shape parameters `[a, b, c, m, w]`.
+    #[inline]
+    pub(crate) fn shape_refs(&self) -> [&ParamRef; 5] {
+        [&self.a, &self.b, &self.c, &self.m, &self.w]
+    }
+
+    /// Bernstein range `[xmin, xmax]`, or `domain` unless both ends are set.
+    pub(crate) fn bernstein_range_or(&self, domain: (f64, f64)) -> (f64, f64) {
+        self.xmin.zip(self.xmax).unwrap_or(domain)
+    }
+
+    /// Value and derivatives with respect to `[a, b, c, m, w]` at scalar `xv`; the derivatives
+    /// with respect to the Bernstein coefficients go to `bern_grad_out`.
     pub(crate) fn eval_core(
         xv: f64,
-        a: f64,
-        b: f64,
-        c: f64,
-        m: f64,
-        w: f64,
+        [a, b, c, m, w]: [f64; 5],
         bern_vals: &[f64],
         bern_range: Option<(f64, f64)>,
         want_grad: bool,
@@ -3944,67 +3702,50 @@ impl ModZPdf {
         grad_out: &mut [f64],
     ) -> f64 {
         let xv = obs_val(x, self.obs_idx);
-        let a = self.a.eval_at(x, params);
-        let b = self.b.eval_at(x, params);
-        let c = self.c.eval_at(x, params);
-        let m = self.m.eval_at(x, params);
-        let w = self.w.eval_at(x, params);
+        let shape = self.shape_refs().map(|r| r.eval_at(x, params));
         let nb = self.bern_coeffs.len();
         let want_grad = !grad_out.is_empty();
-        let mut bv_stack = [0.0_f64; 16];
-        let mut bg_stack = [0.0_f64; 16];
-        let bv_heap;
-        let mut bg_heap;
-        let (bern_vals, bg): (&[f64], &mut [f64]) = if nb <= bv_stack.len() {
-            for (k, r) in self.bern_coeffs.iter().enumerate() {
-                bv_stack[k] = r.eval_at(x, params);
+        with_small_buf(nb, |bern_vals| {
+            for (val, r) in bern_vals.iter_mut().zip(&self.bern_coeffs) {
+                *val = r.eval_at(x, params);
             }
-            let bg_slice = if want_grad {
-                &mut bg_stack[..nb]
-            } else {
-                &mut []
-            };
-            (&bv_stack[..nb], bg_slice)
-        } else {
-            bv_heap = self
-                .bern_coeffs
-                .iter()
-                .map(|r| r.eval_at(x, params))
-                .collect::<Vec<f64>>();
-            bg_heap = zeros_if(want_grad, nb);
-            (&bv_heap, &mut bg_heap)
-        };
-        let (val, [da, db, dc, dm, dw]) =
-            Self::eval_core(xv, a, b, c, m, w, bern_vals, bern_range, want_grad, bg);
-        if want_grad {
-            self.a.accum_grad_at(x, params, da, grad_out);
-            self.b.accum_grad_at(x, params, db, grad_out);
-            self.c.accum_grad_at(x, params, dc, grad_out);
-            self.m.accum_grad_at(x, params, dm, grad_out);
-            self.w.accum_grad_at(x, params, dw, grad_out);
-            for (cr, &dbi) in self.bern_coeffs.iter().zip(bg.iter()) {
-                cr.accum_grad_at(x, params, dbi, grad_out);
-            }
+            with_small_buf(nb, |d_bern| {
+                let (val, d_shape) =
+                    Self::eval_core(xv, shape, bern_vals, bern_range, want_grad, d_bern);
+                if want_grad {
+                    self.accum_shape_and_bern(x, params, &d_shape, d_bern, grad_out);
+                }
+                val
+            })
+        })
+    }
+
+    /// Chain the derivatives of [`Self::eval_core`] into the global parameters.
+    fn accum_shape_and_bern(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        d_shape: &[f64],
+        d_bern: &[f64],
+        grad_out: &mut [f64],
+    ) {
+        for (r, &d) in self.shape_refs().iter().zip(d_shape) {
+            r.accum_grad_at(x, params, d, grad_out);
         }
-        val
+        for (r, &d) in self.bern_coeffs.iter().zip(d_bern) {
+            r.accum_grad_at(x, params, d, grad_out);
+        }
     }
 
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let bern_range = match (self.xmin, self.xmax) {
-            (Some(lo), Some(hi)) => Some((lo, hi)),
-            _ => None,
-        };
-        self.eval_at_range(x, params, bern_range, grad_out)
+        self.eval_at_range(x, params, self.xmin.zip(self.xmax), grad_out)
     }
 
     /// Feature hints `(centre, scale)` on `[lo, hi]` capturing the Z resonance and/or steep
     /// lower-edge Breit–Wigner falloff.
     pub fn features_on(&self, cond_x: &[f64], lo: f64, hi: f64, params: &[f64]) -> Vec<(f64, f64)> {
-        let a = self.a.eval_at(cond_x, params);
-        let b = self.b.eval_at(cond_x, params);
-        let c = self.c.eval_at(cond_x, params);
-        let m = self.m.eval_at(cond_x, params);
-        let w = self.w.eval_at(cond_x, params).abs();
+        let [a, b, c, m, w] = self.shape_refs().map(|r| r.eval_at(cond_x, params));
+        let w = w.abs();
         let range = hi - lo;
         let mut feats = Vec::new();
         if m.is_finite() && w.is_finite() && w > 0.0 && range > 0.0 {
@@ -4040,14 +3781,11 @@ impl ModZPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let a = self.a.eval_at(cond_x, params);
-        let b = self.b.eval_at(cond_x, params);
-        let c = self.c.eval_at(cond_x, params);
-        let m = self.m.eval_at(cond_x, params);
-        let w = self.w.eval_at(cond_x, params);
-        if !a.is_finite() || !b.is_finite() || !c.is_finite() || !m.is_finite() || !w.is_finite() {
+        let shape = self.shape_refs().map(|r| r.eval_at(cond_x, params));
+        if !shape.iter().all(|v| v.is_finite()) {
             return Err("ModZPdf has non-finite shape parameter".into());
         }
+        let [_, _, _, m, w] = shape;
         if w * m <= 0.0 {
             return Err(format!("ModZPdf requires w*m > 0, got m={m}, w={w}"));
         }
@@ -4059,10 +3797,7 @@ impl ModZPdf {
         if bern_vals.iter().any(|v| !v.is_finite()) {
             return Err("ModZPdf has non-finite Bernstein coefficient".into());
         }
-        let bern_range = match (self.xmin, self.xmax) {
-            (Some(xlo), Some(xhi)) => Some((xlo, xhi)),
-            _ => Some((lo, hi)),
-        };
+        let bern_range = Some(self.bernstein_range_or((lo, hi)));
 
         let feats = self.features_on(cond_x, lo, hi, params);
         let edges = graded_mesh_edges_params(lo, hi, 16, &feats, &[], 0.5, 10.0, 1.5);
@@ -4076,18 +3811,8 @@ impl ModZPdf {
         };
         let mut bg_buf = vec![0.0_f64; n_bern];
         let (z, ext) = adaptive_integrate_vec(lo, hi, n_extra, cfg, &edges, |xv, out| {
-            let (val, d5) = Self::eval_core(
-                xv,
-                a,
-                b,
-                c,
-                m,
-                w,
-                &bern_vals,
-                bern_range,
-                want_grad,
-                &mut bg_buf,
-            );
+            let (val, d5) =
+                Self::eval_core(xv, shape, &bern_vals, bern_range, want_grad, &mut bg_buf);
             if want_grad {
                 out[0..5].copy_from_slice(&d5);
                 out[5..(5 + n_bern)].copy_from_slice(&bg_buf);
@@ -4095,14 +3820,7 @@ impl ModZPdf {
             val
         })?;
         if want_grad {
-            self.a.accum_grad_at(cond_x, params, ext[0], grad_out);
-            self.b.accum_grad_at(cond_x, params, ext[1], grad_out);
-            self.c.accum_grad_at(cond_x, params, ext[2], grad_out);
-            self.m.accum_grad_at(cond_x, params, ext[3], grad_out);
-            self.w.accum_grad_at(cond_x, params, ext[4], grad_out);
-            for (i, cr) in self.bern_coeffs.iter().enumerate() {
-                cr.accum_grad_at(cond_x, params, ext[5 + i], grad_out);
-            }
+            self.accum_shape_and_bern(cond_x, params, &ext[..5], &ext[5..], grad_out);
         }
         Ok(z)
     }
@@ -4114,76 +3832,18 @@ impl ModZPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let bern_range = match (self.xmin, self.xmax) {
-            (Some(xlo), Some(xhi)) => Some((xlo, xhi)),
-            _ => Some((lo, hi)),
-        };
-        let want_grad = !grad_out.is_empty();
-        let ng = grad_out.len();
-        let mut gx_stack = [0.0_f64; 32];
-        let mut gz_stack = [0.0_f64; 32];
-        let mut gx_heap;
-        let mut gz_heap;
-        let (gx, gz): (&mut [f64], &mut [f64]) = if !want_grad {
-            (&mut [], &mut [])
-        } else if ng <= gx_stack.len() {
-            (&mut gx_stack[..ng], &mut gz_stack[..ng])
-        } else {
-            gx_heap = vec![0.0_f64; ng];
-            gz_heap = vec![0.0_f64; ng];
-            (&mut gx_heap, &mut gz_heap)
-        };
-        let val = self.eval_at_range(x, params, bern_range, gx);
-        let z = self.integral_and_grad_at(x, domain, params, gz)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!(
-                "ModZPdf has non-positive normalization integral {z}"
-            ));
-        }
-        let prob = val / z;
-        if want_grad {
-            let inv_z = 1.0 / z;
-            for i in 0..ng {
-                grad_out[i] += (gx[i] - prob * gz[i]) * inv_z;
-            }
-        }
-        Ok(prob)
+        let bern_range = Some(self.bernstein_range_or(domain_1d(domain, self.obs_idx)?));
+        normalized_value_and_grad(
+            grad_out,
+            Self::NORM_ERROR,
+            |g| Ok(self.eval_at_range(x, params, bern_range, g)),
+            |g| self.integral_and_grad_at(x, domain, params, g),
+        )
     }
 
     pub fn has_constant_norm(&self) -> bool {
-        let range_known =
-            self.bern_coeffs.is_empty() || (self.xmin.is_some() && self.xmax.is_some());
-        range_known
-            && !self.a.uses_obs()
-            && !self.b.uses_obs()
-            && !self.c.uses_obs()
-            && !self.m.uses_obs()
-            && !self.w.uses_obs()
-            && self.bern_coeffs.iter().all(|r| !r.uses_obs())
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.a.collect_params(out);
-        self.b.collect_params(out);
-        self.c.collect_params(out);
-        self.m.collect_params(out);
-        self.w.collect_params(out);
-        for cr in &self.bern_coeffs {
-            cr.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.a.collect_obs(out);
-        self.b.collect_obs(out);
-        self.c.collect_obs(out);
-        self.m.collect_obs(out);
-        self.w.collect_obs(out);
-        for cr in &self.bern_coeffs {
-            cr.collect_obs(out);
-        }
+        let range_known = self.bern_coeffs.is_empty() || self.xmin.zip(self.xmax).is_some();
+        range_known && !self.params_use_obs()
     }
 
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
@@ -4361,24 +4021,6 @@ impl SumTwoExpPdf {
         self.eval_on_domain(x, lo, hi, params, grad_out)
     }
 
-    /// Fast vectorized batch log-likelihood delegating to [`super::PreparedPdf`] (`PDF-17`).
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let n_events = validate_batch_columns(columns, weights)?;
-        let prep =
-            super::PreparedPdf::prepare_sum_two_exp(self, domain, params, !grad_out.is_empty())?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
-    }
-
     /// Exact closed-form per-bin probabilities and analytic gradients over `edges`.
     pub fn bin_integrals_and_grad(
         &self,
@@ -4452,19 +4094,6 @@ impl SumTwoExpPdf {
             draws.swap(i, j);
         }
         Ok(draws)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.a1.collect_params(out);
-        self.a2.collect_params(out);
-        self.f.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.a1.collect_obs(out);
-        self.a2.collect_obs(out);
-        self.f.collect_obs(out);
     }
 }
 
@@ -4757,17 +4386,6 @@ impl Lognormal {
             .collect())
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.m0.collect_params(out);
-        self.k.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.m0.collect_obs(out);
-        self.k.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let m0 = self.m0.eval_at(cond_x, params);
         let k = self.k.eval_at(cond_x, params);
@@ -5010,19 +4628,6 @@ impl Novosibirsk {
         Ok(out)
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.peak.collect_params(out);
-        self.width.collect_params(out);
-        self.tail.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.peak.collect_obs(out);
-        self.width.collect_obs(out);
-        self.tail.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let pk = self.peak.eval_at(cond_x, params);
         let w = self.width.eval_at(cond_x, params).abs();
@@ -5205,21 +4810,6 @@ impl Johnson {
             .collect())
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.mu.collect_params(out);
-        self.lambda.collect_params(out);
-        self.gamma.collect_params(out);
-        self.delta.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.mu.collect_obs(out);
-        self.lambda.collect_obs(out);
-        self.gamma.collect_obs(out);
-        self.delta.collect_obs(out);
-    }
-
     pub fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
         let mu = self.mu.eval_at(cond_x, params);
         let lam = self.lambda.eval_at(cond_x, params).abs();
@@ -5323,17 +4913,6 @@ impl ExpPdf {
             return Err(format!("ExpPdf non-finite slope a1={a1}"));
         }
         Ok(sample_exponential_1d(a1, lo, hi, n, rng))
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.a1.collect_params(out);
-        self.offset.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.a1.collect_obs(out);
-        self.offset.collect_obs(out);
     }
 }
 
@@ -5450,16 +5029,5 @@ impl PowerLawPdf {
             *v = (x0 + v.exp()).clamp(lo, hi);
         }
         Ok(out)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.exponent.collect_params(out);
-        self.offset.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.exponent.collect_obs(out);
-        self.offset.collect_obs(out);
     }
 }

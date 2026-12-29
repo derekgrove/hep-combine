@@ -14,7 +14,7 @@ use super::special::{
     adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels, gauss_legendre_32,
     graded_mesh_edges_params, smooth_step_and_theta_deriv, QuadConfig, QuadError,
 };
-use super::{zeros_if, ParamRef, Pdf};
+use super::{sorted_unique, zeros_if, ParamRef, Pdf};
 
 fn quad_error_to_engine(err: QuadError, context: String) -> EngineError {
     match err {
@@ -383,13 +383,7 @@ impl GenericPdf {
             .check()
             .map_err(|e| EngineError::invalid_argument("GenericPdf", e))?;
         let want_grad = !grad_out.is_empty();
-        let mut active = Vec::new();
-        if want_grad {
-            self.collect_params(&mut active);
-            active.sort_unstable();
-            active.dedup();
-            active.retain(|&idx| idx < grad_out.len());
-        }
+        let active = self.active_params_below(grad_out.len());
         let n_active = active.len();
         let max_obs = domain
             .len()
@@ -614,10 +608,7 @@ impl GenericPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let mut obs = Vec::new();
-        self.collect_obs(&mut obs);
-        obs.sort_unstable();
-        obs.dedup();
+        let obs = self.observables();
         self.integral_over_obs_and_grad(&obs, cond_x, domain, params, grad_out)
     }
 
@@ -683,10 +674,7 @@ impl GenericPdf {
             .check()
             .map_err(|e| EngineError::invalid_argument("GenericPdf", e))?;
 
-        let mut obs = Vec::new();
-        self.collect_obs(&mut obs);
-        obs.sort_unstable();
-        obs.dedup();
+        let obs = self.observables();
         if obs.len() != 1 {
             return Err(EngineError::unsupported(
                 "GenericPdf non-1D bin_integrals_and_grad",
@@ -701,13 +689,7 @@ impl GenericPdf {
         let n_params = params.len();
         let compute_grad = want_grad && n_params > 0;
 
-        let mut active = Vec::new();
-        if compute_grad {
-            self.collect_params(&mut active);
-            active.sort_unstable();
-            active.dedup();
-            active.retain(|&idx| idx < n_params);
-        }
+        let active = self.active_params_below(if compute_grad { n_params } else { 0 });
         let n_active = active.len();
         let compute_grad = compute_grad && n_active > 0;
 
@@ -994,21 +976,28 @@ impl GenericPdf {
         Ok((probs, grads))
     }
 
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
+    /// Sorted parameter indices below `n_params` the PDF depends on.
+    fn active_params_below(&self, n_params: usize) -> Vec<usize> {
+        let mut out = Vec::new();
         for b in &self.bindings {
             if let GenericArg::Param(p) = b {
-                p.collect_params(out);
+                p.collect_params(&mut out);
             }
         }
+        out.retain(|&idx| idx < n_params);
+        sorted_unique(out)
     }
 
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
+    /// Sorted observable indices the PDF depends on.
+    fn observables(&self) -> Vec<usize> {
+        let mut out = Vec::new();
         for b in &self.bindings {
             match b {
                 GenericArg::Obs(oi) => out.push(*oi),
-                GenericArg::Param(p) => p.collect_obs(out),
+                GenericArg::Param(p) => p.collect_obs(&mut out),
             }
         }
+        sorted_unique(out)
     }
 }
 
@@ -2335,8 +2324,7 @@ impl AddPdf {
         Ok(total)
     }
 
-    /// Fast batch log-likelihood $\sum_e w_e \ln\bigl(\sum_k w_k p_k(x_e)\bigr)$ and exact gradient,
-    /// delegating to [`super::PreparedPdf`] (`PDF-07`, `PDF-17`, `PDF-18`).
+    /// [`Pdf::eval_log_norm_batch`] for this mixture.
     pub fn eval_log_norm_batch(
         &self,
         columns: &[&[f64]],
@@ -2345,12 +2333,7 @@ impl AddPdf {
         weights: Option<&[f64]>,
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let n_events = super::validate_batch_columns(columns, weights)?;
-        let prep = super::PreparedPdf::prepare_add(self, domain, params, !grad_out.is_empty())?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
+        Pdf::Add(self.clone()).eval_log_norm_batch(columns, domain, params, weights, grad_out)
     }
 
     /// Exact normalized bin probabilities $P_b = \sum_k w_k P_{k,b}$ and Jacobians.
@@ -2465,24 +2448,6 @@ impl AddPdf {
         }
         Ok(out)
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for p in &self.pdfs {
-            p.collect_params(out);
-        }
-        for c in &self.coeffs {
-            c.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        for p in &self.pdfs {
-            p.collect_obs(out);
-        }
-        for c in &self.coeffs {
-            c.collect_obs(out);
-        }
-    }
 }
 
 // ============================================================================
@@ -2547,26 +2512,21 @@ impl ProdPdf {
     ///   whether `cobs` listed the normalized observable (RooFit API) or the conditioning variable
     ///   (declarative TOML); for `GenericPdf`, uses `cobs`; for `AddPdf`/`ProdPdf`, recurses.
     fn factor_norm_obs(f: &ProdFactor) -> Vec<usize> {
-        fn sorted(mut obs: Vec<usize>) -> Vec<usize> {
-            obs.sort_unstable();
-            obs.dedup();
-            obs
-        }
         fn cond_norm_obs(pdf: &Pdf, cobs: &[usize]) -> Vec<usize> {
             if let Some(obs_idx) = pdf.own_obs() {
                 return vec![obs_idx];
             }
             match pdf {
-                Pdf::Uniform(p) => sorted(p.obs_indices.clone()),
+                Pdf::Uniform(p) => sorted_unique(p.obs_indices.clone()),
                 Pdf::FastVerticalInterpHist2D(p) if p.conditional => vec![p.obs_y],
                 Pdf::ParametricShapeBin(p) => cond_norm_obs(&p.pdf, cobs),
-                Pdf::Add(a) => sorted(
+                Pdf::Add(a) => sorted_unique(
                     a.pdfs
                         .iter()
                         .flat_map(|child| cond_norm_obs(child, cobs))
                         .collect(),
                 ),
-                _ => sorted(cobs.to_vec()),
+                _ => sorted_unique(cobs.to_vec()),
             }
         }
         match &f.conditional_obs {
@@ -2647,8 +2607,7 @@ impl ProdPdf {
         }
 
         for g in &mut groups {
-            g.norm_obs.sort_unstable();
-            g.norm_obs.dedup();
+            g.norm_obs = sorted_unique(std::mem::take(&mut g.norm_obs));
             g.depends_on_other_obs = g
                 .factor_indices
                 .iter()
@@ -2782,10 +2741,9 @@ impl ProdPdf {
             for &fi in &g.factor_indices {
                 self.factors[fi].pdf.collect_params(&mut active);
             }
-            active.sort_unstable();
-            active.dedup();
             active.retain(|&idx| idx < grad_out.len());
         }
+        let active = sorted_unique(active);
         let n_active = active.len();
         let max_obs = domain.len().max(cond_x.len()).max(oi + 1);
         let mut x_buf = vec![0.0_f64; max_obs];
@@ -3037,24 +2995,6 @@ impl ProdPdf {
         }
     }
 
-    /// Fast batch log-likelihood evaluation for `ProdPdf` delegating to [`super::PreparedPdf`]
-    /// (`PDF-07`, `PDF-17`).
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let n_events = super::validate_batch_columns(columns, weights)?;
-        let prep = super::PreparedPdf::prepare_prod(self, domain, params, !grad_out.is_empty())?;
-        if n_events == 0 || self.factors.is_empty() {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
-    }
-
     /// Sample from `ProdPdf` (factorized, conditional in dependency order, or 1D overlapping).
     pub fn sample(
         &self,
@@ -3072,13 +3012,12 @@ impl ProdPdf {
             // factors (such as `AddPdf`) use component-normalized mixture weights matching the
             // likelihood (PDF-20).
             let groups = self.factor_groups()?;
-            let obs = {
-                let mut o = Vec::new();
-                self.collect_obs(&mut o);
-                o.sort_unstable();
-                o.dedup();
-                o
-            };
+            let mut obs = Vec::new();
+            for f in &self.factors {
+                f.pdf.collect_obs(&mut obs);
+                obs.extend(f.conditional_obs.iter().flatten());
+            }
+            let obs = sorted_unique(obs);
             if obs.len() != 1 || groups.len() != 1 || groups[0].norm_obs.len() != 1 {
                 return Err(
                     "overlapping ProdPdf sampling only supports 1D shared observable".into(),
@@ -3178,21 +3117,6 @@ impl ProdPdf {
             pending = next_pending;
         }
         Ok(out)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for f in &self.factors {
-            f.pdf.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        for f in &self.factors {
-            f.pdf.collect_obs(out);
-            if let Some(cobs) = &f.conditional_obs {
-                out.extend_from_slice(cobs);
-            }
-        }
     }
 }
 
@@ -3408,28 +3332,6 @@ impl ParametricShapeBinPdf {
         Ok(p)
     }
 
-    /// Fast batch evaluation delegating to [`super::PreparedPdf`] (`PDF-15`, `PDF-17`).
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let n_events = super::validate_batch_columns(columns, weights)?;
-        let prep = super::PreparedPdf::prepare_parametric_shape_bin(
-            self,
-            domain,
-            params,
-            !grad_out.is_empty(),
-        )?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
-    }
-
     /// Exact sampling: draw bin $b$ from $p_b(\theta)$ and draw uniform $x \in [e_b, e_{b+1}]$.
     pub fn sample(
         &self,
@@ -3469,14 +3371,6 @@ impl ParametricShapeBinPdf {
             *slot = a + rng.uniform() * (c - a);
         }
         Ok(out)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.pdf.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        self.pdf.collect_obs(out);
     }
 }
 
@@ -3728,120 +3622,6 @@ impl ParametricHistPdf {
         Ok(p)
     }
 
-    /// Fast batch evaluation for unbinned event tables: evaluates all $B$ bin probabilities ONCE,
-    /// then accumulates weighted bin counts in one $O(N \log B)$ pass.
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        self.validate()?;
-        let n_events = super::validate_batch_columns(columns, weights)?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let nb = self.bin_yields.len();
-        let full =
-            (lo - self.bin_edges[0]).abs() <= 1e-12 && (hi - self.bin_edges[nb]).abs() <= 1e-12;
-        let col = columns.get(self.obs_idx).ok_or_else(|| {
-            format!(
-                "observable {} out of bounds for columns of length {}",
-                self.obs_idx,
-                columns.len()
-            )
-        })?;
-        if full {
-            let (probs, grads) = self.bin_probs_and_grad(params)?;
-            let mut counts = vec![0.0_f64; nb];
-            let mut total_ll = 0.0_f64;
-            for (e, &xv) in col.iter().enumerate() {
-                let we = weights.map_or(1.0, |w| w[e]);
-                if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-                    return Err(format!(
-                        "event {e} value {xv} outside ParametricHistPdf range [{}, {}]",
-                        self.bin_edges[0], self.bin_edges[nb]
-                    ));
-                }
-                let idx = self.bin_edges.partition_point(|&edge| edge <= xv);
-                let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-                let pb = probs[b];
-                let width = self.bin_edges[b + 1] - self.bin_edges[b];
-                if !pb.is_finite() || pb <= 0.0 {
-                    return Err(format!(
-                        "non-positive ParametricHistPdf probability {pb} in bin {b}"
-                    ));
-                }
-                total_ll += we * (pb / width).ln();
-                counts[b] += we;
-            }
-            if !grad_out.is_empty() {
-                for b in 0..nb {
-                    let nb_cnt = counts[b];
-                    if nb_cnt != 0.0 {
-                        let fac = nb_cnt / probs[b];
-                        for (dst, &src) in grad_out.iter_mut().zip(&grads[b]) {
-                            *dst += fac * src;
-                        }
-                    }
-                }
-            }
-            return Ok(total_ll);
-        }
-
-        // Subrange fallback.
-        let want_grad = !grad_out.is_empty();
-        let mut z_grad = zeros_if(want_grad, grad_out.len());
-        let z = self.integral_and_grad_at(&[], domain, params, &mut z_grad)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!("ParametricHistPdf has non-positive integral {z}"));
-        }
-        let ln_z = z.ln();
-        let mut total_ll = 0.0_f64;
-        let mut sum_w = 0.0_f64;
-        let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = zeros_if(want_grad, grad_out.len());
-        for e in 0..n_events {
-            let we = weights.map_or(1.0, |w| w[e]);
-            for (c, ccol) in columns.iter().enumerate() {
-                x_buf[c] = ccol[e];
-            }
-            if want_grad {
-                g_scratch.fill(0.0);
-                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut g_scratch);
-                if !g.is_finite() || g <= 0.0 {
-                    return Err(format!(
-                        "non-positive ParametricHistPdf value {g} at event {e}"
-                    ));
-                }
-                total_ll += we * (g.ln() - ln_z);
-                sum_w += we;
-                let fac = we / g;
-                for (dst, &src) in grad_out.iter_mut().zip(&g_scratch) {
-                    *dst += fac * src;
-                }
-            } else {
-                let g = self.eval_unnorm_and_grad(&x_buf, params, &mut []);
-                if !g.is_finite() || g <= 0.0 {
-                    return Err(format!(
-                        "non-positive ParametricHistPdf value {g} at event {e}"
-                    ));
-                }
-                total_ll += we * (g.ln() - ln_z);
-            }
-        }
-        if want_grad {
-            let fac = sum_w / z;
-            for (dst, &zg) in grad_out.iter_mut().zip(&z_grad) {
-                *dst -= fac * zg;
-            }
-        }
-        Ok(total_ll)
-    }
-
     /// Exact sampling on `domain[self.obs_idx]`: draw bin $b$ proportional to overlap yield, then
     /// uniform within `[a, c]`.
     pub fn sample(
@@ -3943,19 +3723,6 @@ impl ParametricHistPdf {
             self.bin_edges.clone()
         } else {
             Vec::new()
-        }
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for y in &self.bin_yields {
-            y.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        for y in &self.bin_yields {
-            y.collect_obs(out);
         }
     }
 }
@@ -4294,24 +4061,5 @@ impl VerticalInterpPdf {
             }
         }
         Ok(total_val)
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.nominal.collect_params(out);
-        for (th, up, dn) in &self.morphs {
-            th.collect_params(out);
-            up.collect_params(out);
-            dn.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.nominal.collect_obs(out);
-        for (th, up, dn) in &self.morphs {
-            th.collect_obs(out);
-            up.collect_obs(out);
-            dn.collect_obs(out);
-        }
     }
 }

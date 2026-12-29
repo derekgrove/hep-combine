@@ -14,7 +14,7 @@ use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use super::analytic::domain_1d;
-use super::{validate_batch_columns, zeros_if, Pdf, PreparedPdf, PreparedScratch};
+use super::{sorted_unique, zeros_if, Pdf, PreparedPdf, PreparedScratch};
 use crate::fit::Rng;
 
 /// Default power-of-2 FFT grid size matching fast, high-accuracy 1D convolution.
@@ -975,11 +975,9 @@ impl FftConvPdf {
     }
 
     fn active_param_indices(&self) -> Vec<usize> {
-        let mut out = Vec::new();
-        self.collect_params(&mut out);
-        out.sort_unstable();
-        out.dedup();
-        out
+        let mut out = self.physics.active_params();
+        out.extend(self.resolution.active_params());
+        sorted_unique(out)
     }
 
     pub(crate) fn conditioning_obs_indices(&self) -> Vec<usize> {
@@ -987,9 +985,7 @@ impl FftConvPdf {
         self.physics.collect_obs(&mut out);
         self.resolution.collect_obs(&mut out);
         out.retain(|&o| o != self.obs_idx);
-        out.sort_unstable();
-        out.dedup();
-        out
+        sorted_unique(out)
     }
 
     fn make_key(
@@ -1645,23 +1641,6 @@ impl FftConvPdf {
         })
     }
 
-    /// Vectorized batch log-likelihood evaluation delegating to [`PreparedPdf`] (`PDF-17`).
-    pub fn eval_log_norm_batch(
-        &self,
-        columns: &[&[f64]],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        weights: Option<&[f64]>,
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let n_events = validate_batch_columns(columns, weights)?;
-        let prep = PreparedPdf::prepare_fft_conv(self, domain, params, !grad_out.is_empty())?;
-        if n_events == 0 {
-            return Ok(0.0);
-        }
-        prep.eval_log_norm_batch(columns, weights, grad_out)
-    }
-
     /// Exact normalized per-bin probabilities and analytic parameter Jacobians over
     /// `edges` (length `n_bins + 1`), building the FFT convolution ONCE on `[edges[0], edges[last]]`.
     pub fn bin_integrals_and_grad(
@@ -1779,16 +1758,5 @@ impl FftConvPdf {
             out.push(c + 3.0 * s);
         }
         out
-    }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.physics.collect_params(out);
-        self.resolution.collect_params(out);
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        out.push(self.obs_idx);
-        self.physics.collect_obs(out);
-        self.resolution.collect_obs(out);
     }
 }
