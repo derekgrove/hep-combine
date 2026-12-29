@@ -6,6 +6,7 @@
 //! `RooFuncDef` dispatch.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::path::Path;
 
 use serde_json::{json, Map as JsonMap, Value as JsonValue};
@@ -19,8 +20,9 @@ use super::node_args::{func_args, pdf_args, ArgKind};
 use super::read_nodes::{parse_hs3_axis_names, read_function, read_pdf};
 use super::schema::{resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind, PdfKind, HS3_VERSION};
 use super::toml_io::{
-    finalize_dataset, load_csv_dataset, load_root_tree_dataset, parse_decl_category,
-    parse_delimiter, parse_fit_ranges_spec, parse_inline_cat_columns, parse_named_ranges_map,
+    default_model_name, finalize_dataset, load_csv_dataset, load_root_tree_dataset,
+    parse_decl_category, parse_inline_cat_columns, parse_named_ranges_map, read_fit_ranges,
+    TEXT_FILE_KEYS,
 };
 use super::validate::validate_workspace;
 use super::write_nodes::{
@@ -28,10 +30,10 @@ use super::write_nodes::{
     write_pdf, TableWriter,
 };
 use super::{
-    check_allowed_keys, empty_graph, json_f64, kahan_sum, opt_string, parse_bool, parse_f64_bound,
-    parse_f64_list, parse_finite_f64, parse_row_matrix, parse_string_list, parse_usize,
-    push_unique, req_f64_field, req_nonempty_string, validate_strictly_increasing, UNBOUNDED_MAX,
-    UNBOUNDED_MIN,
+    check_allowed_keys, dedup_in_place, empty_graph, first_of, is_bounded, json_f64, kahan_sum,
+    opt_string, parse_bin_edges, parse_bool, parse_f64_bound, parse_f64_list, parse_finite_f64,
+    parse_row_matrix, parse_string_list, parse_usize, plain_variable, push_unique, req_f64_field,
+    req_nonempty_string, unused_name, Section, UNBOUNDED_MAX, UNBOUNDED_MIN,
 };
 
 // =============================================================================
@@ -112,58 +114,26 @@ pub(super) fn parse_hs3_value(
     let has_misc_discrete = misc_obj.is_some_and(|m| m.contains_key("discrete_params"));
 
     // 2. Domains -> variable bounds, binnings & named ranges.
-    let (mut domain_bounds, domain_order, domain_named_ranges) = parse_hs3_domains(obj)?;
-    for (vname, rname, lo, hi) in domain_named_ranges {
-        graph.add_named_range(&vname, &rname, lo, hi);
-    }
+    let (domains, axis_order) = parse_hs3_domains(obj, &mut graph)?;
 
     // 3. Parameter points -> live RooVarDefs + snapshots.
-    parse_hs3_parameter_points(obj, &domain_bounds, &mut graph)?;
+    parse_hs3_parameter_points(obj, &domains, &mut graph)?;
 
-    // Ensure every domain axis not present in `parameter_points` becomes a RooVarDef.
-    for aname in domain_order {
-        if !graph.variables.contains_key(&aname) {
-            if let Some((min, max, bins)) = domain_bounds.remove(&aname) {
-                let value = if min.is_finite()
-                    && max.is_finite()
-                    && min > UNBOUNDED_MIN * 0.5
-                    && max < UNBOUNDED_MAX * 0.5
-                {
-                    0.5 * (min + max)
-                } else {
-                    0.0
-                };
-                graph.variables.insert(
-                    aname.clone(),
-                    RooVarDef {
-                        name: aname,
-                        title: String::new(),
-                        value,
-                        min,
-                        max,
-                        error: 0.0,
-                        constant: false,
-                        bins,
-                    },
-                );
-            }
+    // Every domain axis without a value in `parameter_points` is a variable too.
+    for name in axis_order {
+        if let (false, Some(domain)) = (graph.variables.contains_key(&name), domains.get(&name)) {
+            let var = RooVarDef {
+                bins: domain.bins.clone(),
+                ..variable_at_center(&name, domain.min, domain.max)
+            };
+            graph.variables.insert(name, var);
         }
     }
 
     // 4. Categories (from `misc.categories` or top-level `categories`).
-    let cat_sources: Vec<&JsonValue> = [
-        misc_obj.and_then(|m| m.get("categories")),
-        obj.get("categories"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    for cats_v in cat_sources {
-        let arr = cats_v
-            .as_array()
-            .ok_or_else(|| "HS3 'categories' must be an array".to_string())?;
-        for c_val in arr {
-            let (cat, _) = parse_decl_category(c_val)?;
+    for source in misc_obj.into_iter().chain([obj]) {
+        for item in hs3_list(source, "categories")? {
+            let (cat, _) = parse_decl_category(item)?;
             if graph.categories.contains_key(&cat.name) {
                 return Err(format!("HS3: duplicate category '{}'", cat.name));
             }
@@ -177,33 +147,18 @@ pub(super) fn parse_hs3_value(
     }
 
     // 6. Functions.
-    if let Some(fns_v) = obj.get("functions") {
-        let fns = fns_v
-            .as_array()
-            .ok_or_else(|| "HS3 'functions' must be an array".to_string())?;
-        for f_val in fns {
-            parse_hs3_function(f_val, &mut graph)?;
-        }
+    for item in hs3_list(obj, "functions")? {
+        parse_hs3_function(item, &mut graph)?;
     }
 
     // 7. Data (`unbinned`, `binned`, `point`).
-    if let Some(data_v) = obj.get("data") {
-        let data_arr = data_v
-            .as_array()
-            .ok_or_else(|| "HS3 'data' must be an array".to_string())?;
-        for d_val in data_arr {
-            parse_hs3_data(d_val, base_dir, &mut graph)?;
-        }
+    for item in hs3_list(obj, "data")? {
+        parse_hs3_data(item, base_dir, &mut graph)?;
     }
 
     // 8. Distributions -> PDFs.
-    if let Some(dists_v) = obj.get("distributions") {
-        let dists = dists_v
-            .as_array()
-            .ok_or_else(|| "HS3 'distributions' must be an array".to_string())?;
-        for dist_val in dists {
-            parse_hs3_distribution(dist_val, !has_misc_discrete, &mut graph)?;
-        }
+    for item in hs3_list(obj, "distributions")? {
+        parse_hs3_distribution(item, !has_misc_discrete, &mut graph)?;
     }
 
     // Canonicalize single-use synthetic `__hs3_neg_*` negation formulas emitted by
@@ -217,50 +172,116 @@ pub(super) fn parse_hs3_value(
     Ok(graph)
 }
 
-type DomainBoundsMap = HashMap<String, (f64, f64, Option<RooBinning>)>;
+/// The items of an optional top-level list.
+fn hs3_list<'a>(obj: &'a JsonMap<String, JsonValue>, key: &str) -> Result<&'a [JsonValue], String> {
+    match obj.get(key) {
+        Some(list) => list
+            .as_array()
+            .map(Vec::as_slice)
+            .ok_or_else(|| format!("HS3 '{key}' must be an array")),
+        None => Ok(&[]),
+    }
+}
 
-type DomainNamedRanges = Vec<(String, String, f64, f64)>;
+fn hs3_object<'a>(
+    val: &'a JsonValue,
+    what: fmt::Arguments<'_>,
+) -> Result<&'a JsonMap<String, JsonValue>, String> {
+    val.as_object()
+        .ok_or_else(|| format!("{what} must be an object"))
+}
 
+/// A variable that is only known by its range starts at the center, or at 0 if unbounded.
+fn variable_at_center(name: &str, min: f64, max: f64) -> RooVarDef {
+    let value = if min.is_finite() && max.is_finite() && is_bounded(min, max) {
+        0.5 * (min + max)
+    } else {
+        0.0
+    };
+    plain_variable(name, value, min, max)
+}
+
+/// The range and binning of a variable in the `domains` of the document.
+struct AxisDomain {
+    min: f64,
+    max: f64,
+    bins: Option<RooBinning>,
+}
+
+type AxisDomains = HashMap<String, AxisDomain>;
+
+/// `min` and `max` of an axis or parameter; `default` where they are absent or `null`.
+fn parse_hs3_bounds(
+    obj: &JsonMap<String, JsonValue>,
+    default: (f64, f64),
+    ctx: fmt::Arguments<'_>,
+) -> Result<(f64, f64), String> {
+    let bound = |key: &str, default: f64, unbounded: f64| match obj.get(key) {
+        Some(v) if !v.is_null() => parse_f64_bound(v, unbounded, format_args!("{ctx}{key}")),
+        _ => Ok(default),
+    };
+    Ok((
+        bound("min", default.0, UNBOUNDED_MIN)?,
+        bound("max", default.1, UNBOUNDED_MAX)?,
+    ))
+}
+
+/// The binning of an axis or parameter with range `[min, max]`.
+fn parse_hs3_binning(
+    obj: &JsonMap<String, JsonValue>,
+    (min, max): (f64, f64),
+    ctx: fmt::Arguments<'_>,
+) -> Result<Option<RooBinning>, String> {
+    if let Some(v) = obj.get("edges") {
+        let edges = parse_bin_edges(v, format_args!("{ctx}.edges"))?;
+        return Ok(Some(RooBinning::Variable { edges }));
+    }
+    let Some(v) = obj.get("nbins") else {
+        return Ok(opt_string(obj, "unsupported_binning")?.map(RooBinning::Unsupported));
+    };
+    let bound = |key: &str, default: f64| match obj.get(key) {
+        Some(v) => parse_f64_bound(v, default, format_args!("{ctx}.{key}")),
+        None => Ok(default),
+    };
+    Ok(Some(RooBinning::Uniform {
+        nbins: parse_usize(v, format_args!("{ctx}.nbins"))?,
+        lo: bound("binning_min", min)?,
+        hi: bound("binning_max", max)?,
+    }))
+}
+
+/// Read all domain axes, with their names in document order. Named ranges go to the graph.
 fn parse_hs3_domains(
     obj: &JsonMap<String, JsonValue>,
-) -> Result<(DomainBoundsMap, Vec<String>, DomainNamedRanges), String> {
-    let mut domain_bounds: DomainBoundsMap = HashMap::new();
-    let mut domain_order: Vec<String> = Vec::new();
-    let mut named_ranges: DomainNamedRanges = Vec::new();
-    let Some(domains_v) = obj.get("domains") else {
-        return Ok((domain_bounds, domain_order, named_ranges));
-    };
-    let domains = domains_v
-        .as_array()
-        .ok_or_else(|| "HS3 'domains' must be an array".to_string())?;
+    graph: &mut RooWorkspaceGraph,
+) -> Result<(AxisDomains, Vec<String>), String> {
+    let mut axis_domains = AxisDomains::new();
+    let mut axis_order: Vec<String> = Vec::new();
     let mut seen_domains: HashSet<String> = HashSet::new();
-    for (di, d_val) in domains.iter().enumerate() {
-        let d_obj = d_val
-            .as_object()
-            .ok_or_else(|| format!("HS3 domains[{di}] must be an object"))?;
+    for (di, item) in hs3_list(obj, "domains")?.iter().enumerate() {
+        let domain = hs3_object(item, format_args!("HS3 domains[{di}]"))?;
         check_allowed_keys(
-            d_obj,
+            domain,
             &["name", "type", "axes"],
             format_args!("HS3 domains[{di}]"),
         )?;
-        if let Some(dname) = opt_string(d_obj, "name")? {
-            if !seen_domains.insert(dname.clone()) {
-                return Err(format!("HS3: duplicate domain '{dname}'"));
+        if let Some(name) = opt_string(domain, "name")? {
+            if let Some(name) = seen_domains.replace(name) {
+                return Err(format!("HS3: duplicate domain '{name}'"));
             }
         }
-        let Some(axes_v) = d_obj.get("axes") else {
+        let Some(axes) = domain.get("axes") else {
             continue;
         };
-        let axes = axes_v
+        let axes = axes
             .as_array()
             .ok_or_else(|| format!("HS3 domains[{di}].axes must be an array"))?;
         let mut seen_axes: HashSet<String> = HashSet::new();
-        for (ai, ax_val) in axes.iter().enumerate() {
-            let ax = ax_val
-                .as_object()
-                .ok_or_else(|| format!("HS3 domains[{di}].axes[{ai}] must be an object"))?;
+        for (ai, item) in axes.iter().enumerate() {
+            let ctx = format!("HS3 domains[{di}].axes[{ai}]");
+            let axis = hs3_object(item, format_args!("{ctx}"))?;
             check_allowed_keys(
-                ax,
+                axis,
                 &[
                     "name",
                     "min",
@@ -274,162 +295,101 @@ fn parse_hs3_domains(
                     "ranges",
                     "named_ranges",
                 ],
-                format_args!("HS3 domains[{di}].axes[{ai}]"),
+                format_args!("{ctx}"),
             )?;
-            let aname =
-                req_nonempty_string(ax, "name", format_args!("HS3 domains[{di}].axes[{ai}]"))?;
-            if !seen_axes.insert(aname.clone()) {
-                return Err(format!("HS3 domains[{di}]: duplicate axis '{aname}'"));
+            let name = req_nonempty_string(axis, "name", format_args!("{ctx}"))?;
+            if !seen_axes.insert(name.clone()) {
+                return Err(format!("HS3 domains[{di}]: duplicate axis '{name}'"));
             }
-            let min = match ax.get("min") {
-                Some(v) if !v.is_null() => {
-                    parse_f64_bound(v, UNBOUNDED_MIN, format_args!("HS3 axis '{aname}'.min"))?
-                }
-                _ => UNBOUNDED_MIN,
+            let entry = Section {
+                kind: "HS3 axis",
+                name: &name,
+                obj: axis,
             };
-            let max = match ax.get("max") {
-                Some(v) if !v.is_null() => {
-                    parse_f64_bound(v, UNBOUNDED_MAX, format_args!("HS3 axis '{aname}'.max"))?
-                }
-                _ => UNBOUNDED_MAX,
-            };
-            let bins = if let Some(ev) = ax.get("edges") {
-                let edges = parse_f64_list(ev, format_args!("HS3 axis '{aname}'.edges"))?;
-                validate_strictly_increasing(&edges, format_args!("HS3 axis '{aname}'.edges"))?;
-                Some(RooBinning::Variable { edges })
-            } else if let Some(nbv) = ax.get("nbins") {
-                let nbins = parse_usize(nbv, format_args!("HS3 axis '{aname}'.nbins"))?;
-                let blo = match ax.get("binning_min") {
-                    Some(v) => {
-                        parse_f64_bound(v, min, format_args!("HS3 axis '{aname}'.binning_min"))?
-                    }
-                    None => min,
-                };
-                let bhi = match ax.get("binning_max") {
-                    Some(v) => {
-                        parse_f64_bound(v, max, format_args!("HS3 axis '{aname}'.binning_max"))?
-                    }
-                    None => max,
-                };
-                Some(RooBinning::Uniform {
-                    nbins,
-                    lo: blo,
-                    hi: bhi,
-                })
-            } else {
-                opt_string(ax, "unsupported_binning")?.map(RooBinning::Unsupported)
-            };
-            if let Some(rv) = ax.get("ranges").or_else(|| ax.get("named_ranges")) {
-                for (rname, lo, hi) in
-                    parse_named_ranges_map(rv, format_args!("HS3 axis '{aname}'.ranges"))?
-                {
-                    named_ranges.push((aname.clone(), rname, lo, hi));
-                }
+            let unbounded = (UNBOUNDED_MIN, UNBOUNDED_MAX);
+            let (min, max) = parse_hs3_bounds(axis, unbounded, format_args!("{entry}."))?;
+            let bins = parse_hs3_binning(axis, (min, max), format_args!("{entry}"))?;
+            let ranges = entry.read(&["ranges", "named_ranges"], parse_named_ranges_map)?;
+            for (range, lo, hi) in ranges.unwrap_or_default() {
+                graph.add_named_range(&name, &range, lo, hi);
             }
-            if !domain_bounds.contains_key(&aname) {
-                domain_order.push(aname.clone());
+            let domain = AxisDomain { min, max, bins };
+            if axis_domains.insert(name.clone(), domain).is_none() {
+                axis_order.push(name);
             }
-            domain_bounds.insert(aname, (min, max, bins));
         }
     }
-    Ok((domain_bounds, domain_order, named_ranges))
+    Ok((axis_domains, axis_order))
+}
+
+/// The parameter point with the current values: the one the first analysis starts from or
+/// `default_values`, whichever comes first, or else the first one that is not a snapshot.
+fn primary_parameter_point(
+    obj: &JsonMap<String, JsonValue>,
+    points: &[JsonValue],
+) -> Option<usize> {
+    let init = obj
+        .get("analyses")
+        .and_then(|analyses| analyses.get(0)?.get("init")?.as_str());
+    let mut first = None;
+    for (i, point) in points.iter().enumerate() {
+        let is_snapshot = point.get("is_snapshot").and_then(JsonValue::as_bool);
+        if !point.is_object() || is_snapshot == Some(true) {
+            continue;
+        }
+        let name = point.get("name").and_then(JsonValue::as_str).unwrap_or("");
+        if init == Some(name) || name == "default_values" {
+            return Some(i);
+        }
+        first = first.or(Some(i));
+    }
+    first
 }
 
 fn parse_hs3_parameter_points(
     obj: &JsonMap<String, JsonValue>,
-    domain_bounds: &DomainBoundsMap,
+    domains: &AxisDomains,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    let preferred_init = obj
-        .get("analyses")
-        .and_then(JsonValue::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(JsonValue::as_object)
-        .and_then(|a| a.get("init"))
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
-
-    let Some(pp_v) = obj.get("parameter_points") else {
-        return Ok(());
-    };
-    let pps = pp_v
-        .as_array()
-        .ok_or_else(|| "HS3 'parameter_points' must be an array".to_string())?;
-    let mut primary_idx: Option<usize> = None;
-    for (i, pp_val) in pps.iter().enumerate() {
-        let Some(pp_obj) = pp_val.as_object() else {
-            continue;
-        };
-        let is_snap = pp_obj
-            .get("is_snapshot")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        if is_snap {
-            continue;
-        }
-        let pname = pp_obj.get("name").and_then(JsonValue::as_str).unwrap_or("");
-        if preferred_init.as_deref() == Some(pname) || pname == "default_values" {
-            primary_idx = Some(i);
-            break;
-        }
-        if primary_idx.is_none() {
-            primary_idx = Some(i);
-        }
-    }
-
-    let mut seen_pp_names: HashSet<String> = HashSet::new();
-    for (i, pp_val) in pps.iter().enumerate() {
-        let pp_obj = pp_val
-            .as_object()
-            .ok_or_else(|| format!("HS3 parameter_points[{i}] must be an object"))?;
+    let points = hs3_list(obj, "parameter_points")?;
+    let primary = primary_parameter_point(obj, points);
+    let mut seen_points: HashSet<String> = HashSet::new();
+    for (i, item) in points.iter().enumerate() {
+        let point = hs3_object(item, format_args!("HS3 parameter_points[{i}]"))?;
         check_allowed_keys(
-            pp_obj,
+            point,
             &["name", "parameters", "is_snapshot"],
             format_args!("HS3 parameter_points[{i}]"),
         )?;
-        let pp_name = opt_string(pp_obj, "name")?.unwrap_or_else(|| format!("point_{i}"));
-        if !seen_pp_names.insert(pp_name.clone()) {
-            return Err(format!("HS3: duplicate parameter_point '{pp_name}'"));
+        let name = opt_string(point, "name")?.unwrap_or_else(|| format!("point_{i}"));
+        if !seen_points.insert(name.clone()) {
+            return Err(format!("HS3: duplicate parameter_point '{name}'"));
         }
-        let params_arr = pp_obj
+        let params = point
             .get("parameters")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| {
-                format!("HS3 parameter_points[{i}] ('{pp_name}') missing 'parameters' array")
+                format!("HS3 parameter_points[{i}] ('{name}') missing 'parameters' array")
             })?;
 
-        let is_primary = primary_idx == Some(i);
-        let mut snap_vars = Vec::with_capacity(params_arr.len());
-        let mut seen_in_point: HashSet<String> = HashSet::with_capacity(params_arr.len());
-        for (pi, p_val) in params_arr.iter().enumerate() {
-            let vdef = parse_hs3_param(
-                p_val,
-                domain_bounds,
-                &format!("HS3 parameter_points[{i}].parameters[{pi}]"),
-            )?;
-            if !seen_in_point.insert(vdef.name.clone()) {
+        let mut vars = Vec::with_capacity(params.len());
+        let mut seen_params: HashSet<String> = HashSet::with_capacity(params.len());
+        for (pi, param) in params.iter().enumerate() {
+            let ctx = format_args!("HS3 parameter_points[{i}].parameters[{pi}]");
+            let var = parse_hs3_param(param, domains, ctx)?;
+            if !seen_params.insert(var.name.clone()) {
                 return Err(format!(
-                    "HS3 parameter_points[{i}] ('{pp_name}'): duplicate parameter '{}'",
-                    vdef.name
+                    "HS3 parameter_points[{i}] ('{name}'): duplicate parameter '{}'",
+                    var.name
                 ));
             }
-            if is_primary {
-                if graph.variables.contains_key(&vdef.name) {
-                    return Err(format!(
-                        "HS3 parameter_points[{i}] ('{pp_name}'): duplicate parameter '{}'",
-                        vdef.name
-                    ));
-                }
-                graph.variables.insert(vdef.name.clone(), vdef);
-            } else {
-                snap_vars.push(vdef);
-            }
+            vars.push(var);
         }
-        if !is_primary {
-            if graph.snapshots.contains_key(&pp_name) {
-                return Err(format!("HS3: duplicate snapshot '{pp_name}'"));
-            }
-            graph.snapshots.insert(pp_name, snap_vars);
+        // Names of points are unique, so there is no other snapshot of this name.
+        if primary == Some(i) {
+            graph.variables = vars.into_iter().map(|v| (v.name.clone(), v)).collect();
+        } else {
+            graph.snapshots.insert(name, vars);
         }
     }
     Ok(())
@@ -439,281 +399,206 @@ fn parse_hs3_misc(
     m: &JsonMap<String, JsonValue>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    if let Some(ns_v) = m.get("named_sets") {
-        let ns_obj = ns_v
-            .as_object()
-            .ok_or_else(|| "HS3 misc.named_sets must be an object".to_string())?;
-        for (k, v) in ns_obj {
-            graph.named_sets.insert(
-                k.clone(),
-                parse_string_list(v, format_args!("HS3 misc.named_sets.{k}"))?,
-            );
+    if let Some(sets) = m.get("named_sets") {
+        for (key, members) in hs3_object(sets, format_args!("HS3 misc.named_sets"))? {
+            let members = parse_string_list(members, format_args!("HS3 misc.named_sets.{key}"))?;
+            graph.named_sets.insert(key.clone(), members);
         }
     }
-    if let Some(dp_v) = m.get("discrete_params") {
-        for p in parse_string_list(dp_v, format_args!("HS3 misc.discrete_params"))? {
+    if let Some(names) = m.get("discrete_params") {
+        for p in parse_string_list(names, format_args!("HS3 misc.discrete_params"))? {
             push_unique(&mut graph.discrete_params, p);
         }
     }
-    if let Some(sc_v) = m.get("snapshot_categories") {
-        let sc_obj = sc_v
-            .as_object()
-            .ok_or_else(|| "HS3 misc.snapshot_categories must be an object".to_string())?;
-        for (snap_name, cats_arr_v) in sc_obj {
-            let cats_arr = cats_arr_v.as_array().ok_or_else(|| {
-                format!("HS3 misc.snapshot_categories.{snap_name} must be an array")
+    if let Some(snapshots) = m.get("snapshot_categories") {
+        for (snapshot, cats) in hs3_object(snapshots, format_args!("HS3 misc.snapshot_categories"))?
+        {
+            let cats = cats.as_array().ok_or_else(|| {
+                format!("HS3 misc.snapshot_categories.{snapshot} must be an array")
             })?;
-            let mut cats_vec = Vec::with_capacity(cats_arr.len());
-            for c_val in cats_arr {
-                let (cat, _) = parse_decl_category(c_val)?;
-                cats_vec.push(cat);
-            }
-            graph
-                .snapshot_categories
-                .insert(snap_name.clone(), cats_vec);
+            let cats: Result<Vec<_>, _> = cats
+                .iter()
+                .map(|cat| parse_decl_category(cat).map(|(cat, _)| cat))
+                .collect();
+            graph.snapshot_categories.insert(snapshot.clone(), cats?);
         }
     }
     Ok(())
+}
+
+struct Hs3Likelihood {
+    name: String,
+    distributions: Vec<String>,
+    data: Vec<String>,
+}
+
+impl Hs3Likelihood {
+    /// The PDF of the likelihood, a new `ProdPdf` if it has several distributions.
+    fn pdf(&self, graph: &mut RooWorkspaceGraph) -> Option<String> {
+        if let [] | [_] = self.distributions.as_slice() {
+            return self.distributions.first().cloned();
+        }
+        let name = unused_name(format!("{}_pdf", self.name), |name| {
+            graph.pdfs.contains_key(name)
+        });
+        graph.pdfs.insert(
+            name.clone(),
+            RooPdfDef::ProdPdf {
+                pdfs: self.distributions.clone(),
+                conditional_obs: Vec::new(),
+            },
+        );
+        Some(name)
+    }
+
+    /// The observables and categories of the data.
+    fn observables(&self, graph: &RooWorkspaceGraph) -> Vec<String> {
+        let mut out = Vec::new();
+        for name in &self.data {
+            if let Some(ds) = graph.datasets.get(name) {
+                out.extend(ds.observables.iter().cloned());
+                out.extend(ds.cat_columns.iter().map(|(cat, _)| cat.clone()));
+            } else if let Some(dh) = graph.data_hists.get(name) {
+                out.extend(dh.observables.iter().cloned());
+            }
+        }
+        dedup_in_place(&mut out);
+        out
+    }
+}
+
+fn parse_hs3_likelihoods(obj: &JsonMap<String, JsonValue>) -> Result<Vec<Hs3Likelihood>, String> {
+    let mut likelihoods: Vec<Hs3Likelihood> = Vec::new();
+    for (i, item) in hs3_list(obj, "likelihoods")?.iter().enumerate() {
+        let obj = hs3_object(item, format_args!("HS3 likelihoods[{i}]"))?;
+        check_allowed_keys(
+            obj,
+            &["name", "distributions", "data", "aux_distributions"],
+            format_args!("HS3 likelihoods[{i}]"),
+        )?;
+        let name = opt_string(obj, "name")?.unwrap_or_else(|| format!("likelihood_{i}"));
+        if likelihoods.iter().any(|lh| lh.name == name) {
+            return Err(format!("HS3: duplicate likelihood '{name}'"));
+        }
+        let entry = Section {
+            kind: "HS3 likelihood",
+            name: &name,
+            obj,
+        };
+        let mut distributions = entry.strings(&["distributions"])?;
+        let data = entry.strings(&["data"])?;
+        for aux in entry.strings(&["aux_distributions"])? {
+            push_unique(&mut distributions, aux);
+        }
+        likelihoods.push(Hs3Likelihood {
+            name,
+            distributions,
+            data,
+        });
+    }
+    Ok(likelihoods)
 }
 
 fn parse_hs3_likelihoods_and_analyses(
     obj: &JsonMap<String, JsonValue>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    struct Hs3Likelihood {
-        name: String,
-        distributions: Vec<String>,
-        data: Vec<String>,
-        aux_distributions: Vec<String>,
-    }
-
-    let mut likelihoods: HashMap<String, Hs3Likelihood> = HashMap::new();
-    let mut likelihood_order: Vec<String> = Vec::new();
-    if let Some(lhs_v) = obj.get("likelihoods") {
-        let lhs = lhs_v
-            .as_array()
-            .ok_or_else(|| "HS3 'likelihoods' must be an array".to_string())?;
-        for (i, lh_val) in lhs.iter().enumerate() {
-            let lh_obj = lh_val
-                .as_object()
-                .ok_or_else(|| format!("HS3 likelihoods[{i}] must be an object"))?;
-            check_allowed_keys(
-                lh_obj,
-                &["name", "distributions", "data", "aux_distributions"],
-                format_args!("HS3 likelihoods[{i}]"),
-            )?;
-            let lh_name = opt_string(lh_obj, "name")?.unwrap_or_else(|| format!("likelihood_{i}"));
-            if likelihoods.contains_key(&lh_name) {
-                return Err(format!("HS3: duplicate likelihood '{lh_name}'"));
-            }
-            let distributions = match lh_obj.get("distributions") {
-                Some(v) => {
-                    parse_string_list(v, format_args!("HS3 likelihood '{lh_name}'.distributions"))?
-                }
-                None => Vec::new(),
-            };
-            let data = match lh_obj.get("data") {
-                Some(v) => parse_string_list(v, format_args!("HS3 likelihood '{lh_name}'.data"))?,
-                None => Vec::new(),
-            };
-            let aux_distributions = match lh_obj.get("aux_distributions") {
-                Some(v) => parse_string_list(
-                    v,
-                    format_args!("HS3 likelihood '{lh_name}'.aux_distributions"),
-                )?,
-                None => Vec::new(),
-            };
-            likelihood_order.push(lh_name.clone());
-            likelihoods.insert(
-                lh_name.clone(),
-                Hs3Likelihood {
-                    name: lh_name,
-                    distributions,
-                    data,
-                    aux_distributions,
-                },
-            );
-        }
-    }
-
-    let resolve_lh_pdf = |lh: &Hs3Likelihood, graph: &mut RooWorkspaceGraph| -> Option<String> {
-        let mut all_pdfs = lh.distributions.clone();
-        for aux in &lh.aux_distributions {
-            push_unique(&mut all_pdfs, aux.clone());
-        }
-        match all_pdfs.as_slice() {
-            [] => None,
-            [only] => Some(only.clone()),
-            _ => {
-                let mut prod_name = format!("{}_pdf", lh.name);
-                let mut k = 1usize;
-                while graph.pdfs.contains_key(&prod_name) {
-                    prod_name = format!("{}_pdf_{k}", lh.name);
-                    k += 1;
-                }
-                graph.pdfs.insert(
-                    prod_name.clone(),
-                    RooPdfDef::ProdPdf {
-                        pdfs: all_pdfs,
-                        conditional_obs: Vec::new(),
-                    },
-                );
-                Some(prod_name)
-            }
-        }
-    };
-
-    let infer_obs_from_data = |data_names: &[String], graph: &RooWorkspaceGraph| -> Vec<String> {
-        let mut out = Vec::new();
-        for dn in data_names {
-            if let Some(ds) = graph.datasets.get(dn) {
-                for o in &ds.observables {
-                    push_unique(&mut out, o.clone());
-                }
-                for (c, _) in &ds.cat_columns {
-                    push_unique(&mut out, c.clone());
-                }
-            } else if let Some(dh) = graph.data_hists.get(dn) {
-                for o in &dh.observables {
-                    push_unique(&mut out, o.clone());
-                }
-            }
-        }
-        out
-    };
-
-    if let Some(analyses_v) = obj.get("analyses") {
-        let analyses = analyses_v
-            .as_array()
-            .ok_or_else(|| "HS3 'analyses' must be an array".to_string())?;
-        let mut seen_analyses: HashSet<String> = HashSet::new();
-        for (i, an_val) in analyses.iter().enumerate() {
-            let an_obj = an_val
-                .as_object()
-                .ok_or_else(|| format!("HS3 analyses[{i}] must be an object"))?;
-            check_allowed_keys(
-                an_obj,
-                &[
-                    "name",
-                    "likelihood",
-                    "pdf",
-                    "domains",
-                    "init",
-                    "parameters_of_interest",
-                    "pois",
-                    "observables",
-                    "nuisances",
-                    "global_observables",
-                    "prior",
-                    "fit_ranges",
-                    "fit_range",
-                    "range",
-                ],
-                format_args!("HS3 analyses[{i}]"),
-            )?;
-            if let Some(fr_val) = an_obj
-                .get("fit_ranges")
-                .or_else(|| an_obj.get("fit_range"))
-                .or_else(|| an_obj.get("range"))
-            {
-                parse_fit_ranges_spec(fr_val, format_args!("HS3 analyses[{i}].fit_ranges"), graph)?;
-            }
-            let an_name = opt_string(an_obj, "name")?.unwrap_or_else(|| {
-                if i == 0 {
-                    "ModelConfig".to_string()
-                } else {
-                    format!("ModelConfig_{i}")
-                }
-            });
-            if !seen_analyses.insert(an_name.clone()) {
-                return Err(format!("HS3: duplicate analysis '{an_name}'"));
-            }
-            let lh = match opt_string(an_obj, "likelihood")? {
-                Some(lh_name) => Some(likelihoods.get(&lh_name).ok_or_else(|| {
-                    format!("HS3 analysis '{an_name}' references unknown likelihood '{lh_name}'")
-                })?),
-                None => None,
-            };
-            let pdf = if let Some(p) = opt_string(an_obj, "pdf")? {
-                Some(p)
-            } else {
-                lh.and_then(|l| resolve_lh_pdf(l, graph))
-            };
-            let pois = match an_obj
-                .get("parameters_of_interest")
-                .or_else(|| an_obj.get("pois"))
-            {
-                Some(v) => parse_string_list(v, format_args!("HS3 analysis '{an_name}'.pois"))?,
-                None => Vec::new(),
-            };
-            let observables = match an_obj.get("observables") {
-                Some(v) => {
-                    parse_string_list(v, format_args!("HS3 analysis '{an_name}'.observables"))?
-                }
-                None => lh
-                    .map(|l| infer_obs_from_data(&l.data, graph))
-                    .unwrap_or_default(),
-            };
-            let nuisances = match an_obj.get("nuisances") {
-                Some(v) => {
-                    parse_string_list(v, format_args!("HS3 analysis '{an_name}'.nuisances"))?
-                }
-                None => Vec::new(),
-            };
-            let global_observables = match an_obj.get("global_observables") {
-                Some(v) => parse_string_list(
-                    v,
-                    format_args!("HS3 analysis '{an_name}'.global_observables"),
-                )?,
-                None => Vec::new(),
-            };
-            if let Some(l) = lh {
-                let data_key = format!("{an_name}_data");
-                if !l.data.is_empty() && !graph.named_sets.contains_key(&data_key) {
-                    graph.named_sets.insert(data_key, l.data.clone());
-                }
-            }
+    let likelihoods = parse_hs3_likelihoods(obj)?;
+    if !obj.contains_key("analyses") {
+        for (i, lh) in likelihoods.into_iter().enumerate() {
+            let pdf = lh.pdf(graph);
             graph.model_configs.push(RooModelConfigDef {
-                name: an_name,
                 pdf,
-                observables,
-                pois,
-                nuisances,
-                global_observables,
+                observables: lh.observables(graph),
+                pois: Vec::new(),
+                nuisances: Vec::new(),
+                global_observables: Vec::new(),
+                name: match i {
+                    0 => default_model_name(i),
+                    _ => lh.name,
+                },
             });
         }
-    } else if !likelihood_order.is_empty() {
-        for (i, lh_name) in likelihood_order.iter().enumerate() {
-            if let Some(lh) = likelihoods.get(lh_name) {
-                let pdf = resolve_lh_pdf(lh, graph);
-                let observables = infer_obs_from_data(&lh.data, graph);
-                let mc_name = if i == 0 {
-                    "ModelConfig".to_string()
-                } else {
-                    lh.name.clone()
-                };
-                graph.model_configs.push(RooModelConfigDef {
-                    name: mc_name,
-                    pdf,
-                    observables,
-                    pois: Vec::new(),
-                    nuisances: Vec::new(),
-                    global_observables: Vec::new(),
-                });
-            }
+        return Ok(());
+    }
+
+    let mut seen_analyses: HashSet<String> = HashSet::new();
+    for (i, item) in hs3_list(obj, "analyses")?.iter().enumerate() {
+        let obj = hs3_object(item, format_args!("HS3 analyses[{i}]"))?;
+        check_allowed_keys(
+            obj,
+            &[
+                "name",
+                "likelihood",
+                "pdf",
+                "domains",
+                "init",
+                "parameters_of_interest",
+                "pois",
+                "observables",
+                "nuisances",
+                "global_observables",
+                "prior",
+                "fit_ranges",
+                "fit_range",
+                "range",
+            ],
+            format_args!("HS3 analyses[{i}]"),
+        )?;
+        read_fit_ranges(obj, format_args!("HS3 analyses[{i}]"), graph)?;
+        let name = opt_string(obj, "name")?.unwrap_or_else(|| default_model_name(i));
+        if !seen_analyses.insert(name.clone()) {
+            return Err(format!("HS3: duplicate analysis '{name}'"));
         }
+        let entry = Section {
+            kind: "HS3 analysis",
+            name: &name,
+            obj,
+        };
+        let likelihood = match opt_string(obj, "likelihood")? {
+            Some(lh_name) => Some(
+                likelihoods
+                    .iter()
+                    .find(|lh| lh.name == lh_name)
+                    .ok_or_else(|| format!("{entry} references unknown likelihood '{lh_name}'"))?,
+            ),
+            None => None,
+        };
+        let pdf = opt_string(obj, "pdf")?.or_else(|| likelihood.and_then(|lh| lh.pdf(graph)));
+        let pois = match entry.find(&["parameters_of_interest", "pois"]) {
+            Some(v) => parse_string_list(v, format_args!("{entry}.pois"))?,
+            None => Vec::new(),
+        };
+        let observables = entry
+            .read(&["observables"], parse_string_list)?
+            .or_else(|| likelihood.map(|lh| lh.observables(graph)))
+            .unwrap_or_default();
+        let nuisances = entry.strings(&["nuisances"])?;
+        let global_observables = entry.strings(&["global_observables"])?;
+        if let Some(lh) = likelihood.filter(|lh| !lh.data.is_empty()) {
+            graph
+                .named_sets
+                .entry(format!("{name}_data"))
+                .or_insert_with(|| lh.data.clone());
+        }
+        graph.model_configs.push(RooModelConfigDef {
+            name,
+            pdf,
+            observables,
+            pois,
+            nuisances,
+            global_observables,
+        });
     }
     Ok(())
 }
 
 fn parse_hs3_param(
     val: &JsonValue,
-    domain_bounds: &DomainBoundsMap,
-    ctx: &str,
+    domains: &AxisDomains,
+    ctx: fmt::Arguments<'_>,
 ) -> Result<RooVarDef, String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| format!("{ctx} must be an object"))?;
+    let obj = hs3_object(val, ctx)?;
     check_allowed_keys(
         obj,
         &[
@@ -733,12 +618,12 @@ fn parse_hs3_param(
             "parameter",
             "bounds",
         ],
-        format_args!("{ctx}"),
+        ctx,
     )?;
-    let name = req_nonempty_string(obj, "name", format_args!("{ctx}"))?;
+    let name = req_nonempty_string(obj, "name", ctx)?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
     let value = req_f64_field(obj, "value", format_args!("{ctx} ('{name}')"))?;
-    let constant = match obj.get("const").or_else(|| obj.get("constant")) {
+    let constant = match first_of(obj, &["const", "constant"]) {
         Some(v) => parse_bool(v, format_args!("{ctx} ('{name}').const"))?,
         None => false,
     };
@@ -746,60 +631,25 @@ fn parse_hs3_param(
         Some(v) => parse_finite_f64(v, format_args!("{ctx} ('{name}').error"))?,
         None => 0.0,
     };
-    let dom = domain_bounds.get(&name);
-    let min = match obj.get("min") {
-        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MIN, format_args!("{ctx}.min"))?,
-        _ => dom.map_or(UNBOUNDED_MIN, |(lo, _, _)| *lo),
-    };
-    let max = match obj.get("max") {
-        Some(v) if !v.is_null() => parse_f64_bound(v, UNBOUNDED_MAX, format_args!("{ctx}.max"))?,
-        _ => dom.map_or(UNBOUNDED_MAX, |(_, hi, _)| *hi),
-    };
-    let bins = if let Some(ev) = obj.get("edges") {
-        let edges = parse_f64_list(ev, format_args!("{ctx}.edges"))?;
-        validate_strictly_increasing(&edges, format_args!("{ctx}.edges"))?;
-        Some(RooBinning::Variable { edges })
-    } else if let Some(nbv) = obj.get("nbins") {
-        let nbins = parse_usize(nbv, format_args!("{ctx}.nbins"))?;
-        let blo = match obj.get("binning_min") {
-            Some(v) => parse_f64_bound(v, min, format_args!("{ctx}.binning_min"))?,
-            None => min,
-        };
-        let bhi = match obj.get("binning_max") {
-            Some(v) => parse_f64_bound(v, max, format_args!("{ctx}.binning_max"))?,
-            None => max,
-        };
-        Some(RooBinning::Uniform {
-            nbins,
-            lo: blo,
-            hi: bhi,
-        })
-    } else if let Some(ub) = opt_string(obj, "unsupported_binning")? {
-        Some(RooBinning::Unsupported(ub))
-    } else {
-        dom.and_then(|(_, _, b)| b.clone())
-    };
-
+    let domain = domains.get(&name);
+    let domain_bounds = domain.map_or((UNBOUNDED_MIN, UNBOUNDED_MAX), |d| (d.min, d.max));
+    let (min, max) = parse_hs3_bounds(obj, domain_bounds, format_args!("{ctx}."))?;
+    let bins = parse_hs3_binning(obj, (min, max), ctx)?;
     Ok(RooVarDef {
-        name,
         title,
-        value,
-        min,
-        max,
         error,
         constant,
-        bins,
+        bins: bins.or_else(|| domain?.bins.clone()),
+        ..plain_variable(&name, value, min, max)
     })
 }
 
 // =============================================================================
-// Schema-Driven HS3 Function Parsing (`#[deny(clippy::wildcard_enum_match_arm)]`)
+// Schema-Driven HS3 Function & Distribution Parsing
 // =============================================================================
 
 fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "HS3 function entry must be an object".to_string())?;
+    let obj = hs3_object(val, format_args!("HS3 function entry"))?;
     let name = req_nonempty_string(obj, "name", format_args!("HS3 function"))?;
     if graph.functions.contains_key(&name) || graph.variables.contains_key(&name) {
         return Err(format!("HS3: duplicate function/variable '{name}'"));
@@ -810,46 +660,32 @@ fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<
     read_function(fkind, Dialect::Hs3, name, obj, graph)
 }
 
-// =============================================================================
-// Schema-Driven HS3 Distribution Parsing (`#[deny(clippy::wildcard_enum_match_arm)]`)
-// =============================================================================
-
-#[deny(clippy::wildcard_enum_match_arm)]
 fn parse_hs3_distribution(
     val: &JsonValue,
     auto_register_discrete: bool,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "HS3 distribution entry must be an object".to_string())?;
+    let obj = hs3_object(val, format_args!("HS3 distribution entry"))?;
     let name = req_nonempty_string(obj, "name", format_args!("HS3 distribution"))?;
     if graph.pdfs.contains_key(&name) {
         return Err(format!("HS3: duplicate distribution '{name}'"));
     }
     let raw_type = req_nonempty_string(obj, "type", format_args!("HS3 distribution '{name}'"))?;
-    let resolved = resolve_hs3_dist_kind(&raw_type).ok_or_else(|| {
-        format!("HS3 distribution '{name}': unsupported distribution type '{raw_type}'")
-    })?;
-
-    let pdf_kind = match resolved {
-        Hs3DistKind::HistFactory => {
+    let kind = match resolve_hs3_dist_kind(&raw_type) {
+        Some(Hs3DistKind::Parametric(kind)) => kind,
+        Some(Hs3DistKind::LogNormal) => PdfKind::Lognormal,
+        Some(Hs3DistKind::HistFactory) => {
             return Err(format!(
                 "HS3 distribution '{name}': 'histfactory_dist' belongs to the binned HistFactory HS3 dialect (use crate::hs3::import_model_from_hs3_json instead)"
             ));
         }
-        Hs3DistKind::LogNormal => PdfKind::Lognormal,
-        Hs3DistKind::Parametric(pk) => pk,
+        None => {
+            return Err(format!(
+                "HS3 distribution '{name}': unsupported distribution type '{raw_type}'"
+            ));
+        }
     };
-
-    read_pdf(
-        pdf_kind,
-        Dialect::Hs3,
-        name,
-        obj,
-        auto_register_discrete,
-        graph,
-    )
+    read_pdf(kind, Dialect::Hs3, name, obj, auto_register_discrete, graph)
 }
 
 // =============================================================================
@@ -861,151 +697,17 @@ fn parse_hs3_data(
     base_dir: Option<&Path>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "HS3 data entry must be an object".to_string())?;
+    let obj = hs3_object(val, format_args!("HS3 data entry"))?;
     let name = req_nonempty_string(obj, "name", format_args!("HS3 data"))?;
-    let dtype =
+    let data_type =
         req_nonempty_string(obj, "type", format_args!("HS3 data '{name}'"))?.to_ascii_lowercase();
-
-    match dtype.as_str() {
+    match data_type.as_str() {
         "unbinned" => {
-            check_allowed_keys(
-                obj,
-                &[
-                    "name",
-                    "type",
-                    "axes",
-                    "observables",
-                    "entries",
-                    "columns",
-                    "cat_columns",
-                    "category_columns",
-                    "weights",
-                    "root_file",
-                    "tree",
-                    "branches",
-                    "category_branches",
-                    "cat_branches",
-                    "weight_branch",
-                    "csv",
-                    "tsv",
-                    "delimiter",
-                    "weight_column",
-                ],
-                format_args!("HS3 unbinned data '{name}'"),
-            )?;
-            if graph.datasets.contains_key(&name) {
-                return Err(format!("HS3: duplicate dataset '{name}'"));
-            }
-            if let Some(root_rel) = opt_string(obj, "root_file")? {
-                let ds = load_root_tree_dataset(&name, &root_rel, obj, base_dir)?;
-                graph.datasets.insert(ds.name.clone(), ds);
-                return Ok(());
-            }
-            if let Some(csv_rel) = opt_string(obj, "csv")? {
-                let delim = parse_delimiter(obj, &csv_rel, ',')?;
-                let ds = load_csv_dataset(&name, &csv_rel, delim, obj, base_dir, graph)?;
-                graph.datasets.insert(ds.name.clone(), ds);
-                return Ok(());
-            }
-            if let Some(tsv_rel) = opt_string(obj, "tsv")? {
-                let delim = parse_delimiter(obj, &tsv_rel, '\t')?;
-                let ds = load_csv_dataset(&name, &tsv_rel, delim, obj, base_dir, graph)?;
-                graph.datasets.insert(ds.name.clone(), ds);
-                return Ok(());
-            }
-            let observables = if let Some(av) = obj.get("axes") {
-                parse_hs3_axis_names(av, format_args!("HS3 data '{name}'.axes"))?
-            } else if let Some(ov) = obj.get("observables") {
-                parse_string_list(ov, format_args!("HS3 data '{name}'.observables"))?
-            } else {
-                Vec::new()
-            };
-            if let Some(axes_arr) = obj.get("axes").and_then(JsonValue::as_array) {
-                for ax_val in axes_arr {
-                    if let Some(ax) = ax_val.as_object() {
-                        if let Some(aname) = opt_string(ax, "name")? {
-                            if !graph.variables.contains_key(&aname) {
-                                let lo = match ax.get("min") {
-                                    Some(v) if !v.is_null() => parse_f64_bound(
-                                        v,
-                                        UNBOUNDED_MIN,
-                                        format_args!("HS3 data axis min"),
-                                    )?,
-                                    _ => UNBOUNDED_MIN,
-                                };
-                                let hi = match ax.get("max") {
-                                    Some(v) if !v.is_null() => parse_f64_bound(
-                                        v,
-                                        UNBOUNDED_MAX,
-                                        format_args!("HS3 data axis max"),
-                                    )?,
-                                    _ => UNBOUNDED_MAX,
-                                };
-                                graph.variables.insert(
-                                    aname.clone(),
-                                    RooVarDef {
-                                        name: aname,
-                                        title: String::new(),
-                                        value: if lo > UNBOUNDED_MIN * 0.5
-                                            && hi < UNBOUNDED_MAX * 0.5
-                                        {
-                                            0.5 * (lo + hi)
-                                        } else {
-                                            0.0
-                                        },
-                                        min: lo,
-                                        max: hi,
-                                        error: 0.0,
-                                        constant: false,
-                                        bins: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            let columns = if let Some(ev) = obj.get("entries") {
-                parse_row_matrix(
-                    ev,
-                    observables.len(),
-                    format_args!("HS3 data '{name}'.entries"),
-                )?
-            } else if let Some(cv) = obj.get("columns") {
-                let cmap = cv
-                    .as_object()
-                    .ok_or_else(|| format!("HS3 data '{name}'.columns must be a map"))?;
-                let mut cols = Vec::with_capacity(observables.len());
-                for o in &observables {
-                    let v = cmap
-                        .get(o)
-                        .ok_or_else(|| format!("HS3 data '{name}': missing column '{o}'"))?;
-                    cols.push(parse_f64_list(
-                        v,
-                        format_args!("HS3 data '{name}'.columns.{o}"),
-                    )?);
-                }
-                cols
-            } else {
-                vec![Vec::new(); observables.len()]
-            };
-            let cat_columns = match obj
-                .get("cat_columns")
-                .or_else(|| obj.get("category_columns"))
-            {
-                Some(v) => parse_inline_cat_columns(v, &name, graph)?,
-                None => Vec::new(),
-            };
-            let weights = match obj.get("weights") {
-                Some(v) if !v.is_null() => Some(parse_f64_list(
-                    v,
-                    format_args!("HS3 data '{name}'.weights"),
-                )?),
-                _ => None,
-            };
-            let ds = finalize_dataset(name.clone(), observables, columns, cat_columns, weights)?;
+            let ds = parse_hs3_unbinned(&name, obj, base_dir, graph)?;
+            graph.datasets.insert(name, ds);
+        }
+        "point" => {
+            let ds = parse_hs3_point(&name, obj, graph)?;
             graph.datasets.insert(name, ds);
         }
         "binned" => {
@@ -1020,94 +722,21 @@ fn parse_hs3_data(
                 return Err(format!("HS3: duplicate data_hist '{name}'"));
             }
             let dh = parse_hs3_binned_object(&name, obj)?;
-            for (obs, edges) in dh.observables.iter().zip(dh.bin_edges.iter()) {
-                if !graph.variables.contains_key(obs) && !graph.categories.contains_key(obs) {
-                    let lo = edges.first().copied().unwrap_or(0.0);
-                    let hi = edges.last().copied().unwrap_or(lo + 1.0);
-                    graph.variables.insert(
-                        obs.clone(),
-                        RooVarDef {
-                            name: obs.clone(),
-                            title: String::new(),
-                            value: 0.5 * (lo + hi),
-                            min: lo,
-                            max: hi,
-                            error: 0.0,
-                            constant: false,
-                            bins: Some(RooBinning::Variable {
-                                edges: edges.clone(),
-                            }),
-                        },
-                    );
+            for (obs, edges) in dh.observables.iter().zip(&dh.bin_edges) {
+                if graph.variables.contains_key(obs) || graph.categories.contains_key(obs) {
+                    continue;
                 }
+                let lo = edges.first().copied().unwrap_or(0.0);
+                let hi = edges.last().copied().unwrap_or(lo + 1.0);
+                let var = RooVarDef {
+                    bins: Some(RooBinning::Variable {
+                        edges: edges.clone(),
+                    }),
+                    ..plain_variable(obs, 0.5 * (lo + hi), lo, hi)
+                };
+                graph.variables.insert(obs.clone(), var);
             }
             graph.data_hists.insert(name, dh);
-        }
-        "point" => {
-            check_allowed_keys(
-                obj,
-                &["name", "type", "axes", "observable", "value", "values"],
-                format_args!("HS3 point data '{name}'"),
-            )?;
-            if graph.datasets.contains_key(&name) {
-                return Err(format!("HS3: duplicate dataset '{name}'"));
-            }
-            let (observables, values) = if let Some(val_v) = obj.get("value") {
-                let x = parse_finite_f64(val_v, format_args!("HS3 point data '{name}'.value"))?;
-                let obs_name = if let Some(av) = obj.get("axes") {
-                    let names =
-                        parse_hs3_axis_names(av, format_args!("HS3 point data '{name}'.axes"))?;
-                    names.into_iter().next().unwrap_or_else(|| name.clone())
-                } else if let Some(o) = opt_string(obj, "observable")? {
-                    o
-                } else {
-                    name.clone()
-                };
-                (vec![obs_name], vec![x])
-            } else if let Some(vals_v) = obj.get("values") {
-                let vals = parse_f64_list(vals_v, format_args!("HS3 point data '{name}'.values"))?;
-                let obs = if let Some(av) = obj.get("axes") {
-                    parse_hs3_axis_names(av, format_args!("HS3 point data '{name}'.axes"))?
-                } else {
-                    return Err(format!(
-                        "HS3 point data '{name}' with 'values' requires 'axes'"
-                    ));
-                };
-                if obs.len() != vals.len() {
-                    return Err(format!(
-                        "HS3 point data '{name}': axes length {} != values length {}",
-                        obs.len(),
-                        vals.len()
-                    ));
-                }
-                (obs, vals)
-            } else {
-                return Err(format!(
-                    "HS3 point data '{name}' missing 'value' (or 'values')"
-                ));
-            };
-            for (o, &v) in observables.iter().zip(values.iter()) {
-                if let Some(existing) = graph.variables.get_mut(o) {
-                    existing.value = v;
-                } else {
-                    graph.variables.insert(
-                        o.clone(),
-                        RooVarDef {
-                            name: o.clone(),
-                            title: String::new(),
-                            value: v,
-                            min: UNBOUNDED_MIN,
-                            max: UNBOUNDED_MAX,
-                            error: 0.0,
-                            constant: true,
-                            bins: None,
-                        },
-                    );
-                }
-            }
-            let columns: Vec<Vec<f64>> = values.into_iter().map(|v| vec![v]).collect();
-            let ds = finalize_dataset(name.clone(), observables, columns, Vec::new(), None)?;
-            graph.datasets.insert(name, ds);
         }
         other => {
             return Err(format!(
@@ -1118,126 +747,233 @@ fn parse_hs3_data(
     Ok(())
 }
 
+fn parse_hs3_unbinned(
+    name: &str,
+    obj: &JsonMap<String, JsonValue>,
+    base_dir: Option<&Path>,
+    graph: &mut RooWorkspaceGraph,
+) -> Result<RooDataSetDef, String> {
+    check_allowed_keys(
+        obj,
+        &[
+            "name",
+            "type",
+            "axes",
+            "observables",
+            "entries",
+            "columns",
+            "cat_columns",
+            "category_columns",
+            "weights",
+            "root_file",
+            "tree",
+            "branches",
+            "category_branches",
+            "cat_branches",
+            "weight_branch",
+            "csv",
+            "tsv",
+            "delimiter",
+            "weight_column",
+        ],
+        format_args!("HS3 unbinned data '{name}'"),
+    )?;
+    if graph.datasets.contains_key(name) {
+        return Err(format!("HS3: duplicate dataset '{name}'"));
+    }
+    if let Some(file) = opt_string(obj, "root_file")? {
+        return load_root_tree_dataset(name, &file, obj, base_dir);
+    }
+    for (key, delimiter) in TEXT_FILE_KEYS {
+        if let Some(file) = opt_string(obj, key)? {
+            return load_csv_dataset(name, &file, delimiter, obj, base_dir, graph);
+        }
+    }
+
+    let entry = Section {
+        kind: "HS3 data",
+        name,
+        obj,
+    };
+    let observables = match entry.read(&["axes"], parse_hs3_axis_names)? {
+        Some(names) => names,
+        None => entry.strings(&["observables"])?,
+    };
+    // Axes may introduce variables.
+    let axes = obj.get("axes").and_then(JsonValue::as_array);
+    for axis in axes.into_iter().flatten().filter_map(JsonValue::as_object) {
+        let new_name = opt_string(axis, "name")?.filter(|n| !graph.variables.contains_key(n));
+        if let Some(obs) = new_name {
+            let unbounded = (UNBOUNDED_MIN, UNBOUNDED_MAX);
+            let (min, max) = parse_hs3_bounds(axis, unbounded, format_args!("HS3 data axis "))?;
+            let var = variable_at_center(&obs, min, max);
+            graph.variables.insert(obs, var);
+        }
+    }
+
+    let columns = if let Some(rows) = obj.get("entries") {
+        parse_row_matrix(rows, observables.len(), format_args!("{entry}.entries"))?
+    } else if let Some(columns) = obj.get("columns") {
+        let by_name = columns
+            .as_object()
+            .ok_or_else(|| format!("{entry}.columns must be a map"))?;
+        let mut columns = Vec::with_capacity(observables.len());
+        for obs in &observables {
+            let column = by_name
+                .get(obs)
+                .ok_or_else(|| format!("{entry}: missing column '{obs}'"))?;
+            columns.push(parse_f64_list(
+                column,
+                format_args!("{entry}.columns.{obs}"),
+            )?);
+        }
+        columns
+    } else {
+        vec![Vec::new(); observables.len()]
+    };
+    let cat_columns = parse_inline_cat_columns(
+        entry.find(&["cat_columns", "category_columns"]),
+        name,
+        graph,
+    )?;
+    let weights = entry.read_non_null("weights", parse_f64_list)?;
+    finalize_dataset(name.to_string(), observables, columns, cat_columns, weights)
+}
+
+/// One observation, for example of a constrained parameter. It also sets the observables.
+fn parse_hs3_point(
+    name: &str,
+    obj: &JsonMap<String, JsonValue>,
+    graph: &mut RooWorkspaceGraph,
+) -> Result<RooDataSetDef, String> {
+    let entry = Section {
+        kind: "HS3 point data",
+        name,
+        obj,
+    };
+    entry.check_keys(&["name", "type", "axes", "observable", "value", "values"])?;
+    if graph.datasets.contains_key(name) {
+        return Err(format!("HS3: duplicate dataset '{name}'"));
+    }
+    let (observables, values) = if let Some(x) = entry.read(&["value"], parse_finite_f64)? {
+        let obs = match entry.read(&["axes"], parse_hs3_axis_names)? {
+            Some(names) => names.into_iter().next(),
+            None => opt_string(obj, "observable")?,
+        };
+        (vec![obs.unwrap_or_else(|| name.to_string())], vec![x])
+    } else if let Some(values) = entry.read(&["values"], parse_f64_list)? {
+        let observables = entry
+            .read(&["axes"], parse_hs3_axis_names)?
+            .ok_or_else(|| format!("{entry} with 'values' requires 'axes'"))?;
+        if observables.len() != values.len() {
+            return Err(format!(
+                "{entry}: axes length {} != values length {}",
+                observables.len(),
+                values.len()
+            ));
+        }
+        (observables, values)
+    } else {
+        return Err(format!("{entry} missing 'value' (or 'values')"));
+    };
+    for (obs, &value) in observables.iter().zip(&values) {
+        if let Some(var) = graph.variables.get_mut(obs) {
+            var.value = value;
+        } else {
+            let var = RooVarDef {
+                constant: true,
+                ..plain_variable(obs, value, UNBOUNDED_MIN, UNBOUNDED_MAX)
+            };
+            graph.variables.insert(obs.clone(), var);
+        }
+    }
+    let columns = values.into_iter().map(|v| vec![v]).collect();
+    finalize_dataset(name.to_string(), observables, columns, Vec::new(), None)
+}
+
 pub(super) fn parse_hs3_binned_object(
     name: &str,
     obj: &JsonMap<String, JsonValue>,
 ) -> Result<RooDataHistDef, String> {
-    let axes_arr = obj
+    let entry = Section {
+        kind: "HS3 binned data",
+        name,
+        obj,
+    };
+    let axes = obj
         .get("axes")
         .and_then(JsonValue::as_array)
-        .ok_or_else(|| format!("HS3 binned data '{name}' missing 'axes' array"))?;
-    if axes_arr.is_empty() {
-        return Err(format!("HS3 binned data '{name}': 'axes' cannot be empty"));
+        .ok_or_else(|| format!("{entry} missing 'axes' array"))?;
+    if axes.is_empty() {
+        return Err(format!("{entry}: 'axes' cannot be empty"));
     }
-    let mut observables = Vec::with_capacity(axes_arr.len());
-    let mut bin_edges = Vec::with_capacity(axes_arr.len());
+    let mut observables = Vec::with_capacity(axes.len());
+    let mut bin_edges = Vec::with_capacity(axes.len());
     let mut expected_bins: usize = 1;
-    for (ai, ax_val) in axes_arr.iter().enumerate() {
-        let ax = ax_val
-            .as_object()
-            .ok_or_else(|| format!("HS3 binned data '{name}'.axes[{ai}] must be an object"))?;
-        let aname = req_nonempty_string(
-            ax,
-            "name",
-            format_args!("HS3 binned data '{name}'.axes[{ai}]"),
-        )?;
-        let edges = if let Some(ev) = ax.get("edges") {
-            let e = parse_f64_list(
-                ev,
-                format_args!("HS3 binned data '{name}'.axes[{ai}].edges"),
-            )?;
-            validate_strictly_increasing(
-                &e,
-                format_args!("HS3 binned data '{name}'.axes[{ai}].edges"),
-            )?;
-            e
-        } else if let Some(nbv) = ax.get("nbins") {
-            let nbins = parse_usize(
-                nbv,
-                format_args!("HS3 binned data '{name}'.axes[{ai}].nbins"),
-            )?;
+    for (ai, item) in axes.iter().enumerate() {
+        let ctx = format!("{entry}.axes[{ai}]");
+        let axis = hs3_object(item, format_args!("{ctx}"))?;
+        let obs = req_nonempty_string(axis, "name", format_args!("{ctx}"))?;
+        let edges = if let Some(edges) = axis.get("edges") {
+            parse_bin_edges(edges, format_args!("{ctx}.edges"))?
+        } else if let Some(nbins) = axis.get("nbins") {
+            let nbins = parse_usize(nbins, format_args!("{ctx}.nbins"))?;
             if nbins == 0 {
-                return Err(format!(
-                    "HS3 binned data '{name}'.axes[{ai}]: nbins must be >= 1"
-                ));
+                return Err(format!("{ctx}: nbins must be >= 1"));
             }
-            let lo = req_f64_field(
-                ax,
-                "min",
-                format_args!("HS3 binned data '{name}'.axes[{ai}]"),
-            )?;
-            let hi = req_f64_field(
-                ax,
-                "max",
-                format_args!("HS3 binned data '{name}'.axes[{ai}]"),
-            )?;
+            let lo = req_f64_field(axis, "min", format_args!("{ctx}"))?;
+            let hi = req_f64_field(axis, "max", format_args!("{ctx}"))?;
             if lo >= hi {
-                return Err(format!(
-                    "HS3 binned data '{name}'.axes[{ai}]: min ({lo}) must be < max ({hi})"
-                ));
+                return Err(format!("{ctx}: min ({lo}) must be < max ({hi})"));
             }
             RooBinning::Uniform { nbins, lo, hi }.edges()
         } else {
             return Err(format!(
-                "HS3 binned data '{name}'.axes[{ai}] ('{aname}') requires 'edges' or 'nbins'/'min'/'max'"
+                "{ctx} ('{obs}') requires 'edges' or 'nbins'/'min'/'max'"
             ));
         };
-        let nb = edges.len().saturating_sub(1);
         expected_bins = expected_bins
-            .checked_mul(nb)
-            .ok_or_else(|| format!("HS3 binned data '{name}': bin count overflow"))?;
-        observables.push(aname);
+            .checked_mul(edges.len().saturating_sub(1))
+            .ok_or_else(|| format!("{entry}: bin count overflow"))?;
+        observables.push(obs);
         bin_edges.push(edges);
     }
 
-    let contents_v = obj
-        .get("contents")
-        .or_else(|| obj.get("weights"))
-        .or_else(|| obj.get("counts"))
-        .ok_or_else(|| format!("HS3 binned data '{name}' missing 'contents'"))?;
-    let weights = parse_f64_list(
-        contents_v,
-        format_args!("HS3 binned data '{name}'.contents"),
-    )?;
+    let weights = entry
+        .read(&["contents", "weights", "counts"], parse_f64_list)?
+        .ok_or_else(|| format!("{entry} missing 'contents'"))?;
     if weights.len() != expected_bins {
         return Err(format!(
-            "HS3 binned data '{name}': contents length {} != expected bin count {expected_bins}",
+            "{entry}: contents length {} != expected bin count {expected_bins}",
             weights.len()
         ));
     }
-
-    let sumw2 = if let Some(sw2_v) = obj.get("sumw2") {
-        let s = parse_f64_list(sw2_v, format_args!("HS3 binned data '{name}'.sumw2"))?;
-        if s.len() != weights.len() {
+    let per_bin = |key: &str| -> Result<Option<Vec<f64>>, String> {
+        let values = entry.read(&[key], parse_f64_list)?;
+        if let Some(values) = values.as_ref().filter(|v| v.len() != weights.len()) {
             return Err(format!(
-                "HS3 binned data '{name}': sumw2 length {} != contents length {}",
-                s.len(),
+                "{entry}: {key} length {} != contents length {}",
+                values.len(),
                 weights.len()
             ));
         }
-        s
-    } else if let Some(err_v) = obj.get("errors") {
-        let errs = parse_f64_list(err_v, format_args!("HS3 binned data '{name}'.errors"))?;
-        if errs.len() != weights.len() {
-            return Err(format!(
-                "HS3 binned data '{name}': errors length {} != contents length {}",
-                errs.len(),
-                weights.len()
-            ));
-        }
-        errs.into_iter().map(|e| e * e).collect()
+        Ok(values)
+    };
+    let sumw2 = if let Some(sumw2) = per_bin("sumw2")? {
+        sumw2
+    } else if let Some(errors) = per_bin("errors")? {
+        errors.into_iter().map(|e| e * e).collect()
     } else {
         weights.clone()
     };
 
-    let sum_entries = kahan_sum(&weights);
     Ok(RooDataHistDef {
         name: name.to_string(),
         observables,
         bin_edges,
+        sum_entries: kahan_sum(&weights),
         weights,
         sumw2,
-        sum_entries,
     })
 }
 
@@ -1374,17 +1110,13 @@ fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> 
             distributions.push(write_pdf(name, pdf, Dialect::Hs3)?);
             continue;
         };
-        let mut negated = format!("__hs3_neg_{name}");
-        let mut suffix = 1usize;
-        while graph.variables.contains_key(&negated)
-            || graph.functions.contains_key(&negated)
-            || graph.formulas.contains_key(&negated)
-            || graph.pdfs.contains_key(&negated)
-            || negation_names.contains(&negated)
-        {
-            negated = format!("__hs3_neg_{name}_{suffix}");
-            suffix += 1;
-        }
+        let negated = unused_name(format!("__hs3_neg_{name}"), |name| {
+            graph.variables.contains_key(name)
+                || graph.functions.contains_key(name)
+                || graph.formulas.contains_key(name)
+                || graph.pdfs.contains_key(name)
+                || negation_names.contains(name)
+        });
         let negation = RooFuncDef::Formula {
             expression: "-@0".to_string(),
             dependents: vec![lambda.clone()],

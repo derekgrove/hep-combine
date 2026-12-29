@@ -26,7 +26,7 @@ use std::path::Path;
 
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
-use crate::workspace::graph::{RooFuncDef, RooWorkspaceGraph};
+use crate::workspace::graph::{RooCatDef, RooFuncDef, RooVarDef, RooWorkspaceGraph};
 use crate::workspace::read_rooworkspace;
 
 pub use hs3_io::{export_hs3_json, export_hs3_json_typed, parse_hs3_json};
@@ -51,22 +51,7 @@ pub(super) const UNBOUNDED_MAX: f64 = 1e30;
 pub fn load_declarative_file(path: &Path) -> Result<RooWorkspaceGraph, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read workspace file {}: {e}", path.display()))?;
-    let base_dir = path.parent();
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("toml") => parse_declarative_toml(&text, base_dir),
-        Some("json") | Some("hs3") => parse_json_auto(&text, base_dir),
-        _ => {
-            if text.trim_start().starts_with('{') {
-                parse_json_auto(&text, base_dir)
-            } else {
-                parse_declarative_toml(&text, base_dir)
-            }
-        }
-    }
+    parse_text_workspace(&text, path)
 }
 
 /// Auto-detect and load any supported workspace format from disk:
@@ -75,40 +60,42 @@ pub fn load_declarative_file(path: &Path) -> Result<RooWorkspaceGraph, String> {
 /// - `.json` / `.hs3` → sniffs HS3 `v0.2` (`metadata.hs3_version` / `distributions` / `domains` /
 ///   `likelihoods` / `analyses`) → [`parse_hs3_json`], otherwise [`parse_declarative_json`].
 pub fn load_workspace_any(path: &Path, ws_name: Option<&str>) -> Result<RooWorkspaceGraph, String> {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
+    let unreadable = |e: std::io::Error| format!("failed to read {}: {e}", path.display());
+    let text = match lowercase_extension(path).as_deref() {
         Some("root") => return read_rooworkspace(path, ws_name),
-        Some("toml") => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            return parse_declarative_toml(&text, path.parent());
+        Some("toml" | "json" | "hs3") => std::fs::read_to_string(path).map_err(unreadable)?,
+        _ => {
+            // Look for the magic bytes of a binary ROOT file before reading as UTF-8 text.
+            let raw = std::fs::read(path).map_err(unreadable)?;
+            if raw.starts_with(b"root") {
+                return read_rooworkspace(path, ws_name);
+            }
+            String::from_utf8(raw).map_err(|e| {
+                format!(
+                    "{} is neither a ROOT file nor valid UTF-8 text: {e}",
+                    path.display()
+                )
+            })?
         }
-        Some("json") | Some("hs3") => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            return parse_json_auto(&text, path.parent());
-        }
-        _ => {}
-    }
+    };
+    parse_text_workspace(&text, path)
+}
 
-    // Fallback: inspect leading magic bytes for binary ROOT files before reading as UTF-8 text.
-    let raw = std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    if raw.starts_with(b"root") {
-        return read_rooworkspace(path, ws_name);
-    }
-    let text = String::from_utf8(raw).map_err(|e| {
-        format!(
-            "{} is neither a ROOT file nor valid UTF-8 text: {e}",
-            path.display()
-        )
-    })?;
-    if text.trim_start().starts_with('{') {
-        parse_json_auto(&text, path.parent())
+fn lowercase_extension(path: &Path) -> Option<String> {
+    path.extension()?.to_str().map(str::to_ascii_lowercase)
+}
+
+/// Parse the content of `path` by its extension, or by its first character if that says nothing.
+fn parse_text_workspace(text: &str, path: &Path) -> Result<RooWorkspaceGraph, String> {
+    let is_json = match lowercase_extension(path).as_deref() {
+        Some("toml") => false,
+        Some("json" | "hs3") => true,
+        _ => text.trim_start().starts_with('{'),
+    };
+    if is_json {
+        parse_json_auto(text, path.parent())
     } else {
-        parse_declarative_toml(&text, path.parent())
+        parse_declarative_toml(text, path.parent())
     }
 }
 
@@ -133,11 +120,15 @@ fn is_hs3_json(val: &JsonValue) -> bool {
     {
         return true;
     }
-    obj.contains_key("distributions")
-        || obj.contains_key("domains")
-        || obj.contains_key("parameter_points")
-        || obj.contains_key("likelihoods")
-        || obj.contains_key("analyses")
+    [
+        "distributions",
+        "domains",
+        "parameter_points",
+        "likelihoods",
+        "analyses",
+    ]
+    .iter()
+    .any(|key| obj.contains_key(*key))
 }
 
 // =============================================================================
@@ -160,6 +151,119 @@ pub(super) fn empty_graph(name: String, title: String) -> RooWorkspaceGraph {
         snapshot_categories: BTreeMap::new(),
         named_sets: BTreeMap::new(),
         discrete_params: Vec::new(),
+    }
+}
+
+/// A variable with nothing but a value and a range.
+pub(super) fn plain_variable(name: &str, value: f64, min: f64, max: f64) -> RooVarDef {
+    RooVarDef {
+        name: name.to_string(),
+        title: String::new(),
+        value,
+        min,
+        max,
+        error: 0.0,
+        constant: false,
+        bins: None,
+    }
+}
+
+/// Whether both bounds are real ones, not the stand-ins for "unbounded".
+pub(super) fn is_bounded(min: f64, max: f64) -> bool {
+    min > UNBOUNDED_MIN * 0.5 && max < UNBOUNDED_MAX * 0.5
+}
+
+/// The index of the state called `label`.
+pub(super) fn state_index(cat: &RooCatDef, label: &str) -> Option<i32> {
+    let (_, index) = cat.states.iter().find(|(name, _)| name == label)?;
+    Some(*index)
+}
+
+pub(super) fn has_state_index(states: &[(String, i32)], index: i32) -> bool {
+    states.iter().any(|(_, known)| *known == index)
+}
+
+/// `base`, or `base_1`, `base_2`, ... if that is taken.
+pub(super) fn unused_name(base: String, is_taken: impl Fn(&str) -> bool) -> String {
+    let mut name = base.clone();
+    let mut suffix = 1usize;
+    while is_taken(&name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    name
+}
+
+/// One named entry of a document. Error texts about it start with `kind 'name'`.
+#[derive(Clone, Copy)]
+pub(super) struct Section<'a> {
+    pub kind: &'static str,
+    pub name: &'a str,
+    pub obj: &'a JsonMap<String, JsonValue>,
+}
+
+impl fmt::Display for Section<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} '{}'", self.kind, self.name)
+    }
+}
+
+impl<'a> Section<'a> {
+    pub fn check_keys(&self, allowed: &[&str]) -> Result<(), String> {
+        check_allowed_keys(self.obj, allowed, format_args!("{self}"))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.obj.contains_key(key)
+    }
+
+    /// The value under the first of `keys` that is present.
+    pub fn find(&self, keys: &[&str]) -> Option<&'a JsonValue> {
+        first_of(self.obj, keys)
+    }
+
+    /// Parse the value under the first of `keys` that is present. Errors call the field `keys[0]`.
+    pub fn read<T>(
+        &self,
+        keys: &[&str],
+        parse: impl Fn(&JsonValue, fmt::Arguments<'_>) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        self.find(keys)
+            .map(|v| parse(v, format_args!("{self}.{}", keys[0])))
+            .transpose()
+    }
+
+    /// Like [`Self::read`] for one key, with `null` standing for an absent field.
+    pub fn read_non_null<T>(
+        &self,
+        key: &str,
+        parse: impl Fn(&JsonValue, fmt::Arguments<'_>) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        match self.obj.get(key) {
+            Some(v) if !v.is_null() => self.read(&[key], parse),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn flag(&self, keys: &[&str]) -> Result<bool, String> {
+        Ok(self.read(keys, parse_bool)?.unwrap_or(false))
+    }
+
+    pub fn strings(&self, keys: &[&str]) -> Result<Vec<String>, String> {
+        Ok(self.read(keys, parse_string_list)?.unwrap_or_default())
+    }
+
+    pub fn number(&self, key: &str) -> Result<f64, String> {
+        req_f64_field(self.obj, key, format_args!("{self}"))
+    }
+
+    /// The uncertainty in the field `error`, 0 if absent.
+    pub fn uncertainty(&self) -> Result<f64, String> {
+        let error = self.read(&["error"], parse_finite_f64)?.unwrap_or(0.0);
+        if error < 0.0 {
+            return Err(format!("{self}: error must be >= 0"));
+        }
+        Ok(error)
     }
 }
 
@@ -204,6 +308,22 @@ pub(super) fn rewrite_named_formula(
     let mut out = String::with_capacity(len + 16);
     let mut deps: Vec<String> = explicit_deps.clone().unwrap_or_default();
     let has_explicit = explicit_deps.is_some();
+    let check_positional = |open: &str, digits: &str, close: &str, n_deps: usize| {
+        let idx: usize = digits.parse().map_err(|_| {
+            format!("formula '{owner}': invalid positional index '{open}{digits}{close}'")
+        })?;
+        if !has_explicit {
+            return Err(format!(
+                "formula '{owner}': uses positional '{open}{idx}{close}' without declaring 'dependents'/'args'"
+            ));
+        }
+        if idx >= n_deps {
+            return Err(format!(
+                "formula '{owner}': positional '{open}{idx}{close}' out of range for {n_deps} dependents"
+            ));
+        }
+        Ok(())
+    };
 
     while i < len {
         let b = bytes[i];
@@ -220,23 +340,7 @@ pub(super) fn rewrite_named_formula(
                     "formula '{owner}': '@' must be followed by a non-negative integer"
                 ));
             }
-            let idx: usize = trimmed[start..end].parse().map_err(|_| {
-                format!(
-                    "formula '{owner}': invalid positional index '@{}'",
-                    &trimmed[start..end]
-                )
-            })?;
-            if !has_explicit {
-                return Err(format!(
-                    "formula '{owner}': uses positional '@{idx}' without declaring 'dependents'/'args'"
-                ));
-            }
-            if idx >= deps.len() {
-                return Err(format!(
-                    "formula '{owner}': positional '@{idx}' out of range for {} dependents",
-                    deps.len()
-                ));
-            }
+            check_positional("@", &trimmed[start..end], "", deps.len())?;
             out.push_str(&trimmed[i..end]);
             i = end;
             continue;
@@ -290,23 +394,7 @@ pub(super) fn rewrite_named_formula(
                     k += 1;
                 }
                 if d_end > d_start && k < len && bytes[k] == b']' {
-                    let idx: usize = trimmed[d_start..d_end].parse().map_err(|_| {
-                        format!(
-                            "formula '{owner}': invalid positional index 'x[{}]'",
-                            &trimmed[d_start..d_end]
-                        )
-                    })?;
-                    if !has_explicit {
-                        return Err(format!(
-                            "formula '{owner}': uses positional 'x[{idx}]' without declaring 'dependents'/'args'"
-                        ));
-                    }
-                    if idx >= deps.len() {
-                        return Err(format!(
-                            "formula '{owner}': positional 'x[{idx}]' out of range for {} dependents",
-                            deps.len()
-                        ));
-                    }
+                    check_positional("x[", &trimmed[d_start..d_end], "]", deps.len())?;
                     out.push_str(&trimmed[start..=k]);
                     i = k + 1;
                     continue;
@@ -341,37 +429,22 @@ pub(super) fn rewrite_named_formula(
     Ok((out, deps))
 }
 
+/// The name of a constant node with this value: `__const_<hint>`, numbered if that name is taken.
 pub(super) fn alloc_const_ref(
     val: f64,
     hint: fmt::Arguments<'_>,
     graph: &mut RooWorkspaceGraph,
 ) -> String {
-    let base = format!("__const_{hint}");
-    if let Some(RooFuncDef::Const(existing)) = graph.functions.get(&base) {
-        if *existing == val {
-            return base;
-        }
+    let is_same_const =
+        |name: &str| matches!(graph.functions.get(name), Some(RooFuncDef::Const(v)) if *v == val);
+    let name = unused_name(format!("__const_{hint}"), |name| {
+        !is_same_const(name)
+            && (graph.functions.contains_key(name) || graph.variables.contains_key(name))
+    });
+    if !is_same_const(&name) {
+        graph.functions.insert(name.clone(), RooFuncDef::Const(val));
     }
-    if !graph.functions.contains_key(&base) && !graph.variables.contains_key(&base) {
-        graph.functions.insert(base.clone(), RooFuncDef::Const(val));
-        return base;
-    }
-    let mut suffix = 1usize;
-    loop {
-        let candidate = format!("{base}_{suffix}");
-        if let Some(RooFuncDef::Const(existing)) = graph.functions.get(&candidate) {
-            if *existing == val {
-                return candidate;
-            }
-        }
-        if !graph.functions.contains_key(&candidate) && !graph.variables.contains_key(&candidate) {
-            graph
-                .functions
-                .insert(candidate.clone(), RooFuncDef::Const(val));
-            return candidate;
-        }
-        suffix += 1;
-    }
+    name
 }
 
 pub(super) fn resolve_real_ref(
@@ -530,19 +603,27 @@ pub(super) fn parse_i32(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<i32,
     i32::try_from(i).map_err(|_| format!("{ctx}: integer {i} out of i32 range"))
 }
 
+fn bounds_pair<'v>(
+    val: &'v JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<(&'v JsonValue, &'v JsonValue), String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;
+    let [min, max] = arr.as_slice() else {
+        return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
+    };
+    Ok((min, max))
+}
+
 pub(super) fn parse_bounds_pair(
     val: &JsonValue,
     ctx: fmt::Arguments<'_>,
 ) -> Result<(f64, f64), String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;
-    if arr.len() != 2 {
-        return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
-    }
+    let (min, max) = bounds_pair(val, ctx)?;
     Ok((
-        parse_finite_f64(&arr[0], format_args!("{ctx}[0]"))?,
-        parse_finite_f64(&arr[1], format_args!("{ctx}[1]"))?,
+        parse_finite_f64(min, format_args!("{ctx}[0]"))?,
+        parse_finite_f64(max, format_args!("{ctx}[1]"))?,
     ))
 }
 
@@ -550,16 +631,29 @@ pub(super) fn parse_bounds_pair_unbounded(
     val: &JsonValue,
     ctx: fmt::Arguments<'_>,
 ) -> Result<(f64, f64), String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be a 2-element [min, max] array"))?;
-    if arr.len() != 2 {
-        return Err(format!("{ctx} must have exactly 2 elements [min, max]"));
-    }
+    let (min, max) = bounds_pair(val, ctx)?;
     Ok((
-        parse_f64_bound(&arr[0], UNBOUNDED_MIN, format_args!("{ctx}[0]"))?,
-        parse_f64_bound(&arr[1], UNBOUNDED_MAX, format_args!("{ctx}[1]"))?,
+        parse_f64_bound(min, UNBOUNDED_MIN, format_args!("{ctx}[0]"))?,
+        parse_f64_bound(max, UNBOUNDED_MAX, format_args!("{ctx}[1]"))?,
     ))
+}
+
+/// A finite, non-empty interval `[lo, hi]`.
+pub(super) fn parse_range(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<(f64, f64), String> {
+    let (lo, hi) = parse_bounds_pair(val, ctx)?;
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return Err(format!("{ctx}: require finite lo < hi (got [{lo}, {hi}])"));
+    }
+    Ok((lo, hi))
+}
+
+pub(super) fn parse_bin_edges(
+    val: &JsonValue,
+    ctx: fmt::Arguments<'_>,
+) -> Result<Vec<f64>, String> {
+    let edges = parse_f64_list(val, ctx)?;
+    validate_strictly_increasing(&edges, ctx)?;
+    Ok(edges)
 }
 
 /// Parse every element of an array with `item`, which gets the element's `ctx[i]` for its errors.

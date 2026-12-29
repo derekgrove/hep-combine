@@ -10,7 +10,7 @@ use crate::workspace::graph::{RooBinning, RooFuncDef, RooPdfDef, RooWorkspaceGra
 
 use super::node_args::{func_args, pdf_args, pdf_children, ArgKind, NodeArg};
 use super::schema::FuncKind;
-use super::{validate_strictly_increasing, UNBOUNDED_MAX, UNBOUNDED_MIN};
+use super::{has_state_index, is_bounded, validate_strictly_increasing};
 
 /// Validate all internal variable, category, function, PDF, dataset, `RooDataHist`,
 /// `ModelConfig`, and DAG acyclicity invariants of a [`RooWorkspaceGraph`].
@@ -686,7 +686,7 @@ fn validate_datasets(graph: &RooWorkspaceGraph) -> Result<(), String> {
                 ));
             }
             for (row_idx, &idx) in col.iter().enumerate() {
-                if !cdef.states.iter().any(|(_, s_idx)| *s_idx == idx) {
+                if !has_state_index(&cdef.states, idx) {
                     return Err(format!(
                         "dataset '{dname}': category column '{cat}' entry {row_idx} has index {idx} not declared in category '{cat}'"
                     ));
@@ -715,49 +715,57 @@ fn validate_data_hists(graph: &RooWorkspaceGraph) -> Result<(), String> {
                 dh.bin_edges.len()
             ));
         }
-        let mut expected_bins: usize = 1;
-        for (obs, edges) in dh.observables.iter().zip(dh.bin_edges.iter()) {
-            if !graph.variables.contains_key(obs) && !graph.categories.contains_key(obs) {
+        let unknown = dh.observables.iter().find(|obs| {
+            !graph.variables.contains_key(*obs) && !graph.categories.contains_key(*obs)
+        });
+        if let Some(obs) = unknown {
+            return Err(format!(
+                "data_hist '{hname}': references unknown observable '{obs}'"
+            ));
+        }
+        let expected_bins = checked_bin_count(hname, &dh.observables, &dh.bin_edges, graph)?;
+        for (field, values) in [("weights", &dh.weights), ("sumw2", &dh.sumw2)] {
+            if values.len() != expected_bins {
                 return Err(format!(
-                    "data_hist '{hname}': references unknown observable '{obs}'"
+                    "data_hist '{hname}': {field} length {} != expected bin count {expected_bins}",
+                    values.len()
                 ));
             }
-            validate_strictly_increasing(edges, format_args!("data_hist '{hname}' edges({obs})"))?;
-            if let Some(v) = graph.variables.get(obs) {
-                if v.min.is_finite()
-                    && v.max.is_finite()
-                    && v.min > UNBOUNDED_MIN * 0.5
-                    && v.max < UNBOUNDED_MAX * 0.5
-                {
-                    let tol = 1e-9 * (v.max - v.min).abs().max(1.0);
-                    let lo = edges[0];
-                    let hi = *edges.last().unwrap_or(&lo);
-                    if lo < v.min - tol || hi > v.max + tol {
-                        return Err(format!(
-                            "data_hist '{hname}': bin edges [{lo}, {hi}] for observable '{obs}' fall outside declared range [{}, {}]",
-                            v.min, v.max
-                        ));
-                    }
-                }
-            }
-            expected_bins = expected_bins
-                .checked_mul(edges.len().saturating_sub(1))
-                .ok_or_else(|| format!("data_hist '{hname}': bin count overflow"))?;
-        }
-        if dh.weights.len() != expected_bins {
-            return Err(format!(
-                "data_hist '{hname}': weights length {} != expected bin count {expected_bins}",
-                dh.weights.len()
-            ));
-        }
-        if dh.sumw2.len() != expected_bins {
-            return Err(format!(
-                "data_hist '{hname}': sumw2 length {} != expected bin count {expected_bins}",
-                dh.sumw2.len()
-            ));
         }
     }
     Ok(())
+}
+
+/// The number of bins of a histogram, after a check that its edges increase and stay inside the
+/// declared ranges of the observables.
+pub(super) fn checked_bin_count(
+    hname: &str,
+    observables: &[String],
+    bin_edges: &[Vec<f64>],
+    graph: &RooWorkspaceGraph,
+) -> Result<usize, String> {
+    let mut n_bins: usize = 1;
+    for (obs, edges) in observables.iter().zip(bin_edges) {
+        validate_strictly_increasing(edges, format_args!("data_hist '{hname}' edges({obs})"))?;
+        let declared = graph.variables.get(obs);
+        if let Some(v) =
+            declared.filter(|v| v.min.is_finite() && v.max.is_finite() && is_bounded(v.min, v.max))
+        {
+            let tol = 1e-9 * (v.max - v.min).abs().max(1.0);
+            let lo = edges[0];
+            let hi = *edges.last().unwrap_or(&lo);
+            if lo < v.min - tol || hi > v.max + tol {
+                return Err(format!(
+                    "data_hist '{hname}': bin edges [{lo}, {hi}] for observable '{obs}' fall outside declared range [{}, {}]",
+                    v.min, v.max
+                ));
+            }
+        }
+        n_bins = n_bins
+            .checked_mul(edges.len().saturating_sub(1))
+            .ok_or_else(|| format!("data_hist '{hname}': bin count overflow"))?;
+    }
+    Ok(n_bins)
 }
 
 fn validate_model_configs_and_discrete(graph: &RooWorkspaceGraph) -> Result<(), String> {

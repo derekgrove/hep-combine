@@ -3,6 +3,7 @@
 //! All `RooPdfDef` and `RooFuncDef` dispatch paths use `#[deny(clippy::wildcard_enum_match_arm)]`
 //! and enforce strict unknown-key rejection against the canonical schema registry (`PAR-14`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -19,17 +20,18 @@ use crate::workspace::graph::{
 
 use super::read_nodes::{read_function, read_pdf};
 use super::schema::{Dialect, FuncKind, PdfKind};
-use super::validate::{reachable_pdfs, validate_workspace};
+use super::validate::{checked_bin_count, reachable_pdfs, validate_workspace};
 use super::write_nodes::{
     is_written_with_model, put_fit_ranges, put_named_ranges, write_functions, write_pdf,
     TableWriter,
 };
 use super::{
-    alloc_const_ref, check_allowed_keys, dedup_in_place, empty_graph, json_f64, kahan_sum,
-    opt_string, parse_bool, parse_bounds_pair, parse_bounds_pair_unbounded, parse_f64_bound,
-    parse_f64_list, parse_finite_f64, parse_i32, parse_row_matrix, parse_string_list, parse_usize,
-    push_unique, req_f64_field, req_nonempty_string, resolve_real_ref,
-    validate_strictly_increasing, UNBOUNDED_MAX, UNBOUNDED_MIN,
+    alloc_const_ref, check_allowed_keys, dedup_in_place, empty_graph, first_of, has_state_index,
+    is_bounded, json_f64, kahan_sum, opt_string, parse_bin_edges, parse_bool, parse_bounds_pair,
+    parse_bounds_pair_unbounded, parse_each, parse_f64_bound, parse_f64_list, parse_finite_f64,
+    parse_i32, parse_range, parse_row_matrix, parse_string_list, parse_usize, plain_variable,
+    push_unique, req_f64_field, req_nonempty_string, resolve_real_ref, state_index, unused_name,
+    Section, UNBOUNDED_MAX, UNBOUNDED_MIN,
 };
 
 // =============================================================================
@@ -96,8 +98,7 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
             && var.min.is_finite()
             && var.max.is_finite()
             && var.min < var.max
-            && var.min > UNBOUNDED_MIN * 0.5
-            && var.max < UNBOUNDED_MAX * 0.5
+            && is_bounded(var.min, var.max)
             && !matches!(var.bins, Some(RooBinning::Unsupported(_)));
         if is_observable {
             written_observables.insert(&var.name);
@@ -460,13 +461,25 @@ fn toml_to_json(val: &toml::Value) -> Result<JsonValue, String> {
 // Declarative TOML / JSON Lowering -> RooWorkspaceGraph
 // =============================================================================
 
+/// What the observable and parameter sections contribute to every model.
+#[derive(Default)]
+struct Declared {
+    observables: Vec<String>,
+    pois: Vec<String>,
+    /// Parameters with an inline constraint, and the global observables and PDFs made for them.
+    constrained: Vec<String>,
+    global_observables: Vec<String>,
+    constraint_pdfs: Vec<String>,
+}
+
 pub(super) fn parse_declarative_value(
     root: &JsonValue,
     base_dir: Option<&Path>,
 ) -> Result<RooWorkspaceGraph, String> {
-    let obj = root
-        .as_object()
-        .ok_or_else(|| "declarative workspace must be a TOML table / JSON object".to_string())?;
+    let obj = as_table(
+        root,
+        "declarative workspace must be a TOML table / JSON object",
+    )?;
 
     // Reject unrecognized top-level keys so typos are caught loudly.
     const ALLOWED_TOP_KEYS: &[&str] = &[
@@ -496,39 +509,31 @@ pub(super) fn parse_declarative_value(
         "named_sets",
         "discrete_params",
     ];
-    for key in obj.keys() {
-        if !ALLOWED_TOP_KEYS.contains(&key.as_str()) {
-            return Err(format!(
-                "unknown top-level declarative workspace key '{key}'"
-            ));
-        }
+    if let Some(key) = obj
+        .keys()
+        .find(|key| !ALLOWED_TOP_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!(
+            "unknown top-level declarative workspace key '{key}'"
+        ));
     }
 
     // 1. Workspace metadata.
-    let (ws_name, ws_title) = if let Some(ws_val) = obj.get("workspace") {
-        let ws_obj = ws_val
-            .as_object()
-            .ok_or_else(|| "[workspace] must be a table / object".to_string())?;
+    let (name, title) = if let Some(ws_val) = obj.get("workspace") {
+        let ws_obj = as_table(ws_val, "[workspace] must be a table / object")?;
         check_allowed_keys(ws_obj, &["name", "title"], format_args!("[workspace]"))?;
-        let name = opt_string(ws_obj, "name")?
-            .or_else(|| opt_string(obj, "name").ok().flatten())
-            .unwrap_or_else(|| "w".to_string());
-        let title = opt_string(ws_obj, "title")?
-            .or_else(|| opt_string(obj, "title").ok().flatten())
-            .unwrap_or_default();
-        (name, title)
+        let own_or_top_level = |key: &str| -> Result<Option<String>, String> {
+            Ok(opt_string(ws_obj, key)?.or_else(|| opt_string(obj, key).ok().flatten()))
+        };
+        (own_or_top_level("name")?, own_or_top_level("title")?)
     } else {
-        let name = opt_string(obj, "name")?.unwrap_or_else(|| "w".to_string());
-        let title = opt_string(obj, "title")?.unwrap_or_default();
-        (name, title)
+        (opt_string(obj, "name")?, opt_string(obj, "title")?)
     };
-
-    let mut graph = empty_graph(ws_name, ws_title);
-    let mut declared_observables: Vec<String> = Vec::new();
-    let mut declared_pois: Vec<String> = Vec::new();
-    let mut constrained_nuisances: Vec<String> = Vec::new();
-    let mut constrained_gobs: Vec<String> = Vec::new();
-    let mut generated_constraint_pdfs: Vec<String> = Vec::new();
+    let mut graph = empty_graph(
+        name.unwrap_or_else(|| "w".to_string()),
+        title.unwrap_or_default(),
+    );
+    let mut declared = Declared::default();
 
     // 2. Observables.
     for item in collect_section_items(obj, "observable", "observables")? {
@@ -537,7 +542,7 @@ pub(super) fn parse_declarative_value(
         if graph.variables.contains_key(&name) {
             return Err(format!("duplicate observable/variable '{name}'"));
         }
-        declared_observables.push(name.clone());
+        declared.observables.push(name.clone());
         graph.variables.insert(name.clone(), var);
         for (rname, lo, hi) in named_ranges {
             graph.add_named_range(&name, &rname, lo, hi);
@@ -546,24 +551,22 @@ pub(super) fn parse_declarative_value(
 
     // 3. Parameters (and inline nuisance constraints).
     for item in collect_section_items(obj, "parameter", "parameters")? {
-        let p_obj = item
-            .as_object()
-            .ok_or_else(|| "[[parameter]] entry must be a table / object".to_string())?;
+        let p_obj = as_table(item, "[[parameter]] entry must be a table / object")?;
         let (var, is_poi) = parse_decl_parameter(p_obj, true)?;
         let pname = var.name.clone();
         if graph.variables.contains_key(&pname) {
             return Err(format!("duplicate parameter/variable '{pname}'"));
         }
         if is_poi {
-            declared_pois.push(pname.clone());
+            declared.pois.push(pname.clone());
         }
         graph.variables.insert(pname.clone(), var);
 
         if let Some(c_val) = p_obj.get("constraint") {
             let (gobs_name, cpdf_name) = parse_decl_constraint(&pname, c_val, &mut graph)?;
-            push_unique(&mut constrained_nuisances, pname);
-            push_unique(&mut constrained_gobs, gobs_name);
-            push_unique(&mut generated_constraint_pdfs, cpdf_name);
+            push_unique(&mut declared.constrained, pname);
+            push_unique(&mut declared.global_observables, gobs_name);
+            push_unique(&mut declared.constraint_pdfs, cpdf_name);
         }
     }
 
@@ -596,29 +599,24 @@ pub(super) fn parse_declarative_value(
     // 7. Datasets (unbinned: inline rows/columns, CSV/TSV, or ROOT TTree).
     for item in collect_section_items(obj, "dataset", "datasets")? {
         let ds = parse_decl_dataset(item, base_dir, &graph)?;
-        let dname = ds.name.clone();
-        if graph.datasets.contains_key(&dname) {
-            return Err(format!("duplicate dataset '{dname}'"));
+        if graph.datasets.contains_key(&ds.name) {
+            return Err(format!("duplicate dataset '{}'", ds.name));
         }
-        graph.datasets.insert(dname, ds);
+        graph.datasets.insert(ds.name.clone(), ds);
     }
 
     // 8. DataHists (binned).
     for item in collect_section_items(obj, "data_hist", "data_hists")? {
         let dh = parse_decl_data_hist(item, &graph)?;
-        let hname = dh.name.clone();
-        if graph.data_hists.contains_key(&hname) {
-            return Err(format!("duplicate data_hist '{hname}'"));
+        if graph.data_hists.contains_key(&dh.name) {
+            return Err(format!("duplicate data_hist '{}'", dh.name));
         }
-        graph.data_hists.insert(hname, dh);
+        graph.data_hists.insert(dh.name.clone(), dh);
     }
 
     // 9. Optional named sets, snapshots, and explicit discrete_params.
     if let Some(ns_val) = obj.get("named_sets") {
-        let ns_obj = ns_val
-            .as_object()
-            .ok_or_else(|| "named_sets must be a table / object".to_string())?;
-        for (set_name, members_val) in ns_obj {
+        for (set_name, members_val) in as_table(ns_val, "named_sets must be a table / object")? {
             let members = parse_string_list(members_val, format_args!("named_sets.{set_name}"))?;
             graph.named_sets.insert(set_name.clone(), members);
         }
@@ -642,37 +640,32 @@ pub(super) fn parse_declarative_value(
     }
 
     // 10. ModelConfig (`[model]` or `[[models]]`).
-    let mut model_items: Vec<&JsonValue> = Vec::new();
+    let mut model_items: &[JsonValue] = &[];
     if let Some(m) = obj.get("model") {
-        if let Some(arr) = m.as_array() {
-            model_items.extend(arr.iter());
-        } else {
-            model_items.push(m);
-        }
+        model_items = m
+            .as_array()
+            .map_or(std::slice::from_ref(m), |models| models.as_slice());
     }
+    let mut more_model_items: &[JsonValue] = &[];
     if let Some(ms) = obj.get("models") {
-        let arr = ms
+        more_model_items = ms
             .as_array()
             .ok_or_else(|| "models must be an array of tables / objects".to_string())?;
-        model_items.extend(arr.iter());
     }
-
-    for (idx, item) in model_items.iter().enumerate() {
-        let mc = parse_decl_model(
-            item,
-            idx,
-            &declared_observables,
-            &declared_pois,
-            &constrained_nuisances,
-            &constrained_gobs,
-            &generated_constraint_pdfs,
-            &mut graph,
-        )?;
+    for (idx, item) in model_items.iter().chain(more_model_items).enumerate() {
+        let mc = parse_decl_model(item, idx, &declared, &mut graph)?;
         graph.model_configs.push(mc);
     }
 
     validate_workspace(&graph)?;
     Ok(graph)
+}
+
+fn as_table<'a>(
+    val: &'a JsonValue,
+    expected: &str,
+) -> Result<&'a JsonMap<String, JsonValue>, String> {
+    val.as_object().ok_or_else(|| expected.to_string())
 }
 
 fn collect_section_items<'a>(
@@ -695,214 +688,133 @@ fn collect_section_items<'a>(
 type NamedRangeList = Vec<(String, f64, f64)>;
 
 fn parse_decl_observable(val: &JsonValue) -> Result<(RooVarDef, NamedRangeList), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[observable]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[observable]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[observable]]"))?;
-    check_allowed_keys(
+    let entry = Section {
+        kind: "observable",
+        name: &name,
         obj,
-        &[
-            "name",
-            "title",
-            "min",
-            "max",
-            "bounds",
-            "bins",
-            "nbins",
-            "edges",
-            "value",
-            "initial",
-            "error",
-            "ranges",
-            "named_ranges",
-        ],
-        format_args!("observable '{name}'"),
-    )?;
+    };
+    entry.check_keys(&[
+        "name",
+        "title",
+        "min",
+        "max",
+        "bounds",
+        "bins",
+        "nbins",
+        "edges",
+        "value",
+        "initial",
+        "error",
+        "ranges",
+        "named_ranges",
+    ])?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
 
-    let edges = match obj.get("edges") {
-        Some(v) => {
-            let e = parse_f64_list(v, format_args!("observable '{name}'.edges"))?;
-            validate_strictly_increasing(&e, format_args!("observable '{name}'.edges"))?;
-            Some(e)
-        }
-        None => None,
-    };
-    let uniform_nbins = match obj.get("bins").or_else(|| obj.get("nbins")) {
-        Some(v) => {
-            let n = parse_usize(v, format_args!("observable '{name}'.bins"))?;
-            if n == 0 {
-                return Err(format!("observable '{name}': bins must be >= 1"));
-            }
-            Some(n)
-        }
-        None => None,
-    };
+    let edges = entry.read(&["edges"], parse_bin_edges)?;
+    let uniform_nbins = entry.read(&["bins", "nbins"], parse_usize)?;
+    if uniform_nbins == Some(0) {
+        return Err(format!("{entry}: bins must be >= 1"));
+    }
     if edges.is_some() && uniform_nbins.is_some() {
         return Err(format!(
-            "observable '{name}': specify either 'bins' or 'edges', not both"
+            "{entry}: specify either 'bins' or 'edges', not both"
         ));
     }
 
-    let (min, max) = if let Some(b_val) = obj.get("bounds") {
-        parse_bounds_pair(b_val, format_args!("observable '{name}'.bounds"))?
-    } else if obj.contains_key("min") || obj.contains_key("max") {
-        let lo = req_f64_field(obj, "min", format_args!("observable '{name}'"))?;
-        let hi = req_f64_field(obj, "max", format_args!("observable '{name}'"))?;
-        (lo, hi)
-    } else if let Some(ref e) = edges {
-        let lo = *e
-            .first()
-            .ok_or_else(|| format!("observable '{name}': empty edges"))?;
-        let hi = *e
-            .last()
-            .ok_or_else(|| format!("observable '{name}': empty edges"))?;
-        (lo, hi)
+    let (min, max) = if let Some(bounds) = entry.read(&["bounds"], parse_bounds_pair)? {
+        bounds
+    } else if entry.has("min") || entry.has("max") {
+        (entry.number("min")?, entry.number("max")?)
+    } else if let Some([first, .., last]) = edges.as_deref() {
+        (*first, *last)
     } else {
         return Err(format!(
-            "observable '{name}' requires 'min'/'max', 'bounds', or 'edges'"
+            "{entry} requires 'min'/'max', 'bounds', or 'edges'"
         ));
     };
-
     if !min.is_finite() || !max.is_finite() || min >= max {
         return Err(format!(
-            "observable '{name}': require finite min < max (got [{min}, {max}])"
+            "{entry}: require finite min < max (got [{min}, {max}])"
         ));
     }
 
-    let bins = if let Some(e) = edges {
-        Some(RooBinning::Variable { edges: e })
-    } else {
-        uniform_nbins.map(|nbins| RooBinning::Uniform {
-            nbins,
-            lo: min,
-            hi: max,
-        })
+    let uniform_binning = uniform_nbins.map(|nbins| RooBinning::Uniform {
+        nbins,
+        lo: min,
+        hi: max,
+    });
+    let value = entry
+        .read(&["value", "initial"], parse_finite_f64)?
+        .unwrap_or(0.5 * (min + max));
+    let error = entry.uncertainty()?;
+    let named_ranges = entry
+        .read(&["ranges", "named_ranges"], parse_named_ranges_map)?
+        .unwrap_or_default();
+    let var = RooVarDef {
+        title,
+        error,
+        bins: edges
+            .map(|edges| RooBinning::Variable { edges })
+            .or(uniform_binning),
+        ..plain_variable(&name, value, min, max)
     };
-
-    let value = match obj.get("value").or_else(|| obj.get("initial")) {
-        Some(v) => parse_finite_f64(v, format_args!("observable '{name}'.value"))?,
-        None => 0.5 * (min + max),
-    };
-    let error = match obj.get("error") {
-        Some(v) => {
-            let err = parse_finite_f64(v, format_args!("observable '{name}'.error"))?;
-            if err < 0.0 {
-                return Err(format!("observable '{name}': error must be >= 0"));
-            }
-            err
-        }
-        None => 0.0,
-    };
-
-    let named_ranges = match obj.get("ranges").or_else(|| obj.get("named_ranges")) {
-        Some(v) => parse_named_ranges_map(v, format_args!("observable '{name}'.ranges"))?,
-        None => Vec::new(),
-    };
-
-    Ok((
-        RooVarDef {
-            name,
-            title,
-            value,
-            min,
-            max,
-            error,
-            constant: false,
-            bins,
-        },
-        named_ranges,
-    ))
+    Ok((var, named_ranges))
 }
 
 fn parse_decl_parameter(
     obj: &JsonMap<String, JsonValue>,
     allow_constraint: bool,
 ) -> Result<(RooVarDef, bool), String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "name",
+        "title",
+        "initial",
+        "value",
+        "const",
+        "constant",
+        "poi",
+        "bounds",
+        "min",
+        "max",
+        "error",
+        "constraint",
+    ];
     let name = req_nonempty_string(obj, "name", format_args!("[[parameter]]"))?;
-    let allowed: &[&str] = if allow_constraint {
-        &[
-            "name",
-            "title",
-            "initial",
-            "value",
-            "const",
-            "constant",
-            "poi",
-            "bounds",
-            "min",
-            "max",
-            "error",
-            "constraint",
-        ]
-    } else {
-        &[
-            "name", "title", "initial", "value", "const", "constant", "poi", "bounds", "min",
-            "max", "error",
-        ]
+    let entry = Section {
+        kind: "parameter",
+        name: &name,
+        obj,
     };
-    check_allowed_keys(obj, allowed, format_args!("parameter '{name}'"))?;
+    let n_allowed = ALLOWED_KEYS.len() - usize::from(!allow_constraint);
+    entry.check_keys(&ALLOWED_KEYS[..n_allowed])?;
     let title = opt_string(obj, "title")?.unwrap_or_default();
-    let value = match obj.get("initial").or_else(|| obj.get("value")) {
-        Some(v) => parse_finite_f64(v, format_args!("parameter '{name}'.initial"))?,
-        None => {
-            return Err(format!(
-                "parameter '{name}' missing required 'initial' (or 'value')"
-            ))
-        }
+    let value = entry
+        .read(&["initial", "value"], parse_finite_f64)?
+        .ok_or_else(|| format!("{entry} missing required 'initial' (or 'value')"))?;
+    let constant = entry.flag(&["const", "constant"])?;
+    let is_poi = entry.flag(&["poi"])?;
+    let bound = |key: &str, unbounded: f64| -> Result<f64, String> {
+        let bound = entry.read(&[key], |v, ctx| parse_f64_bound(v, unbounded, ctx))?;
+        Ok(bound.unwrap_or(unbounded))
     };
-    let constant = match obj.get("const").or_else(|| obj.get("constant")) {
-        Some(v) => parse_bool(v, format_args!("parameter '{name}'.const"))?,
-        None => false,
-    };
-    let is_poi = match obj.get("poi") {
-        Some(v) => parse_bool(v, format_args!("parameter '{name}'.poi"))?,
-        None => false,
-    };
-    let (min, max) = if let Some(b_val) = obj.get("bounds") {
-        parse_bounds_pair_unbounded(b_val, format_args!("parameter '{name}'.bounds"))?
-    } else if obj.contains_key("min") || obj.contains_key("max") {
-        let lo = match obj.get("min") {
-            Some(v) => parse_f64_bound(v, UNBOUNDED_MIN, format_args!("parameter '{name}'.min"))?,
-            None => UNBOUNDED_MIN,
-        };
-        let hi = match obj.get("max") {
-            Some(v) => parse_f64_bound(v, UNBOUNDED_MAX, format_args!("parameter '{name}'.max"))?,
-            None => UNBOUNDED_MAX,
-        };
-        (lo, hi)
-    } else {
-        (UNBOUNDED_MIN, UNBOUNDED_MAX)
+    let (min, max) = match entry.read(&["bounds"], parse_bounds_pair_unbounded)? {
+        Some(bounds) => bounds,
+        None => (bound("min", UNBOUNDED_MIN)?, bound("max", UNBOUNDED_MAX)?),
     };
     if min > max {
         return Err(format!(
-            "parameter '{name}': lower bound {min} exceeds upper bound {max}"
+            "{entry}: lower bound {min} exceeds upper bound {max}"
         ));
     }
-    let error = match obj.get("error") {
-        Some(v) => {
-            let err = parse_finite_f64(v, format_args!("parameter '{name}'.error"))?;
-            if err < 0.0 {
-                return Err(format!("parameter '{name}': error must be >= 0"));
-            }
-            err
-        }
-        None => 0.0,
+    let var = RooVarDef {
+        title,
+        constant,
+        error: entry.uncertainty()?,
+        ..plain_variable(&name, value, min, max)
     };
-
-    Ok((
-        RooVarDef {
-            name,
-            title,
-            value,
-            min,
-            max,
-            error,
-            constant,
-            bins: None,
-        },
-        is_poi,
-    ))
+    Ok((var, is_poi))
 }
 
 fn parse_decl_constraint(
@@ -928,45 +840,44 @@ fn parse_decl_constraint(
         ));
     }
 
-    match kind.as_str() {
+    let mean = || match obj.get("mean") {
+        Some(v) => parse_finite_f64(v, format_args!("constraint({param_name}).mean")),
+        None => Ok(0.0),
+    };
+    // The width that sets the range of the global observable: 1 for a reference to a parameter.
+    let width = |key: &str, label: &str| match obj.get(key) {
+        Some(v) if v.is_number() => {
+            let s = parse_finite_f64(v, format_args!("constraint({param_name}).{key}"))?;
+            if s <= 0.0 {
+                return Err(format!(
+                    "parameter '{param_name}': {label} must be > 0 (got {s})"
+                ));
+            }
+            Ok(s)
+        }
+        _ => Ok(1.0),
+    };
+    let pdf = match kind.as_str() {
         "gauss" | "gaussian" => {
             check_allowed_keys(
                 obj,
                 &["kind", "global_obs", "pdf_name", "mean", "sigma"],
                 format_args!("parameter '{param_name}'.constraint (gauss)"),
             )?;
-            let mean = match obj.get("mean") {
-                Some(v) => parse_finite_f64(v, format_args!("constraint({param_name}).mean"))?,
-                None => 0.0,
+            let mean = mean()?;
+            let width = width("sigma", "Gaussian constraint sigma")?;
+            let sigma_hint = format_args!("{param_name}_sigma");
+            let sigma = match obj.get("sigma") {
+                None => alloc_const_ref(1.0, sigma_hint, graph),
+                Some(v) => resolve_real_ref(v, sigma_hint, graph)?,
             };
-            let sigma_val = obj.get("sigma");
-            let sigma_num = match sigma_val {
-                None => Some(1.0),
-                Some(v) if v.is_number() => {
-                    let s = parse_finite_f64(v, format_args!("constraint({param_name}).sigma"))?;
-                    if s <= 0.0 {
-                        return Err(format!(
-                            "parameter '{param_name}': Gaussian constraint sigma must be > 0 (got {s})"
-                        ));
-                    }
-                    Some(s)
-                }
-                Some(_) => None,
-            };
-            let sigma_ref = match sigma_val {
-                None => alloc_const_ref(1.0, format_args!("{param_name}_sigma"), graph),
-                Some(v) => resolve_real_ref(v, format_args!("{param_name}_sigma"), graph)?,
-            };
-            let span = 10.0 * sigma_num.unwrap_or(1.0).abs().max(1.0);
+            let span = 10.0 * width.max(1.0);
             insert_global_obs(&gobs_name, mean, mean - span, mean + span, graph)?;
-            graph.pdfs.insert(
-                pdf_name.clone(),
-                RooPdfDef::Gaussian {
-                    x: param_name.to_string(),
-                    mean: gobs_name.clone(),
-                    sigma: sigma_ref,
-                },
-            );
+            RooPdfDef::Gaussian {
+                x: param_name.to_string(),
+                mean: gobs_name.clone(),
+                sigma,
+            }
         }
         "bifur_gauss" | "bifurcated_gaussian" => {
             check_allowed_keys(
@@ -981,53 +892,25 @@ fn parse_decl_constraint(
                 ],
                 format_args!("parameter '{param_name}'.constraint (bifur_gauss)"),
             )?;
-            let mean = match obj.get("mean") {
-                Some(v) => parse_finite_f64(v, format_args!("constraint({param_name}).mean"))?,
-                None => 0.0,
+            let mean = mean()?;
+            let sigma = |key: &str| {
+                obj.get(key).ok_or_else(|| {
+                    format!("parameter '{param_name}': bifur_gauss constraint missing '{key}'")
+                })
             };
-            let sd_val = obj.get("sigma_down").ok_or_else(|| {
-                format!("parameter '{param_name}': bifur_gauss constraint missing 'sigma_down'")
-            })?;
-            let su_val = obj.get("sigma_up").ok_or_else(|| {
-                format!("parameter '{param_name}': bifur_gauss constraint missing 'sigma_up'")
-            })?;
-            let sd_num = if sd_val.is_number() {
-                let s =
-                    parse_finite_f64(sd_val, format_args!("constraint({param_name}).sigma_down"))?;
-                if s <= 0.0 {
-                    return Err(format!(
-                        "parameter '{param_name}': bifur_gauss sigma_down must be > 0 (got {s})"
-                    ));
-                }
-                Some(s)
-            } else {
-                None
-            };
-            let su_num = if su_val.is_number() {
-                let s =
-                    parse_finite_f64(su_val, format_args!("constraint({param_name}).sigma_up"))?;
-                if s <= 0.0 {
-                    return Err(format!(
-                        "parameter '{param_name}': bifur_gauss sigma_up must be > 0 (got {s})"
-                    ));
-                }
-                Some(s)
-            } else {
-                None
-            };
-            let sd_ref = resolve_real_ref(sd_val, format_args!("{param_name}_sigma_down"), graph)?;
-            let su_ref = resolve_real_ref(su_val, format_args!("{param_name}_sigma_up"), graph)?;
-            let span = 10.0 * sd_num.unwrap_or(1.0).max(su_num.unwrap_or(1.0)).max(1.0);
+            let (down, up) = (sigma("sigma_down")?, sigma("sigma_up")?);
+            let width_down = width("sigma_down", "bifur_gauss sigma_down")?;
+            let width_up = width("sigma_up", "bifur_gauss sigma_up")?;
+            let sigma_l = resolve_real_ref(down, format_args!("{param_name}_sigma_down"), graph)?;
+            let sigma_r = resolve_real_ref(up, format_args!("{param_name}_sigma_up"), graph)?;
+            let span = 10.0 * width_down.max(width_up).max(1.0);
             insert_global_obs(&gobs_name, mean, mean - span, mean + span, graph)?;
-            graph.pdfs.insert(
-                pdf_name.clone(),
-                RooPdfDef::BifurGauss {
-                    x: param_name.to_string(),
-                    mean: gobs_name.clone(),
-                    sigma_l: sd_ref,
-                    sigma_r: su_ref,
-                },
-            );
+            RooPdfDef::BifurGauss {
+                x: param_name.to_string(),
+                mean: gobs_name.clone(),
+                sigma_l,
+                sigma_r,
+            }
         }
         "poisson" => {
             check_allowed_keys(
@@ -1041,45 +924,34 @@ fn parse_decl_constraint(
                     "parameter '{param_name}': Poisson constraint count 'n' must be >= 0 (got {n})"
                 ));
             }
-            let max_g = (n * 10.0).max(100.0);
-            insert_global_obs(&gobs_name, n, 0.0, max_g, graph)?;
-            let mean_ref = if let Some(scale_val) = obj.get("scale").or_else(|| obj.get("tau")) {
-                let scale_ref =
-                    resolve_real_ref(scale_val, format_args!("{param_name}_scale"), graph)?;
-                let mut prod_name = format!("{pdf_name}_mean");
-                let mut suffix = 1usize;
-                while graph.functions.contains_key(&prod_name)
-                    || graph.variables.contains_key(&prod_name)
-                    || graph.pdfs.contains_key(&prod_name)
-                {
-                    prod_name = format!("{pdf_name}_mean_{suffix}");
-                    suffix += 1;
-                }
+            insert_global_obs(&gobs_name, n, 0.0, (n * 10.0).max(100.0), graph)?;
+            let mut mean = param_name.to_string();
+            if let Some(scale) = first_of(obj, &["scale", "tau"]) {
+                let scale = resolve_real_ref(scale, format_args!("{param_name}_scale"), graph)?;
+                mean = unused_name(format!("{pdf_name}_mean"), |name| {
+                    graph.functions.contains_key(name)
+                        || graph.variables.contains_key(name)
+                        || graph.pdfs.contains_key(name)
+                });
                 graph.functions.insert(
-                    prod_name.clone(),
-                    RooFuncDef::Product(vec![scale_ref, param_name.to_string()]),
+                    mean.clone(),
+                    RooFuncDef::Product(vec![scale, param_name.to_string()]),
                 );
-                prod_name
-            } else {
-                param_name.to_string()
-            };
-            graph.pdfs.insert(
-                pdf_name.clone(),
-                RooPdfDef::Poisson {
-                    x: gobs_name.clone(),
-                    mean: mean_ref,
-                    no_rounding: true,
-                    protect_negative: false,
-                },
-            );
+            }
+            RooPdfDef::Poisson {
+                x: gobs_name.clone(),
+                mean,
+                no_rounding: true,
+                protect_negative: false,
+            }
         }
         other => {
             return Err(format!(
                 "parameter '{param_name}': unsupported constraint kind '{other}' (expected 'gauss', 'bifur_gauss', or 'poisson')"
             ));
         }
-    }
-
+    };
+    graph.pdfs.insert(pdf_name.clone(), pdf);
     Ok((gobs_name, pdf_name))
 }
 
@@ -1095,121 +967,93 @@ fn insert_global_obs(
             "constraint global observable '{name}' collides with an existing variable"
         ));
     }
-    graph.variables.insert(
-        name.to_string(),
-        RooVarDef {
-            name: name.to_string(),
-            title: String::new(),
-            value,
-            min,
-            max,
-            error: 0.0,
-            constant: true,
-            bins: None,
-        },
-    );
+    let var = RooVarDef {
+        constant: true,
+        ..plain_variable(name, value, min, max)
+    };
+    graph.variables.insert(name.to_string(), var);
     Ok(())
 }
 
 pub(super) fn parse_decl_category(val: &JsonValue) -> Result<(RooCatDef, bool), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[category]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[category]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[category]]"))?;
-    check_allowed_keys(
+    let entry = Section {
+        kind: "category",
+        name: &name,
         obj,
-        &["name", "states", "index", "state", "discrete"],
-        format_args!("category '{name}'"),
-    )?;
-    let states_val = obj
+    };
+    entry.check_keys(&["name", "states", "index", "state", "discrete"])?;
+    let states_arr = obj
         .get("states")
-        .ok_or_else(|| format!("category '{name}' missing required 'states'"))?;
-    let states_arr = states_val
+        .ok_or_else(|| format!("{entry} missing required 'states'"))?
         .as_array()
-        .ok_or_else(|| format!("category '{name}'.states must be an array"))?;
+        .ok_or_else(|| format!("{entry}.states must be an array"))?;
     if states_arr.is_empty() {
-        return Err(format!("category '{name}': states cannot be empty"));
+        return Err(format!("{entry}: states cannot be empty"));
     }
 
     let mut states = Vec::with_capacity(states_arr.len());
     for (i, item) in states_arr.iter().enumerate() {
-        if let Some(s) = item.as_str() {
-            if s.is_empty() {
-                return Err(format!("category '{name}': empty state label at index {i}"));
-            }
-            let idx =
-                i32::try_from(i).map_err(|_| format!("category '{name}': too many states"))?;
-            states.push((s.to_string(), idx));
-        } else if let Some(st_obj) = item.as_object() {
-            check_allowed_keys(
-                st_obj,
-                &["label", "name", "index"],
-                format_args!("category '{name}'.states[{i}]"),
-            )?;
-            let label = opt_string(st_obj, "label")?
-                .or_else(|| opt_string(st_obj, "name").ok().flatten())
-                .ok_or_else(|| {
-                    format!("category '{name}'.states[{i}] missing 'label' (or 'name')")
-                })?;
-            let idx = match st_obj.get("index") {
-                Some(v) => parse_i32(v, format_args!("category '{name}'.states[{i}].index"))?,
-                None => {
-                    i32::try_from(i).map_err(|_| format!("category '{name}': too many states"))?
+        let position =
+            || i32::try_from(i).map_err(|_| format!("category '{name}': too many states"));
+        states.push(match item {
+            JsonValue::String(label) => {
+                if label.is_empty() {
+                    return Err(format!("{entry}: empty state label at index {i}"));
                 }
-            };
-            states.push((label, idx));
-        } else if let Some(pair) = item.as_array() {
-            if pair.len() != 2 {
+                (label.clone(), position()?)
+            }
+            JsonValue::Object(state) => {
+                check_allowed_keys(
+                    state,
+                    &["label", "name", "index"],
+                    format_args!("{entry}.states[{i}]"),
+                )?;
+                let label = opt_string(state, "label")?
+                    .or_else(|| opt_string(state, "name").ok().flatten())
+                    .ok_or_else(|| format!("{entry}.states[{i}] missing 'label' (or 'name')"))?;
+                let index = match state.get("index") {
+                    Some(v) => parse_i32(v, format_args!("{entry}.states[{i}].index"))?,
+                    None => position()?,
+                };
+                (label, index)
+            }
+            JsonValue::Array(pair) => {
+                let [label, index] = pair.as_slice() else {
+                    return Err(format!("{entry}.states[{i}] tuple must be [label, index]"));
+                };
+                let label = label
+                    .as_str()
+                    .ok_or_else(|| format!("{entry}.states[{i}][0] must be a string label"))?;
+                let index = parse_i32(index, format_args!("{entry}.states[{i}][1]"))?;
+                (label.to_string(), index)
+            }
+            _ => {
                 return Err(format!(
-                    "category '{name}'.states[{i}] tuple must be [label, index]"
+                    "{entry}.states[{i}] must be a string, [label, index], or {{ label, index }}"
                 ));
             }
-            let label = pair[0]
-                .as_str()
-                .ok_or_else(|| format!("category '{name}'.states[{i}][0] must be a string label"))?
-                .to_string();
-            let idx = parse_i32(&pair[1], format_args!("category '{name}'.states[{i}][1]"))?;
-            states.push((label, idx));
-        } else {
-            return Err(format!(
-                "category '{name}'.states[{i}] must be a string, [label, index], or {{ label, index }}"
-            ));
-        }
+        });
     }
 
-    let index = if let Some(idx_val) = obj.get("index") {
-        let idx = parse_i32(idx_val, format_args!("category '{name}'.index"))?;
-        if !states.iter().any(|(_, s_idx)| *s_idx == idx) {
+    let mut cat = RooCatDef {
+        index: states[0].1,
+        name: name.clone(),
+        states,
+    };
+    if let Some(index) = entry.read(&["index"], parse_i32)? {
+        if !has_state_index(&cat.states, index) {
             return Err(format!(
-                "category '{name}': initial index {idx} does not match any declared state"
+                "{entry}: initial index {index} does not match any declared state"
             ));
         }
-        idx
-    } else if let Some(st_label) = opt_string(obj, "state")? {
-        states
-            .iter()
-            .find(|(lbl, _)| lbl == &st_label)
-            .map(|(_, idx)| *idx)
-            .ok_or_else(|| {
-                format!("category '{name}': initial state '{st_label}' not found in states")
-            })?
-    } else {
-        states[0].1
-    };
-
-    let is_discrete = match obj.get("discrete") {
-        Some(v) => parse_bool(v, format_args!("category '{name}'.discrete"))?,
-        None => false,
-    };
-
-    Ok((
-        RooCatDef {
-            name,
-            states,
-            index,
-        },
-        is_discrete,
-    ))
+        cat.index = index;
+    } else if let Some(label) = opt_string(obj, "state")? {
+        cat.index = state_index(&cat, &label)
+            .ok_or_else(|| format!("{entry}: initial state '{label}' not found in states"))?;
+    }
+    Ok((cat, entry.flag(&["discrete"])?))
 }
 
 // =============================================================================
@@ -1221,23 +1065,19 @@ fn parse_decl_function(
     default_formula: bool,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[function]] / [[formula]] entry must be a table / object".to_string())?;
+    let obj = as_table(
+        val,
+        "[[function]] / [[formula]] entry must be a table / object",
+    )?;
     let name = req_nonempty_string(obj, "name", format_args!("[[function]]"))?;
     if graph.functions.contains_key(&name) || graph.variables.contains_key(&name) {
         return Err(format!("duplicate function/variable '{name}'"));
     }
 
+    let is_formula = default_formula || first_of(obj, &["expr", "expression", "formula"]).is_some();
     let raw_kind = match opt_string(obj, "kind")? {
-        Some(k) => k,
-        None if default_formula
-            || obj.contains_key("expr")
-            || obj.contains_key("expression")
-            || obj.contains_key("formula") =>
-        {
-            "formula".to_string()
-        }
+        Some(kind) => kind,
+        None if is_formula => "formula".to_string(),
         None if obj.contains_key("value") => "const".to_string(),
         None => {
             return Err(format!(
@@ -1254,31 +1094,31 @@ fn parse_decl_function(
 pub(super) fn parse_named_ranges_map(
     val: &JsonValue,
     ctx: fmt::Arguments<'_>,
-) -> Result<Vec<(String, f64, f64)>, String> {
+) -> Result<NamedRangeList, String> {
     let map = val
         .as_object()
         .ok_or_else(|| format!("{ctx} must be a table/object mapping range_name -> [lo, hi]"))?;
     let mut out = Vec::with_capacity(map.len());
-    for (rname, bounds_v) in map {
+    for (rname, bounds) in map {
         if rname.trim().is_empty() {
             return Err(format!("{ctx}: empty range name"));
         }
-        let (lo, hi) = parse_bounds_pair(bounds_v, format_args!("{ctx}.{rname}"))?;
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!(
-                "{ctx}.{rname}: require finite lo < hi (got [{lo}, {hi}])"
-            ));
-        }
+        let (lo, hi) = parse_range(bounds, format_args!("{ctx}.{rname}"))?;
         out.push((rname.clone(), lo, hi));
     }
     Ok(out)
 }
 
-pub(super) fn parse_fit_ranges_spec(
-    val: &JsonValue,
-    ctx: fmt::Arguments<'_>,
+/// The fit ranges of a model or analysis, if it has any: names, one interval, or a list of them.
+pub(super) fn read_fit_ranges(
+    obj: &JsonMap<String, JsonValue>,
+    section: fmt::Arguments<'_>,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<(), String> {
+    let Some(val) = first_of(obj, &["fit_ranges", "fit_range", "range"]) else {
+        return Ok(());
+    };
+    let ctx = format!("{section}.fit_ranges");
     if let Some(s) = val.as_str() {
         let names: Vec<String> = s
             .split(',')
@@ -1295,33 +1135,21 @@ pub(super) fn parse_fit_ranges_spec(
     let arr = val
         .as_array()
         .ok_or_else(|| format!("{ctx}: expected range name(s) or [[lo, hi], ...]"))?;
-    if arr.is_empty() {
-        return Ok(());
-    }
-    if arr.iter().all(JsonValue::is_string) {
-        let names = parse_string_list(val, format_args!("{ctx}"))?;
-        graph.set_fit_range_names(names);
-        return Ok(());
-    }
-    if arr.len() == 2 && arr[0].is_number() && arr[1].is_number() {
-        let (lo, hi) = parse_bounds_pair(val, format_args!("{ctx}"))?;
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!("{ctx}: require finite lo < hi (got [{lo}, {hi}])"));
+    match arr.as_slice() {
+        [] => {}
+        items if items.iter().all(JsonValue::is_string) => {
+            graph.set_fit_range_names(parse_string_list(val, format_args!("{ctx}"))?);
         }
-        graph.set_fit_ranges(&[(lo, hi)]);
-        return Ok(());
-    }
-    let mut intervals = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let (lo, hi) = parse_bounds_pair(item, format_args!("{ctx}[{i}]"))?;
-        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
-            return Err(format!(
-                "{ctx}[{i}]: require finite lo < hi (got [{lo}, {hi}])"
-            ));
+        [lo, hi] if lo.is_number() && hi.is_number() => {
+            graph.set_fit_ranges(&[parse_range(val, format_args!("{ctx}"))?]);
         }
-        intervals.push((lo, hi));
+        _ => graph.set_fit_ranges(&parse_each(
+            val,
+            "an array",
+            format_args!("{ctx}"),
+            parse_range,
+        )?),
     }
-    graph.set_fit_ranges(&intervals);
     Ok(())
 }
 
@@ -1330,9 +1158,7 @@ pub(super) fn parse_fit_ranges_spec(
 // =============================================================================
 
 fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[pdf]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[pdf]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[pdf]]"))?;
     if graph.pdfs.contains_key(&name) {
         return Err(format!("duplicate pdf '{name}'"));
@@ -1347,135 +1173,99 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
 // Datasets (Inline, CSV/TSV, ROOT TTree), DataHists, Snapshots & ModelConfigs
 // =============================================================================
 
+/// Keys that name an external text file, with the column separator each implies.
+pub(super) const TEXT_FILE_KEYS: [(&str, char); 2] = [("csv", ','), ("tsv", '\t')];
+
 fn parse_decl_dataset(
     val: &JsonValue,
     base_dir: Option<&Path>,
     graph: &RooWorkspaceGraph,
 ) -> Result<RooDataSetDef, String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[dataset]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[dataset]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[dataset]]"))?;
+    let entry = Section {
+        kind: "dataset",
+        name: &name,
+        obj,
+    };
 
     // Mode 1: External ROOT TTree
-    if let Some(root_rel) = opt_string(obj, "root_file")? {
-        check_allowed_keys(
-            obj,
-            &[
-                "name",
-                "root_file",
-                "tree",
-                "branches",
-                "observables",
-                "category_branches",
-                "cat_branches",
-                "weight_branch",
-            ],
-            format_args!("dataset '{name}'"),
-        )?;
-        return load_root_tree_dataset(&name, &root_rel, obj, base_dir);
+    if let Some(file) = opt_string(obj, "root_file")? {
+        entry.check_keys(&[
+            "name",
+            "root_file",
+            "tree",
+            "branches",
+            "observables",
+            "category_branches",
+            "cat_branches",
+            "weight_branch",
+        ])?;
+        return load_root_tree_dataset(&name, &file, obj, base_dir);
     }
 
     // Mode 2: External CSV / TSV file
-    if let Some(csv_rel) = opt_string(obj, "csv")? {
-        check_allowed_keys(
-            obj,
-            &[
+    for (key, delimiter) in TEXT_FILE_KEYS {
+        if let Some(file) = opt_string(obj, key)? {
+            entry.check_keys(&[
                 "name",
-                "csv",
+                key,
                 "delimiter",
                 "columns",
                 "observables",
                 "category_columns",
                 "cat_columns",
                 "weight_column",
-            ],
-            format_args!("dataset '{name}'"),
-        )?;
-        let delim = parse_delimiter(obj, &csv_rel, ',')?;
-        return load_csv_dataset(&name, &csv_rel, delim, obj, base_dir, graph);
-    }
-    if let Some(tsv_rel) = opt_string(obj, "tsv")? {
-        check_allowed_keys(
-            obj,
-            &[
-                "name",
-                "tsv",
-                "delimiter",
-                "columns",
-                "observables",
-                "category_columns",
-                "cat_columns",
-                "weight_column",
-            ],
-            format_args!("dataset '{name}'"),
-        )?;
-        let delim = parse_delimiter(obj, &tsv_rel, '\t')?;
-        return load_csv_dataset(&name, &tsv_rel, delim, obj, base_dir, graph);
+            ])?;
+            return load_csv_dataset(&name, &file, delimiter, obj, base_dir, graph);
+        }
     }
 
     // Mode 3: Inline rows or columnar columns (PAR-16: require explicit data source).
-    check_allowed_keys(
-        obj,
-        &[
-            "name",
-            "observables",
-            "rows",
-            "columns",
-            "category_columns",
-            "cat_columns",
-            "weights",
-        ],
-        format_args!("dataset '{name}'"),
-    )?;
-    let (observables, columns) = if let Some(rows_val) = obj.get("rows") {
-        let obs_val = obj
-            .get("observables")
-            .or_else(|| obj.get("columns"))
-            .ok_or_else(|| format!("dataset '{name}' with 'rows' requires 'observables' list"))?;
-        let obs = parse_string_list(obs_val, format_args!("dataset '{name}'.observables"))?;
-        let cols = parse_row_matrix(rows_val, obs.len(), format_args!("dataset '{name}'.rows"))?;
-        (obs, cols)
-    } else if let Some(cols_val) = obj.get("columns") {
-        let col_map = cols_val.as_object().ok_or_else(|| {
-            format!("dataset '{name}': inline 'columns' must be a table/map of column -> [f64]")
+    entry.check_keys(&[
+        "name",
+        "observables",
+        "rows",
+        "columns",
+        "category_columns",
+        "cat_columns",
+        "weights",
+    ])?;
+    let (observables, columns) = if let Some(rows) = obj.get("rows") {
+        let names = first_of(obj, &["observables", "columns"])
+            .ok_or_else(|| format!("{entry} with 'rows' requires 'observables' list"))?;
+        let observables = parse_string_list(names, format_args!("{entry}.observables"))?;
+        let columns = parse_row_matrix(rows, observables.len(), format_args!("{entry}.rows"))?;
+        (observables, columns)
+    } else if let Some(columns) = obj.get("columns") {
+        let by_name = columns.as_object().ok_or_else(|| {
+            format!("{entry}: inline 'columns' must be a table/map of column -> [f64]")
         })?;
-        let obs: Vec<String> = match obj.get("observables") {
-            Some(ov) => parse_string_list(ov, format_args!("dataset '{name}'.observables"))?,
-            None => col_map.keys().cloned().collect(),
-        };
-        let mut cols = Vec::with_capacity(obs.len());
-        for o in &obs {
-            let cv = col_map.get(o).ok_or_else(|| {
-                format!("dataset '{name}': observable '{o}' missing from inline 'columns'")
+        let observables = entry
+            .read(&["observables"], parse_string_list)?
+            .unwrap_or_else(|| by_name.keys().cloned().collect());
+        let mut columns = Vec::with_capacity(observables.len());
+        for obs in &observables {
+            let column = by_name.get(obs).ok_or_else(|| {
+                format!("{entry}: observable '{obs}' missing from inline 'columns'")
             })?;
-            cols.push(parse_f64_list(
-                cv,
-                format_args!("dataset '{name}'.columns.{o}"),
+            columns.push(parse_f64_list(
+                column,
+                format_args!("{entry}.columns.{obs}"),
             )?);
         }
-        (obs, cols)
+        (observables, columns)
     } else {
         return Err(format!(
-            "dataset '{name}': missing data source (one of 'rows', 'columns', 'csv', 'tsv', or 'root_file' is required)"
+            "{entry}: missing data source (one of 'rows', 'columns', 'csv', 'tsv', or 'root_file' is required)"
         ));
     };
-
-    let cat_columns = match obj
-        .get("category_columns")
-        .or_else(|| obj.get("cat_columns"))
-    {
-        Some(v) => parse_inline_cat_columns(v, &name, graph)?,
-        None => Vec::new(),
-    };
-
-    let weights = match obj.get("weights") {
-        Some(v) if !v.is_null() => {
-            Some(parse_f64_list(v, format_args!("dataset '{name}'.weights"))?)
-        }
-        _ => None,
-    };
-
+    let cat_columns = parse_inline_cat_columns(
+        entry.find(&["category_columns", "cat_columns"]),
+        &name,
+        graph,
+    )?;
+    let weights = entry.read_non_null("weights", parse_f64_list)?;
     finalize_dataset(name, observables, columns, cat_columns, weights)
 }
 
@@ -1500,29 +1290,22 @@ pub(super) fn finalize_dataset(
         .or_else(|| weights.as_ref().map(Vec::len))
         .unwrap_or(0);
 
-    for (obs, col) in observables.iter().zip(columns.iter()) {
-        if col.len() != num_entries {
+    let check_length = |what: fmt::Arguments<'_>, len: usize| {
+        if len != num_entries {
             return Err(format!(
-                "dataset '{name}': column '{obs}' length {} != expected {num_entries}",
-                col.len()
+                "dataset '{name}': {what} length {len} != expected {num_entries}"
             ));
         }
+        Ok(())
+    };
+    for (obs, column) in observables.iter().zip(&columns) {
+        check_length(format_args!("column '{obs}'"), column.len())?;
     }
-    for (cat, col) in &cat_columns {
-        if col.len() != num_entries {
-            return Err(format!(
-                "dataset '{name}': category column '{cat}' length {} != expected {num_entries}",
-                col.len()
-            ));
-        }
+    for (cat, column) in &cat_columns {
+        check_length(format_args!("category column '{cat}'"), column.len())?;
     }
-    if let Some(ref w) = weights {
-        if w.len() != num_entries {
-            return Err(format!(
-                "dataset '{name}': weights length {} != expected {num_entries}",
-                w.len()
-            ));
-        }
+    if let Some(weights) = &weights {
+        check_length(format_args!("weights"), weights.len())?;
     }
 
     let sum_weights = match &weights {
@@ -1541,11 +1324,15 @@ pub(super) fn finalize_dataset(
     })
 }
 
+/// Category columns written in the document, as state labels or indices.
 pub(super) fn parse_inline_cat_columns(
-    val: &JsonValue,
+    val: Option<&JsonValue>,
     ds_name: &str,
     graph: &RooWorkspaceGraph,
 ) -> Result<Vec<(String, Vec<i32>)>, String> {
+    let Some(val) = val else {
+        return Ok(Vec::new());
+    };
     let map = val.as_object().ok_or_else(|| {
         format!("dataset '{ds_name}': category_columns must be a map of category -> [...]")
     })?;
@@ -1554,87 +1341,134 @@ pub(super) fn parse_inline_cat_columns(
         let arr = arr_val.as_array().ok_or_else(|| {
             format!("dataset '{ds_name}': category_columns.{cat_name} must be an array")
         })?;
-        let cat_def = graph.categories.get(cat_name);
+        let cat = graph.categories.get(cat_name);
         let mut indices = Vec::with_capacity(arr.len());
         for (i, item) in arr.iter().enumerate() {
-            if let Some(s) = item.as_str() {
-                let idx = cat_def
-                    .and_then(|c| c.states.iter().find(|(lbl, _)| lbl == s).map(|(_, idx)| *idx))
-                    .ok_or_else(|| {
-                        format!(
-                            "dataset '{ds_name}': category_columns.{cat_name}[{i}] unknown state label '{s}'"
-                        )
-                    })?;
-                indices.push(idx);
+            let index = if let Some(label) = item.as_str() {
+                cat.and_then(|cat| state_index(cat, label)).ok_or_else(|| {
+                    format!(
+                        "dataset '{ds_name}': category_columns.{cat_name}[{i}] unknown state label '{label}'"
+                    )
+                })?
             } else {
-                let idx = parse_i32(
+                parse_i32(
                     item,
                     format_args!("dataset '{ds_name}'.category_columns.{cat_name}[{i}]"),
-                )?;
-                if let Some(c) = cat_def {
-                    if !c.states.iter().any(|(_, s_idx)| *s_idx == idx) {
-                        return Err(format!(
-                            "dataset '{ds_name}': category_columns.{cat_name}[{i}] index {idx} does not match any declared state of category '{cat_name}'"
-                        ));
-                    }
-                }
-                indices.push(idx);
+                )?
+            };
+            if cat.is_some_and(|cat| !has_state_index(&cat.states, index)) {
+                return Err(format!(
+                    "dataset '{ds_name}': category_columns.{cat_name}[{i}] index {index} does not match any declared state of category '{cat_name}'"
+                ));
             }
+            indices.push(index);
         }
         out.push((cat_name.clone(), indices));
     }
     Ok(out)
 }
 
-pub(super) fn parse_delimiter(
+fn parse_delimiter(
     obj: &JsonMap<String, JsonValue>,
     rel_path: &str,
     default: char,
 ) -> Result<char, String> {
-    if let Some(d) = opt_string(obj, "delimiter")? {
-        if d == "\\t" || d.eq_ignore_ascii_case("tab") {
-            return Ok('\t');
-        }
-        let mut chars = d.chars();
-        match (chars.next(), chars.next()) {
-            (Some(c), None) => Ok(c),
-            _ => Err(format!(
-                "dataset delimiter must be a single character (got '{d}')"
-            )),
-        }
-    } else if rel_path.to_ascii_lowercase().ends_with(".tsv") {
-        Ok('\t')
-    } else {
-        Ok(default)
+    let Some(d) = opt_string(obj, "delimiter")? else {
+        let is_tsv = rel_path.to_ascii_lowercase().ends_with(".tsv");
+        return Ok(if is_tsv { '\t' } else { default });
+    };
+    if d == "\\t" || d.eq_ignore_ascii_case("tab") {
+        return Ok('\t');
+    }
+    let mut chars = d.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c),
+        _ => Err(format!(
+            "dataset delimiter must be a single character (got '{d}')"
+        )),
     }
 }
 
 fn resolve_external_path(rel: &str, base_dir: Option<&Path>) -> PathBuf {
-    let p = Path::new(rel);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else if let Some(base) = base_dir {
-        base.join(p)
-    } else {
-        p.to_path_buf()
+    // `join` returns an absolute `rel` as it is.
+    base_dir.unwrap_or(Path::new("")).join(rel)
+}
+
+/// Pairs of (name in the workspace, name of the source column).
+type SourceColumns = Vec<(String, String)>;
+
+fn parse_column_mapping(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<SourceColumns, String> {
+    if val.is_array() {
+        return parse_each(val, "an array", ctx, |item, ctx| {
+            let name = item
+                .as_str()
+                .ok_or_else(|| format!("{ctx} must be a string"))?;
+            if name.is_empty() {
+                return Err(format!("{ctx} cannot be empty"));
+            }
+            Ok((name.to_string(), name.to_string()))
+        });
     }
+    let map = val
+        .as_object()
+        .ok_or_else(|| format!("{ctx} must be an array of strings or a map"))?;
+    let mut out = Vec::with_capacity(map.len());
+    for (ws_name, source) in map {
+        let source = source
+            .as_str()
+            .ok_or_else(|| format!("{ctx}.{ws_name} must be a string column/branch name"))?;
+        out.push((ws_name.clone(), source.to_string()));
+    }
+    Ok(out)
+}
+
+/// The columns of an external file to read as observables: those listed under `key`, renamed to
+/// `observables` if that is given too, or else the `observables` themselves.
+fn read_observable_sources(
+    entry: &Section<'_>,
+    key: &str,
+) -> Result<Option<SourceColumns>, String> {
+    let sources = entry.read(&[key], parse_column_mapping)?;
+    let Some(names) = entry.read(&["observables"], parse_string_list)? else {
+        return Ok(sources);
+    };
+    let Some(sources) = sources else {
+        return Ok(Some(names.into_iter().map(|n| (n.clone(), n)).collect()));
+    };
+    if names.len() != sources.len() {
+        return Err(format!(
+            "{entry}: observables length {} != {key} length {}",
+            names.len(),
+            sources.len()
+        ));
+    }
+    Ok(Some(
+        names
+            .into_iter()
+            .zip(sources)
+            .map(|(name, (_, source))| (name, source))
+            .collect(),
+    ))
 }
 
 pub(super) fn load_csv_dataset(
     ds_name: &str,
     rel_path: &str,
-    delim: char,
+    default_delimiter: char,
     obj: &JsonMap<String, JsonValue>,
     base_dir: Option<&Path>,
     graph: &RooWorkspaceGraph,
 ) -> Result<RooDataSetDef, String> {
+    let entry = Section {
+        kind: "dataset",
+        name: ds_name,
+        obj,
+    };
+    let delim = parse_delimiter(obj, rel_path, default_delimiter)?;
     let path = resolve_external_path(rel_path, base_dir);
-    let content = std::fs::read_to_string(&path).map_err(|e| {
-        format!(
-            "dataset '{ds_name}': failed to read CSV file {}: {e}",
-            path.display()
-        )
-    })?;
+    let path_text = path.display();
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("{entry}: failed to read CSV file {path_text}: {e}"))?;
 
     let mut lines = content.lines().enumerate().filter(|(_, line)| {
         let t = line.trim();
@@ -1643,9 +1477,9 @@ pub(super) fn load_csv_dataset(
 
     let (_, header_line) = lines
         .next()
-        .ok_or_else(|| format!("dataset '{ds_name}': CSV file {} is empty", path.display()))?;
+        .ok_or_else(|| format!("{entry}: CSV file {path_text} is empty"))?;
     let headers: Vec<String> = split_delimited_line(header_line, delim)
-        .into_iter()
+        .iter()
         .map(|s| s.trim().to_string())
         .collect();
     let header_idx: HashMap<&str, usize> = headers
@@ -1653,173 +1487,97 @@ pub(super) fn load_csv_dataset(
         .enumerate()
         .map(|(i, h)| (h.as_str(), i))
         .collect();
+    let find_column = |what: &str, name: &str| {
+        header_idx
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("{entry}: {what} '{name}' not found in {path_text}"))
+    };
 
     let weight_col = opt_string(obj, "weight_column")?;
-    let cat_specs: Vec<(String, String)> = match obj
-        .get("category_columns")
-        .or_else(|| obj.get("cat_columns"))
-    {
-        Some(v) => parse_column_mapping(v, format_args!("dataset '{ds_name}'.category_columns"))?,
-        None => Vec::new(),
-    };
-    let cat_src_set: HashSet<&str> = cat_specs.iter().map(|(_, src)| src.as_str()).collect();
-
-    let col_specs: Vec<(String, String)> = if let Some(cv) = obj.get("columns") {
-        let src_cols = parse_column_mapping(cv, format_args!("dataset '{ds_name}'.columns"))?;
-        if let Some(ov) = obj.get("observables") {
-            let obs_names = parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?;
-            if obs_names.len() != src_cols.len() {
-                return Err(format!(
-                    "dataset '{ds_name}': observables length {} != columns length {}",
-                    obs_names.len(),
-                    src_cols.len()
-                ));
-            }
-            obs_names
-                .into_iter()
-                .zip(src_cols.into_iter().map(|(_, src)| src))
-                .collect()
-        } else {
-            src_cols
-        }
-    } else if let Some(ov) = obj.get("observables") {
-        parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?
-            .into_iter()
-            .map(|n| (n.clone(), n))
-            .collect()
-    } else {
+    let cat_sources = entry
+        .read(&["category_columns", "cat_columns"], parse_column_mapping)?
+        .unwrap_or_default();
+    // Without a list of columns, every column with no other role is an observable.
+    let obs_sources = read_observable_sources(&entry, "columns")?.unwrap_or_else(|| {
         headers
             .iter()
-            .filter(|h| {
-                weight_col.as_deref() != Some(h.as_str()) && !cat_src_set.contains(h.as_str())
+            .filter(|&h| {
+                weight_col.as_ref() != Some(h) && cat_sources.iter().all(|(_, source)| source != h)
             })
             .map(|h| (h.clone(), h.clone()))
             .collect()
-    };
+    });
 
-    let mut obs_indices = Vec::with_capacity(col_specs.len());
-    let mut observables = Vec::with_capacity(col_specs.len());
-    for (ws_name, csv_name) in &col_specs {
-        let &idx = header_idx.get(csv_name.as_str()).ok_or_else(|| {
-            format!(
-                "dataset '{ds_name}': column '{csv_name}' not found in {} (available: {:?})",
-                path.display(),
-                headers
-            )
-        })?;
-        observables.push(ws_name.clone());
-        obs_indices.push(idx);
+    let mut observables = Vec::with_capacity(obs_sources.len());
+    let mut obs_indices = Vec::with_capacity(obs_sources.len());
+    for (obs, source) in obs_sources {
+        let index =
+            find_column("column", &source).map_err(|e| format!("{e} (available: {headers:?})"))?;
+        observables.push(obs);
+        obs_indices.push(index);
     }
-
-    let mut cat_indices = Vec::with_capacity(cat_specs.len());
-    for (ws_cat, csv_col) in &cat_specs {
-        let &idx = header_idx.get(csv_col.as_str()).ok_or_else(|| {
-            format!(
-                "dataset '{ds_name}': category column '{csv_col}' not found in {}",
-                path.display()
-            )
-        })?;
-        cat_indices.push((ws_cat.clone(), idx));
+    let mut cat_columns: Vec<(String, Vec<i32>)> = Vec::with_capacity(cat_sources.len());
+    let mut cat_indices = Vec::with_capacity(cat_sources.len());
+    for (cat, source) in cat_sources {
+        cat_indices.push(find_column("category column", &source)?);
+        cat_columns.push((cat, Vec::new()));
     }
-
     let weight_idx = match &weight_col {
-        Some(wc) => {
-            let &idx = header_idx.get(wc.as_str()).ok_or_else(|| {
-                format!(
-                    "dataset '{ds_name}': weight column '{wc}' not found in {}",
-                    path.display()
-                )
-            })?;
-            Some(idx)
-        }
+        Some(source) => Some(find_column("weight column", source)?),
         None => None,
     };
 
     let mut columns: Vec<Vec<f64>> = vec![Vec::new(); observables.len()];
-    let mut cat_columns: Vec<(String, Vec<i32>)> = cat_indices
-        .iter()
-        .map(|(cname, _)| (cname.clone(), Vec::new()))
-        .collect();
-    let mut weights: Option<Vec<f64>> = weight_idx.map(|_| Vec::new());
-
+    let mut weights: Vec<f64> = Vec::new();
     for (line_idx, line) in lines {
-        let lineno = line_idx + 1;
         let fields = split_delimited_line(line, delim);
-        for (slot, &ci) in obs_indices.iter().enumerate() {
-            let raw = fields.get(ci).map(|s| s.trim()).ok_or_else(|| {
-                format!(
-                    "dataset '{ds_name}': {}:{lineno} missing column '{}' (index {ci})",
-                    path.display(),
-                    observables[slot]
-                )
-            })?;
-            let v: f64 = raw.parse().map_err(|_| {
-                format!(
-                    "dataset '{ds_name}': {}:{lineno} invalid float '{raw}' in column '{}'",
-                    path.display(),
-                    observables[slot]
-                )
-            })?;
-            if !v.is_finite() {
-                return Err(format!(
-                    "dataset '{ds_name}': {}:{lineno} non-finite value '{raw}' in column '{}'",
-                    path.display(),
-                    observables[slot]
-                ));
+        let field = |index: usize| fields.get(index).map(|s| s.trim());
+        let error =
+            |what: fmt::Arguments<'_>| Err(format!("{entry}: {path_text}:{} {what}", line_idx + 1));
+        for ((obs, &index), column) in observables.iter().zip(&obs_indices).zip(&mut columns) {
+            let Some(raw) = field(index) else {
+                return error(format_args!("missing column '{obs}' (index {index})"));
+            };
+            let Ok(value) = raw.parse::<f64>() else {
+                return error(format_args!("invalid float '{raw}' in column '{obs}'"));
+            };
+            if !value.is_finite() {
+                return error(format_args!("non-finite value '{raw}' in column '{obs}'"));
             }
-            columns[slot].push(v);
+            column.push(value);
         }
-        for (slot, (cat_name, ci)) in cat_indices.iter().enumerate() {
-            let raw = fields.get(*ci).map(|s| s.trim()).ok_or_else(|| {
-                format!(
-                    "dataset '{ds_name}': {}:{lineno} missing category column '{cat_name}'",
-                    path.display()
-                )
-            })?;
-            let val = if let Ok(i) = raw.parse::<i32>() {
-                if let Some(c) = graph.categories.get(cat_name) {
-                    if !c.states.iter().any(|(_, s_idx)| *s_idx == i) {
-                        return Err(format!(
-                            "dataset '{ds_name}': {}:{lineno} category index {i} does not match any declared state of '{cat_name}'",
-                            path.display()
-                        ));
-                    }
+        for ((cat_name, column), &index) in cat_columns.iter_mut().zip(&cat_indices) {
+            let Some(raw) = field(index) else {
+                return error(format_args!("missing category column '{cat_name}'"));
+            };
+            let cat = graph.categories.get(cat_name);
+            let state = raw.parse::<i32>().ok();
+            if let (Some(cat), Some(state)) = (cat, state) {
+                if !has_state_index(&cat.states, state) {
+                    return error(format_args!(
+                        "category index {state} does not match any declared state of '{cat_name}'"
+                    ));
                 }
-                i
-            } else if let Some(idx) = graph
-                .categories
-                .get(cat_name)
-                .and_then(|c| c.states.iter().find(|(lbl, _)| lbl == raw).map(|(_, i)| *i))
-            {
-                idx
-            } else {
-                return Err(format!(
-                    "dataset '{ds_name}': {}:{lineno} invalid category value '{raw}' for '{cat_name}'",
-                    path.display()
+            }
+            let Some(state) = state.or_else(|| state_index(cat?, raw)) else {
+                return error(format_args!(
+                    "invalid category value '{raw}' for '{cat_name}'"
                 ));
             };
-            cat_columns[slot].1.push(val);
+            column.push(state);
         }
-        if let (Some(wi), Some(ref mut wvec)) = (weight_idx, &mut weights) {
-            let raw = fields.get(wi).map(|s| s.trim()).ok_or_else(|| {
-                format!(
-                    "dataset '{ds_name}': {}:{lineno} missing weight column",
-                    path.display()
-                )
-            })?;
-            let w: f64 = raw.parse().map_err(|_| {
-                format!(
-                    "dataset '{ds_name}': {}:{lineno} invalid float weight '{raw}'",
-                    path.display()
-                )
-            })?;
-            if !w.is_finite() {
-                return Err(format!(
-                    "dataset '{ds_name}': {}:{lineno} non-finite weight '{raw}'",
-                    path.display()
-                ));
+        if let Some(index) = weight_idx {
+            let Some(raw) = field(index) else {
+                return error(format_args!("missing weight column"));
+            };
+            let Ok(weight) = raw.parse::<f64>() else {
+                return error(format_args!("invalid float weight '{raw}'"));
+            };
+            if !weight.is_finite() {
+                return error(format_args!("non-finite weight '{raw}'"));
             }
-            wvec.push(w);
+            weights.push(weight);
         }
     }
 
@@ -1828,11 +1586,14 @@ pub(super) fn load_csv_dataset(
         observables,
         columns,
         cat_columns,
-        weights,
+        weight_idx.map(|_| weights),
     )
 }
 
-fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
+fn split_delimited_line(line: &str, delim: char) -> Vec<Cow<'_, str>> {
+    if !line.contains('"') {
+        return line.split(delim).map(Cow::Borrowed).collect();
+    }
     let mut fields = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -1853,12 +1614,12 @@ fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
             cur.clear();
             in_quotes = true;
         } else if c == delim {
-            fields.push(std::mem::take(&mut cur));
+            fields.push(Cow::Owned(std::mem::take(&mut cur)));
         } else {
             cur.push(c);
         }
     }
-    fields.push(cur);
+    fields.push(Cow::Owned(cur));
     fields
 }
 
@@ -1868,119 +1629,71 @@ pub(super) fn load_root_tree_dataset(
     obj: &JsonMap<String, JsonValue>,
     base_dir: Option<&Path>,
 ) -> Result<RooDataSetDef, String> {
+    let entry = Section {
+        kind: "dataset",
+        name: ds_name,
+        obj,
+    };
     let path = resolve_external_path(rel_path, base_dir);
-    let tree_path = req_nonempty_string(obj, "tree", format_args!("dataset '{ds_name}'"))?;
-
-    let branch_specs: Vec<(String, String)> = if let Some(bv) = obj.get("branches") {
-        let raw = parse_column_mapping(bv, format_args!("dataset '{ds_name}'.branches"))?;
-        if let Some(ov) = obj.get("observables") {
-            let obs_names = parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?;
-            if obs_names.len() != raw.len() {
-                return Err(format!(
-                    "dataset '{ds_name}': observables length {} != branches length {}",
-                    obs_names.len(),
-                    raw.len()
-                ));
-            }
-            obs_names
-                .into_iter()
-                .zip(raw.into_iter().map(|(_, br)| br))
-                .collect()
-        } else {
-            raw
-        }
-    } else if let Some(ov) = obj.get("observables") {
-        parse_string_list(ov, format_args!("dataset '{ds_name}'.observables"))?
-            .into_iter()
-            .map(|n| (n.clone(), n))
-            .collect()
-    } else {
-        return Err(format!(
-            "dataset '{ds_name}': ROOT TTree dataset requires 'branches' (or 'observables')"
-        ));
-    };
-
-    let cat_specs: Vec<(String, String)> = match obj
-        .get("category_branches")
-        .or_else(|| obj.get("cat_branches"))
-    {
-        Some(v) => parse_column_mapping(v, format_args!("dataset '{ds_name}'.category_branches"))?,
-        None => Vec::new(),
-    };
+    let tree_path = req_nonempty_string(obj, "tree", format_args!("{entry}"))?;
+    let obs_sources = read_observable_sources(&entry, "branches")?.ok_or_else(|| {
+        format!("{entry}: ROOT TTree dataset requires 'branches' (or 'observables')")
+    })?;
+    let cat_sources = entry
+        .read(&["category_branches", "cat_branches"], parse_column_mapping)?
+        .unwrap_or_default();
     let weight_branch = opt_string(obj, "weight_branch")?;
 
     let source = crate::workspace::streamer::BoundedFile::open(&path)
-        .map_err(|e| format!("dataset '{ds_name}': {e}"))?;
-    let root_file = RootFile::open(source).map_err(|e| {
-        format!(
-            "dataset '{ds_name}': failed to parse ROOT file {}: {e}",
-            path.display()
-        )
-    })?;
+        .map_err(|e| format!("{entry}: {e}"))?;
+    let root_file = RootFile::open(source)
+        .map_err(|e| format!("{entry}: failed to parse ROOT file {}: {e}", path.display()))?;
     let tree = root_file.tree_at(&tree_path).map_err(|e| {
         format!(
-            "dataset '{ds_name}': failed to open TTree '{tree_path}' in {}: {e}",
+            "{entry}: failed to open TTree '{tree_path}' in {}: {e}",
             path.display()
         )
     })?;
-    let n_entries = usize::try_from(tree.entries).map_err(|_| {
-        format!(
-            "dataset '{ds_name}': negative TTree entry count {}",
+    if tree.entries < 0 {
+        return Err(format!(
+            "{entry}: negative TTree entry count {}",
             tree.entries
-        )
-    })?;
-
-    let mut observables = Vec::with_capacity(branch_specs.len());
-    let mut columns = Vec::with_capacity(branch_specs.len());
-    for (ws_obs, br_name) in branch_specs {
-        let branch = tree.branch(&br_name).ok_or_else(|| {
-            format!("dataset '{ds_name}': missing branch '{br_name}' in TTree '{tree_path}'")
-        })?;
-        let col = if n_entries == 0 {
-            Vec::new()
-        } else {
-            let vals = root_file
-                .read_range(branch, 0, tree.entries)
-                .map_err(|e| format!("dataset '{ds_name}': reading branch '{br_name}': {e}"))?;
-            values_to_f64(&vals)?
-        };
-        observables.push(ws_obs);
-        columns.push(col);
+        ));
     }
-
-    let mut cat_columns = Vec::with_capacity(cat_specs.len());
-    for (ws_cat, br_name) in cat_specs {
-        let branch = tree.branch(&br_name).ok_or_else(|| {
-            format!(
-                "dataset '{ds_name}': missing category branch '{br_name}' in TTree '{tree_path}'"
-            )
-        })?;
-        let col = if n_entries == 0 {
-            Vec::new()
-        } else {
-            let vals = root_file.read_range(branch, 0, tree.entries).map_err(|e| {
-                format!("dataset '{ds_name}': reading category branch '{br_name}': {e}")
-            })?;
-            values_to_i32(&vals)?
-        };
-        cat_columns.push((ws_cat, col));
-    }
-
-    let weights = match weight_branch {
-        Some(wb) => {
-            let branch = tree.branch(&wb).ok_or_else(|| {
-                format!("dataset '{ds_name}': missing weight branch '{wb}' in TTree '{tree_path}'")
-            })?;
-            let w = if n_entries == 0 {
-                Vec::new()
-            } else {
-                let vals = root_file.read_range(branch, 0, tree.entries).map_err(|e| {
-                    format!("dataset '{ds_name}': reading weight branch '{wb}': {e}")
-                })?;
-                values_to_f64(&vals)?
-            };
-            Some(w)
+    // `what` tells the role of the branch in error texts. No values if the tree is empty.
+    let read_branch = |what: &str, name: &str| -> Result<Option<Values>, String> {
+        let branch = tree
+            .branch(name)
+            .ok_or_else(|| format!("{entry}: missing {what} '{name}' in TTree '{tree_path}'"))?;
+        if tree.entries == 0 {
+            return Ok(None);
         }
+        root_file
+            .read_range(branch, 0, tree.entries)
+            .map(Some)
+            .map_err(|e| format!("{entry}: reading {what} '{name}': {e}"))
+    };
+    let read_f64 = |what: &str, name: &str| match read_branch(what, name)? {
+        Some(values) => values_to_f64(&values),
+        None => Ok(Vec::new()),
+    };
+
+    let mut observables = Vec::with_capacity(obs_sources.len());
+    let mut columns = Vec::with_capacity(obs_sources.len());
+    for (obs, branch) in obs_sources {
+        columns.push(read_f64("branch", &branch)?);
+        observables.push(obs);
+    }
+    let mut cat_columns = Vec::with_capacity(cat_sources.len());
+    for (cat, branch) in cat_sources {
+        let states = match read_branch("category branch", &branch)? {
+            Some(values) => values_to_i32(&values)?,
+            None => Vec::new(),
+        };
+        cat_columns.push((cat, states));
+    }
+    let weights = match weight_branch {
+        Some(branch) => Some(read_f64("weight branch", &branch)?),
         None => None,
     };
 
@@ -1993,353 +1706,265 @@ pub(super) fn load_root_tree_dataset(
     )
 }
 
-fn parse_column_mapping(
-    val: &JsonValue,
-    ctx: fmt::Arguments<'_>,
-) -> Result<Vec<(String, String)>, String> {
-    if let Some(arr) = val.as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let s = item
-                .as_str()
-                .ok_or_else(|| format!("{ctx}[{i}] must be a string"))?;
-            if s.is_empty() {
-                return Err(format!("{ctx}[{i}] cannot be empty"));
-            }
-            out.push((s.to_string(), s.to_string()));
-        }
-        return Ok(out);
-    }
-    if let Some(map) = val.as_object() {
-        let mut out = Vec::with_capacity(map.len());
-        for (ws_name, src_v) in map {
-            let src = src_v
-                .as_str()
-                .ok_or_else(|| format!("{ctx}.{ws_name} must be a string column/branch name"))?;
-            out.push((ws_name.clone(), src.to_string()));
-        }
-        return Ok(out);
-    }
-    Err(format!("{ctx} must be an array of strings or a map"))
-}
-
 fn parse_decl_data_hist(
     val: &JsonValue,
     graph: &RooWorkspaceGraph,
 ) -> Result<RooDataHistDef, String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[data_hist]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[data_hist]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[data_hist]]"))?;
-    check_allowed_keys(
+    let entry = Section {
+        kind: "data_hist",
+        name: &name,
         obj,
-        &[
-            "name",
-            "observables",
-            "observable",
-            "bin_edges",
-            "edges",
-            "nbins",
-            "bins",
-            "bounds",
-            "min",
-            "max",
-            "counts",
-            "weights",
-            "contents",
-            "sumw2",
-        ],
-        format_args!("data_hist '{name}'"),
-    )?;
-    let observables = if let Some(v) = obj.get("observables") {
-        parse_string_list(v, format_args!("data_hist '{name}'.observables"))?
-    } else if let Some(s) = opt_string(obj, "observable")? {
-        vec![s]
-    } else {
-        return Err(format!("data_hist '{name}' missing 'observables'"));
+    };
+    entry.check_keys(&[
+        "name",
+        "observables",
+        "observable",
+        "bin_edges",
+        "edges",
+        "nbins",
+        "bins",
+        "bounds",
+        "min",
+        "max",
+        "counts",
+        "weights",
+        "contents",
+        "sumw2",
+    ])?;
+    let observables = match entry.read(&["observables"], parse_string_list)? {
+        Some(names) => names,
+        None => match opt_string(obj, "observable")? {
+            Some(name) => vec![name],
+            None => return Err(format!("{entry} missing 'observables'")),
+        },
     };
     if observables.is_empty() {
-        return Err(format!("data_hist '{name}': 'observables' cannot be empty"));
+        return Err(format!("{entry}: 'observables' cannot be empty"));
     }
 
-    let bin_edges: Vec<Vec<f64>> = if let Some(be_val) = obj.get("bin_edges") {
-        parse_nested_edges(
-            be_val,
-            observables.len(),
-            &format!("data_hist '{name}'.bin_edges"),
-        )?
-    } else if let Some(e_val) = obj.get("edges") {
-        let arr = e_val
-            .as_array()
-            .ok_or_else(|| format!("data_hist '{name}'.edges must be an array"))?;
-        if arr.first().is_some_and(JsonValue::is_array) {
-            parse_nested_edges(
-                e_val,
-                observables.len(),
-                &format!("data_hist '{name}'.edges"),
-            )?
-        } else {
-            if observables.len() != 1 {
-                return Err(format!(
-                    "data_hist '{name}': 1D 'edges' provided for {} observables (use 'bin_edges')",
-                    observables.len()
-                ));
-            }
-            let e = parse_f64_list(e_val, format_args!("data_hist '{name}'.edges"))?;
-            validate_strictly_increasing(&e, format_args!("data_hist '{name}'.edges"))?;
-            vec![e]
-        }
-    } else if let Some(nb_val) = obj.get("nbins").or_else(|| obj.get("bins")) {
-        if observables.len() != 1 {
+    let edges_per_axis = |val: &JsonValue, ctx: fmt::Arguments<'_>| {
+        let n_axes = val.as_array().map_or(observables.len(), Vec::len);
+        if n_axes != observables.len() {
             return Err(format!(
-                "data_hist '{name}': scalar 'nbins' only applies to 1D data_hist"
+                "{ctx}: expected {} axis edge arrays, got {n_axes}",
+                observables.len()
             ));
         }
-        let nbins = parse_usize(nb_val, format_args!("data_hist '{name}'.nbins"))?;
-        if nbins == 0 {
-            return Err(format!("data_hist '{name}': nbins must be >= 1"));
+        parse_each(val, "an array of edge arrays", ctx, parse_bin_edges)
+    };
+    let edges_or_edges_per_axis = |val: &JsonValue, ctx: fmt::Arguments<'_>| {
+        let items = val
+            .as_array()
+            .ok_or_else(|| format!("{ctx} must be an array"))?;
+        if items.first().is_some_and(JsonValue::is_array) {
+            return edges_per_axis(val, ctx);
         }
-        let (lo, hi) = if let Some(bv) = obj.get("bounds") {
-            parse_bounds_pair(bv, format_args!("data_hist '{name}'.bounds"))?
-        } else if obj.contains_key("min") && obj.contains_key("max") {
-            (
-                req_f64_field(obj, "min", format_args!("data_hist '{name}'"))?,
-                req_f64_field(obj, "max", format_args!("data_hist '{name}'"))?,
-            )
+        if observables.len() != 1 {
+            return Err(format!(
+                "{entry}: 1D 'edges' provided for {} observables (use 'bin_edges')",
+                observables.len()
+            ));
+        }
+        Ok(vec![parse_bin_edges(val, ctx)?])
+    };
+    let bin_edges = if let Some(edges) = entry.read(&["bin_edges"], edges_per_axis)? {
+        edges
+    } else if let Some(edges) = entry.read(&["edges"], edges_or_edges_per_axis)? {
+        edges
+    } else if let Some(nbins) = entry.find(&["nbins", "bins"]) {
+        if observables.len() != 1 {
+            return Err(format!(
+                "{entry}: scalar 'nbins' only applies to 1D data_hist"
+            ));
+        }
+        let nbins = parse_usize(nbins, format_args!("{entry}.nbins"))?;
+        if nbins == 0 {
+            return Err(format!("{entry}: nbins must be >= 1"));
+        }
+        let (lo, hi) = if let Some(bounds) = entry.read(&["bounds"], parse_bounds_pair)? {
+            bounds
+        } else if entry.has("min") && entry.has("max") {
+            (entry.number("min")?, entry.number("max")?)
         } else if let Some(v) = graph.variables.get(&observables[0]) {
             (v.min, v.max)
         } else {
             return Err(format!(
-                "data_hist '{name}': uniform 'nbins' requires 'min'/'max' or declared observable '{}'",
+                "{entry}: uniform 'nbins' requires 'min'/'max' or declared observable '{}'",
                 observables[0]
             ));
         };
         if lo >= hi {
-            return Err(format!(
-                "data_hist '{name}': min ({lo}) must be < max ({hi})"
-            ));
+            return Err(format!("{entry}: min ({lo}) must be < max ({hi})"));
         }
         vec![RooBinning::Uniform { nbins, lo, hi }.edges()]
     } else {
         let mut inherited = Vec::with_capacity(observables.len());
         for obs in &observables {
             if let Some(v) = graph.variables.get(obs) {
-                let edges = v
-                    .bins
-                    .as_ref()
-                    .ok_or_else(|| {
-                        format!(
-                            "data_hist '{name}': no edges provided and observable '{obs}' has no binning"
-                        )
-                    })?
-                    .checked_edges()?;
-                inherited.push(edges);
+                let bins = v.bins.as_ref().ok_or_else(|| {
+                    format!("{entry}: no edges provided and observable '{obs}' has no binning")
+                })?;
+                inherited.push(bins.checked_edges()?);
             } else if let Some(c) = graph.categories.get(obs) {
-                let nb = c.states.len();
-                inherited.push((0..=nb).map(|i| i as f64).collect());
+                inherited.push((0..=c.states.len()).map(|i| i as f64).collect());
             } else {
                 return Err(format!(
-                    "data_hist '{name}': unknown observable '{obs}' and no explicit edges provided"
+                    "{entry}: unknown observable '{obs}' and no explicit edges provided"
                 ));
             }
         }
         inherited
     };
+    let expected_bins = checked_bin_count(&name, &observables, &bin_edges, graph)?;
 
-    let mut expected_bins: usize = 1;
-    for (obs, edges) in observables.iter().zip(bin_edges.iter()) {
-        validate_strictly_increasing(edges, format_args!("data_hist '{name}' edges({obs})"))?;
-        if let Some(v) = graph.variables.get(obs) {
-            if v.min.is_finite()
-                && v.max.is_finite()
-                && v.min > UNBOUNDED_MIN * 0.5
-                && v.max < UNBOUNDED_MAX * 0.5
-            {
-                let tol = 1e-9 * (v.max - v.min).abs().max(1.0);
-                let lo = edges[0];
-                let hi = *edges.last().unwrap_or(&lo);
-                if lo < v.min - tol || hi > v.max + tol {
-                    return Err(format!(
-                        "data_hist '{name}': bin edges [{lo}, {hi}] for observable '{obs}' fall outside declared range [{}, {}]",
-                        v.min, v.max
-                    ));
-                }
-            }
-        }
-        let nb = edges.len().saturating_sub(1);
-        expected_bins = expected_bins
-            .checked_mul(nb)
-            .ok_or_else(|| format!("data_hist '{name}': bin count overflow"))?;
-    }
-
-    let weights_val = obj
-        .get("counts")
-        .or_else(|| obj.get("weights"))
-        .or_else(|| obj.get("contents"))
-        .ok_or_else(|| format!("data_hist '{name}' missing 'counts' (or 'weights')"))?;
-    let weights = parse_f64_list(weights_val, format_args!("data_hist '{name}'.counts"))?;
+    let weights = entry
+        .read(&["counts", "weights", "contents"], parse_f64_list)?
+        .ok_or_else(|| format!("{entry} missing 'counts' (or 'weights')"))?;
     if weights.len() != expected_bins {
         return Err(format!(
-            "data_hist '{name}': counts length {} does not match product of bin counts {expected_bins}",
+            "{entry}: counts length {} does not match product of bin counts {expected_bins}",
+            weights.len()
+        ));
+    }
+    let sumw2 = entry
+        .read_non_null("sumw2", parse_f64_list)?
+        .unwrap_or_else(|| weights.clone());
+    if sumw2.len() != weights.len() {
+        return Err(format!(
+            "{entry}: sumw2 length {} != counts length {}",
+            sumw2.len(),
             weights.len()
         ));
     }
 
-    let sumw2 = match obj.get("sumw2") {
-        Some(v) if !v.is_null() => {
-            let s = parse_f64_list(v, format_args!("data_hist '{name}'.sumw2"))?;
-            if s.len() != weights.len() {
-                return Err(format!(
-                    "data_hist '{name}': sumw2 length {} != counts length {}",
-                    s.len(),
-                    weights.len()
-                ));
-            }
-            s
-        }
-        _ => weights.clone(),
-    };
-    let sum_entries = kahan_sum(&weights);
-
     Ok(RooDataHistDef {
+        sum_entries: kahan_sum(&weights),
         name,
         observables,
         bin_edges,
         weights,
         sumw2,
-        sum_entries,
     })
-}
-
-fn parse_nested_edges(
-    val: &JsonValue,
-    expected_dims: usize,
-    ctx: &str,
-) -> Result<Vec<Vec<f64>>, String> {
-    let outer = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be an array of edge arrays"))?;
-    if outer.len() != expected_dims {
-        return Err(format!(
-            "{ctx}: expected {expected_dims} axis edge arrays, got {}",
-            outer.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(outer.len());
-    for (d, item) in outer.iter().enumerate() {
-        let edges = parse_f64_list(item, format_args!("{ctx}[{d}]"))?;
-        validate_strictly_increasing(&edges, format_args!("{ctx}[{d}]"))?;
-        out.push(edges);
-    }
-    Ok(out)
 }
 
 fn parse_decl_snapshot(
     val: &JsonValue,
     graph: &RooWorkspaceGraph,
 ) -> Result<(String, Vec<RooVarDef>, Vec<RooCatDef>), String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[[snapshot]] entry must be a table / object".to_string())?;
+    let obj = as_table(val, "[[snapshot]] entry must be a table / object")?;
     let name = req_nonempty_string(obj, "name", format_args!("[[snapshot]]"))?;
-    check_allowed_keys(
+    let entry = Section {
+        kind: "snapshot",
+        name: &name,
         obj,
-        &["name", "values", "parameters"],
-        format_args!("snapshot '{name}'"),
-    )?;
-    let vars_val = obj
-        .get("values")
-        .or_else(|| obj.get("parameters"))
-        .ok_or_else(|| format!("snapshot '{name}' missing 'values' / 'parameters'"))?;
+    };
+    entry.check_keys(&["name", "values", "parameters"])?;
+    let values = entry
+        .find(&["values", "parameters"])
+        .ok_or_else(|| format!("{entry} missing 'values' / 'parameters'"))?;
     let mut vars = Vec::new();
     let mut cats = Vec::new();
-    if let Some(map) = vars_val.as_object() {
-        for (vname, vval) in map {
-            if let Some(existing) = graph.variables.get(vname) {
-                let mut vdef = existing.clone();
-                if let Some(vobj) = vval.as_object() {
-                    check_allowed_keys(
-                        vobj,
-                        &["value", "initial", "const", "constant"],
-                        format_args!("snapshot '{name}'.{vname}"),
-                    )?;
-                    if let Some(nv) = vobj.get("value").or_else(|| vobj.get("initial")) {
-                        vdef.value =
-                            parse_finite_f64(nv, format_args!("snapshot '{name}'.{vname}.value"))?;
-                    }
-                    if let Some(cv) = vobj.get("const").or_else(|| vobj.get("constant")) {
-                        vdef.constant =
-                            parse_bool(cv, format_args!("snapshot '{name}'.{vname}.const"))?;
-                    }
+    match values {
+        JsonValue::Object(map) => {
+            for (key, value) in map {
+                if let Some(var) = graph.variables.get(key) {
+                    vars.push(parse_snapshot_variable(&entry, var, value)?);
+                } else if let Some(cat) = graph.categories.get(key) {
+                    cats.push(parse_snapshot_category(&entry, cat, value)?);
                 } else {
-                    vdef.value = parse_finite_f64(vval, format_args!("snapshot '{name}'.{vname}"))?;
+                    return Err(format!(
+                        "{entry}: references unknown variable or category '{key}'"
+                    ));
                 }
-                vars.push(vdef);
-            } else if let Some(existing_cat) = graph.categories.get(vname) {
-                let mut cdef = existing_cat.clone();
-                let new_idx = if let Some(lbl) = vval.as_str() {
-                    cdef.states
-                        .iter()
-                        .find(|(l, _)| l == lbl)
-                        .map(|(_, idx)| *idx)
-                        .ok_or_else(|| {
-                            format!(
-                                "snapshot '{name}': category '{vname}' unknown state label '{lbl}'"
-                            )
-                        })?
-                } else {
-                    let idx = parse_i32(vval, format_args!("snapshot '{name}'.{vname}"))?;
-                    if !cdef.states.iter().any(|(_, s_idx)| *s_idx == idx) {
-                        return Err(format!(
-                            "snapshot '{name}': category '{vname}' index {idx} does not match any declared state"
-                        ));
-                    }
-                    idx
-                };
-                cdef.index = new_idx;
-                cats.push(cdef);
-            } else {
-                return Err(format!(
-                    "snapshot '{name}': references unknown variable or category '{vname}'"
-                ));
             }
         }
-    } else if let Some(arr) = vars_val.as_array() {
-        for item in arr {
-            let p_obj = item
-                .as_object()
-                .ok_or_else(|| format!("snapshot '{name}' parameter entry must be an object"))?;
-            let (vdef, _) = parse_decl_parameter(p_obj, false)?;
-            if !graph.variables.contains_key(&vdef.name) {
-                return Err(format!(
-                    "snapshot '{name}': references unknown variable '{}'",
-                    vdef.name
-                ));
+        JsonValue::Array(items) => {
+            for item in items {
+                let param = item
+                    .as_object()
+                    .ok_or_else(|| format!("{entry} parameter entry must be an object"))?;
+                let (var, _) = parse_decl_parameter(param, false)?;
+                if !graph.variables.contains_key(&var.name) {
+                    return Err(format!(
+                        "{entry}: references unknown variable '{}'",
+                        var.name
+                    ));
+                }
+                vars.push(var);
             }
-            vars.push(vdef);
         }
-    } else {
-        return Err(format!(
-            "snapshot '{name}': 'values' must be a table or array"
-        ));
+        _ => return Err(format!("{entry}: 'values' must be a table or array")),
     }
     Ok((name, vars, cats))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A snapshot value: a number, or a table with `value` and `const`.
+fn parse_snapshot_variable(
+    entry: &Section<'_>,
+    var: &RooVarDef,
+    value: &JsonValue,
+) -> Result<RooVarDef, String> {
+    let ctx = format!("{entry}.{}", var.name);
+    let mut var = var.clone();
+    let Some(fields) = value.as_object() else {
+        var.value = parse_finite_f64(value, format_args!("{ctx}"))?;
+        return Ok(var);
+    };
+    check_allowed_keys(
+        fields,
+        &["value", "initial", "const", "constant"],
+        format_args!("{ctx}"),
+    )?;
+    if let Some(v) = first_of(fields, &["value", "initial"]) {
+        var.value = parse_finite_f64(v, format_args!("{ctx}.value"))?;
+    }
+    if let Some(v) = first_of(fields, &["const", "constant"]) {
+        var.constant = parse_bool(v, format_args!("{ctx}.const"))?;
+    }
+    Ok(var)
+}
+
+fn parse_snapshot_category(
+    entry: &Section<'_>,
+    cat: &RooCatDef,
+    value: &JsonValue,
+) -> Result<RooCatDef, String> {
+    let cat_name = &cat.name;
+    let index = if let Some(label) = value.as_str() {
+        state_index(cat, label).ok_or_else(|| {
+            format!("{entry}: category '{cat_name}' unknown state label '{label}'")
+        })?
+    } else {
+        parse_i32(value, format_args!("{entry}.{cat_name}"))?
+    };
+    if !has_state_index(&cat.states, index) {
+        return Err(format!(
+            "{entry}: category '{cat_name}' index {index} does not match any declared state"
+        ));
+    }
+    Ok(RooCatDef {
+        index,
+        ..cat.clone()
+    })
+}
+
+/// The name of the model at this position when the document gives none.
+pub(super) fn default_model_name(position: usize) -> String {
+    match position {
+        0 => "ModelConfig".to_string(),
+        _ => format!("ModelConfig_{position}"),
+    }
+}
+
 fn parse_decl_model(
     val: &JsonValue,
     idx: usize,
-    declared_observables: &[String],
-    declared_pois: &[String],
-    constrained_nuisances: &[String],
-    constrained_gobs: &[String],
-    generated_constraint_pdfs: &[String],
+    declared: &Declared,
     graph: &mut RooWorkspaceGraph,
 ) -> Result<RooModelConfigDef, String> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| "[model] must be a table / object".to_string())?;
+    let obj = as_table(val, "[model] must be a table / object")?;
     check_allowed_keys(
         obj,
         &[
@@ -2357,26 +1982,19 @@ fn parse_decl_model(
         ],
         format_args!("[model]"),
     )?;
-    if let Some(fr_val) = obj
-        .get("fit_ranges")
-        .or_else(|| obj.get("fit_range"))
-        .or_else(|| obj.get("range"))
-    {
-        parse_fit_ranges_spec(fr_val, format_args!("[model].fit_ranges"), graph)?;
-    }
-    let name = opt_string(obj, "name")?.unwrap_or_else(|| {
-        if idx == 0 {
-            "ModelConfig".to_string()
-        } else {
-            format!("ModelConfig_{idx}")
-        }
-    });
+    read_fit_ranges(obj, format_args!("[model]"), graph)?;
+    let name = opt_string(obj, "name")?.unwrap_or_else(|| default_model_name(idx));
+    let entry = Section {
+        kind: "model",
+        name: &name,
+        obj,
+    };
 
     let mut pdf = opt_string(obj, "pdf")?;
     if let Some(data_name) = opt_string(obj, "data")? {
         if !graph.datasets.contains_key(&data_name) && !graph.data_hists.contains_key(&data_name) {
             return Err(format!(
-                "model '{name}': references unknown dataset/data_hist '{data_name}'"
+                "{entry}: references unknown dataset/data_hist '{data_name}'"
             ));
         }
         graph
@@ -2385,46 +2003,39 @@ fn parse_decl_model(
     }
 
     // Wrap main PDF in a ProdPdf with any auto-generated parameter constraint PDFs not already in its DAG.
-    if let Some(ref root_pdf) = pdf {
+    if let Some(root_pdf) = &pdf {
         if !graph.pdfs.contains_key(root_pdf) {
-            return Err(format!(
-                "model '{name}': references unknown pdf '{root_pdf}'"
-            ));
+            return Err(format!("{entry}: references unknown pdf '{root_pdf}'"));
         }
-        if !generated_constraint_pdfs.is_empty() {
-            let reachable = reachable_pdfs(root_pdf, &graph.pdfs);
-            let missing: Vec<String> = generated_constraint_pdfs
+        let reachable = reachable_pdfs(root_pdf, &graph.pdfs);
+        let mut factors = vec![root_pdf.clone()];
+        factors.extend(
+            declared
+                .constraint_pdfs
                 .iter()
                 .filter(|c| !reachable.contains(c.as_str()))
-                .cloned()
-                .collect();
-            if !missing.is_empty() {
-                let mut wrapped_name = format!("{root_pdf}_constrained");
-                let mut suffix = 1usize;
-                while graph.pdfs.contains_key(&wrapped_name) {
-                    wrapped_name = format!("{root_pdf}_constrained_{suffix}");
-                    suffix += 1;
-                }
-                let mut factors = Vec::with_capacity(1 + missing.len());
-                factors.push(root_pdf.clone());
-                factors.extend(missing);
-                graph.pdfs.insert(
-                    wrapped_name.clone(),
-                    RooPdfDef::ProdPdf {
-                        pdfs: factors,
-                        conditional_obs: Vec::new(),
-                    },
-                );
-                pdf = Some(wrapped_name);
-            }
+                .cloned(),
+        );
+        if factors.len() > 1 {
+            let wrapped_name = unused_name(format!("{root_pdf}_constrained"), |name| {
+                graph.pdfs.contains_key(name)
+            });
+            graph.pdfs.insert(
+                wrapped_name.clone(),
+                RooPdfDef::ProdPdf {
+                    pdfs: factors,
+                    conditional_obs: Vec::new(),
+                },
+            );
+            pdf = Some(wrapped_name);
         }
     }
 
-    let mut observables = match obj.get("observables") {
-        Some(v) => parse_string_list(v, format_args!("model '{name}'.observables"))?,
+    let mut observables = match entry.read(&["observables"], parse_string_list)? {
+        Some(names) => names,
         None => {
-            let mut obs = declared_observables.to_vec();
-            if let Some(ref root_pdf) = pdf {
+            let mut obs = declared.observables.clone();
+            if let Some(root_pdf) = &pdf {
                 for pname in reachable_pdfs(root_pdf, &graph.pdfs) {
                     if let Some(RooPdfDef::Simultaneous { index_cat, .. }) = graph.pdfs.get(&pname)
                     {
@@ -2435,26 +2046,15 @@ fn parse_decl_model(
             obs
         }
     };
-    let mut pois = match obj
-        .get("pois")
-        .or_else(|| obj.get("parameters_of_interest"))
-    {
-        Some(v) => parse_string_list(v, format_args!("model '{name}'.pois"))?,
-        None => declared_pois.to_vec(),
-    };
-    let mut nuisances = match obj.get("nuisances") {
-        Some(v) => parse_string_list(v, format_args!("model '{name}'.nuisances"))?,
-        None => Vec::new(),
-    };
-    let mut global_observables = match obj.get("global_observables") {
-        Some(v) => parse_string_list(v, format_args!("model '{name}'.global_observables"))?,
-        None => Vec::new(),
-    };
-
-    for n in constrained_nuisances {
+    let mut pois = entry
+        .read(&["pois", "parameters_of_interest"], parse_string_list)?
+        .unwrap_or_else(|| declared.pois.clone());
+    let mut nuisances = entry.strings(&["nuisances"])?;
+    let mut global_observables = entry.strings(&["global_observables"])?;
+    for n in &declared.constrained {
         push_unique(&mut nuisances, n.clone());
     }
-    for g in constrained_gobs {
+    for g in &declared.global_observables {
         push_unique(&mut global_observables, g.clone());
     }
     dedup_in_place(&mut observables);
