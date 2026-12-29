@@ -40,15 +40,19 @@
 //! moves them to the fitted values; the constraints become (theta - g)^2 / 2 and (x - g_b)^2 / 2, and x_b then solves
 //! `x^2 + x (T + V/T - g_b) + (V - n - g_b V/T) = 0`. [`Model::with_data`] makes such a dataset's model.
 
+mod build;
 mod kernel;
 mod kinks;
 mod scalar;
 
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use crate::datacard::{matches, AutoMcStats, Datacard};
+use crate::datacard::Datacard;
 use crate::error::{EngineError, EngineResult};
+use crate::exotic_pdfs::ExoticConstraint;
+use crate::formula::Expr;
 
 use kernel::{gaussian_bb_free_x, DataView};
 pub(crate) use kernel::{
@@ -115,10 +119,6 @@ pub struct LnnGroups {
     pub grouped_entries: usize,
     /// Total raw entries across `ModelStructure::lnn`.
     pub raw_entries: usize,
-    /// Whether any `lnN` entry touches a zero-rate cell (`rate[c] == 0.0`), used by
-    /// `eval_yield_forward_into` (`differentiable.rs`) so `fwd.f_log` remains exact
-    /// even for zero-rate cells without impacting hot NLL/grad/HVP paths.
-    pub(crate) has_zero_rate_lnn: bool,
 }
 
 impl LnnGroups {
@@ -129,91 +129,88 @@ impl LnnGroups {
         if raw_entries == 0 {
             return None;
         }
-        let n_cells = st.cells.len();
-        let mut cell_sig: Vec<Vec<(u32, u64, u64)>> = vec![Vec::new(); n_cells];
-        let mut cell_pos: Vec<Vec<(u32, u32)>> = vec![Vec::new(); n_cells];
-        let mut has_zero_rate_lnn = false;
-
-        for (k, col) in st.lnn.iter().enumerate() {
-            let k_u32 = k as u32;
-            for (j, &c_u32) in col.cells.iter().enumerate() {
-                let c = c_u32 as usize;
-                if c >= n_cells {
-                    return None;
-                }
-                if st.rate[c] == 0.0 {
-                    has_zero_rate_lnn = true;
+        // the lnN effects of every cell with a rate: (nuisance, entry in its column)
+        let mut effects: Vec<Vec<(usize, usize)>> = vec![Vec::new(); st.cells.len()];
+        for (k, column) in st.lnn.iter().enumerate() {
+            for (j, &c) in column.cells.iter().enumerate() {
+                let c = c as usize;
+                if *st.rate.get(c)? == 0.0 {
                     continue;
                 }
-                let lh = col.log_hi[j];
-                let ll = col.log_lo[j];
-                if !lh.is_finite() || !ll.is_finite() {
+                if !column.log_hi[j].is_finite() || !column.log_lo[j].is_finite() {
                     return None;
                 }
-                cell_sig[c].push((
-                    k_u32,
-                    canonical_f64(lh).to_bits(),
-                    canonical_f64(ll).to_bits(),
-                ));
-                cell_pos[c].push((k_u32, j as u32));
+                effects[c].push((k, j));
             }
         }
 
-        let mut cell_group = vec![u32::MAX; n_cells];
-        let mut sig_to_group: std::collections::HashMap<&[(u32, u64, u64)], u32> =
-            std::collections::HashMap::new();
-        let mut group_rep: Vec<usize> = Vec::new();
-        let mut grouped_entries = 0usize;
-
-        for c in 0..n_cells {
-            if cell_sig[c].is_empty() {
+        let mut cell_group = vec![u32::MAX; st.cells.len()];
+        let mut group_of_signature: HashMap<Vec<(usize, u64, u64)>, u32> = HashMap::new();
+        let mut cols = vec![LnNColumn::default(); st.lnn.len()];
+        let mut grouped_entries = 0;
+        for (group, effects) in cell_group.iter_mut().zip(&effects) {
+            if effects.is_empty() {
                 continue;
             }
-            let sig = cell_sig[c].as_slice();
-            if let Some(&g) = sig_to_group.get(sig) {
-                cell_group[c] = g;
-            } else {
-                let g = group_rep.len() as u32;
-                sig_to_group.insert(sig, g);
-                group_rep.push(c);
-                grouped_entries += sig.len();
-                cell_group[c] = g;
-            }
+            let signature = effects.iter().map(|&(k, j)| {
+                let [log_hi, log_lo, ..] = st.lnn[k].entry(j).map(canonical_f64);
+                (k, log_hi.to_bits(), log_lo.to_bits())
+            });
+            let next = group_of_signature.len() as u32;
+            *group = *group_of_signature
+                .entry(signature.collect())
+                .or_insert_with(|| {
+                    grouped_entries += effects.len();
+                    for &(k, j) in effects {
+                        cols[k].push(next, st.lnn[k].entry(j).map(canonical_f64));
+                    }
+                    next
+                });
         }
-
         if (grouped_entries as f64) > 0.7 * (raw_entries as f64) {
             return None;
         }
-
-        let num_groups = group_rep.len();
-        let mut cols: Vec<LnNColumn> = (0..st.lnn.len()).map(|_| LnNColumn::default()).collect();
-        for (g, &rep_c) in group_rep.iter().enumerate() {
-            let g_u32 = g as u32;
-            for &(k_u32, j_u32) in &cell_pos[rep_c] {
-                let k = k_u32 as usize;
-                let j = j_u32 as usize;
-                let src = &st.lnn[k];
-                let dst = &mut cols[k];
-                dst.cells.push(g_u32);
-                dst.log_hi.push(canonical_f64(src.log_hi[j]));
-                dst.log_lo.push(canonical_f64(src.log_lo[j]));
-                dst.avg.push(canonical_f64(src.avg[j]));
-                dst.halfdiff.push(canonical_f64(src.halfdiff[j]));
-            }
-        }
-
         Some(Self {
-            num_groups,
+            num_groups: group_of_signature.len(),
             cols,
             cell_group,
             grouped_entries,
             raw_entries,
-            has_zero_rate_lnn,
         })
     }
 }
 
 impl LnNColumn {
+    /// Add a cell with its `[log_hi, log_lo, avg, halfdiff]`.
+    fn push(&mut self, cell: u32, [log_hi, log_lo, avg, halfdiff]: [f64; 4]) {
+        self.cells.push(cell);
+        self.log_hi.push(log_hi);
+        self.log_lo.push(log_lo);
+        self.avg.push(avg);
+        self.halfdiff.push(halfdiff);
+    }
+
+    /// The `[log_hi, log_lo, avg, halfdiff]` of the `i`-th cell.
+    fn entry(&self, i: usize) -> [f64; 4] {
+        [
+            self.log_hi[i],
+            self.log_lo[i],
+            self.avg[i],
+            self.halfdiff[i],
+        ]
+    }
+
+    /// The column with no effect on `cells`.
+    fn without(&self, cells: &[usize]) -> Self {
+        let mut kept = Self::default();
+        for (i, &cell) in self.cells.iter().enumerate() {
+            if !cells.contains(&(cell as usize)) {
+                kept.push(cell, self.entry(i));
+            }
+        }
+        kept
+    }
+
     /// Combine's `logKappaForX` at `theta` for the `i`-th cell of this nuisance: the exponent f(theta) it adds to
     /// the cell's yield, and df/dtheta.
     pub fn log_kappa(&self, i: usize, theta: f64) -> (f64, f64) {
@@ -271,6 +268,16 @@ pub struct Constraint {
 }
 
 impl Constraint {
+    /// The standard normal constraint on parameter `index`.
+    fn standard(index: usize) -> Self {
+        Self {
+            index,
+            mean: 0.0,
+            sigma_down: 1.0,
+            sigma_up: 1.0,
+        }
+    }
+
     /// Whether this constraint has unequal downward and upward widths (asymmetric `param` / `RooBifurGauss`).
     pub fn is_asymmetric(&self) -> bool {
         (self.sigma_down - self.sigma_up).abs()
@@ -319,7 +326,7 @@ pub enum YieldScale {
 #[derive(Debug, Clone)]
 pub struct YieldExpr {
     pub name: String,
-    pub expr: crate::formula::Expr,
+    pub expr: Expr,
     /// Parameter indices into `Model::names` for `@0`, `@1`, ...
     pub args: Vec<usize>,
 }
@@ -329,7 +336,7 @@ pub struct YieldExpr {
 #[derive(Debug, Clone)]
 pub struct FormulaConstraint {
     pub name: String,
-    pub expr: crate::formula::Expr,
+    pub expr: Expr,
     /// Parameter indices into `Model::names` for `@0`, `@1`, ...
     pub args: Vec<usize>,
     /// Gaussian width `sigma > 0`.
@@ -452,7 +459,7 @@ pub struct ModelStructure {
     /// Formula-based Gaussian constraints (`constr` directives), evaluated as `0.5 * (f(args) / sigma)^2`.
     pub formula_constraints: Vec<FormulaConstraint>,
     /// Compiled exotic auxiliary constraints (`gmM`, `trG`, `unif`, `dFD`, `dFD2`) (`PDF-09`, `ARCH-06`).
-    pub exotic_constraints: Vec<crate::exotic_pdfs::ExoticConstraint>,
+    pub exotic_constraints: Vec<ExoticConstraint>,
     /// Optional custom RooFit-style attributes per parameter (parallel to `names`), queried by `--freezeWithAttributes`
     /// in addition to built-in attributes (`group_*`, `flatParam`, `optimizeBounds`, etc.).
     pub param_attributes: Vec<Vec<String>>,
@@ -696,7 +703,7 @@ pub struct CellStat {
 #[derive(Debug, Clone)]
 pub struct Formula {
     pub name: String,
-    pub expr: crate::formula::Expr,
+    pub expr: Expr,
     pub args: Vec<usize>,
     pub cells: Vec<usize>,
 }
@@ -832,803 +839,6 @@ impl Model {
         Arc::ptr_eq(&self.structure, &other.structure)
     }
 
-    /// Build the model of `card`. `mc_errors` is needed when the card has `autoMCStats`.
-    pub fn new(card: &Datacard, mc_errors: Option<&McErrors>) -> EngineResult<Model> {
-        Self::build(card, mc_errors, None)
-    }
-
-    /// `new`, for a card made by `shapes::expand`.
-    pub fn build(
-        card: &Datacard,
-        mc_errors: Option<&McErrors>,
-        expanded: Option<crate::shapes::Expanded>,
-    ) -> EngineResult<Model> {
-        let bins = card.bins.clone();
-        let cells = card.cells.clone();
-        let cell_bin: Vec<usize> = cells
-            .iter()
-            .map(|(b, _)| {
-                bins.iter().position(|x| x == b).ok_or_else(|| {
-                    EngineError::invalid_argument("", format!("cell references unknown bin '{b}'"))
-                })
-            })
-            .collect::<EngineResult<Vec<_>>>()?;
-        let mut rate = card.rates.clone();
-        for g in &card.gammas {
-            for &(c, alpha) in &g.alphas {
-                rate[c] = alpha;
-            }
-        }
-        let is_signal: Vec<bool> = cells
-            .iter()
-            .map(|(_, p)| card.signals.contains(p))
-            .collect();
-        let n_obs = card.observation.clone();
-
-        // lnN effects as a list of (cell, nuisance, log kappa_up, -log kappa_down)
-        let lnn_names: Vec<String> = card.lognormals.iter().map(|l| l.name.clone()).collect();
-        let mut lnn = Vec::new();
-        for ln in &card.lognormals {
-            let mut column = LnNColumn::default();
-            for e in &ln.effects {
-                let (log_hi, log_lo) = (e.kappa_up.ln(), -e.kappa_down.ln());
-                column.cells.push(e.cell as u32);
-                column.log_hi.push(log_hi);
-                column.log_lo.push(log_lo);
-                column.avg.push(0.5 * (log_hi + log_lo));
-                column.halfdiff.push(0.5 * (log_hi - log_lo));
-            }
-            lnn.push(column);
-        }
-
-        // One name is one variable in Combine, made by the first of its lines that Combine comes to: the systematics
-        // and the param lines in the card's order (doNuisances), then the extArgs, then the rateParams with a number,
-        // then the formulas (ModelTools.py), each leaving alone what is made already. What that gives for a
-        // systematic of the rate table that is also a parameter depends on the order of the two lines, and is not
-        // what either says: refused.
-        let systematic =
-            |name: &String| lnn_names.contains(name) || card.gammas.iter().any(|g| g.name == *name);
-        let scaling = card
-            .rate_params
-            .iter()
-            .map(|r| &r.name)
-            .chain(card.ext_args.iter().map(|(n, ..)| n))
-            .chain(card.formulas.iter().map(|f| &f.name));
-        for name in scaling {
-            if systematic(name) || name == "r" {
-                let what = if name == "r" {
-                    "the signal strength"
-                } else {
-                    "a systematic of the rate table"
-                };
-                return Err(EngineError::invalid_argument(
-                    "",
-                    format!("{name} is {what} and a rateParam or an extArg: one name is one variable in Combine"),
-                ));
-            }
-        }
-        if let Some(p) = card.params.iter().find(|p| systematic(&p.name)) {
-            return Err(EngineError::invalid_argument(
-                "",
-                format!(
-                    "{} is a systematic of the rate table and a param line: Combine keeps the constraint of whichever line comes first",
-                    p.name
-                ),
-            ));
-        }
-
-        // rateParams: which cells each one scales
-        // an extArg or gmN is a rateParam-like factor; gmN starts at N + 1 with a Poisson constraint
-        let mut rate_params = card.rate_params.clone();
-        for g in &card.gammas {
-            rate_params.push(crate::datacard::RateParam {
-                name: g.name.clone(),
-                targets: Vec::new(),
-                initial: g.n + 1.0,
-                bounds: Some(crate::root_math::gamma_parameter_range(g.n)),
-            });
-        }
-        // An extArg is made before the rateParam lines are read: its value and range are the parameter's, and a
-        // rateParam line of its name only tells what it scales. A value outside the range is moved to its nearer end
-        // (RooFit does that to the variable Combine makes, without a word).
-        for (name, value, range) in &card.ext_args {
-            let value = range.map_or(*value, |(lo, hi)| value.clamp(lo, hi));
-            match rate_params.iter_mut().find(|r| r.name == *name) {
-                Some(r) => (r.initial, r.bounds) = (value, *range),
-                None => rate_params.push(crate::datacard::RateParam {
-                    name: name.clone(),
-                    targets: Vec::new(),
-                    initial: value,
-                    bounds: *range,
-                }),
-            }
-        }
-        // A param line makes its parameter before either: it starts at the mean, in the line's own range or 4 sigma
-        // either side of the mean, whatever an extArg or a rateParam line of its name says. A parameter named by a
-        // param line alone can be the argument of a formula. On the signal strength a param line is its constraint
-        // and nothing else here (Combine also starts r at the mean and gives it the line's range).
-        for p in card.params.iter().filter(|p| p.name != "r") {
-            match rate_params.iter_mut().find(|r| r.name == p.name) {
-                Some(r) => (r.initial, r.bounds) = (p.mean, Some(p.bounds())),
-                None => rate_params.push(crate::datacard::RateParam {
-                    name: p.name.clone(),
-                    targets: Vec::new(),
-                    initial: p.mean,
-                    bounds: Some(p.bounds()),
-                }),
-            }
-        }
-        // A formula of the name of a parameter is not made: the parameter scales the cells the formula's lines name.
-        for f in &card.formulas {
-            if let Some(r) = rate_params.iter_mut().find(|r| r.name == f.name) {
-                r.targets.extend(f.targets.iter().cloned());
-            }
-        }
-        let rp_names: Vec<String> = rate_params.iter().map(|rp| rp.name.clone()).collect();
-        let mut cell_rate_params = vec![Vec::new(); cells.len()];
-        let mut rate_param_cells = vec![Vec::new(); rp_names.len()];
-        let channel_of: Vec<String> = expanded
-            .as_ref()
-            .map(|e| e.channel_of.clone())
-            .unwrap_or_else(|| bins.clone());
-        let bin_index: std::collections::HashMap<&str, usize> = bins
-            .iter()
-            .enumerate()
-            .map(|(j, b)| (b.as_str(), j))
-            .collect();
-        let channel = |b: &String| -> String {
-            bin_index
-                .get(b.as_str())
-                .map_or(b.clone(), |&j| channel_of[j].clone())
-        };
-        for g in &card.gammas {
-            let j = rp_names.iter().position(|n| *n == g.name).ok_or_else(|| {
-                EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name))
-            })?;
-            for &(c, _) in &g.alphas {
-                cell_rate_params[c].push(j);
-                rate_param_cells[j].push(c);
-            }
-        }
-        // exact (channel, process) targets through a table: large cards have thousands of them
-        let mut by_cell: std::collections::HashMap<(String, &str), Vec<usize>> =
-            std::collections::HashMap::new();
-        for (i, (b, p)) in cells.iter().enumerate() {
-            by_cell.entry((channel(b), p.as_str())).or_default().push(i);
-        }
-        // Combine multiplies a rate by a parameter once for every line of the parameter that names the cell: a cell
-        // named twice would be scaled by the square, which no card means. Refused.
-        let twice = |name: &str, cell: usize| {
-            format!(
-                "rateParam {name}: two of its lines name {}/{}; Combine multiplies the rate by it once for each",
-                channel(&cells[cell].0),
-                cells[cell].1
-            )
-        };
-        for (j, rp) in rate_params.iter().enumerate() {
-            let mut hit: Vec<usize> = Vec::new();
-            for (bpat, ppat) in &rp.targets {
-                // patterns only with a `*` in one of the two, as the card is read
-                if bpat.contains('*') || ppat.contains('*') {
-                    for (i, (b, p)) in cells.iter().enumerate() {
-                        if matches(bpat, &channel(b)) && matches(ppat, p) {
-                            hit.push(i);
-                        }
-                    }
-                } else if let Some(list) = by_cell.get(&(bpat.clone(), ppat.as_str())) {
-                    hit.extend(list);
-                }
-            }
-            hit.sort_unstable();
-            if let Some(pair) = hit.windows(2).find(|pair| pair[0] == pair[1]) {
-                return Err(EngineError::invalid_argument("", twice(&rp.name, pair[0])));
-            }
-            for i in hit {
-                cell_rate_params[i].push(j);
-                rate_param_cells[j].push(i);
-            }
-        }
-
-        let poi = "r".to_string();
-        let n_lnn = lnn_names.len();
-        let n_rp = rp_names.len();
-        let mut names = lnn_names.clone();
-        names.extend(rp_names.iter().cloned());
-        names.push(poi.clone());
-        if let Some((_, name)) = names
-            .iter()
-            .enumerate()
-            .find(|(k, name)| names[..*k].contains(name))
-        {
-            return Err(EngineError::invalid_argument(
-                "",
-                format!("{name}: two parameters of the model have this name"),
-            ));
-        }
-        // an extArg with [const] is constant, unless a param line made the parameter: Combine does not look at the
-        // extArg line then
-        let made_by_param = |name: &String| card.params.iter().any(|p| p.name == *name);
-        let mut constant: Vec<usize> = card
-            .constants
-            .iter()
-            .filter(|name| !made_by_param(name))
-            .filter_map(|name| names.iter().position(|n| n == name))
-            .collect();
-        let mut initial = vec![0.0; n_lnn];
-        initial.extend(rate_params.iter().map(|rp| rp.initial));
-        initial.push(1.0);
-        let unbounded = (f64::NEG_INFINITY, f64::INFINITY);
-        let mut bounds: Vec<(f64, f64)> = card
-            .lognormals
-            .iter()
-            .map(|l| if l.flat { (-1.0, 1.0) } else { unbounded })
-            .collect();
-        bounds.extend(rate_params.iter().map(|rp| rp.bounds.unwrap_or(unbounded)));
-        bounds.push((0.0, f64::INFINITY)); // r >= 0, as in Combine (its default range is [0, 20], widened as needed)
-
-        // Gaussian constraints: every lnN nuisance (0, 1), plus param lines (on any parameter)
-        let mut constraints: Vec<Constraint> = (0..n_lnn)
-            .filter(|&k| !card.lognormals[k].flat)
-            .map(|k| Constraint {
-                index: k,
-                mean: 0.0,
-                sigma_down: 1.0,
-                sigma_up: 1.0,
-            })
-            .collect();
-        for p in &card.params {
-            let Some(index) = names.iter().position(|n| *n == p.name) else {
-                return Err(EngineError::invalid_argument(
-                    "",
-                    format!("param {}: no such parameter in the model", p.name),
-                ));
-            };
-            let c = Constraint {
-                index,
-                mean: p.mean,
-                sigma_down: p.sigma_down,
-                sigma_up: p.sigma_up,
-            };
-            match constraints.iter_mut().find(|c| c.index == index) {
-                Some(existing) => *existing = c,
-                None => constraints.push(c),
-            }
-        }
-
-        // global observables: the centre of each constraint; an Asimov dataset made after a fit moves them
-        let mut gobs = vec![0.0; names.len()];
-        for c in &constraints {
-            gobs[c.index] = c.mean;
-        }
-
-        let mut poisson = Vec::new();
-        for g in &card.gammas {
-            let j = names.iter().position(|n| *n == g.name).ok_or_else(|| {
-                EngineError::internal(format!("gmN {}: internal parameter lookup failed", g.name))
-            })?;
-            gobs[j] = g.n;
-            poisson.push(j);
-        }
-        let mut formulas = Vec::new();
-        for f in card.formulas.iter().filter(|f| !rp_names.contains(&f.name)) {
-            let mut args = Vec::new();
-            for a in &f.args {
-                let Some(k) = names.iter().position(|n| n == a) else {
-                    return Err(EngineError::invalid_argument(
-                        "",
-                        format!("rateParam {}: {a} is not a parameter of the model", f.name),
-                    ));
-                };
-                args.push(k);
-            }
-            let mut cells_of = Vec::new();
-            for (i, (b, p)) in cells.iter().enumerate() {
-                let b = channel(b);
-                match f
-                    .targets
-                    .iter()
-                    .filter(|(bp, pp)| matches(bp, &b) && matches(pp, p))
-                    .count()
-                {
-                    0 => {}
-                    1 => cells_of.push(i),
-                    _ => return Err(EngineError::invalid_argument("", twice(&f.name, i))),
-                }
-            }
-            formulas.push(Formula {
-                name: f.name.clone(),
-                expr: f.expr.clone(),
-                args,
-                cells: cells_of,
-            });
-        }
-        let exotic_systs = card.exotic_systematics();
-        // A parameter nothing depends on (an extArg no formula uses, a rateParam none of whose bins has its process)
-        // is not a parameter of Combine's likelihood, and no fit of it moves it. Here it would be a flat direction of
-        // every fit: it is held as a constant is.
-        for (j, cells) in rate_param_cells.iter().enumerate().take(n_rp) {
-            let k = n_lnn + j;
-            let used = !cells.is_empty()
-                || formulas
-                    .iter()
-                    .any(|f: &Formula| !f.cells.is_empty() && f.args.contains(&k))
-                || constraints.iter().any(|c| c.index == k)
-                || poisson.contains(&k)
-                || exotic_systs.iter().any(|e| e.name == names[k]);
-            if !used && !constant.contains(&k) {
-                constant.push(k);
-            }
-        }
-        // the top of the range a param line gives r (the reader lets none through that does not start at 0)
-        let r_max = card
-            .params
-            .iter()
-            .find(|p| p.name == "r")
-            .map(|p| p.bounds().1);
-        let mut templates = expanded.map(|e| e.templates).unwrap_or_default();
-        for t in &mut templates {
-            for m in &mut t.morphs {
-                m.param = names.iter().position(|n| *n == m.name).ok_or_else(|| {
-                    EngineError::invalid_argument("", "a shape systematic has no parameter")
-                })?;
-            }
-        }
-
-        let n_bins = bins.len();
-        let n_cells = cells.len();
-        let n_params = names.len();
-        let r_idx = n_params - 1;
-        let pois = vec![r_idx];
-        let cell_yield_scale: Vec<YieldScale> = is_signal
-            .iter()
-            .map(|&sig| {
-                if sig {
-                    YieldScale::Param(r_idx)
-                } else {
-                    YieldScale::One
-                }
-            })
-            .collect();
-        let bb_names: Vec<String> = bins
-            .iter()
-            .zip(&channel_of)
-            .map(|(b, ch)| {
-                let k = if b == ch {
-                    0
-                } else {
-                    b.rsplit("__b")
-                        .next()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(1)
-                        .saturating_sub(1)
-                };
-                format!("prop_bin{ch}_bin{k}")
-            })
-            .collect();
-        let mut model = Model::from_parts(
-            ModelStructure {
-                templates,
-                cell_stats: Vec::new(),
-                formulas,
-                channel_of,
-                bins,
-                cells,
-                cell_bin,
-                rate,
-                is_signal,
-                lnn_names,
-                lnn,
-                rp_names,
-                cell_rate_params,
-                rate_param_cells,
-                n_lnn,
-                n_rp,
-                rel_err: vec![0.0; n_cells],
-                groups: card.groups.clone(),
-                cell_yield_scale,
-                yield_exprs: Vec::new(),
-                bb_names,
-                formula_constraints: Vec::new(),
-                exotic_constraints: Vec::new(),
-                param_attributes: vec![Vec::new(); n_params],
-            },
-            ModelOverlay {
-                n_obs,
-                poi,
-                names,
-                initial,
-                bounds,
-                constraints,
-                poisson,
-                gobs_bounds: vec![(f64::NEG_INFINITY, f64::INFINITY); gobs.len()],
-                gobs,
-                bb: vec![false; n_bins],
-                bb_gobs: vec![0.0; n_bins],
-                bb_range: None,
-                constant,
-                r_max,
-                pois,
-                channel_mask: vec![false; n_bins],
-                bb_initial: vec![0.0; n_bins],
-                bb_bounds: vec![None; n_bins],
-                bb_frozen: vec![None; n_bins],
-                ignored_constraints: Vec::new(),
-                flat_param_prior: false,
-                mc_stat_model: McStatModel::GaussianBbLite,
-            },
-        );
-        model.setup_mc_stats(card, mc_errors)?;
-        if !card.discretes.is_empty() {
-            return Err(EngineError::unsupported(
-                "discrete",
-                format!(
-                    "discrete parameter {:?}: discrete profiling (RooMultiPdf) is not supported yet",
-                    card.discretes[0].name
-                ),
-            ));
-        }
-        for name in &card.frozen_nuisances {
-            if let Some(idx) = model.names.iter().position(|n| n == name) {
-                if !model.constant.contains(&idx) {
-                    model.constant.push(idx);
-                }
-            }
-        }
-        for c in &card.constrs {
-            let rewritten = rewrite_named_formula(&c.formula, &c.args);
-            let expr = crate::formula::parse(&rewritten).map_err(|e| {
-                EngineError::invalid_argument("", format!("constr {}: {e}", c.name))
-            })?;
-            let mut arg_indices = Vec::with_capacity(c.args.len());
-            for a in &c.args {
-                let idx = model.names.iter().position(|n| n == a).ok_or_else(|| {
-                    EngineError::invalid_argument(
-                        "",
-                        format!("constr {}: unknown parameter {a}", c.name),
-                    )
-                })?;
-                arg_indices.push(idx);
-            }
-            model
-                .add_formula_constraint(&c.name, expr, arg_indices, c.delta)
-                .map_err(|e| EngineError::invalid_argument("", e))?;
-        }
-        for ex_s in exotic_systs {
-            let param_idx = model
-                .names
-                .iter()
-                .position(|n| n == &ex_s.name)
-                .ok_or_else(|| {
-                    EngineError::internal(format!(
-                        "exotic systematic '{}': internal parameter lookup failed",
-                        ex_s.name
-                    ))
-                })?;
-            let constraint = match ex_s.kind {
-                crate::datacard::ExoticSystKind::GammaMult { delta } => {
-                    crate::exotic_pdfs::ExoticConstraint::from_gmm_delta(
-                        &ex_s.name, param_idx, delta,
-                    )
-                    .map_err(|e| EngineError::invalid_argument("", e))?
-                }
-                crate::datacard::ExoticSystKind::TruncatedGauss { lo, hi } => {
-                    crate::exotic_pdfs::ExoticConstraint::TruncatedGauss {
-                        name: ex_s.name.clone(),
-                        param_idx,
-                        mean: 0.0,
-                        sigma: 1.0,
-                        lo,
-                        hi,
-                    }
-                }
-                crate::datacard::ExoticSystKind::Uniform { lo, hi } => {
-                    crate::exotic_pdfs::ExoticConstraint::Uniform {
-                        name: ex_s.name.clone(),
-                        param_idx,
-                        lo,
-                        hi,
-                    }
-                }
-                crate::datacard::ExoticSystKind::FermiDirac { steepness_k } => {
-                    crate::exotic_pdfs::ExoticConstraint::from_combine_dfd(
-                        &ex_s.name,
-                        param_idx,
-                        0.0,
-                        steepness_k,
-                    )
-                    .map_err(|e| EngineError::invalid_argument("", e))?
-                }
-                crate::datacard::ExoticSystKind::DoubleFermiDirac { steepness_k } => {
-                    crate::exotic_pdfs::ExoticConstraint::from_combine_dfd2(
-                        &ex_s.name,
-                        param_idx,
-                        steepness_k,
-                    )
-                    .map_err(|e| EngineError::invalid_argument("", e))?
-                }
-            };
-            model
-                .add_exotic_constraint(constraint)
-                .map_err(|e| EngineError::invalid_argument("", e))?;
-        }
-        Ok(model)
-    }
-
-    /// Decide which bins get a Barlow-Beeston-lite parameter, as Combine does at text2workspace time.
-    fn setup_mc_stats(
-        &mut self,
-        card: &Datacard,
-        mc_errors: Option<&McErrors>,
-    ) -> EngineResult<()> {
-        // a card without a shapes line is a counting experiment to Combine, which then makes no MC-statistics
-        // parameters whatever the card's autoMCStats lines say
-        if card.auto_mc_stats.is_empty() || card.shapes.is_empty() {
-            return Ok(());
-        }
-        // Combine stops at an autoMCStats line on a channel without histograms (`shapes ... FAKE`), whatever its
-        // threshold: ShapeTools.py asks the channel's pdf for its observable, and that of such a channel has none
-        for (bin, process) in &card.cells {
-            let fake = crate::shapes::rule(card, process, bin).is_some_and(|l| l.file == "FAKE");
-            if fake && card.auto_mc_stats.iter().any(|a| matches(&a.channel, bin)) {
-                return Err(EngineError::invalid_argument(
-                    "",
-                    format!(
-                        "autoMCStats on channel {bin}, which has no histograms (shapes FAKE): Combine stops there. Name the channels that have histograms, one autoMCStats line each"
-                    ),
-                ));
-            }
-        }
-        let Some(mc_errors) = mc_errors else {
-            return Err(EngineError::invalid_argument(
-                "",
-                "the card has autoMCStats: pass the MC errors (shapes::read_cells)",
-            ));
-        };
-        // The last autoMCStats line matching a bin's channel decides for it (the pattern names the card's channel, not
-        // the `<channel>__b<k>` bins a multi-bin template is split into).
-        let mut flags: Vec<Option<&AutoMcStats>> = vec![None; self.bins.len()];
-        for a in &card.auto_mc_stats {
-            for (j, channel) in self.channel_of.iter().enumerate() {
-                if matches(&a.channel, channel) {
-                    flags[j] = Some(a);
-                }
-            }
-        }
-        // Support `hist-mode=2` unnormalized morphing (`ShapeTools.py:969-980, 1103-1106`):
-        // Up/Down templates carry their own normalization directly inside the template (linear extrapolation
-        // for QuadLinear) instead of splitting out an `AsymPow` lnN factor.
-        let mut lnn_mutated = false;
-        {
-            let st = Arc::make_mut(&mut self.structure);
-            for t in &mut st.templates {
-                let Some(&first_cell) = t.cells.first() else {
-                    continue;
-                };
-                let bin_j = st.cell_bin[first_cell];
-                if flags[bin_j].is_some_and(|a| a.hist_mode == 2) && t.mode == TemplateMode::Events
-                {
-                    for m in &mut t.morphs {
-                        if m.param < st.lnn.len() {
-                            let col = &mut st.lnn[m.param];
-                            let mut ku = 1.0_f64;
-                            let mut kd = 1.0_f64;
-                            if let Some(pos) =
-                                col.cells.iter().position(|&c| c as usize == first_cell)
-                            {
-                                lnn_mutated = true;
-                                if m.scale != 0.0 {
-                                    ku = (col.log_hi[pos] / m.scale).exp();
-                                    kd = (-col.log_lo[pos] / m.scale).exp();
-                                }
-                                // Remove the shape-normalization lnN entries for this template's cells
-                                let mut keep = Vec::with_capacity(col.cells.len());
-                                for idx in 0..col.cells.len() {
-                                    if !t.cells.contains(&(col.cells[idx] as usize)) {
-                                        keep.push(idx);
-                                    }
-                                }
-                                col.cells = keep.iter().map(|&idx| col.cells[idx]).collect();
-                                col.log_hi = keep.iter().map(|&idx| col.log_hi[idx]).collect();
-                                col.log_lo = keep.iter().map(|&idx| col.log_lo[idx]).collect();
-                                col.avg = keep.iter().map(|&idx| col.avg[idx]).collect();
-                                col.halfdiff = keep.iter().map(|&idx| col.halfdiff[idx]).collect();
-                            }
-                            if (ku - 1.0).abs() > 1e-12 || (kd - 1.0).abs() > 1e-12 {
-                                for b in 0..t.h0.len() {
-                                    if t.log {
-                                        let hi = 0.5 * (m.sum[b] + m.diff[b]);
-                                        let lo = 0.5 * (m.sum[b] - m.diff[b]);
-                                        let hi_raw = if t.h0[b] > 0.0 { hi + ku.ln() } else { 0.0 };
-                                        let lo_raw = if t.h0[b] > 0.0 { lo + kd.ln() } else { 0.0 };
-                                        m.diff[b] = hi_raw - lo_raw;
-                                        m.sum[b] = hi_raw + lo_raw;
-                                    } else {
-                                        let u_norm = t.h0[b] + 0.5 * (m.sum[b] + m.diff[b]);
-                                        let d_norm = t.h0[b] + 0.5 * (m.sum[b] - m.diff[b]);
-                                        let hi_raw = u_norm * ku - t.h0[b];
-                                        let lo_raw = d_norm * kd - t.h0[b];
-                                        m.diff[b] = hi_raw - lo_raw;
-                                        m.sum[b] = hi_raw + lo_raw;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    t.mode = TemplateMode::Unnormalized;
-                }
-            }
-            for (i, &(content, error)) in mc_errors.iter().enumerate() {
-                st.rel_err[i] = if content > 0.0 { error / content } else { 0.0 };
-            }
-            // rel_err x coefficient is the bin's error, also for cells of a template (their coefficient is the integral)
-            for t in &st.templates {
-                for (b, &c) in t.cells.iter().enumerate() {
-                    st.rel_err[c] = t.err[b];
-                    if matches!(t.mode, TemplateMode::Events | TemplateMode::Unnormalized)
-                        && t.integral > 0.0
-                    {
-                        st.rel_err[c] = mc_errors[c].1 / t.integral;
-                    }
-                }
-            }
-        }
-        if lnn_mutated {
-            self.rebuild_lnn_groups();
-        }
-        let nu = self.cell_yields(&self.initial); // pre-fit, r = 1, as at text2workspace time
-        let coeff = self.cell_coeffs(&self.initial);
-        let mut stats: Vec<(usize, Option<f64>)> = Vec::new();
-        for (j, flag) in flags.iter().enumerate().take(self.bins.len()) {
-            let Some(a) = *flag else { continue };
-            // a threshold below 0 turns the channel's parameters off (ShapeTools.py makes them from 0 up)
-            if a.threshold < 0.0 {
-                continue;
-            }
-            let (mut sub_sum, mut sub_err2) = (0.0, 0.0);
-            for (i, &val) in nu.iter().enumerate() {
-                if self.cell_bin[i] == j && (a.include_signal || !self.is_signal[i]) {
-                    sub_sum += val;
-                    sub_err2 += (self.rel_err[i] * coeff[i]).powi(2);
-                }
-            }
-            let sub_err = sub_err2.sqrt();
-            if sub_err <= 0.0 {
-                continue;
-            }
-            if (0.5 + sub_sum * sub_sum / (sub_err * sub_err)).floor() <= a.threshold {
-                // per process, for every process including signal; from the template's own content and error
-                for (i, &(v, e)) in mc_errors.iter().enumerate().take(nu.len()) {
-                    if self.cell_bin[i] != j {
-                        continue;
-                    }
-                    if e <= 0.0 || v < 0.0 || self.rate[i] == 0.0 {
-                        continue;
-                    }
-                    if v > 0.0 && v >= 0.999 * e {
-                        let n = (0.5 + v * v / (e * e)).floor();
-                        stats.push((i, if n <= a.threshold { Some(n) } else { None }));
-                    } else {
-                        stats.push((i, None));
-                    }
-                }
-                continue;
-            }
-            self.bb[j] = true;
-        }
-        // the new parameters go before the POI, which stays last
-        for (i, kind) in stats {
-            let st = Arc::make_mut(&mut self.structure);
-            let (b, p) = &st.cells[i];
-            let param = self.names.len() - 1;
-            let channel = st.channel_of[st.cell_bin[i]].clone();
-            let k = if b == &channel {
-                0
-            } else {
-                b.rsplit("__b")
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .saturating_sub(1)
-            };
-            self.names
-                .insert(param, format!("prop_bin{channel}_bin{k}_{p}"));
-            self.initial.insert(param, kind.unwrap_or(0.0));
-            self.bounds.insert(
-                param,
-                kind.map_or(
-                    (f64::NEG_INFINITY, f64::INFINITY),
-                    crate::root_math::poisson_parameter_range,
-                ),
-            );
-            self.gobs.insert(param, kind.unwrap_or(0.0));
-            self.gobs_bounds
-                .insert(param, (f64::NEG_INFINITY, f64::INFINITY));
-            st.param_attributes.insert(param, Vec::new());
-            // Shift all existing parameter indices >= param (specifically the POI and any refs to it)
-            for p_idx in &mut self.pois {
-                if *p_idx >= param {
-                    *p_idx += 1;
-                }
-            }
-            for ys in &mut st.cell_yield_scale {
-                if let YieldScale::Param(k_idx) = ys {
-                    if *k_idx >= param {
-                        *k_idx += 1;
-                    }
-                }
-            }
-            for ye in &mut st.yield_exprs {
-                for a in &mut ye.args {
-                    if *a >= param {
-                        *a += 1;
-                    }
-                }
-            }
-            for fc in &mut st.formula_constraints {
-                for a in &mut fc.args {
-                    if *a >= param {
-                        *a += 1;
-                    }
-                }
-            }
-            for ex in &mut st.exotic_constraints {
-                let idx = ex.param_idx_mut();
-                if *idx >= param {
-                    *idx += 1;
-                }
-            }
-            for ic in &mut self.ignored_constraints {
-                if *ic >= param {
-                    *ic += 1;
-                }
-            }
-            for c_idx in &mut self.constant {
-                if *c_idx >= param {
-                    *c_idx += 1;
-                }
-            }
-            for c in &mut self.constraints {
-                if c.index >= param {
-                    c.index += 1;
-                }
-            }
-            for p_idx in &mut self.poisson {
-                if *p_idx >= param {
-                    *p_idx += 1;
-                }
-            }
-            for f in &mut st.formulas {
-                for a in &mut f.args {
-                    if *a >= param {
-                        *a += 1;
-                    }
-                }
-            }
-            for t in &mut st.templates {
-                for m in &mut t.morphs {
-                    if m.param >= param {
-                        m.param += 1;
-                    }
-                }
-            }
-            match kind {
-                Some(_) => self.poisson.push(param),
-                None => self.constraints.push(Constraint {
-                    index: param,
-                    mean: 0.0,
-                    sigma_down: 1.0,
-                    sigma_up: 1.0,
-                }),
-            }
-            st.cell_stats.push(CellStat {
-                param,
-                cell: i,
-                poisson: kind,
-            });
-        }
-        Ok(())
-    }
-
     /// The same model with other observed counts and/or global observables (e.g. an Asimov dataset).
     /// Shares `Arc<ModelStructure>` with `self` (`ARCH-01`).
     pub fn with_data(
@@ -1661,11 +871,12 @@ impl Model {
 
     /// Cheaply clone this model with a new [`DataOverlay`], sharing `Arc<ModelStructure>`.
     pub fn with_data_overlay(&self, data: DataOverlay) -> Model {
-        let mut m = self.clone();
-        m.n_obs = data.n_obs;
-        m.gobs = data.gobs;
-        m.bb_gobs = data.bb_gobs;
-        m
+        Model {
+            n_obs: data.n_obs,
+            gobs: data.gobs,
+            bb_gobs: data.bb_gobs,
+            ..self.clone()
+        }
     }
 
     /// Snapshot this model's fit configuration into a lightweight [`ConfigOverlay`].
@@ -1681,34 +892,37 @@ impl Model {
 
     /// Cheaply clone this model with a new [`ConfigOverlay`], sharing `Arc<ModelStructure>`.
     pub fn with_config_overlay(&self, config: ConfigOverlay) -> Model {
-        let mut m = self.clone();
-        m.bounds = config.bounds;
-        m.constant = config.constant;
-        m.bb_frozen = config.bb_frozen;
-        m.channel_mask = config.channel_mask;
-        m.mc_stat_model = config.mc_stat_model;
-        m
+        Model {
+            bounds: config.bounds,
+            constant: config.constant,
+            bb_frozen: config.bb_frozen,
+            channel_mask: config.channel_mask,
+            mc_stat_model: config.mc_stat_model,
+            ..self.clone()
+        }
     }
 
     /// Cheaply clone this model with updated per-bin channel masks, sharing `Arc<ModelStructure>`.
     pub fn with_channel_mask(&self, channel_mask: Vec<bool>) -> Model {
-        let mut m = self.clone();
-        m.channel_mask = channel_mask;
-        m
+        Model {
+            channel_mask,
+            ..self.clone()
+        }
     }
 
     /// Cheaply clone this model with updated frozen Barlow–Beeston-lite bin values, sharing `Arc<ModelStructure>`.
     pub fn with_bb_frozen(&self, bb_frozen: Vec<Option<f64>>) -> Model {
-        let mut m = self.clone();
-        m.bb_frozen = bb_frozen;
-        m
+        Model {
+            bb_frozen,
+            ..self.clone()
+        }
     }
 
     /// The expected count of every bin at `params`, with each MC-stat parameter at its best value for the current
     /// data (counts below 0 raised to 0), and those values: (counts, x).
     pub fn expected(&self, params: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let nu_c = self.cell_coeffs(params);
-        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
+        let nu_b = self.bin_yields(params, true);
         let (x, t) = self.bb_profile(&nu_c, &nu_b);
         let counts = (0..self.bins.len())
             .map(|j| np_maximum(nu_b[j] + t[j] * x[j], 0.0))
@@ -1777,9 +991,10 @@ impl Model {
 
     /// Clone this model with its merged MC-statistics likelihood model set to `mode` (`REV-STAT-08`).
     pub fn with_mc_stat_model(&self, mode: McStatModel) -> Self {
-        let mut m = self.clone();
-        m.mc_stat_model = mode;
-        m
+        Model {
+            mc_stat_model: mode,
+            ..self.clone()
+        }
     }
 
     /// Set the `(lo, hi)` bounds of a named POI in `self.pois`.
@@ -1790,9 +1005,7 @@ impl Model {
             ));
         }
         let idx = self
-            .names
-            .iter()
-            .position(|n| n == name)
+            .index(name)
             .ok_or_else(|| format!("set_poi_bounds: unknown parameter '{name}'"))?;
         if !self.pois.contains(&idx) {
             return Err(format!("set_poi_bounds: '{name}' is not a POI"));
@@ -1862,30 +1075,32 @@ impl Model {
         Ok(())
     }
 
+    /// Whether `expr`, a `what`, can be evaluated with the parameters `args`.
+    fn check_arguments(&self, what: &str, expr: &Expr, args: &[usize]) -> Result<(), String> {
+        expr.check()?;
+        if let Some(max_arg) = expr.max_arg().filter(|&k| k >= args.len()) {
+            return Err(format!(
+                "{what} references @{max_arg}, but only {} arguments were supplied",
+                args.len()
+            ));
+        }
+        match args.iter().find(|&&k| k >= self.names.len()) {
+            None => Ok(()),
+            Some(k) => Err(format!(
+                "{what} argument index {k} out of range (model has {} parameters)",
+                self.names.len()
+            )),
+        }
+    }
+
     /// Add a differentiable yield-scaling expression (for [`YieldScale::Expr`]) and return its index.
     pub fn add_yield_expr(
         &mut self,
         name: impl Into<String>,
-        expr: crate::formula::Expr,
+        expr: Expr,
         args: Vec<usize>,
     ) -> Result<usize, String> {
-        expr.check()?;
-        if let Some(max_arg) = expr.max_arg() {
-            if max_arg >= args.len() {
-                return Err(format!(
-                    "yield expression references @{max_arg}, but only {} arguments were supplied",
-                    args.len()
-                ));
-            }
-        }
-        for &k in &args {
-            if k >= self.names.len() {
-                return Err(format!(
-                    "yield expression argument index {k} out of range (model has {} parameters)",
-                    self.names.len()
-                ));
-            }
-        }
+        self.check_arguments("yield expression", &expr, &args)?;
         let idx = self.yield_exprs.len();
         // Only `yield_exprs` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
         Arc::make_mut(&mut self.structure)
@@ -1902,7 +1117,7 @@ impl Model {
     pub fn add_formula_constraint(
         &mut self,
         name: impl Into<String>,
-        expr: crate::formula::Expr,
+        expr: Expr,
         args: Vec<usize>,
         sigma: f64,
     ) -> Result<usize, String> {
@@ -1911,23 +1126,7 @@ impl Model {
                 "formula constraint sigma must be finite and > 0, got {sigma}"
             ));
         }
-        expr.check()?;
-        if let Some(max_arg) = expr.max_arg() {
-            if max_arg >= args.len() {
-                return Err(format!(
-                    "formula constraint references @{max_arg}, but only {} arguments were supplied",
-                    args.len()
-                ));
-            }
-        }
-        for &k in &args {
-            if k >= self.names.len() {
-                return Err(format!(
-                    "formula constraint argument index {k} out of range (model has {} parameters)",
-                    self.names.len()
-                ));
-            }
-        }
+        self.check_arguments("formula constraint", &expr, &args)?;
         let idx = self.formula_constraints.len();
         // Only `formula_constraints` changes (`lnn`/`rate` untouched), so preserve `lnn_groups`.
         Arc::make_mut(&mut self.structure)
@@ -1943,10 +1142,7 @@ impl Model {
 
     /// Register a compiled exotic auxiliary constraint (`gmM`, `trG`, `unif`, `dFD`, `dFD2`)
     /// directly on [`ModelStructure::exotic_constraints`] (`PDF-09`, `ARCH-06`), returning its index.
-    pub fn add_exotic_constraint(
-        &mut self,
-        constraint: crate::exotic_pdfs::ExoticConstraint,
-    ) -> Result<usize, String> {
+    pub fn add_exotic_constraint(&mut self, constraint: ExoticConstraint) -> Result<usize, String> {
         constraint.validate()?;
         let param_idx = constraint.param_idx();
         if param_idx >= self.names.len() {
@@ -2006,8 +1202,7 @@ impl Model {
             && (self.constraints.iter().any(|c| c.index == k)
                 || self.poisson.contains(&k)
                 || self.exotic_constraints.iter().any(|ex| {
-                    ex.param_idx() == k
-                        && !matches!(ex, crate::exotic_pdfs::ExoticConstraint::Uniform { .. })
+                    ex.param_idx() == k && !matches!(ex, ExoticConstraint::Uniform { .. })
                 }))
     }
 
@@ -2028,10 +1223,10 @@ impl Model {
             return true;
         }
         if !self.is_constraint_ignored(k)
-            && self.exotic_constraints.iter().any(|ex| {
-                ex.param_idx() == k
-                    && matches!(ex, crate::exotic_pdfs::ExoticConstraint::Uniform { .. })
-            })
+            && self
+                .exotic_constraints
+                .iter()
+                .any(|ex| ex.param_idx() == k && matches!(ex, ExoticConstraint::Uniform { .. }))
         {
             return true;
         }
@@ -2106,16 +1301,17 @@ impl Model {
         params: &[f64],
         rng: &mut crate::fit::Rng,
     ) -> (Vec<f64>, Vec<f64>) {
+        let is_held = |k: usize| self.is_constraint_ignored(k) || self.constant.contains(&k);
         let mut gobs = self.gobs.clone();
         for c in &self.constraints {
-            if self.is_constraint_ignored(c.index) || self.constant.contains(&c.index) {
+            if is_held(c.index) {
                 continue;
             }
             let (lo, hi) = self.gobs_bounds[c.index];
             gobs[c.index] = sample_within(lo, hi, || c.sample_gobs(params[c.index], rng));
         }
         for &k in &self.poisson {
-            if self.is_constraint_ignored(k) || self.constant.contains(&k) {
+            if is_held(k) {
                 continue;
             }
             let (lo, hi) = self.gobs_bounds[k];
@@ -2128,7 +1324,7 @@ impl Model {
         }
         for ex in &self.exotic_constraints {
             let k = ex.param_idx();
-            if self.is_constraint_ignored(k) || self.constant.contains(&k) {
+            if is_held(k) {
                 continue;
             }
             if let Some(drawn) = ex.sample_gobs(params[k], self.gobs_bounds[k], rng) {
@@ -2136,7 +1332,7 @@ impl Model {
             }
         }
         let nu_c = self.cell_coeffs(params);
-        let nu_b = self.sum_by_bin(self.cell_yields(params).into_iter());
+        let nu_b = self.bin_yields(params, true);
         let (x_hat, _) = self.bb_profile(&nu_c, &nu_b);
         let mut bb_gobs = self.bb_gobs.clone();
         for j in 0..self.bins.len() {
@@ -2196,14 +1392,16 @@ impl Model {
 
     /// The expected yield of every bin at `params` (without signal if `signal` is false).
     pub fn bin_yields(&self, params: &[f64], signal: bool) -> Vec<f64> {
-        let nu = self.cell_yields(params);
-        let mut out = vec![0.0; self.bins.len()];
-        for (i, v) in nu.iter().enumerate() {
-            if signal || !self.is_signal[i] {
-                out[self.cell_bin[i]] += v;
-            }
-        }
-        out
+        let cells = self.cell_yields(params).into_iter().zip(&self.is_signal);
+        self.sum_by_bin(cells.map(
+            |(nu, &is_signal)| {
+                if signal || !is_signal {
+                    nu
+                } else {
+                    0.0
+                }
+            },
+        ))
     }
 
     /// Per-cell values summed into their bins.
@@ -2237,18 +1435,8 @@ impl Model {
     /// $V_b + T_b x_b = V_b \hat\beta_b = \mu_b$ identically.
     pub fn bb_profile(&self, nu_c: &[f64], nu_b: &[f64]) -> (Vec<f64>, Vec<f64>) {
         let t = self.mc_error(nu_c);
-        let x: Vec<f64> = (0..self.bins.len())
-            .map(|j| {
-                self.bb_bin_sensitivity_with_data(
-                    j,
-                    nu_b[j],
-                    t[j],
-                    self.n_obs[j],
-                    self.bb_gobs[j],
-                    false,
-                )
-                .x
-            })
+        let x = (0..self.bins.len())
+            .map(|j| self.bb_bin_sensitivity(j, nu_b[j], t[j], false).x)
             .collect();
         (x, t)
     }
@@ -2554,47 +1742,4 @@ pub(crate) fn sample_within(lo: f64, hi: f64, mut draw: impl FnMut() -> f64) -> 
         v = draw();
     }
     v.clamp(lo, hi)
-}
-
-/// Rewrite named parameter identifiers in a `constr` formula (e.g. `nu0-2*nu1+nu2` with
-/// `args = ["nu0", "nu1", "nu2"]`) into `@0`, `@1`, `@2` for `formula::parse`, leaving
-/// function calls (`exp(...)`, `TMath::Sqrt(...)`) and existing `@i` tokens untouched.
-fn rewrite_named_formula(formula: &str, args: &[String]) -> String {
-    if args.is_empty() || formula.contains('@') {
-        return formula.to_string();
-    }
-    let bytes = formula.as_bytes();
-    let mut out = String::with_capacity(formula.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
-            {
-                i += 1;
-            }
-            let ident = &formula[start..i];
-            // Check whether next non-whitespace byte is '(' (a function call)
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let is_call = j < bytes.len() && bytes[j] == b'(';
-            if !is_call {
-                if let Some(pos) = args.iter().position(|a| a == ident) {
-                    out.push('@');
-                    out.push_str(&pos.to_string());
-                    continue;
-                }
-            }
-            out.push_str(ident);
-        } else {
-            out.push(c as char);
-            i += 1;
-        }
-    }
-    out
 }

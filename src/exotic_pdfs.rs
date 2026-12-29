@@ -718,17 +718,6 @@ impl ExoticConstraint {
         }
     }
 
-    /// Mutable reference to the constrained parameter index (used when inserting parameters before the POI).
-    pub(crate) fn param_idx_mut(&mut self) -> &mut usize {
-        match self {
-            ExoticConstraint::GammaMult { param_idx, .. }
-            | ExoticConstraint::TruncatedGauss { param_idx, .. }
-            | ExoticConstraint::Uniform { param_idx, .. }
-            | ExoticConstraint::FermiDirac { param_idx, .. }
-            | ExoticConstraint::DoubleFermiDirac { param_idx, .. } => param_idx,
-        }
-    }
-
     /// Short Combine directive identifier (`"gmM"`, `"trG"`, `"unif"`, `"dFD"`, `"dFD2"`).
     pub fn kind_str(&self) -> &'static str {
         match self {
