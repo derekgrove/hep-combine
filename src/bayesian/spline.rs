@@ -1,6 +1,6 @@
 //! Smooth curves through the points of a table.
 
-/// How far below the highest value of a table (of logarithms) nothing counts anymore: `e^-60` of it.
+/// How far below the highest value of a table of logarithms nothing counts anymore: `e^-60` of it.
 const NEGLIGIBLE: f64 = 60.0;
 
 /// A cubic Hermite spline whose slope at a point follows from its two neighbours. A value that is not finite leaves a
@@ -30,6 +30,15 @@ impl Piece {
             + (t3 - 2.0 * t2 + t) * self.slopes[0]
             + (-2.0 * t3 + 3.0 * t2) * self.values[1]
             + (t3 - t2) * self.slopes[1]
+    }
+
+    /// The same with slopes that let the curve only rise or only fall (Fritsch & Carlson 1980).
+    fn monotonic(mut self) -> Self {
+        let rise = self.values[1] - self.values[0];
+        for slope in &mut self.slopes {
+            *slope = slope.clamp((3.0 * rise).min(0.0), (3.0 * rise).max(0.0));
+        }
+        self
     }
 
     fn slope(&self) -> f64 {
@@ -84,19 +93,20 @@ impl Spline {
         }
     }
 
-    /// The value at `x`: minus infinity in a gap and outside of the points. For a likelihood that rises by thousands from
-    /// one point to the next, a cubic can overshoot by more than that; where nothing counts, a straight line is enough.
+    /// The value at `x`: minus infinity in a gap and outside of the points.
+    ///
+    /// For a likelihood that rises by thousands from one point to the next, a cubic can overshoot by more than what there
+    /// is of a peak. Hence the curve does not overshoot next to a point where nothing counts anymore.
     pub fn value(&self, x: f64) -> f64 {
         if let Ok(i) = self.xs.binary_search_by(|other| other.total_cmp(&x)) {
             return self.ys[i];
         }
         let is_inside = self.xs[0] < x && x < self.xs[self.xs.len() - 1];
         let piece = self.piece(x);
-        let [before, after] = piece.values;
-        if !(is_inside && before.is_finite() && after.is_finite()) {
+        if !(is_inside && piece.values.iter().all(|y| y.is_finite())) {
             f64::NEG_INFINITY
-        } else if before.max(after) < self.highest - NEGLIGIBLE {
-            before + piece.t * (after - before)
+        } else if piece.values[0].min(piece.values[1]) < self.highest - NEGLIGIBLE {
+            piece.monotonic().value()
         } else {
             piece.value()
         }

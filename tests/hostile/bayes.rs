@@ -187,6 +187,38 @@ fn a_million_events_give_a_narrow_posterior_at_the_best_fit() {
 }
 
 #[test]
+fn a_strong_signal_without_an_excess_has_a_limit_near_zero() {
+    // The best fit is at the end of the range, where it has no error that could tell how narrow the posterior is.
+    for observed in [0.0, 2.0, 5.0] {
+        let reference = simple(
+            &counting(&[("a", observed, 1.0, 5.0)], ""),
+            &BayesianOptions {
+                r_max: 100.0,
+                ..BayesianOptions::default()
+            },
+        );
+        for signal in [1e3, 1e5, 1e7] {
+            let what = format!("{observed} observed, signal {signal}");
+            let channels = [("a", observed, signal, 5.0), ("b", 0.0, 1e-9, 1.0)];
+            let model = counting(&channels, "scale rateParam b b 1 [0,10]");
+            let opts = BayesianOptions::default();
+            for result in [
+                simple(&model, &opts),
+                bayesian_toy_mc(&model, &opts, &quiet).unwrap(),
+            ] {
+                assert_near(result.upper * signal, reference.upper, 2e-3, &what);
+                assert_near(
+                    result.posterior_std * signal,
+                    reference.posterior_std,
+                    5e-3,
+                    &what,
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_posterior_that_vanishes_is_an_error_or_a_warning() {
     // Events, but no expected ones anywhere in the range.
     let mut model = counting(&[("a", 5.0, 3.0, 1e-9)], "");

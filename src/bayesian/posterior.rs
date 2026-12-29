@@ -25,30 +25,47 @@ impl Peak {
         model.bounds[k] = (lo, hi);
         model.initial[k] = model.initial[k].clamp(lo, hi);
         let fit = fit(&model, &[], None, &crate::quiet).ok();
-        match fit.filter(|fit| fit.nll.is_finite()) {
-            None => Peak {
+        let Some(fit) = fit.filter(|fit| fit.nll.is_finite()) else {
+            return Peak {
                 point: model.initial,
                 poi: 0.5 * (lo + hi),
                 sigma: (hi - lo) * 0.15,
                 fit: None,
-            },
-            Some(fit) => {
-                let error = fit.error_of(&model.names[k]);
-                let sigma = error.filter(|sigma| sigma.is_finite() && *sigma > 1e-6);
-                Peak {
-                    point: fit.point.clone(),
-                    poi: fit.point[k].clamp(lo, hi),
-                    sigma: sigma.unwrap_or((hi - lo) * 0.1),
-                    fit: Some(fit),
+            };
+        };
+        let error = fit.error_of(&model.names[k]);
+        let error = error.filter(|sigma| sigma.is_finite() && *sigma > 1e-6);
+        let sigma = error.unwrap_or_else(|| {
+            // For a best fit at a bound, mostly: a tenth of the range. If the likelihood vanishes over a tenth of
+            // that already, the distance over which it falls by a factor of about e.
+            let rise = |distance: f64| {
+                let mut point = fit.point.clone();
+                point[k] += if point[k] + distance < hi {
+                    distance
+                } else {
+                    -distance
+                };
+                model.nll(&point) - fit.nll
+            };
+            let mut width = 0.1 * (hi - lo);
+            if rise(0.1 * width) > 20.0 {
+                while width > 1e-9 * (hi - lo) && rise(width) > 1.0 {
+                    width *= 0.5;
                 }
             }
+            width
+        });
+        Peak {
+            point: fit.point.clone(),
+            poi: fit.point[k].clamp(lo, hi),
+            sigma,
+            fit: Some(fit),
         }
     }
 
     /// Points for a posterior on the range of `prior`: some evenly over all of it, some within six errors of the peak,
     /// and more near the lower end for a prior that is steep there. If the peak is narrow, there are more at growing
-    /// distances from it: a spline through a likelihood that falls by thousands from one point to the next can
-    /// overshoot by more than the height of the peak.
+    /// distances from it, for a smooth curve through them.
     pub fn grid(&self, prior: &Prior, points: usize) -> Vec<f64> {
         let (lo, hi) = prior.range;
         let evenly = |from: f64, to: f64, n: usize| {
@@ -58,11 +75,10 @@ impl Peak {
         let below = (self.poi - 6.0 * self.sigma).max(lo);
         let above = (self.poi + 6.0 * self.sigma).min(hi);
         let mut grid: Vec<f64> = evenly(below, above, points - points / 2).collect();
-        // (two points that almost coincide would give a slope made of rounding errors)
-        let is_new = |r: &f64| {
-            let mut distances = grid.iter().map(|other| (r - other).abs());
-            distances.all(|distance| distance > 1e-4 * self.sigma)
-        };
+        // Between two points that almost coincide, the slope of a huge likelihood would be that of its rounding errors.
+        let nll = self.fit.as_ref().map_or(0.0, |fit| fit.nll.abs());
+        let too_near = 1e-11 * nll * self.sigma;
+        let is_new = |r: &f64| grid.iter().all(|other| (r - other).abs() >= too_near);
         let over_all: Vec<f64> = evenly(lo, hi, points / 2).filter(is_new).collect();
         grid.extend(over_all);
         if (hi - lo) / (points / 2) as f64 > 3.0 * self.sigma {
