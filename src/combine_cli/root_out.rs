@@ -8,17 +8,17 @@ use hep_root::write::{
     Axis, Column, Directory, Graph, Histogram, HistogramClass, Tree, WriteError,
 };
 
-use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
+use crate::discrete::DiscreteModel;
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
-use crate::multidim::MultiDimResult;
-use crate::parametric;
 use crate::pyfmt::g;
-use crate::selector::ParamRef;
-use crate::toys::{self, ToyDataset};
+use crate::snapshot::Snapshot;
+use crate::toys::{self, HybridNewGrid, ToyDataset};
 
-use super::options::{eval_tracked, resolve_tracked, resolve_wave3_tracked, Options, SelectorFlag};
-use super::wave4::{has_floating_discrete, materialize_locked};
+use super::options::{
+    eval_tracked, eval_wave3_tracked, resolve_tracked, resolve_wave3_tracked, Options, SelectorFlag,
+};
+use super::wave4::{WorkspaceFit, WorkspaceFitter};
 
 /// What `$MASS` stands for in the card's shapes lines: Combine hands the float to text2workspace.py as `%f`, which
 /// writes a whole number without a point and anything else as Python writes the number it read back.
@@ -96,457 +96,430 @@ pub(super) fn fit_diagnostics_stem(o: &Options) -> String {
     } else {
         "hepFitDiagnostics"
     };
+    let mut stem = format!("{prefix}{}", o.name);
     if o.rtd.long_name {
-        let mut kws = String::new();
+        stem.push_str(&format!(".mH{}", g(o.mass as f64, 6)));
         for (k, v) in &o.keyword_values {
-            kws.push_str(&format!(".{k}{v}"));
+            stem.push_str(&format!(".{k}{v}"));
         }
-        format!("{prefix}{}.mH{}{kws}", o.name, g(o.mass as f64, 6))
-    } else {
-        format!("{prefix}{}", o.name)
     }
+    stem
+}
+
+/// A JSON companion of a result file, named after it: `<root file>.<what>.json`.
+fn companion_path(root_path: &Path, what: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{what}.json", root_path.display()))
 }
 
 /// Companion workspace snapshot path for a `hepCombine*.root` output file.
 pub(super) fn snapshot_companion_path(root_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.snapshot.json", root_path.display()))
+    companion_path(root_path, "snapshot")
 }
 
 /// Companion grid JSON path for `--singlePoint` / `HybridNew` output ROOT files.
 pub(super) fn grid_companion_path(root_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.grid.json", root_path.display()))
+    companion_path(root_path, "grid")
 }
 
-/// Companion toys JSON path for `GenerateOnly` output ROOT files.
-pub(super) fn toys_companion_path(root_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.toys.json", root_path.display()))
+/// Write `value` indented, with a newline at the end.
+pub(super) fn write_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
+    let text =
+        serde_json::to_string_pretty(value).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Companion chain diagnostics JSON path for `MarkovChainMC --saveChain`.
-pub(super) fn chains_companion_path(root_path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.chains.json", root_path.display()))
-}
+/// A row of the `limit` tree: `(limit, limitErr, iToy, quantileExpected)`.
+pub(super) type LimitRow = (f64, f64, i32, f32);
 
-/// Combine's `limit` tree from its rows: `(limit, limitErr, iToy, quantileExpected)`.
-pub(super) fn limit_tree(rows: &[(f64, f64, i32, f32)], mh: f64, seed: i32) -> Tree {
+/// Combine's `limit` tree of `rows`.
+pub(super) fn limit_tree(rows: &[LimitRow], o: &Options) -> Tree {
     let n = rows.len();
+    let limits = rows.iter().map(|r| r.0).collect();
+    let errors = rows.iter().map(|r| r.1).collect();
+    let toys = rows.iter().map(|r| r.2).collect();
+    let quantiles = rows.iter().map(|r| r.3).collect();
     Tree::new(
         "limit",
         vec![
-            (
-                "limit".into(),
-                Column::F64(rows.iter().map(|r| r.0).collect()),
-            ),
-            (
-                "limitErr".into(),
-                Column::F64(rows.iter().map(|r| r.1).collect()),
-            ),
-            ("mh".into(), Column::F64(vec![mh; n])),
-            ("syst".into(), Column::I32(vec![1; n])),
-            (
-                "iToy".into(),
-                Column::I32(rows.iter().map(|r| r.2).collect()),
-            ),
-            ("iSeed".into(), Column::I32(vec![seed; n])),
+            ("limit".into(), Column::F64(limits)),
+            ("limitErr".into(), Column::F64(errors)),
+            ("mh".into(), Column::F64(vec![mh(o); n])),
+            ("syst".into(), Column::I32(vec![o.systematics as i32; n])),
+            ("iToy".into(), Column::I32(toys)),
+            ("iSeed".into(), Column::I32(vec![o.seed; n])),
             ("iChannel".into(), Column::I32(vec![0; n])),
             ("t_cpu".into(), Column::F32(vec![0.0; n])),
             ("t_real".into(), Column::F32(vec![0.0; n])),
-            (
-                "quantileExpected".into(),
-                Column::F32(rows.iter().map(|r| r.3).collect()),
-            ),
+            ("quantileExpected".into(), Column::F32(quantiles)),
         ],
     )
 }
 
-/// Append numeric `--keyword-value` branches and `trackedParam_*`/`trackedError_*` branches to a `limit` tree.
-pub(super) fn append_extra_limit_branches(
+/// Append a branch, unless the tree has one of that name.
+pub(super) fn add_branch(tree: &mut Tree, name: impl Into<String>, column: Column) {
+    let name = name.into();
+    if !tree.columns.iter().any(|(n, _)| *n == name) {
+        tree.columns.push((name, column));
+    }
+}
+
+/// Append a branch of one value for all rows of a `limit` tree, unless the tree has one of that name.
+fn add_constant_branch(tree: &mut Tree, name: impl Into<String>, value: f32) {
+    let column = Column::F32(vec![value; tree.entries()]);
+    add_branch(tree, name, column);
+}
+
+/// Append the branches of `--saveNLL`: the NLL of each row above `nll0`, and `nll0` itself.
+pub(super) fn add_nll_branches(tree: &mut Tree, o: &Options, nll: Vec<f32>, nll0: f64) {
+    if o.save_nll {
+        add_branch(tree, "nll", Column::F32(nll));
+        add_constant_branch(tree, "nll0", nll0 as f32);
+    }
+}
+
+/// Append the numeric `--keyword-value` pairs as branches.
+pub(super) fn add_keyword_branches(tree: &mut Tree, o: &Options) {
+    for (key, value) in &o.keyword_values {
+        if let Some(number) = value.parse::<f32>().ok().filter(|v| v.is_finite()) {
+            add_constant_branch(tree, key, number);
+        }
+    }
+}
+
+/// Append the per-run branches of a binned model: the `--keyword-value` numbers and, at `fit_result` or else at the
+/// best fit, the `--trackParameters` values and `--trackErrors` errors.
+fn add_binned_branches(
     tree: &mut Tree,
-    o: &Options,
-    model: &Model,
-    tracked_params: &[ParamRef],
-    tracked_errors: &[ParamRef],
-    param_rows: &[Vec<f32>],
-    error_rows: &[Vec<f32>],
-) {
-    let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
-        Column::F64(v) => v.len(),
-        Column::F32(v) => v.len(),
-        Column::I32(v) => v.len(),
-        _ => 0,
-    });
-    for (k, v) in &o.keyword_values {
-        if let Ok(num) = v.parse::<f32>() {
-            if num.is_finite() && !tree.columns.iter().any(|(name, _)| name == k) {
-                tree.columns
-                    .push((k.clone(), Column::F32(vec![num; n_rows])));
-            }
-        }
-    }
-    for (idx, p) in tracked_params.iter().enumerate() {
-        let col_name = format!("trackedParam_{}", p.name(model));
-        if !tree.columns.iter().any(|(name, _)| name == &col_name) {
-            let vals: Vec<f32> = param_rows.iter().map(|r| r[idx]).collect();
-            tree.columns.push((col_name, Column::F32(vals)));
-        }
-    }
-    for (idx, p) in tracked_errors.iter().enumerate() {
-        let col_name = format!("trackedError_{}", p.name(model));
-        if !tree.columns.iter().any(|(name, _)| name == &col_name) {
-            let vals: Vec<f32> = error_rows.iter().map(|r| r[idx]).collect();
-            tree.columns.push((col_name, Column::F32(vals)));
-        }
-    }
-}
-
-/// Update the `syst` branch in a `limit` TTree to reflect `-S 0` / `--systematics 0`.
-pub(super) fn set_limit_syst(tree: &mut Tree, systematics: bool) {
-    if systematics {
-        return;
-    }
-    for (name, col) in &mut tree.columns {
-        if name == "syst" {
-            if let Column::I32(vals) = col {
-                vals.fill(0);
-            }
-            break;
-        }
-    }
-}
-
-/// Helper to attach static (per-run) tracked parameter/error and keyword-value branches to a `limit` tree.
-pub(super) fn finalize_limit_tree(
-    mut tree: Tree,
     model: &Model,
     o: &Options,
     fit_result: Option<&FitResult>,
-) -> Result<Tree, String> {
-    set_limit_syst(&mut tree, o.systematics);
-    let tracked_params =
-        resolve_tracked(model, &o.track_parameters, SelectorFlag::TrackParameters)?;
-    let tracked_errors = resolve_tracked(model, &o.track_errors, SelectorFlag::TrackErrors)?;
-    let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
-        Column::F64(v) => v.len(),
-        Column::F32(v) => v.len(),
-        Column::I32(v) => v.len(),
-        _ => 0,
-    });
-    let mut param_rows = Vec::new();
-    let mut error_rows = Vec::new();
-    if !tracked_params.is_empty() || !tracked_errors.is_empty() {
-        let owned;
-        let fr = match fit_result {
-            Some(r) => r,
-            None => {
-                owned = fit(model, &[], None, &crate::quiet)?;
-                &owned
-            }
-        };
-        let pv: Vec<f32> = eval_tracked(model, fr, &tracked_params)
-            .into_iter()
-            .map(|(v, _)| v)
-            .collect();
-        let ev: Vec<f32> = eval_tracked(model, fr, &tracked_errors)
-            .into_iter()
-            .map(|(_, e)| e)
-            .collect();
-        param_rows = vec![pv; n_rows];
-        error_rows = vec![ev; n_rows];
-    }
-    append_extra_limit_branches(
-        &mut tree,
-        o,
-        model,
-        &tracked_params,
-        &tracked_errors,
-        &param_rows,
-        &error_rows,
-    );
-    Ok(tree)
-}
-
-/// Append Wave 3 discrete-index, numeric `--keyword-value`, and tracked parameter/error branches to `tree`.
-/// When `per_row_tracked` is `Some((param_rows, error_rows))`, writes the per-point profiled values/errors
-/// collected during multi-point scans (`CLI-04`) instead of replicating the global best fit.
-pub(super) fn append_wave3_extra_branches(
-    tree: &mut Tree,
-    o: &Options,
-    dm: &DiscreteModel,
-    discrete_rows: Option<&[Vec<usize>]>,
-    fit_result: Option<&FitResult>,
 ) -> Result<(), String> {
-    append_wave3_extra_branches_with_tracked(tree, o, dm, discrete_rows, fit_result, None)
-}
-
-/// Per-row tracked parameter values and errors `(params_per_branch, errors_per_branch)` (`CLI-04`).
-pub(super) type PerRowTracked<'a> = (&'a [Vec<f32>], &'a [Vec<f32>]);
-
-/// Variant of [`append_wave3_extra_branches`] accepting explicit per-row tracked parameter values
-/// and errors (`CLI-04`).
-pub(super) fn append_wave3_extra_branches_with_tracked(
-    tree: &mut Tree,
-    o: &Options,
-    dm: &DiscreteModel,
-    discrete_rows: Option<&[Vec<usize>]>,
-    fit_result: Option<&FitResult>,
-    per_row_tracked: Option<PerRowTracked<'_>>,
-) -> Result<(), String> {
-    set_limit_syst(tree, o.systematics);
-    let n_rows = tree.columns.first().map_or(0, |(_, c)| match c {
-        Column::F64(v) => v.len(),
-        Column::F32(v) => v.len(),
-        Column::I32(v) => v.len(),
-        _ => 0,
-    });
-    if let Some(drows) = discrete_rows {
-        for (s_idx, slot) in dm.slots.iter().enumerate() {
-            if !tree.columns.iter().any(|(n, _)| n == &slot.index_name) {
-                let col: Vec<i32> = drows
-                    .iter()
-                    .map(|row| row.get(s_idx).copied().unwrap_or(slot.default_index) as i32)
-                    .collect();
-                tree.columns
-                    .push((slot.index_name.clone(), Column::I32(col)));
-            }
-        }
+    let params = resolve_tracked(model, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let errors = resolve_tracked(model, &o.track_errors, SelectorFlag::TrackErrors)?;
+    add_keyword_branches(tree, o);
+    if params.is_empty() && errors.is_empty() {
+        return Ok(());
     }
-    for (k, v) in &o.keyword_values {
-        if let Ok(num) = v.parse::<f32>() {
-            if num.is_finite() && !tree.columns.iter().any(|(name, _)| name == k) {
-                tree.columns
-                    .push((k.clone(), Column::F32(vec![num; n_rows])));
-            }
+    let best_fit;
+    let fit_result = match fit_result {
+        Some(r) => r,
+        None => {
+            best_fit = fit(model, &[], None, &crate::quiet)?;
+            &best_fit
         }
+    };
+    for (p, (value, _)) in params.iter().zip(eval_tracked(model, fit_result, &params)) {
+        add_constant_branch(tree, format!("trackedParam_{}", p.name(model)), value);
     }
-    let tracked_params =
-        resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
-    let tracked_errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
-    if !tracked_params.is_empty() || !tracked_errors.is_empty() {
-        if let Some((param_rows, error_rows)) = per_row_tracked {
-            for (col_i, &idx) in tracked_params.iter().enumerate() {
-                let name = &dm.base.names[idx];
-                let col_name = format!("trackedParam_{name}");
-                if !tree.columns.iter().any(|(n, _)| n == &col_name) {
-                    let vals: Vec<f32> = param_rows
-                        .iter()
-                        .map(|row| row.get(col_i).copied().unwrap_or(f32::NAN))
-                        .collect();
-                    tree.columns.push((col_name, Column::F32(vals)));
-                }
-            }
-            for (col_i, &idx) in tracked_errors.iter().enumerate() {
-                let name = &dm.base.names[idx];
-                let col_name = format!("trackedError_{name}");
-                if !tree.columns.iter().any(|(n, _)| n == &col_name) {
-                    let vals: Vec<f32> = error_rows
-                        .iter()
-                        .map(|row| row.get(col_i).copied().unwrap_or(f32::NAN))
-                        .collect();
-                    tree.columns.push((col_name, Column::F32(vals)));
-                }
-            }
-            return Ok(());
-        }
-        let fallback_pt;
-        let fr = match fit_result {
-            Some(r) => Some(r),
-            None => {
-                fallback_pt = if has_floating_discrete(dm) {
-                    discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &crate::quiet)
-                        .ok()
-                        .map(|d| d.best_fit)
-                } else {
-                    materialize_locked(dm)
-                        .ok()
-                        .and_then(|m| parametric::fit_parametric(&m, &[], None, &crate::quiet).ok())
-                };
-                fallback_pt.as_ref()
-            }
-        };
-        for &idx in &tracked_params {
-            let name = &dm.base.names[idx];
-            let col_name = format!("trackedParam_{name}");
-            let val = fr
-                .and_then(|r| r.point.get(idx).copied())
-                .unwrap_or(dm.base.initial[idx]) as f32;
-            if !tree.columns.iter().any(|(n, _)| n == &col_name) {
-                tree.columns
-                    .push((col_name, Column::F32(vec![val; n_rows])));
-            }
-        }
-        for &idx in &tracked_errors {
-            let name = &dm.base.names[idx];
-            let col_name = format!("trackedError_{name}");
-            let err = fr
-                .and_then(|r| {
-                    r.names
-                        .iter()
-                        .position(|n| n == name)
-                        .map(|pos| r.errors[pos])
-                })
-                .unwrap_or(0.0) as f32;
-            if !tree.columns.iter().any(|(n, _)| n == &col_name) {
-                tree.columns
-                    .push((col_name, Column::F32(vec![err; n_rows])));
-            }
-        }
+    for (p, (_, error)) in errors.iter().zip(eval_tracked(model, fit_result, &errors)) {
+        add_constant_branch(tree, format!("trackedError_{}", p.name(model)), error);
     }
     Ok(())
 }
 
-/// Build a `MultiDimFit` `limit` tree from a general (1D or multi-POI) [`MultiDimResult`], emitting one
-/// `TLeafF` branch per active POI (plus the scanned nuisance branch for `--algo impact`, `CLI-10`),
-/// `deltaNLL`, and optional constant `nll`/`nll0` matching CMS Combine v10.3.1 (`CLI-09`:
-/// `abs NLL = nll0 + nll + deltaNLL`).
-pub(super) fn mdf_tree_multi(res: &MultiDimResult, o: &Options, toy: i32) -> Tree {
-    let base: Vec<(f64, f64, i32, f32)> = res
-        .points
-        .iter()
-        .map(|pt| (0.0, 0.0, toy, pt.quantile_expected as f32))
-        .collect();
-    let mut t = limit_tree(&base, mh(o), o.seed);
-    set_limit_syst(&mut t, o.systematics);
-    for (k, name) in res.poi_names.iter().enumerate() {
-        t.columns.push((
-            name.clone(),
-            Column::F32(
-                res.points
-                    .iter()
-                    .map(|pt| pt.poi_values[k] as f32)
-                    .collect(),
-            ),
-        ));
+/// Append a branch for every discrete index of a workspace: its value in each row's combination.
+pub(super) fn add_index_branches(tree: &mut Tree, dm: &DiscreteModel, combos: &[Vec<usize>]) {
+    for (s_idx, slot) in dm.slots.iter().enumerate() {
+        let column = combos
+            .iter()
+            .map(|combo| combo.get(s_idx).copied().unwrap_or(slot.default_index) as i32)
+            .collect();
+        add_branch(tree, &slot.index_name, Column::I32(column));
     }
-    if let Some(imp) = &res.impact {
-        if !t.columns.iter().any(|(n, _)| n == &imp.nuisance) {
-            // Row order for `--algo impact`: row 0 = best fit (-1.0), row 1 = lo (+0.32), row 2 = hi (+0.32).
-            let canonical = [
-                imp.nuisance_fit[1] as f32,
-                imp.nuisance_fit[0] as f32,
-                imp.nuisance_fit[2] as f32,
-            ];
-            let col: Vec<f32> = (0..res.points.len())
-                .map(|i| {
-                    canonical
-                        .get(i)
-                        .copied()
-                        .unwrap_or(imp.nuisance_fit[1] as f32)
-                })
-                .collect();
-            t.columns.push((imp.nuisance.clone(), Column::F32(col)));
-        }
-    }
-    t.columns.push((
-        "deltaNLL".into(),
-        Column::F32(res.points.iter().map(|pt| pt.delta_nll as f32).collect()),
-    ));
-    if o.save_nll {
-        let nll0 = if o.rtd.remove_constant_zero_point {
-            0.0
-        } else {
-            res.nll0
-        };
-        let nll_best = (res.best_nll - nll0) as f32;
-        t.columns
-            .push(("nll".into(), Column::F32(vec![nll_best; res.points.len()])));
-        t.columns.push((
-            "nll0".into(),
-            Column::F32(vec![nll0 as f32; res.points.len()]),
-        ));
-    }
-    t
 }
 
-/// The header of a fit tree: `fit_status`, `<poi>`, `<poi>Err`, `<poi>LoErr`, `<poi>HiErr`,
-/// `numbadnll`, `nll_min` and (s+b) `nll_nll0`.
-pub(super) fn fit_header(
-    poi_name: &str,
+/// Append the per-run branches of a workspace: its discrete indices (`combos`, a combination per row), the
+/// `--keyword-value` numbers and, at `fit_result` or else at the best fit, the tracked parameters and errors.
+pub(super) fn add_workspace_branches(
+    tree: &mut Tree,
+    o: &Options,
+    dm: &DiscreteModel,
+    combos: &[Vec<usize>],
+    fit_result: Option<&FitResult>,
+) -> Result<(), String> {
+    add_index_branches(tree, dm, combos);
+    add_keyword_branches(tree, o);
+    let params = resolve_wave3_tracked(dm, &o.track_parameters, SelectorFlag::TrackParameters)?;
+    let errors = resolve_wave3_tracked(dm, &o.track_errors, SelectorFlag::TrackErrors)?;
+    if params.is_empty() && errors.is_empty() {
+        return Ok(());
+    }
+    let best_fit = match fit_result {
+        Some(_) => None,
+        None => WorkspaceFitter::new(dm)
+            .and_then(|fitter| fitter.fit(&[], &crate::quiet))
+            .ok(),
+    };
+    let (values, sigmas) = match fit_result.or(best_fit.as_ref().map(|best| &best.fit)) {
+        Some(at) => eval_wave3_tracked(dm, at, &params, &errors),
+        // no fit: the parameters where they start, without errors
+        None => (
+            params.iter().map(|&k| dm.base.initial[k] as f32).collect(),
+            vec![0.0; errors.len()],
+        ),
+    };
+    for (&k, value) in params.iter().zip(values) {
+        add_constant_branch(tree, format!("trackedParam_{}", dm.base.names[k]), value);
+    }
+    for (&k, sigma) in errors.iter().zip(sigmas) {
+        add_constant_branch(tree, format!("trackedError_{}", dm.base.names[k]), sigma);
+    }
+    Ok(())
+}
+
+/// What a method was run on, which its result file takes extra branches from.
+pub(super) enum Source<'a> {
+    /// A binned model, and the path of its card.
+    Binned(&'a Model, &'a str),
+    /// A workspace, its discrete indices at their defaults.
+    Workspace(&'a DiscreteModel),
+    /// Saved grid points alone, without a card.
+    Grid,
+}
+
+/// The result file of a method, `hepCombine<name>.<method>.mH<mass>.root`, and its companions.
+pub(super) struct Output<'a> {
+    pub(super) path: PathBuf,
+    /// What a saved workspace snapshot is called.
+    pub(super) label: &'a str,
+    source: Source<'a>,
+    o: &'a Options,
+}
+
+impl<'a> Output<'a> {
+    pub(super) fn new(method: &'a str, source: Source<'a>, o: &'a Options) -> Self {
+        Self {
+            path: file_name(o, method),
+            label: method,
+            source,
+            o,
+        }
+    }
+
+    /// Append the run's extra branches to `tree`, the tracked parameters at `fit_result` or else at the best fit.
+    pub(super) fn add_run_branches(
+        &self,
+        tree: &mut Tree,
+        fit_result: Option<&FitResult>,
+    ) -> Result<(), String> {
+        match self.source {
+            Source::Binned(model, _) => add_binned_branches(tree, model, self.o, fit_result),
+            Source::Workspace(dm) => {
+                let combos = vec![dm.default_combo(); tree.entries()];
+                add_workspace_branches(tree, self.o, dm, &combos, fit_result)
+            }
+            Source::Grid => Ok(()),
+        }
+    }
+
+    /// Write the `limit` tree of `rows` with the run's extra branches (`add_run_branches`) and, with `--saveToys`,
+    /// `toys` (`write_tree`).
+    pub(super) fn write(
+        &self,
+        rows: &[LimitRow],
+        fit_result: Option<&FitResult>,
+        toys: &[ToyDataset],
+    ) -> Result<(), String> {
+        let mut tree = limit_tree(rows, self.o);
+        self.add_run_branches(&mut tree, fit_result)?;
+        self.write_tree(tree, toys)
+    }
+
+    /// Write a complete `tree`, and with `--saveToys` the `toys` (`CLI-14`, `CLI-22`).
+    pub(super) fn write_tree(&self, tree: Tree, toys: &[ToyDataset]) -> Result<(), String> {
+        if self.o.save_toys && !toys.is_empty() {
+            self.write_tree_and_toys(tree, toys)
+        } else {
+            write_result(&self.path, tree)
+        }
+    }
+
+    /// Write a complete `tree` and the `toys` of a binned model, both in the file and as its `.toys.json` companion.
+    pub(super) fn write_tree_and_toys(
+        &self,
+        tree: Tree,
+        toys: &[ToyDataset],
+    ) -> Result<(), String> {
+        let Source::Binned(model, _) = self.source else {
+            return write_result(&self.path, tree);
+        };
+        let directory = build_toys_directory(model, toys, self.o.toys == -1);
+        write(&self.path, vec![("toys", directory)], vec![tree])?;
+        self.save_toys(toys)
+    }
+
+    /// Write `toys` as the result file's `.toys.json` companion alone.
+    pub(super) fn save_toys(&self, toys: &[ToyDataset]) -> Result<(), String> {
+        toys::save_toys(toys, &self.toys_path())
+    }
+
+    /// Write `value` as the result file's `.<what>.json` companion.
+    pub(super) fn save_companion(
+        &self,
+        what: &str,
+        value: &serde_json::Value,
+    ) -> Result<PathBuf, String> {
+        let path = companion_path(&self.path, what);
+        write_json(&path, value)?;
+        Ok(path)
+    }
+
+    pub(super) fn toys_path(&self) -> PathBuf {
+        companion_path(&self.path, "toys")
+    }
+
+    /// Write a hypothesis-test grid next to the result file, and to `--saveGrid`.
+    pub(super) fn save_grid(&self, grid: &HybridNewGrid) -> Result<(), String> {
+        toys::save_grid(grid, &grid_companion_path(&self.path))?;
+        match &self.o.save_grid {
+            Some(path) => toys::save_grid(grid, Path::new(path)),
+            None => Ok(()),
+        }
+    }
+
+    /// `--saveWorkspace`: write the binned model at `fit_result`, or as it stands, as the result file's
+    /// `.snapshot.json` companion (`hep_combine_snapshot_v1`).
+    pub(super) fn save_snapshot(&self, fit_result: Option<&FitResult>) -> Result<(), String> {
+        let Source::Binned(model, card_path) = self.source else {
+            return Ok(());
+        };
+        if !self.o.save_workspace {
+            return Ok(());
+        }
+        let mass = Some(mh(self.o));
+        let snapshot = match fit_result {
+            Some(at) => Snapshot::capture_with_mass(model, at, self.label, mass),
+            None => Snapshot::capture_state(model, self.label, mass),
+        };
+        let mut value = snapshot.to_json();
+        if let Some(object) = value.as_object_mut() {
+            let card = std::fs::canonicalize(card_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| card_path.to_string());
+            object.insert("datacard".into(), card.into());
+        }
+        let path = self.save_companion("snapshot", &value)?;
+        println!(
+            "Saved workspace snapshot '{}' to {}",
+            snapshot.label,
+            path.display()
+        );
+        Ok(())
+    }
+
+    /// `--saveWorkspace` at the best fit with `fixed` held (the model as it stands where that fit fails).
+    pub(super) fn save_snapshot_of_fit(&self, fixed: &[(String, f64)]) -> Result<(), String> {
+        match self.source {
+            Source::Binned(model, _) if self.o.save_workspace => {
+                self.save_snapshot(fit(model, fixed, None, &crate::quiet).ok().as_ref())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A fit as a row of a fit tree.
+pub(super) struct FitRow {
     status: i32,
-    poi: (f64, f64, f64, f64),
+    /// The POI with its error, lower and upper error.
+    pub(super) poi: (f64, f64, f64, f64),
     numbadnll: i32,
     nll_min: f64,
+    /// `nll_nll0`, which the tree of a signal-plus-background fit has.
     nll_ratio: Option<f64>,
-) -> Vec<(String, Column)> {
-    let mut b: Vec<(String, Column)> = vec![
-        ("fit_status".into(), Column::I32(vec![status])),
-        (poi_name.into(), Column::F64(vec![poi.0])),
-        (format!("{poi_name}Err"), Column::F64(vec![poi.1])),
-        (format!("{poi_name}LoErr"), Column::F64(vec![poi.2])),
-        (format!("{poi_name}HiErr"), Column::F64(vec![poi.3])),
-        ("numbadnll".into(), Column::I32(vec![numbadnll])),
-        ("nll_min".into(), Column::F64(vec![nll_min])),
-    ];
-    if let Some(v) = nll_ratio {
-        b.push(("nll_nll0".into(), Column::F64(vec![v])));
-    }
-    b
 }
 
-/// A fit tree's columns: its header, then the nuisances'. A nuisance of the name of a header column is left to the
-/// header: with a `param` line on r Combine writes a second branch `r` of the same value, which a tree cannot be
-/// asked for by name; `r_In` is written.
-pub(super) fn with_header(
-    mut header: Vec<(String, Column)>,
-    nuisances: Vec<(String, Column)>,
-) -> Vec<(String, Column)> {
-    for column in nuisances {
-        if !header.iter().any(|(name, _)| *name == column.0) {
-            header.push(column);
+impl FitRow {
+    /// The fit `res`, its NLL measured from `nll0`.
+    pub(super) fn fitted(
+        res: &FitResult,
+        nll0: f64,
+        poi: (f64, f64, f64, f64),
+        nll_ratio: Option<f64>,
+    ) -> Self {
+        Self {
+            status: if res.converged { 0 } else { -1 },
+            poi,
+            numbadnll: 0,
+            nll_min: res.nll - nll0,
+            nll_ratio,
         }
     }
-    header
+
+    /// A fit that gave no result, filled as Combine fills it: status and numbadnll -1, the POI at its value `r` for
+    /// that fit, its errors 0. `nll_min` is -1 for a fit skipped (`--skipBOnlyFit`, `--skipSBFit`), and where the NLL
+    /// ended for a fit in which nothing floats.
+    pub(super) fn unfitted(r: f64, nll_min: f64, nll_ratio: Option<f64>) -> Self {
+        Self {
+            status: -1,
+            poi: (r, 0.0, 0.0, 0.0),
+            numbadnll: -1,
+            nll_min,
+            nll_ratio,
+        }
+    }
 }
 
-/// Build a Wave 3 `tree_fit_s` / `tree_fit_b` TTree with continuous nuisances and discrete indices.
-#[allow(clippy::too_many_arguments)]
+/// A fit tree: `fit_status`, `<poi>`, `<poi>Err`, `<poi>LoErr`, `<poi>HiErr`, `numbadnll`, `nll_min` and (s+b)
+/// `nll_nll0` of `rows`, then the nuisances' columns. A nuisance of the name of one of those is left to it: with a
+/// `param` line on r Combine writes a second branch `r` of the same value, which a tree cannot be asked for by name;
+/// `r_In` is written.
+pub(super) fn fit_tree(
+    name: &str,
+    poi_name: &str,
+    rows: &[&FitRow],
+    nuisances: Vec<(String, Column)>,
+) -> Tree {
+    let ints = |pick: fn(&FitRow) -> i32| Column::I32(rows.iter().map(|r| pick(r)).collect());
+    let floats = |pick: fn(&FitRow) -> f64| Column::F64(rows.iter().map(|r| pick(r)).collect());
+    let mut header = vec![
+        ("fit_status".into(), ints(|r| r.status)),
+        (poi_name.into(), floats(|r| r.poi.0)),
+        (format!("{poi_name}Err"), floats(|r| r.poi.1)),
+        (format!("{poi_name}LoErr"), floats(|r| r.poi.2)),
+        (format!("{poi_name}HiErr"), floats(|r| r.poi.3)),
+        ("numbadnll".into(), ints(|r| r.numbadnll)),
+        ("nll_min".into(), floats(|r| r.nll_min)),
+    ];
+    let ratios: Option<Vec<f64>> = rows.iter().map(|r| r.nll_ratio).collect();
+    if let Some(ratios) = ratios {
+        header.push(("nll_nll0".into(), Column::F64(ratios)));
+    }
+    let mut tree = Tree::new(name, header);
+    for (nuisance, column) in nuisances {
+        add_branch(&mut tree, nuisance, column);
+    }
+    tree
+}
+
+/// The fit tree of a workspace: the fit's `row`, and at `best` (-999 without it) the continuous nuisances and the
+/// discrete indices.
 pub(super) fn wave3_fit_tree(
-    tree_name: &str,
+    name: &str,
     dm: &DiscreteModel,
     poi_name: &str,
-    res: Option<&FitResult>,
-    combo: Option<&[usize]>,
-    nll0: f64,
-    poi_summary: (f64, f64, f64, f64),
-    nll_ratio: Option<f64>,
+    best: Option<&WorkspaceFit>,
+    row: &FitRow,
 ) -> Tree {
-    let (status, numbadnll, nll_min) = match res {
-        Some(r) => (if r.converged { 0 } else { -1 }, 0, r.nll - nll0),
-        None => (-1, -1, -1.0),
-    };
-    let mut cols = fit_header(poi_name, status, poi_summary, numbadnll, nll_min, nll_ratio);
-    let mut seen_gobs = std::collections::HashSet::new();
+    let mut nuisances = Vec::new();
     for c in &dm.base.constraints {
-        if seen_gobs.insert(c.index) {
-            let gname = format!("{}_In", dm.base.names[c.index]);
-            let val = if res.is_some() {
-                dm.base.gobs[c.index]
-            } else {
-                -999.0
-            };
-            if !cols.iter().any(|(n, _)| n == &gname) {
-                cols.push((gname, Column::F64(vec![val])));
-            }
+        let observable = best.map_or(-999.0, |_| dm.base.gobs[c.index]);
+        let name = format!("{}_In", dm.base.names[c.index]);
+        nuisances.push((name, Column::F64(vec![observable])));
+    }
+    for (idx, name) in dm.base.names.iter().enumerate() {
+        if !dm.base.constant.contains(&idx) {
+            let value = best.map_or(-999.0, |best| {
+                let fitted = best.fit.point.get(idx).copied();
+                fitted.unwrap_or(dm.base.initial[idx])
+            });
+            nuisances.push((name.clone(), Column::F64(vec![value])));
         }
     }
-    for (idx, pname) in dm.base.names.iter().enumerate() {
-        if dm.base.constant.contains(&idx) || cols.iter().any(|(n, _)| n == pname) {
-            continue;
-        }
-        let val = match res {
-            Some(r) => r.point.get(idx).copied().unwrap_or(dm.base.initial[idx]),
-            None => -999.0,
-        };
-        cols.push((pname.clone(), Column::F64(vec![val])));
-    }
-    for (s_idx, slot) in dm.slots.iter().enumerate() {
-        if !cols.iter().any(|(n, _)| n == &slot.index_name) {
-            let v = combo
-                .and_then(|c| c.get(s_idx).copied())
-                .unwrap_or(slot.default_index) as i32;
-            cols.push((slot.index_name.clone(), Column::I32(vec![v])));
-        }
-    }
-    Tree::new(tree_name, cols)
+    let mut tree = fit_tree(name, poi_name, &[row], nuisances);
+    let combo = best.map_or(Vec::new(), |best| best.combo.clone());
+    add_index_branches(&mut tree, dm, &[combo]);
+    tree
 }
 
 /// A TH1F with the bins `values` and errors `errors` on `[0, n]` (`CMS_th1x`, as Combine's shapes directories), its
@@ -618,7 +591,7 @@ pub(super) fn write(path: &Path, dirs: Dirs, trees: Vec<Tree>) -> Result<(), Str
 
 /// Build a Combine-compatible `toys` ROOT `Directory` storing `toys/toy_1..N` (or `toys/toy_asimov`)
 /// plus `toys/toy_k_snapshot` trees for frequentist global observables (`CLI-14`, `CLI-22`).
-pub(super) fn build_toys_directory(
+fn build_toys_directory(
     model: &Model,
     toys_slice: &[ToyDataset],
     is_asimov: bool,
@@ -711,27 +684,6 @@ pub(super) fn build_toys_directory(
 }
 
 /// A result file, laid out as Combine's: the `toys` directory, then the `limit` tree.
-pub(super) fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
+fn write_result(path: &Path, limit: Tree) -> Result<(), String> {
     write(path, vec![("toys", Ok(Directory::new()))], vec![limit])
-}
-
-/// Write a result ROOT file with optional embedded `toys/toy_1..N` directory AND companion
-/// `.toys.json` sidecar when `o.save_toys` is enabled (`CLI-14`, `CLI-22`).
-pub(super) fn write_result_with_toys(
-    path: &Path,
-    limit: Tree,
-    model: &Model,
-    o: &Options,
-    saved_toys: Option<(&[ToyDataset], bool)>,
-) -> Result<(), String> {
-    if o.save_toys {
-        if let Some((toys_slice, is_asimov)) = saved_toys {
-            let toys_dir = build_toys_directory(model, toys_slice, is_asimov);
-            write(path, vec![("toys", toys_dir)], vec![limit])?;
-            let sidecar = toys_companion_path(path);
-            toys::save_toys(toys_slice, &sidecar)?;
-            return Ok(());
-        }
-    }
-    write_result(path, limit)
 }

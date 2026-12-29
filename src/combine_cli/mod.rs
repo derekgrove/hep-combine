@@ -21,20 +21,22 @@ mod root_out;
 mod toys_gof;
 mod wave4;
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::fit::{fit, FitResult};
 use crate::hs3;
 use crate::model::Model;
 use crate::pyfmt::g;
-use crate::quirks::{self, COMBINE_OPTIONS};
+use crate::quirks::{self, canonical_method_name, COMBINE_OPTIONS};
 use crate::roots::brentq;
 use crate::stats;
 use crate::toys::{self, OtherPoisPolicy, ToyDataset, ToyMode};
 
 pub use diagnostics::runaway_scan;
 pub use options::{SelectorFlag, SelectorFlagError};
-pub use toys_gof::{hybrid_new_expected_search, saturated_gof, HybridExpectedResult};
+pub use toys_gof::{
+    hybrid_new_expected_search, parse_gof_extra_algo, saturated_gof, HybridExpectedResult,
+};
 pub use wave4::{
     detect_binned_json, ensure_primary_poi, has_floating_discrete, is_workspace_or_parametric_path,
     materialize_locked, BinnedJsonKind,
@@ -53,6 +55,9 @@ use wave4::{classify_input, run_wave3_combine, InputKind};
 /// each end of r's range, as they do for any interval that was not found.
 const ROBUST_FIT_UNFOUND: &str = "combine: --robustFit: nothing but r is fitted, and Combine's search for the ends of r's interval fails then (its minimiser has nothing to minimise with r held): r's interval is the distance to each end of its range, as Combine's is; run without --robustFit for the 68% interval";
 
+/// Standard deviations of a two-sided 95% interval.
+const SIGMAS_95: f64 = 1.959_963_984_540_054;
+
 fn preamble(o: &Options) {
     println!(" <<< Combine >>> ");
     println!(
@@ -65,16 +70,13 @@ fn preamble(o: &Options) {
 
 /// Split comma- or whitespace-separated path specs into individual paths.
 fn split_path_list(items: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in items {
-        for part in item.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    out
+    items
+        .iter()
+        .flat_map(|item| item.split(|c: char| c == ',' || c.is_ascii_whitespace()))
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// Whether a log message emitted by the optimizer/fitter carries a fit-quality warning (`EXT-15`, `EXT-39`).
@@ -320,52 +322,40 @@ fn is_stationary_flat_valley<L: crate::likelihood::Likelihood + ?Sized>(
 }
 
 /// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
-/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley on `like`).
+/// (unless `res` reached an exact stationary flat valley on `like`).
 fn check_likelihood_fit_quality<L: crate::likelihood::Likelihood + ?Sized>(
     context: &str,
     res: &FitResult,
     like: Option<&L>,
-    allow_unconverged: bool,
 ) -> Result<(), String> {
     for w in &res.warnings {
         eprintln!("combine: warning ({context}): {w}");
     }
-    if !res.converged {
-        if like.is_some_and(|l| is_stationary_flat_valley(l, res)) {
-            eprintln!(
-                "combine: warning ({context}): flat/singular Hessian at stationary minimum ({}; EDM = {}, NLL = {})",
-                res.message,
-                g(res.edm, 4),
-                g(res.nll, 6)
-            );
-            return Ok(());
-        }
-        eprintln!(
-            "combine: warning ({context}): fit did not converge ({}; EDM = {}, NLL = {})",
-            res.message,
-            g(res.edm, 4),
-            g(res.nll, 6)
-        );
-        if !allow_unconverged {
-            return Err(format!(
-                "{context}: fit did not converge ({}; EDM = {})",
-                res.message,
-                g(res.edm, 4)
-            ));
-        }
+    if res.converged {
+        return Ok(());
     }
-    Ok(())
+    let (edm, nll) = (g(res.edm, 4), g(res.nll, 6));
+    if like.is_some_and(|l| is_stationary_flat_valley(l, res)) {
+        eprintln!(
+            "combine: warning ({context}): flat/singular Hessian at stationary minimum ({}; EDM = {edm}, NLL = {nll})",
+            res.message
+        );
+        return Ok(());
+    }
+    eprintln!(
+        "combine: warning ({context}): fit did not converge ({}; EDM = {edm}, NLL = {nll})",
+        res.message
+    );
+    Err(format!(
+        "{context}: fit did not converge ({}; EDM = {edm})",
+        res.message
+    ))
 }
 
 /// Emit fit-quality warnings from `res` to `stderr` and return `Err` if `res` did not converge
-/// (unless `allow_unconverged` is true, or `res` reached an exact stationary flat valley).
-fn check_fit_quality(
-    context: &str,
-    res: &FitResult,
-    model: Option<&Model>,
-    allow_unconverged: bool,
-) -> Result<(), String> {
-    check_likelihood_fit_quality(context, res, model, allow_unconverged)
+/// (unless `res` reached an exact stationary flat valley of `model`).
+fn check_fit_quality(context: &str, res: &FitResult, model: Option<&Model>) -> Result<(), String> {
+    check_likelihood_fit_quality(context, res, model)
 }
 
 /// Run `fit` capturing any optimizer warning lines so callers can flush warnings only when the
@@ -387,41 +377,72 @@ fn fit_capturing_warnings(
     Ok((res, captured))
 }
 
-/// Check convergence and optimizer warnings for the best unconstrained fit of `model` (mirroring
-/// `stats::Profile::new_with_hint`), flushing optimizer warnings to `stderr` only when the winning
-/// fit did not converge or carries model warnings.
+/// Print the optimizer warnings `lines` of a fit that did not converge or carries model warnings.
+fn print_captured_warnings(context: &str, res: &FitResult, lines: &[String]) {
+    if res.converged && res.warnings.is_empty() {
+        return;
+    }
+    for line in lines {
+        // Avoid duplicating `res.warnings` lines, which `check_fit_quality` emits.
+        if !line.to_ascii_lowercase().starts_with("warning:") {
+            eprintln!("combine: warning ({context}): {line}");
+        }
+    }
+}
+
+/// Fit `model` with `fixed` held and check the fit's quality; `method` and `what` say which fit it is.
+fn checked_fit(
+    method: &str,
+    what: &str,
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+) -> Result<FitResult, String> {
+    let (res, lines) = fit_capturing_warnings(model, fixed, start)?;
+    print_captured_warnings(&format!("{method} {what}"), &res, &lines);
+    check_fit_quality(&format!("{method} ({what})"), &res, Some(model))?;
+    Ok(res)
+}
+
+/// The best unconstrained fit of `model` from its initial values, from the POI at 0 and from the POI at `hint_r`
+/// (mirroring `stats::Profile::new_with_hint`), with its optimizer warnings.
+fn profile_best_fit(
+    model: &Model,
+    hint_r: Option<f64>,
+) -> Result<(FitResult, Vec<String>), String> {
+    let (lo, hi) = model.bounds[model.primary_poi()];
+    let mut best = fit_capturing_warnings(model, &[], None)?;
+    for r in std::iter::once(0.0).chain(hint_r) {
+        let start = model.with_value(&model.initial, &model.poi, r.clamp(lo, hi))?;
+        let other = fit_capturing_warnings(model, &[], Some(&start))?;
+        if other.0.nll.is_finite() && (!best.0.nll.is_finite() || other.0.nll < best.0.nll) {
+            best = other;
+        }
+    }
+    Ok(best)
+}
+
+/// Check convergence and optimizer warnings of `profile_best_fit`.
 fn check_profile_best_fit(
     context: &str,
     model: &Model,
     hint_r: Option<f64>,
 ) -> Result<FitResult, String> {
-    let poi_idx = model.primary_poi();
-    let (lo, hi) = model.bounds[poi_idx];
-    let (mut best, mut best_logs) = fit_capturing_warnings(model, &[], None)?;
-    let start0 = model.with_value(&model.initial, &model.poi, 0.0_f64.clamp(lo, hi))?;
-    let (alt0, alt0_logs) = fit_capturing_warnings(model, &[], Some(&start0))?;
-    if alt0.nll.is_finite() && (!best.nll.is_finite() || alt0.nll < best.nll) {
-        best = alt0;
-        best_logs = alt0_logs;
-    }
-    if let Some(hr) = hint_r {
-        let start_h = model.with_value(&model.initial, &model.poi, hr.clamp(lo, hi))?;
-        let (alt_h, alt_h_logs) = fit_capturing_warnings(model, &[], Some(&start_h))?;
-        if alt_h.nll.is_finite() && (!best.nll.is_finite() || alt_h.nll < best.nll) {
-            best = alt_h;
-            best_logs = alt_h_logs;
-        }
-    }
-    if !best.converged || !best.warnings.is_empty() {
-        for line in &best_logs {
-            // Avoid duplicating `res.warnings` lines already emitted by `check_fit_quality`.
-            if !line.to_ascii_lowercase().starts_with("warning:") {
-                eprintln!("combine: warning ({context}): {line}");
-            }
-        }
-    }
-    check_fit_quality(context, &best, Some(model), false)?;
+    let (best, lines) = profile_best_fit(model, hint_r)?;
+    print_captured_warnings(context, &best, &lines);
+    check_fit_quality(context, &best, Some(model))?;
     Ok(best)
+}
+
+/// Refuse a confidence level that is not between 0 and 1; `what` says what needs it.
+fn check_cl(o: &Options, what: &str) -> Result<(), String> {
+    if o.cl > 0.0 && o.cl < 1.0 {
+        return Ok(());
+    }
+    Err(format!(
+        "--cl {}: {what} a confidence level above 0 and below 1",
+        g(o.cl, 6)
+    ))
 }
 
 /// Safe parameter index lookup returning `Err` instead of panicking (`REV-ARCH-05(iii)`).
@@ -448,15 +469,26 @@ fn validate_model_bounds(model: &Model) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensure every active POI starts inside its effective range (`prepared` has already set `bounds`).
-fn with_r_range(model: &mut Model, _o: &Options) {
-    let pois = model.pois.clone();
-    for poi_idx in pois {
+/// The model with every active POI starting inside its effective range (`prepared` has already set `bounds`).
+fn with_r_range(model: &Model) -> Model {
+    let mut model = model.clone();
+    for &poi_idx in &model.pois {
         let (lo, hi) = model.bounds[poi_idx];
         if lo <= hi {
             model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
         }
     }
+    model
+}
+
+/// The NLL that the others are measured from: where a run starts, the values of `--setParameters` and r = 0 (0 with
+/// `--X-rtd REMOVE_CONSTANT_ZERO_POINT=1`).
+fn starting_nll(model: &Model, o: &Options) -> Result<f64, String> {
+    if o.rtd.remove_constant_zero_point {
+        return Ok(0.0);
+    }
+    let start = model.with_value(&model.initial, &model.poi, 0.0)?;
+    Ok(model.nll_prefit(&start))
 }
 
 /// Whether Combine's minimiser has nothing but the POI in a fit: there is no nuisance, or every one is held. The bins'
@@ -618,17 +650,17 @@ fn r_interval_with_opts(
     Ok((below(lo), above(up)))
 }
 
+/// The signal strength a dataset is asked for at: `--expectSignal`, or `poi` of `--setParameters`, or 0.
+fn asked_signal(o: &Options, poi: &str) -> f64 {
+    let set = o.set.iter().rev().find(|(k, _)| k == poi);
+    o.expect_signal.or(set.map(|(_, v)| *v)).unwrap_or(0.0)
+}
+
 /// The signal strength a dataset is generated at (`-t`): `--expectSignal`, without it the POI of `--setParameters`,
 /// and 0 with neither. A value outside the POI's range is moved to the range's nearer end, as RooFit moves the value
 /// Combine gives its variable: the dataset is then not the one asked for, and a line says so.
 fn generated_signal(model: &Model, o: &Options) -> f64 {
-    let set = o
-        .set
-        .iter()
-        .rev()
-        .find(|(k, _)| *k == model.poi)
-        .map(|(_, v)| *v);
-    let asked = o.expect_signal.or(set).unwrap_or(0.0);
+    let asked = asked_signal(o, &model.poi);
     let (lo, top) = model.bounds[model.primary_poi()];
     let r = asked.clamp(lo, top);
     // (an end of the range is a float, and `--expectSignal 0.7` is at the top of `--rMax 0.7`, as it is in Combine,
@@ -655,29 +687,20 @@ fn generated_signal(model: &Model, o: &Options) -> f64 {
 fn validate_toy_dimensions(
     toy: &ToyDataset,
     model: &Model,
-    src_label: &str,
+    path: &Path,
     one_based: usize,
 ) -> Result<(), String> {
-    if toy.n_obs.len() != model.bins.len() {
-        return Err(format!(
-            "--toysFile {src_label}: toy #{one_based} has {} bins, model expects {}",
-            toy.n_obs.len(),
-            model.bins.len()
-        ));
-    }
-    if toy.gobs.len() != model.names.len() {
-        return Err(format!(
-            "--toysFile {src_label}: toy #{one_based} has {} parameters, model expects {}",
-            toy.gobs.len(),
-            model.names.len()
-        ));
-    }
-    if toy.bb_gobs.len() != model.bins.len() {
-        return Err(format!(
-            "--toysFile {src_label}: toy #{one_based} has {} BB-lite entries, model expects {}",
-            toy.bb_gobs.len(),
-            model.bins.len()
-        ));
+    for (has, what, expected) in [
+        (toy.n_obs.len(), "bins", model.bins.len()),
+        (toy.gobs.len(), "parameters", model.names.len()),
+        (toy.bb_gobs.len(), "BB-lite entries", model.bins.len()),
+    ] {
+        if has != expected {
+            return Err(format!(
+                "--toysFile {}: toy #{one_based} has {has} {what}, model expects {expected}",
+                path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -685,22 +708,33 @@ fn validate_toy_dimensions(
 /// Load a single saved toy from `--toysFile` (supporting `.toys.json`, hep-combine ROOT `toys/toy_N`,
 /// and real CMS Combine ROOT `toys/toy_N` + `_snapshot`) and select 1-based `--pickToy`.
 fn load_replayed_toy(model: &Model, o: &Options, raw_path: &str) -> Result<Model, String> {
-    let path = PathBuf::from(raw_path);
-    let ensemble = toys::load_toys_for_model(&path, model)?;
+    let path = Path::new(raw_path);
+    let ensemble = toys::load_toys_for_model(path, model)?;
     let one_based = o.pick_toy.unwrap_or(1);
     let toy = toys::pick_toy_1based(&ensemble, one_based)?;
-    validate_toy_dimensions(toy, model, &path.display().to_string(), one_based)?;
+    validate_toy_dimensions(toy, model, path, one_based)?;
     Ok(toy.to_model(model))
 }
 
-/// Build an optional batch of `(ToyDataset, iToy)` pseudo-experiments for `-t N` (`N > 0`) or
-/// `--toysFile` multi-toy replay across the six toy-loop methods (`CLI-14`, `CLI-22`).
-fn prepare_toy_batch(
-    ranged: &Model,
-    o: &Options,
-) -> Result<Option<Vec<(ToyDataset, i32)>>, String> {
+/// How toys are made (`-t N`): `--toysFrequentist`, `--toysNoSystematics` or `--toysPriorPredictive`, else `default`.
+fn toy_mode(o: &Options, default: ToyMode) -> ToyMode {
+    if o.toys_frequentist || o.frequentist {
+        ToyMode::Frequentist
+    } else if o.toys_no_systematics {
+        ToyMode::NoSystematics
+    } else if o.toys_prior_predictive {
+        ToyMode::PriorPredictive
+    } else {
+        default
+    }
+}
+
+/// The pseudo-experiments of `-t N` (`N > 0`), or those a multi-toy `--toysFile` run replays, for the toy-loop methods
+/// (`CLI-14`, `CLI-22`). Toy `k` of the batch, from 0, is `iToy` `k + 1`.
+fn prepare_toy_batch(ranged: &Model, o: &Options) -> Result<Option<Vec<ToyDataset>>, String> {
+    let method = o.method.as_str();
     let supports_toy_loop = matches!(
-        o.method.as_str(),
+        method,
         "AsymptoticLimits"
             | "Significance"
             | "ProfileLikelihood"
@@ -719,81 +753,64 @@ fn prepare_toy_batch(
     // For `GoodnessOfFit`, `-t N >= 1` replays the file's toys while keeping the real observed data;
     // for the other toy-loop methods, `-t N > 1` runs the multi-toy loop (`-t 1` runs via `dataset()`).
     if let Some(raw_path) = &o.toys_file {
-        let min_toys = if o.method == "GoodnessOfFit" { 1 } else { 2 };
-        if o.pick_toy.is_none() && o.toys >= min_toys {
-            let path = PathBuf::from(raw_path);
-            let ensemble = toys::load_toys_for_model(&path, ranged)?;
-            let n = o.toys as usize;
-            if ensemble.len() < n {
-                return Err(format!(
-                    "--toysFile {}: requested -t {n} toys, but file contains only {}",
-                    path.display(),
-                    ensemble.len()
-                ));
-            }
-            let mut batch = Vec::with_capacity(n);
-            for (idx, toy) in ensemble.into_iter().take(n).enumerate() {
-                validate_toy_dimensions(&toy, ranged, &path.display().to_string(), idx + 1)?;
-                batch.push((toy, idx as i32 + 1));
-            }
-            return Ok(Some(batch));
+        let min_toys = if method == "GoodnessOfFit" { 1 } else { 2 };
+        if o.pick_toy.is_some() || o.toys < min_toys {
+            return Ok(None);
         }
-        return Ok(None);
+        let path = Path::new(raw_path);
+        let mut batch = toys::load_toys_for_model(path, ranged)?;
+        let n = o.toys as usize;
+        if batch.len() < n {
+            return Err(format!(
+                "--toysFile {}: requested -t {n} toys, but file contains only {}",
+                path.display(),
+                batch.len()
+            ));
+        }
+        batch.truncate(n);
+        for (idx, toy) in batch.iter().enumerate() {
+            validate_toy_dimensions(toy, ranged, path, idx + 1)?;
+        }
+        return Ok(Some(batch));
     }
 
-    if o.method == "GoodnessOfFit" {
+    // `HybridNew` and `FeldmanCousins` with `-t N` require `-T/--toysH` (`CLI-05`), and say so themselves, so users
+    // never accidentally mistake `-t` for toys-per-point. The goodness of fit draws its own toys.
+    let needs_toys_h = matches!(method, "HybridNew" | "FeldmanCousins") && o.toys_h.is_none();
+    if o.toys <= 0 || method == "GoodnessOfFit" || needs_toys_h {
         return Ok(None);
     }
-
-    if o.toys <= 0 {
-        return Ok(None);
-    }
-
-    // Preserve `CLI-05` guard: `HybridNew` and `FeldmanCousins` with `-t N` require `-T/--toysH`
-    // so users never accidentally mistake `-t` for toys-per-point.
-    if matches!(o.method.as_str(), "HybridNew" | "FeldmanCousins") && o.toys_h.is_none() {
-        return Ok(None);
-    }
-
-    let n = o.toys as usize;
     let r = generated_signal(ranged, o);
-    let toy_mode = if o.toys_frequentist || o.frequentist {
-        ToyMode::Frequentist
-    } else if o.toys_no_systematics {
-        ToyMode::NoSystematics
-    } else {
-        ToyMode::PriorPredictive
-    };
-    let generated = toys::generate_toys_at_pois_with_options(
+    toys::generate_toys_at_pois_with_options(
         ranged,
-        n,
+        o.toys as usize,
         &[(ranged.poi.clone(), r)],
-        toy_mode,
+        toy_mode(o, ToyMode::PriorPredictive),
         o.seed as u64,
         OtherPoisPolicy::FixAllPois,
         o.bypass_frequentist_fit,
-    )?;
-    let batch = generated
-        .into_iter()
-        .enumerate()
-        .map(|(idx, toy)| (toy, idx as i32 + 1))
-        .collect();
-    Ok(Some(batch))
+    )
+    .map(Some)
 }
 
-/// Package an Asimov dataset (`-t -1`) as a single `ToyDataset` when `--saveToys` is requested.
-fn asimov_saved_toy(model: &Model, o: &Options) -> Option<Vec<ToyDataset>> {
+/// An Asimov dataset (`-t -1`) as the saved toy of `--saveToys`, or none.
+fn asimov_saved_toy(model: &Model, o: &Options) -> Vec<ToyDataset> {
     if o.save_toys && o.toys == -1 && o.toys_file.is_none() {
-        Some(vec![ToyDataset {
-            seed: o.seed as u64,
-            index: 0,
-            n_obs: model.n_obs.clone(),
-            gobs: model.gobs.clone(),
-            bb_gobs: model.bb_gobs.clone(),
-            signal_strength: generated_signal(model, o),
-        }])
+        vec![asimov_toy(model, o, generated_signal(model, o))]
     } else {
-        None
+        Vec::new()
+    }
+}
+
+/// The dataset `model` holds as a toy.
+fn asimov_toy(model: &Model, o: &Options, signal_strength: f64) -> ToyDataset {
+    ToyDataset {
+        seed: o.seed as u64,
+        index: 0,
+        n_obs: model.n_obs.clone(),
+        gobs: model.gobs.clone(),
+        bb_gobs: model.bb_gobs.clone(),
+        signal_strength,
     }
 }
 
@@ -846,7 +863,7 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                 return Ok(model.with_data(Some(model.bin_yields(&at, true)), gobs, None));
             }
             let (mut asimov, fitted) = stats::asimov_fitted(model, r)?;
-            check_fit_quality("Asimov frequentist fit", &fitted, Some(model), false)?;
+            check_fit_quality("Asimov frequentist fit", &fitted, Some(model))?;
             for k in 0..asimov.names.len() {
                 if !asimov.pois.contains(&k) {
                     asimov.initial[k] = fitted.point[k];
@@ -877,31 +894,17 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
     preamble(&o);
-    const METHODS: [&str; 14] = [
-        "AsymptoticLimits",
-        "Significance",
-        "ProfileLikelihood",
-        "FitDiagnostics",
-        "MaxLikelihoodFit",
-        "MultiDimFit",
-        "GoodnessOfFit",
-        "HybridNew",
-        "FeldmanCousins",
-        "GenerateOnly",
-        "BayesianSimple",
-        "BayesianToyMC",
-        "MarkovChainMC",
-        "ChannelCompatibilityCheck",
-    ];
-    if !METHODS.contains(&o.method.as_str()) {
+    let Some(method) = canonical_method_name(&o.method) else {
         return Err(format!("-M {}: not supported yet", o.method));
-    }
-    let grid_only_ok = (o.method == "AsymptoticLimits"
-        && (o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty()))
-        || (o.method == "HybridNew" && (o.read_hybrid_results || !o.grid_files.is_empty()));
+    };
+    let from_grid = match method {
+        "AsymptoticLimits" => o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty(),
+        "HybridNew" => o.read_hybrid_results || !o.grid_files.is_empty(),
+        _ => false,
+    };
     // Combine's stops, in its order: a line without a datacard, the names of its minimisers, what its method does
     // not have. Then what Combine reads and this tool refuses
-    if o.card.is_empty() && !grid_only_ok {
+    if o.card.is_empty() && !from_grid {
         return Err("no datacard: combine -M <method> card.txt".into());
     }
     if let Some(said) = &o.unknown_minimizer {
@@ -924,22 +927,24 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
 
     // Pure grid interpolation runs (no datacard required)
-    if o.card.is_empty() && grid_only_ok {
-        match o.method.as_str() {
-            "AsymptoticLimits" => limits::asymptotic_from_grid(&o, None)?,
-            "HybridNew" => toys_gof::hybrid_new_from_grid(&o, None)?,
-            _ => unreachable!(),
+    if o.card.is_empty() {
+        if method == "AsymptoticLimits" {
+            limits::asymptotic_from_grid(&o, None)?;
+        } else {
+            toys_gof::hybrid_new_from_grid(&o, None)?;
         }
         return Ok(0);
     }
 
-    let mut unique_redefined = Vec::new();
-    for item in &o.redefine_signal_pois {
-        for raw in item.split(',') {
-            let name = raw.trim();
-            if !name.is_empty() && !unique_redefined.iter().any(|p| p == name) {
-                unique_redefined.push(name.to_string());
-            }
+    let mut unique_redefined: Vec<String> = Vec::new();
+    for raw in o
+        .redefine_signal_pois
+        .iter()
+        .flat_map(|item| item.split(','))
+    {
+        let name = raw.trim();
+        if !name.is_empty() && !unique_redefined.iter().any(|p| p == name) {
+            unique_redefined.push(name.to_string());
         }
     }
 
@@ -948,70 +953,52 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         input_kind,
         InputKind::Workspace | InputKind::ParametricDatacard
     ) {
-        run_wave3_combine(&o, input_kind, &unique_redefined)?;
+        run_wave3_combine(&o, method, input_kind, &unique_redefined)?;
         return Ok(0);
     }
-
-    let (card_path, snapshot, raw_card, card, model) = match input_kind {
+    let (card_path, snapshot) = resolve_snapshot_and_card(&o)?;
+    if let Some(snapshot) = &snapshot {
+        o.snapshot_loaded = true;
+        if let Some(mass) = snapshot.mass.filter(|_| !o.override_snapshot_mass) {
+            o.mass = mass as f32;
+        }
+    }
+    let (cards, model) = match input_kind {
         InputKind::BinnedJson(json_kind) => {
-            let (resolved_path, snap) = if o.snapshot_file.is_some() || !o.snapshot_name.is_empty()
-            {
-                resolve_snapshot_and_card(&o)?
-            } else {
-                (o.card.clone(), None)
-            };
-            if let Some(s) = &snap {
-                o.snapshot_loaded = true;
-                if !o.override_snapshot_mass {
-                    if let Some(sm) = s.mass {
-                        o.mass = sm as f32;
-                    }
-                }
-            }
-            let text = std::fs::read_to_string(&resolved_path)
-                .map_err(|e| format!("{resolved_path}: {e}"))?;
+            let text =
+                std::fs::read_to_string(&card_path).map_err(|e| format!("{card_path}: {e}"))?;
             let model = match json_kind {
                 BinnedJsonKind::Pyhf => {
-                    let (m, warnings) = hs3::import_pyhf_json_with_warnings(&text)?;
+                    let (model, warnings) = hs3::import_pyhf_json_with_warnings(&text)?;
                     for w in warnings {
                         eprintln!("combine: warning (pyhf import): {w}");
                     }
-                    m
+                    model
                 }
                 BinnedJsonKind::BinnedHs3 => hs3::import_model_from_hs3_json(&text)?,
             };
-            (resolved_path, snap, None, None, model)
+            (None, model)
         }
-        InputKind::Binned => {
-            let (card_path, snapshot) = resolve_snapshot_and_card(&o)?;
-            if let Some(snap) = &snapshot {
-                o.snapshot_loaded = true;
-                if !o.override_snapshot_mass {
-                    if let Some(sm) = snap.mass {
-                        o.mass = sm as f32;
-                    }
-                }
-            }
+        _ => {
             let (raw_card, card, model) =
                 load_card_with_keywords(&card_path, &mass_text(&o), &o.keyword_values)?;
-            (card_path, snapshot, Some(raw_card), Some(card), model)
+            (Some((raw_card, card)), model)
         }
-        InputKind::Workspace | InputKind::ParametricDatacard => unreachable!(),
     };
 
-    let fits = matches!(
-        o.method.as_str(),
-        "FitDiagnostics" | "MaxLikelihoodFit" | "MultiDimFit"
-    );
+    let fits = matches!(method, "FitDiagnostics" | "MultiDimFit");
     let fitted_asimov =
         o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit && o.toys_file.is_none();
-    let has_custom_model = o.physics_model.is_some()
-        || o.physics_model_file.is_some()
-        || !o.physics_options.is_empty()
-        || card.is_none();
+    // r and its range are the ones text2workspace.py makes for a card without a physics model
+    let r_of_the_card = unique_redefined.is_empty()
+        && o.physics_model.is_none()
+        && o.physics_model_file.is_none()
+        && o.physics_options.is_empty()
+        && cards.is_some()
+        && !o.snapshot_loaded;
     // Combine sets --rMin before --rMax, and RooFit takes a lower end above the upper end of the time for that upper
     // end: `--rMin 30 --rMax 40` is the range 20 to 40 (and `--rMin 20 --rMax 30` the one asked for)
-    if unique_redefined.is_empty() && !has_custom_model && !o.snapshot_loaded {
+    if r_of_the_card {
         let made = model.r_max.unwrap_or(20.0);
         if let Some(low) = o.r_min.filter(|low| *low > made) {
             return Err(format!(
@@ -1022,7 +1009,13 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     // Combine makes the dataset before the method runs, with the nuisances in the ranges they are made with; the
     // fits of FitDiagnostics and MultiDimFit then take the ranges away. The goodness of fit draws its own toys
-    let ranged = prepared(card.as_ref(), &model, &o, snapshot.as_ref(), false)?;
+    let ranged = prepared(
+        cards.as_ref().map(|(_, card)| card),
+        &model,
+        &o,
+        snapshot.as_ref(),
+        false,
+    )?;
     validate_model_bounds(&ranged)?;
     let (lo, hi) = ranged.bounds[ranged.primary_poi()];
     if lo == hi {
@@ -1034,27 +1027,15 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     }
     // r from above 0: where a scan starts. A fit of r, and a dataset, with its range away from 0 are not Combine's
     // anywhere else yet (except Wave 2/4 methods that naturally take arbitrary positive rMin).
-    let allow_pos_rmin = matches!(
-        o.method.as_str(),
-        "HybridNew"
-            | "FeldmanCousins"
-            | "GenerateOnly"
-            | "BayesianSimple"
-            | "BayesianToyMC"
-            | "MarkovChainMC"
-            | "ChannelCompatibilityCheck"
-    ) || o.signal_for_significance_given
-        || (o.method == "MultiDimFit"
-            && matches!(
-                o.algo.as_str(),
-                "grid" | "cross" | "contour2d" | "random" | "fixed" | "fromfile"
-            ));
-    if unique_redefined.is_empty()
-        && !has_custom_model
-        && !o.snapshot_loaded
-        && lo > 0.0
-        && !allow_pos_rmin
-    {
+    let allow_pos_rmin = match method {
+        "MultiDimFit" => matches!(
+            o.algo.as_str(),
+            "grid" | "cross" | "contour2d" | "random" | "fixed" | "fromfile"
+        ),
+        "AsymptoticLimits" | "Significance" | "FitDiagnostics" | "GoodnessOfFit" => false,
+        _ => true,
+    };
+    if r_of_the_card && lo > 0.0 && !allow_pos_rmin && !o.signal_for_significance_given {
         return Err(format!(
             "a range of r from above 0 ({} to {}): not supported yet, but for the grid of MultiDimFit",
             g(lo, 6),
@@ -1065,49 +1046,37 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         stranded(&ranged)?;
     }
     let toy_batch = prepare_toy_batch(&ranged, &o)?;
-    let keep_ranged = toy_batch.is_some()
-        || (matches!(
-            o.method.as_str(),
-            "GoodnessOfFit" | "GenerateOnly" | "HybridNew" | "FeldmanCousins" | "BayesianToyMC"
-        ) && o.toys_file.is_none()
-            && o.toys != -1);
-    let mut data = if keep_ranged {
+    let draws_own_toys = matches!(
+        method,
+        "GoodnessOfFit" | "GenerateOnly" | "HybridNew" | "FeldmanCousins" | "BayesianToyMC"
+    ) && o.toys_file.is_none()
+        && o.toys != -1;
+    let mut model = if toy_batch.is_some() || draws_own_toys {
         ranged
     } else {
         dataset(&ranged, &o)?
     };
-    let model = if fits {
-        apply_fit_bounds(&mut data, &o)?;
-        stranded(&data)?;
-        data
-    } else {
-        data
-    };
-    match o.method.as_str() {
-        "AsymptoticLimits" => limits::asymptotic(&model, &o, &card_path, toy_batch.as_deref())?,
-        "Significance" | "ProfileLikelihood" => {
-            limits::significance(&model, &o, &card_path, toy_batch.as_deref())?
+    if fits {
+        apply_fit_bounds(&mut model, &o)?;
+        stranded(&model)?;
+    }
+    let toys = toy_batch.as_deref();
+    match method {
+        "AsymptoticLimits" => limits::asymptotic(&model, &o, &card_path, toys)?,
+        "Significance" => limits::significance(&model, &o, &card_path, toys)?,
+        "FitDiagnostics" => {
+            let raw_card = cards.as_ref().map(|(raw, _)| raw);
+            diagnostics::fit_diagnostics(&model, raw_card, &o, &card_path, toys)?
         }
-        "FitDiagnostics" | "MaxLikelihoodFit" => diagnostics::fit_diagnostics(
-            &model,
-            raw_card.as_ref(),
-            &o,
-            &card_path,
-            toy_batch.as_deref(),
-        )?,
-        "MultiDimFit" => multidim::multidimfit(&model, &o, &card_path, toy_batch.as_deref())?,
-        "HybridNew" => toys_gof::hybrid_new(&model, &o, &card_path, toy_batch.as_deref())?,
-        "FeldmanCousins" => {
-            toys_gof::feldman_cousins(&model, &o, &card_path, toy_batch.as_deref())?
-        }
+        "MultiDimFit" => multidim::multidimfit(&model, &o, &card_path, toys)?,
+        "HybridNew" => toys_gof::hybrid_new(&model, &o, &card_path, toys)?,
+        "FeldmanCousins" => toys_gof::feldman_cousins(&model, &o, &card_path, toys)?,
         "GenerateOnly" => toys_gof::generate_only(&model, &o, &card_path)?,
-        "BayesianSimple" => wave4::bayesian_simple_method(&model, &o, &card_path)?,
-        "BayesianToyMC" => wave4::bayesian_toy_mc_method(&model, &o, &card_path)?,
-        "MarkovChainMC" => wave4::markov_chain_mc_method(&model, &o, &card_path)?,
-        "ChannelCompatibilityCheck" => {
-            wave4::channel_compatibility_check_method(&model, &o, &card_path)?
-        }
-        _ => toys_gof::goodness_of_fit(&model, &o, &card_path, toy_batch.as_deref())?,
+        "BayesianSimple" => wave4::bayesian_simple(&model, &o, &card_path)?,
+        "BayesianToyMC" => wave4::bayesian_toy_mc(&model, &o, &card_path)?,
+        "MarkovChainMC" => wave4::markov_chain_mc(&model, &o, &card_path)?,
+        "ChannelCompatibilityCheck" => wave4::channel_compatibility_check(&model, &o, &card_path)?,
+        _ => toys_gof::goodness_of_fit(&model, &o, &card_path, toys)?,
     }
     Ok(0)
 }

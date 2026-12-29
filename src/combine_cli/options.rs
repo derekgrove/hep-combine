@@ -1611,38 +1611,6 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
     }
 }
 
-/// Save a companion `hep_combine_snapshot_v1` JSON snapshot alongside `root_path` (`--saveWorkspace`).
-pub(super) fn save_workspace_snapshot(
-    root_path: &Path,
-    card_path: &str,
-    model: &Model,
-    fit_result: Option<&FitResult>,
-    label: &str,
-    mass: f64,
-) -> Result<PathBuf, String> {
-    let snap = match fit_result {
-        Some(fr) => Snapshot::capture_with_mass(model, fr, label, Some(mass)),
-        None => Snapshot::capture_state(model, label, Some(mass)),
-    };
-    let mut val = snap.to_json();
-    if let Some(obj) = val.as_object_mut() {
-        let resolved_card = std::fs::canonicalize(card_path)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| card_path.to_string());
-        obj.insert("datacard".into(), serde_json::Value::String(resolved_card));
-    }
-    let snap_path = snapshot_companion_path(root_path);
-    let text =
-        serde_json::to_string_pretty(&val).map_err(|e| format!("{}: {e}", snap_path.display()))?;
-    std::fs::write(&snap_path, text + "\n").map_err(|e| format!("{}: {e}", snap_path.display()))?;
-    println!(
-        "Saved workspace snapshot '{}' to {}",
-        snap.label,
-        snap_path.display()
-    );
-    Ok(snap_path)
-}
-
 /// Read a `hep_combine_snapshot_v1` JSON file together with its optional `"datacard"` metadata field.
 fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2631,6 +2599,48 @@ pub(super) fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
         poi = model.poi,
         v = g(v, 6)
     ))
+}
+
+/// The selectors of the comma-separated lists `exprs`; an unbalanced brace is an error where its list comes up.
+pub(super) fn selector_tokens(exprs: &[String]) -> impl Iterator<Item = Result<&str, String>> {
+    exprs
+        .iter()
+        .flat_map(|expr| match split_top_level(expr, ',') {
+            Ok(tokens) => tokens
+                .into_iter()
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(Ok)
+                .collect(),
+            Err(e) => vec![Err(e)],
+        })
+}
+
+/// The indices of the `names` that the selectors `exprs` of `flag` pick, each once, in the order picked.
+pub(super) fn select_names(
+    names: &[String],
+    exprs: &[String],
+    flag: SelectorFlag,
+) -> Result<Vec<usize>, String> {
+    let mut picked = Vec::new();
+    for token in selector_tokens(exprs) {
+        let token = token?;
+        let (hits, is_pattern) = match_wave3_names(names, token)
+            .map_err(|e| format!("{} {token}: {e}", flag.as_str()))?;
+        if !is_pattern && hits.is_empty() {
+            return Err(SelectorFlagError::UnknownParameter {
+                flag,
+                name: token.to_string(),
+            }
+            .to_string());
+        }
+        for hit in hits {
+            if !picked.contains(&hit) {
+                picked.push(hit);
+            }
+        }
+    }
+    Ok(picked)
 }
 
 /// Resolve `--trackParameters` / `--trackErrors` expressions via `selector`.

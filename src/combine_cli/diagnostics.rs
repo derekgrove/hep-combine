@@ -3,35 +3,41 @@
 //! pre/post-fit shapes, masked-channel tagging, `tree_fit_s`/`tree_fit_b`/`tree_prefit` ROOT trees,
 //! and autoMCStats runaway-minimum scanning.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Tree, WriteError};
 use rayon::prelude::*;
 
 use crate::datacard::Datacard;
 use crate::diagnostics::{
-    self, FitDiagnosticsOptions, FitEntry, NormEntry, ToyPredictions, YieldExtras, Yields,
+    self, DetailedYields, Diagnostics, FitDiagnosticsOptions, FitEntry, NormEntry,
+    ProfileDiagnosticsOptions, ToyPredictions, YieldExtras, Yields,
 };
-use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
+use crate::discrete::DiscreteModel;
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
 use crate::multidim::{self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
 use crate::parametric;
 use crate::pyfmt::g;
+use crate::robust_hesse;
 use crate::toys::ToyDataset;
 
 use super::multidim::discrete_poi_interval;
-use super::options::{save_workspace_snapshot, Options};
+use super::options::Options;
 use super::root_out::{
-    active_i_toy, append_wave3_extra_branches, data_graph, file_name, finalize_limit_tree,
-    fit_diagnostics_stem, fit_header, limit_tree, mh, th1f, wave3_fit_tree, with_header, write,
-    write_result, write_result_with_toys,
+    active_i_toy, add_branch, add_nll_branches, add_workspace_branches, data_graph,
+    fit_diagnostics_stem, fit_tree, limit_tree, th1f, wave3_fit_tree, write, write_json, FitRow,
+    LimitRow, Output, Source,
 };
-use super::wave4::{has_floating_discrete, materialize_locked};
+use super::wave4::{WorkspaceFit, WorkspaceFitter};
 use super::{
     asimov_saved_toy, check_fit_quality, combine_warn_log, effective_crossing_tol, interval_rise,
-    minuit_level, only_r_floats, r_interval_with_opts, with_r_range, ROBUST_FIT_UNFOUND,
+    minuit_level, only_r_floats, r_interval_with_opts, starting_nll, with_r_range,
+    ROBUST_FIT_UNFOUND, SIGMAS_95,
 };
+
+/// The distances below and above a best fit at which an interval ends.
+type Interval = (f64, f64);
 
 /// A nuisance parameter of Combine's trees: the model's parameter, or the Barlow-Beeston-lite parameter of a bin.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +55,34 @@ struct Nuisance {
     frozen: bool,
 }
 
+impl Nuisance {
+    fn of_param(m: &Model, k: usize, constrained: bool) -> Self {
+        Self {
+            name: m.names[k].clone(),
+            param: Param::Model(k),
+            constrained,
+            frozen: m.constant.contains(&k),
+        }
+    }
+
+    /// The Barlow-Beeston-lite parameter of bin `j`: `prop_bin<channel>_bin<i>`, `i` counting the channel's bins from 0.
+    fn of_bin(m: &Model, j: usize) -> Self {
+        let (bin, channel) = (&m.bins[j], &m.channel_of[j]);
+        let number = if bin == channel {
+            1
+        } else {
+            let suffix = bin.rsplit("__b").next();
+            suffix.and_then(|s| s.parse::<usize>().ok()).unwrap_or(1)
+        };
+        Self {
+            name: format!("prop_bin{channel}_bin{}", number - 1),
+            param: Param::Bin(j),
+            constrained: true,
+            frozen: m.bb_frozen[j].is_some(),
+        }
+    }
+}
+
 /// Whether Combine keeps the card's cell `c`: its rate is not 0 (a gmN factor on it makes it 1e-6, so it stays).
 fn live(card: &Datacard, c: usize) -> bool {
     card.rates[c] != 0.0
@@ -61,10 +95,21 @@ fn live(card: &Datacard, c: usize) -> bool {
 /// The nuisance parameters of Combine's trees, in its order: the card's systematic lines in the card's order, without
 /// those that act on no process of non-zero rate (`DatacardParser.py` drops them), rateParams not among them; then
 /// the autoMCStats parameters bin by bin, the per-process ones of a bin in the order of its processes. `card` is the
-/// card as written, `m` the model of the run.
-fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
+/// card as written, `m` the model of the run; without a card (a `pyhf` or binned HS3 workspace) the model's order.
+fn tree_nuisances(card: Option<&Datacard>, m: &Model) -> Vec<Nuisance> {
+    let bins = (0..m.bins.len()).filter(|&j| m.bb[j]);
+    let Some(card) = card else {
+        return (0..m.names.len())
+            .filter(|k| !m.pois.contains(k))
+            .map(|k| Nuisance::of_param(m, k, m.is_constrained(k)))
+            .chain(bins.map(|j| Nuisance::of_bin(m, j)))
+            .collect();
+    };
     let mut out = Vec::new();
     for name in &card.systematics {
+        let Some(k) = m.names.iter().position(|n| n == name) else {
+            continue;
+        };
         let param_line = card.params.iter().any(|p| p.name == *name);
         let ln = card.lognormals.iter().find(|l| l.name == *name);
         let shape = card.shape_systs.iter().find(|s| s.name == *name);
@@ -77,124 +122,66 @@ fn tree_nuisances(card: &Datacard, m: &Model) -> Vec<Nuisance> {
                 .iter()
                 .any(|g| g.name == *name && !g.alphas.is_empty())
             || exotic.is_some();
-        let Some(k) = m.names.iter().position(|n| n == name) else {
-            continue;
-        };
         if !effect {
             continue;
         }
         let flat = ln.is_some_and(|l| l.flat) || shape.is_some_and(|s| s.kind == "shapeU");
-        let constrained = if let Some(ex) = exotic {
-            ex.has_global_observable()
-        } else {
-            param_line || !flat
+        let constrained = match exotic {
+            Some(ex) => ex.has_global_observable(),
+            None => param_line || !flat,
         };
-        out.push(Nuisance {
-            name: name.clone(),
-            param: Param::Model(k),
-            constrained,
-            frozen: false,
-        });
+        out.push(Nuisance::of_param(m, k, constrained));
     }
     for j in 0..m.bins.len() {
         if m.bb[j] {
-            let (bin, ch) = (&m.bins[j], &m.channel_of[j]);
-            let i = if bin == ch {
-                0
-            } else {
-                bin.rsplit("__b")
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    - 1
-            };
-            out.push(Nuisance {
-                name: format!("prop_bin{ch}_bin{i}"),
-                param: Param::Bin(j),
-                constrained: true,
-                frozen: false,
-            });
+            out.push(Nuisance::of_bin(m, j));
         }
         for st in m.cell_stats.iter().filter(|st| m.cell_bin[st.cell] == j) {
-            out.push(Nuisance {
-                name: m.names[st.param].clone(),
-                param: Param::Model(st.param),
-                constrained: true,
-                frozen: false,
-            });
+            out.push(Nuisance::of_param(m, st.param, true));
         }
     }
     out
 }
 
-/// Build `tree_nuisances` from either a `Datacard` (exact Combine order) or directly from a `Model`
-/// (for imported `pyhf` / binned HS3 JSON workspaces that have no text datacard).
-fn tree_nuisances_opt(card: Option<&Datacard>, m: &Model) -> Vec<Nuisance> {
-    if let Some(c) = card {
-        return tree_nuisances(c, m);
-    }
-    let mut out = Vec::new();
-    for k in 0..m.names.len() {
-        if m.pois.contains(&k) {
-            continue;
-        }
-        let constrained = m.is_constrained(k);
-        out.push(Nuisance {
-            name: m.names[k].clone(),
-            param: Param::Model(k),
-            constrained,
-            frozen: false,
-        });
-    }
-    for j in 0..m.bins.len() {
-        if m.bb[j] {
-            let (bin, ch) = (&m.bins[j], &m.channel_of[j]);
-            let i = if bin == ch {
-                0
-            } else {
-                bin.rsplit("__b")
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    - 1
-            };
-            out.push(Nuisance {
-                name: format!("prop_bin{ch}_bin{i}"),
-                param: Param::Bin(j),
-                constrained: true,
-                frozen: false,
-            });
-        }
-    }
-    out
+/// The global observable and the value of every nuisance in a fit; `None`: a fit that did not run, whose branches
+/// Combine leaves at -999.
+type NuisanceRow = Option<Vec<(f64, f64)>>;
+
+/// The nuisances at the parameter values `point` and the Barlow-Beeston-lite values `x`.
+fn nuisance_row(nuisances: &[Nuisance], m: &Model, point: &[f64], x: &[f64]) -> NuisanceRow {
+    let values = nuisances.iter().map(|n| match n.param {
+        Param::Model(k) => (m.gobs[k], point[k]),
+        Param::Bin(j) => (m.bb_gobs[j], x[j]),
+    });
+    Some(values.collect())
 }
 
 /// The nuisance branches of a tree, as Combine lays them out: every global observable (`<name>_In`), then every
-/// nuisance that is not frozen, from the parameter values `point` and the Barlow-Beeston-lite values `x`; `None`: a
-/// fit that did not run, whose branches Combine leaves at -999.
-fn nuisance_columns(
-    nuisances: &[Nuisance],
-    m: &Model,
-    values: Option<(&[f64], &[f64])>,
-) -> Vec<(String, Column)> {
-    let mut b: Vec<(String, Column)> = Vec::new();
-    for n in nuisances.iter().filter(|n| n.constrained) {
-        let g = match (values, n.param) {
-            (None, _) => -999.0,
-            (_, Param::Model(k)) => m.gobs[k],
-            (_, Param::Bin(j)) => m.bb_gobs[j],
-        };
-        b.push((format!("{}_In", n.name), Column::F64(vec![g])));
-    }
-    for n in nuisances.iter().filter(|n| !n.frozen) {
-        let v = match (values, n.param) {
-            (None, _) => -999.0,
-            (Some((point, _)), Param::Model(k)) => point[k],
-            (Some((_, x)), Param::Bin(j)) => x[j],
-        };
-        b.push((n.name.clone(), Column::F64(vec![v])));
-    }
-    b
+/// nuisance that is not frozen.
+fn nuisance_columns(nuisances: &[Nuisance], rows: &[&NuisanceRow]) -> Vec<(String, Column)> {
+    let column = |k: usize, pick: fn(&(f64, f64)) -> f64| {
+        let values = rows
+            .iter()
+            .map(|row| row.as_ref().map_or(-999.0, |values| pick(&values[k])));
+        Column::F64(values.collect())
+    };
+    let numbered = || nuisances.iter().enumerate();
+    let observables = numbered()
+        .filter(|(_, n)| n.constrained)
+        .map(|(k, n)| (format!("{}_In", n.name), column(k, |v| v.0)));
+    let values = numbered()
+        .filter(|(_, n)| !n.frozen)
+        .map(|(k, n)| (n.name.clone(), column(k, |v| v.1)));
+    observables.chain(values).collect()
+}
+
+/// The pre-fit tree: every nuisance at its starting value. Without a nuisance Combine's has no branch, which cannot
+/// be written: the file is then without the tree.
+fn prefit_tree(nuisances: &[Nuisance], m: &Model) -> Option<Tree> {
+    let zeros = vec![0.0; m.bins.len()];
+    let row = nuisance_row(nuisances, m, &m.initial, &zeros);
+    let columns = nuisance_columns(nuisances, &[&row]);
+    (!columns.is_empty()).then(|| Tree::new("tree_prefit", columns))
 }
 
 /// The error Minuit gives a parameter it keeps in `[lo, hi]`, which Combine writes as `rErr` (the `RooRealVar`'s error
@@ -235,51 +222,170 @@ fn minuit_error(
     0.5 * (up + (at(angle - step) - value).abs())
 }
 
-/// One fit tree: the fit's status and every nuisance with its global observable.
-fn fit_tree(
-    name: &str,
-    model: &Model,
-    nuisances: &[Nuisance],
-    r: &FitResult,
-    nll0: f64,
-    poi: (f64, f64, f64, f64),
-    nll_ratio: Option<f64>,
-) -> Tree {
-    let header = fit_header(
-        &model.poi,
-        if r.converged { 0 } else { -1 },
-        poi,
-        0,
-        r.nll - nll0,
-        nll_ratio,
-    );
-    // the Barlow-Beeston parameters, at their best values for this fit
-    let (_, x) = model.expected(&r.point);
-    Tree::new(
-        name,
-        with_header(
-            header,
-            nuisance_columns(nuisances, model, Some((&r.point, &x))),
-        ),
-    )
+/// A fit of a binned model as the fit trees hold it.
+struct TreeRow {
+    fit: FitRow,
+    nuisances: NuisanceRow,
 }
 
-/// The tree of a fit that gave no result, filled as Combine fills it: status and numbadnll -1, r at its value for
-/// that fit, its errors 0, every nuisance and global observable -999. `nll_min` is -1 for a fit skipped
-/// (`--skipBOnlyFit`, `--skipSBFit`), and where the NLL ended for a fit in which nothing floats.
-fn unfitted_tree(
-    name: &str,
-    model: &Model,
-    nuisances: &[Nuisance],
+impl TreeRow {
+    fn fitted(
+        nuisances: &[Nuisance],
+        m: &Model,
+        res: &FitResult,
+        nll0: f64,
+        poi: (f64, f64, f64, f64),
+        nll_ratio: Option<f64>,
+    ) -> Self {
+        // the Barlow-Beeston parameters, at their best values for this fit
+        let (_, x) = m.expected(&res.point);
+        Self {
+            fit: FitRow::fitted(res, nll0, poi, nll_ratio),
+            nuisances: nuisance_row(nuisances, m, &res.point, &x),
+        }
+    }
+
+    /// The background-only fit `fb`, `None` when skipped. `unfitted`: nothing floats in it.
+    fn background(
+        nuisances: &[Nuisance],
+        m: &Model,
+        fb: Option<&FitResult>,
+        unfitted: bool,
+        nll0: f64,
+    ) -> Self {
+        match fb {
+            Some(fb) if !unfitted => {
+                Self::fitted(nuisances, m, fb, nll0, (0.0, 0.0, 0.0, 0.0), None)
+            }
+            _ => Self {
+                fit: FitRow::unfitted(0.0, fb.map_or(-1.0, |fb| fb.nll - nll0), None),
+                nuisances: None,
+            },
+        }
+    }
+
+    /// The signal-plus-background fit skipped.
+    fn no_signal() -> Self {
+        Self {
+            fit: FitRow::unfitted(1.0, -1.0, Some(-1.0)),
+            nuisances: None,
+        }
+    }
+}
+
+/// The fit tree of `rows`: each fit's status and every nuisance with its global observable.
+fn nuisance_fit_tree(name: &str, m: &Model, nuisances: &[Nuisance], rows: &[&TreeRow]) -> Tree {
+    let fits: Vec<&FitRow> = rows.iter().map(|row| &row.fit).collect();
+    let values: Vec<&NuisanceRow> = rows.iter().map(|row| &row.nuisances).collect();
+    fit_tree(name, &m.poi, &fits, nuisance_columns(nuisances, &values))
+}
+
+/// `nll_nll0`: the NLL of the signal-plus-background fit above the background-only fit's. With that fit skipped,
+/// Combine subtracts its unset NLL, -1.
+fn nll_ratio(nll_s: f64, nll_b: Option<f64>, nll0: f64) -> f64 {
+    match nll_b {
+        None => nll_s - nll0 + 1.0,
+        Some(nll_b) => nll_s - nll_b,
+    }
+}
+
+/// The rows of the `limit` tree: r, the ends of its 68% and 95% intervals (given as distances from r), and r with
+/// `error`.
+fn limit_rows(
     r: f64,
-    nll_min: f64,
-    nll_ratio: Option<f64>,
-) -> Tree {
-    let header = fit_header(&model.poi, -1, (r, 0.0, 0.0, 0.0), -1, nll_min, nll_ratio);
-    Tree::new(
-        name,
-        with_header(header, nuisance_columns(nuisances, model, None)),
-    )
+    (lo, hi): Interval,
+    interval_95: Option<Interval>,
+    error: f64,
+    i_toy: i32,
+) -> Vec<LimitRow> {
+    let mut rows = vec![
+        (r, 0.0, i_toy, 0.5),
+        (r - lo, 0.0, i_toy, 0.16),
+        (r + hi, 0.0, i_toy, 0.84),
+    ];
+    if let Some((lo, hi)) = interval_95 {
+        rows.push((r - lo, 0.0, i_toy, 0.025));
+        rows.push((r + hi, 0.0, i_toy, 0.975));
+    }
+    rows.push((r, error, i_toy, -1.0));
+    rows
+}
+
+/// r in a signal-plus-background fit of a binned model, as FitDiagnostics reports it.
+struct FittedSignal<'a> {
+    model: &'a Model,
+    o: &'a Options,
+    r: f64,
+    /// `rErr`: the error Minuit gives r in its range, from r's variance with what the fit holds at a bound held there,
+    /// or on a bound itself from the slope of the NLL. (`--robustHesse` gives r the error of its own covariance, on a
+    /// bound too, without Minuit's transformation.)
+    error: f64,
+    /// Whether r's intervals are the distances to the ends of its range. Combine's robust Hesse puts a fit result of
+    /// its own in the place of the fit's, and that one has no interval of r: FitDiagnostics then reports those
+    /// distances. So it does where the robust fit finds no end (`ROBUST_FIT_UNFOUND`).
+    no_interval: bool,
+}
+
+impl<'a> FittedSignal<'a> {
+    /// `sigma` is the square root of r's variance (`diagnostics::full_covariance`).
+    fn new(model: &'a Model, o: &'a Options, res: &FitResult, sigma: f64) -> Result<Self, String> {
+        let poi = model.primary_poi();
+        let r = res.point[poi];
+        let error = match res.names.iter().position(|n| *n == model.poi) {
+            None => 0.0,
+            Some(at) if o.robust_hesse => res.errors[at],
+            Some(_) => {
+                let on_bound = res.at_bound.contains(&model.poi);
+                let slope = on_bound.then(|| model.nll_and_grad(&res.point).1[poi]);
+                minuit_error(r, model.bounds[poi], sigma, slope, minuit_level(o))
+            }
+        };
+        let unfound = o.robust_fit && only_r_floats(model, o, &res.names)?;
+        Ok(Self {
+            model,
+            o,
+            r,
+            error,
+            no_interval: o.robust_hesse || unfound,
+        })
+    }
+
+    /// The distances from r to the ends of its interval: where the profile NLL has risen by `rise`, or `sigmas` errors
+    /// with `--minos none`.
+    fn interval(&self, rise: f64, sigmas: f64) -> Result<Interval, String> {
+        let (bottom, top) = self.model.bounds[self.model.primary_poi()];
+        let (below, above) = (self.r - bottom, top - self.r);
+        if self.no_interval {
+            Ok((below.max(0.0), above.max(0.0)))
+        } else if self.o.minos.eq_ignore_ascii_case("none") {
+            let error = sigmas * self.error;
+            Ok((below.min(error).max(0.0), above.min(error).max(0.0)))
+        } else {
+            r_interval_with_opts(self.model, self.r, rise, self.o)
+        }
+    }
+
+    fn interval_68(&self) -> Result<Interval, String> {
+        self.interval(interval_rise(self.o), 1.0)
+    }
+
+    fn interval_95(&self) -> Result<Interval, String> {
+        self.interval(diagnostics::delta_nll_95(), SIGMAS_95)
+    }
+
+    fn limit_rows(
+        &self,
+        interval: Interval,
+        interval_95: Option<Interval>,
+        i_toy: i32,
+    ) -> Vec<LimitRow> {
+        let error = if self.no_interval {
+            self.error
+        } else {
+            interval.1.max(interval.0).max(self.error)
+        };
+        limit_rows(self.r, interval, interval_95, error, i_toy)
+    }
 }
 
 /// A channel of the shapes directories, as Combine lays it out.
@@ -394,49 +500,43 @@ fn shape_channels(card: &Datacard, m: &Model) -> Vec<ShapeChannel> {
 fn shapes_dir(
     model: &Model,
     channels: &[ShapeChannel],
-    y: &crate::diagnostics::Yields,
+    y: &Yields,
     errors: bool,
 ) -> Result<Directory, WriteError> {
     let mut top = Directory::new();
     for ch in channels {
         let (name, w) = (&ch.name, ch.width);
-        let padded = |v: Vec<f64>, fill: f64| -> Vec<f64> {
-            (0..w).map(|k| v.get(k).copied().unwrap_or(fill)).collect()
+        let padded = |mut values: Vec<f64>, fill: f64| {
+            values.resize(w, fill);
+            values
         };
-        let per = &y.bins;
-        let value = |p: &str, j: usize| per[j].processes.iter().find(|x| x.0 == p).map(|x| x.1);
+        let process_yield = |process: &str, j: usize| {
+            let mut processes = y.bins[j].processes.iter();
+            processes.find(|p| p.0 == process).map(|p| p.1)
+        };
         // what a padded bin holds: 1e-9 of the process's rate in the channel (the errors there, about 1e-9 of the
         // rate's, are not written), and the sums of those in the totals'
-        let fill = |p: &str| {
+        let fill = |process: &str| {
             if ch.floor {
                 1e-9 * ch
                     .bins
                     .iter()
-                    .map(|&j| value(p, j).map_or(0.0, |v| v[0]))
+                    .map(|&j| process_yield(process, j).map_or(0.0, |v| v[0]))
                     .sum::<f64>()
             } else {
                 0.0
             }
         };
-        let fills = |signal: Option<bool>| {
-            ch.processes
-                .iter()
-                .filter(|q| signal.is_none_or(|s| q.1 == s))
-                .map(|q| fill(&q.0))
-                .sum::<f64>()
-        };
-        let hist = |h: &str, title: String, fill: f64, pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
-            let v: Vec<[f64; 2]> = ch
-                .bins
-                .iter()
-                .map(|&j| pick(j).unwrap_or([0.0, 0.0]))
-                .collect();
-            let values = padded(v.iter().map(|a| a[0]).collect(), fill);
-            let errs = padded(
-                v.iter().map(|a| if errors { a[1] } else { 0.0 }).collect(),
-                0.0,
-            );
-            th1f(h, &title, ch.observable, &values, &errs)
+        let hist = |h: &str, title: String, fill: f64, bins: Vec<[f64; 2]>| {
+            let values = padded(bins.iter().map(|b| b[0]).collect(), fill);
+            let sigmas = bins.iter().map(|b| if errors { b[1] } else { 0.0 });
+            th1f(
+                h,
+                &title,
+                ch.observable,
+                &values,
+                &padded(sigmas.collect(), 0.0),
+            )
         };
         let dir = top.add_directory(name, Directory::new())?;
         let counts = padded(ch.bins.iter().map(|&j| model.n_obs[j]).collect(), 0.0);
@@ -446,44 +546,34 @@ fn shapes_dir(
             &counts,
         ))?;
         for (p, _) in &ch.processes {
-            dir.add_histogram(hist(p, format!("{p} in {name}"), fill(p), &|j| value(p, j)))?;
+            let bins = ch.bins.iter();
+            let bins = bins.map(|&j| process_yield(p, j).unwrap_or([0.0, 0.0]));
+            dir.add_histogram(hist(p, format!("{p} in {name}"), fill(p), bins.collect()))?;
         }
-        // a total is the sum of its processes' histograms (`TH1::Add`), so it has the entries of them all
-        let total = |h: &str,
-                     title: String,
-                     signal: Option<bool>,
-                     pick: &dyn Fn(usize) -> Option<[f64; 2]>| {
-            let mut sum = hist(h, title, fills(signal), pick);
-            sum.entries = Some(
-                (w * ch
-                    .processes
-                    .iter()
-                    .filter(|q| signal.is_none_or(|s| q.1 == s))
-                    .count()) as f64,
-            );
-            sum
-        };
-        dir.add_histogram(total(
-            "total",
-            format!("Total signal+background in {name}"),
-            None,
-            &|j| Some(per[j].total),
-        ))?;
-        if ch.processes.iter().any(|p| p.1) {
-            dir.add_histogram(total(
-                "total_signal",
-                format!("Total signal in {name}"),
-                Some(true),
-                &|j| Some(per[j].total_signal),
-            ))?;
-        }
-        if ch.processes.iter().any(|p| !p.1) {
-            dir.add_histogram(total(
-                "total_background",
-                format!("Total background in {name}"),
-                Some(false),
-                &|j| Some(per[j].total_background),
-            ))?;
+        for (h, what, signal) in [
+            ("total", "signal+background", None),
+            ("total_signal", "signal", Some(true)),
+            ("total_background", "background", Some(false)),
+        ] {
+            let summed: Vec<&str> = ch
+                .processes
+                .iter()
+                .filter(|p| signal.is_none_or(|s| p.1 == s))
+                .map(|p| p.0.as_str())
+                .collect();
+            if summed.is_empty() {
+                continue;
+            }
+            let bins = ch.bins.iter().map(|&j| match signal {
+                None => y.bins[j].total,
+                Some(true) => y.bins[j].total_signal,
+                Some(false) => y.bins[j].total_background,
+            });
+            let fills = summed.iter().map(|p| fill(p)).sum::<f64>();
+            let mut sum = hist(h, format!("Total {what} in {name}"), fills, bins.collect());
+            // a total is the sum of its processes' histograms (`TH1::Add`), so it has the entries of them all
+            sum.entries = Some((w * summed.len()) as f64);
+            dir.add_histogram(sum)?;
         }
         // cell (a, b): the covariance of bins a and b, x fastest as the writer takes the cells (the matrix is symmetric)
         let mut cov = vec![0.0; w * w];
@@ -556,26 +646,99 @@ pub fn runaway_scan(
         .map(|f| (model.names[f.0].clone(), f.1, f.2, f.3))
 }
 
-/// Internal CLI diagnostics container so `--skipBOnlyFit` never runs `fit_b` at all.
+/// What the fits of `FitDiagnostics` give the output; `--skipBOnlyFit` never runs the background-only one.
 struct CliDiagnostics {
-    bins: Vec<String>,
-    masked_bins: Vec<bool>,
-    prefit: Yields,
+    /// `None`: nothing asked for them.
+    prefit: Option<Yields>,
     fit_b: Option<FitEntry>,
     fit_s: Option<FitEntry>,
-    r_err_95_lo: Option<f64>,
-    r_err_95_hi: Option<f64>,
+    /// The distances from r to the ends of its 95% interval.
+    interval_95: Option<Interval>,
     norm_prefit: Option<Vec<NormEntry>>,
     norm_fit_b: Option<Vec<NormEntry>>,
     norm_fit_s: Option<Vec<NormEntry>>,
     predictions_per_toy: Option<ToyPredictions>,
 }
 
+impl From<Diagnostics> for CliDiagnostics {
+    fn from(d: Diagnostics) -> Self {
+        Self {
+            prefit: Some(d.prefit),
+            fit_b: Some(d.fit_b),
+            fit_s: d.fit_s,
+            interval_95: d.r_err_95_lo.zip(d.r_err_95_hi),
+            norm_prefit: d.norm_prefit,
+            norm_fit_b: d.norm_fit_b,
+            norm_fit_s: d.norm_fit_s,
+            predictions_per_toy: d.predictions_per_toy,
+        }
+    }
+}
+
+fn yield_extras(options: &FitDiagnosticsOptions) -> YieldExtras {
+    YieldExtras {
+        norms: options.save_normalizations,
+        toy_predictions: options.save_predictions_per_toy,
+        ..YieldExtras::default()
+    }
+}
+
+/// The yields where the parameters of `model` start, at r = 1 (Combine's `preFitValue`).
+fn prefit_yields(model: &Model, options: &FitDiagnosticsOptions) -> Result<DetailedYields, String> {
+    diagnostics::yields_detailed(
+        model,
+        &model.with_value(&model.initial, &model.poi, 1.0)?,
+        &diagnostics::prior_covariance(model),
+        options.toys,
+        options.seed,
+        true,
+        1.0,
+        yield_extras(options),
+    )
+}
+
+/// The yields at the fit `res`.
+fn postfit_yields(
+    model: &Model,
+    res: &FitResult,
+    options: &FitDiagnosticsOptions,
+) -> Result<DetailedYields, String> {
+    let covariance = diagnostics::full_covariance(model, res) * options.cov_scale;
+    let extras = YieldExtras {
+        allow_nan_covariance: options.toys == 0,
+        ..yield_extras(options)
+    };
+    diagnostics::yields_detailed(
+        model,
+        &res.point,
+        &covariance,
+        options.toys,
+        options.seed,
+        false,
+        options.cov_scale,
+        extras,
+    )
+}
+
+/// `--robustHesse`: give the fit `res` the covariance of `--robustHesseLoad`, or the one computed here, which
+/// `--robustHesseSave` keeps.
+fn apply_robust_hesse(model: &Model, o: &Options, res: &mut FitResult) -> Result<(), String> {
+    if let Some(path) = &o.robust_hesse_load {
+        robust_hesse::load_robust_hesse_json(path)?.apply_to_fit(res)?;
+    } else if let Some(path) = &o.robust_hesse_save {
+        let captured = robust_hesse::apply_and_capture(model, res, &combine_warn_log)?;
+        robust_hesse::save_robust_hesse_json(&captured, path)?;
+    } else {
+        robust_hesse::apply(model, res, &combine_warn_log);
+    }
+    Ok(())
+}
+
 /// Run `FitDiagnostics` with the background-only fit completely skipped (`--skipBOnlyFit`, CLI-12).
 fn fit_diagnostics_skip_b(
     model: &Model,
     o: &Options,
-    fd_opts: &FitDiagnosticsOptions,
+    options: &FitDiagnosticsOptions,
 ) -> Result<CliDiagnostics, String> {
     if o.init_from_bonly {
         return Err("FitDiagnostics: cannot combine --skipBOnlyFit with --initFromBonly".into());
@@ -588,519 +751,276 @@ fn fit_diagnostics_skip_b(
             )
         })?;
     }
-    let need_prefit = o.save_shapes || o.save_normalizations || o.save_predictions_per_toy;
-    let extras = YieldExtras {
-        norms: fd_opts.save_normalizations,
-        process_covariances: false,
-        toy_predictions: fd_opts.save_predictions_per_toy,
-        allow_nan_covariance: false,
-        bin_totals_only: false,
-    };
-    let (prefit, norm_prefit, prefit_toys) = if need_prefit {
-        let prior = diagnostics::prior_covariance(model);
-        let detail = diagnostics::yields_detailed(
-            model,
-            &model.with_value(&model.initial, &model.poi, 1.0)?,
-            &prior,
-            fd_opts.toys,
-            fd_opts.seed,
-            true,
-            1.0,
-            extras,
-        )?;
-        (
-            detail.yields,
-            fd_opts.save_normalizations.then_some(detail.norms),
-            detail.toy_predictions,
-        )
+    let prefit = if o.save_shapes || o.save_normalizations || o.save_predictions_per_toy {
+        Some(prefit_yields(model, options)?)
     } else {
-        (
-            Yields {
-                cells: Vec::new(),
-                bins: Vec::new(),
-                total_covariance: Vec::new(),
-            },
-            None,
-            Vec::new(),
-        )
+        None
     };
-
-    let (fit_s, norm_fit_s, fit_s_toys) = if fd_opts.skip_sb {
-        (None, None, None)
+    let signal = if options.skip_sb {
+        None
     } else {
-        let mut fs = fit(model, &[], None, &combine_warn_log)?;
-        if let Some(load_path) = &o.robust_hesse_load {
-            let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
-            loaded.apply_to_fit(&mut fs)?;
-        } else if fd_opts.robust_hesse {
-            if let Some(save_path) = &o.robust_hesse_save {
-                let captured =
-                    crate::robust_hesse::apply_and_capture(model, &mut fs, &combine_warn_log)?;
-                crate::robust_hesse::save_robust_hesse_json(&captured, save_path)?;
-            } else {
-                crate::robust_hesse::apply(model, &mut fs, &combine_warn_log);
-            }
-        }
-        let cov = diagnostics::full_covariance(model, &fs) * fd_opts.cov_scale;
-        let mut fs_extras = extras;
-        fs_extras.allow_nan_covariance = fd_opts.toys == 0;
-        let detail = diagnostics::yields_detailed(
-            model,
-            &fs.point,
-            &cov,
-            fd_opts.toys,
-            fd_opts.seed,
-            false,
-            fd_opts.cov_scale,
-            fs_extras,
-        )
-        .map_err(|e| {
-            if !fs.converged {
-                let msg = format!(
-                    "FitDiagnostics (fit_s): fit did not converge ({}; EDM = {}); {e}",
-                    fs.message,
-                    g(fs.edm, 4)
-                );
-                combine_warn_log(&format!("  WARNING: {msg}"));
-                msg
-            } else {
-                format!("FitDiagnostics (fit_s): {e}")
-            }
-        })?;
-        if !detail.cov_valid {
-            fs.converged = false;
-            let reason = detail
-                .cov_warning
-                .as_deref()
-                .unwrap_or("parameter covariance is non-finite (Hessian not positive definite)");
-            combine_warn_log(&format!(
-                "  WARNING: FitDiagnostics (fit_s): yield uncertainties are undefined (NaN): {reason}"
-            ));
-        }
-        let entry = FitEntry {
-            result: fs,
-            yields: detail.yields,
-        };
-        (
-            Some(entry),
-            fd_opts.save_normalizations.then_some(detail.norms),
-            Some(detail.toy_predictions),
-        )
+        Some(signal_fit(model, o, options)?)
     };
-
-    let (r_err_95_lo, r_err_95_hi) = if let Some(fs) = &fit_s {
-        if fd_opts.do95 && fs.result.converged && !fd_opts.robust_hesse {
-            let (lo95, hi95) =
-                diagnostics::profile_poi_interval(model, &fs.result, diagnostics::delta_nll_95())?;
-            (Some(lo95), Some(hi95))
-        } else {
-            (None, None)
+    let interval_95 = match &signal {
+        Some((fs, _)) if options.do95 && fs.converged && !options.robust_hesse => {
+            let rise = diagnostics::delta_nll_95();
+            Some(diagnostics::profile_poi_interval(model, fs, rise)?)
         }
-    } else {
-        (None, None)
+        _ => None,
     };
-
-    let predictions_per_toy = fd_opts.save_predictions_per_toy.then_some(ToyPredictions {
-        prefit: prefit_toys,
-        fit_b: Vec::new(),
-        fit_s: fit_s_toys,
-    });
-
+    let (prefit, norm_prefit, prefit_toys) = match prefit {
+        Some(d) => (Some(d.yields), Some(d.norms), d.toy_predictions),
+        None => (None, None, Vec::new()),
+    };
+    let (fit_s, norm_fit_s, fit_s_toys) = match signal {
+        Some((result, d)) => {
+            let yields = d.yields;
+            let entry = FitEntry { result, yields };
+            (Some(entry), Some(d.norms), Some(d.toy_predictions))
+        }
+        None => (None, None, None),
+    };
+    let norms = options.save_normalizations;
     Ok(CliDiagnostics {
-        bins: model.bins.clone(),
-        masked_bins: model.channel_mask.clone(),
         prefit,
         fit_b: None,
         fit_s,
-        r_err_95_lo,
-        r_err_95_hi,
-        norm_prefit,
+        interval_95,
+        norm_prefit: norm_prefit.filter(|_| norms),
         norm_fit_b: None,
-        norm_fit_s,
-        predictions_per_toy,
+        norm_fit_s: norm_fit_s.filter(|_| norms),
+        predictions_per_toy: options.save_predictions_per_toy.then_some(ToyPredictions {
+            prefit: prefit_toys,
+            fit_b: Vec::new(),
+            fit_s: fit_s_toys,
+        }),
     })
 }
 
-struct ToyFitBranchData {
-    status: i32,
-    poi: (f64, f64, f64, f64),
-    numbadnll: i32,
-    nll_min: f64,
-    nll_ratio: Option<f64>,
-    point: Option<Vec<f64>>,
-    bb_x: Option<Vec<f64>>,
-}
-
-struct ToyDiagRecord {
-    i_toy: i32,
-    gobs: Vec<f64>,
-    bb_gobs: Vec<f64>,
-    fit_b: ToyFitBranchData,
-    fit_s: ToyFitBranchData,
-    limit_rows: Vec<(f64, f64, i32, f32)>,
-    best_nll_delta: f64,
-}
-
-fn build_multi_toy_fit_tree(
-    name: &str,
-    poi_name: &str,
-    nuisances: &[Nuisance],
-    records: &[ToyDiagRecord],
-    pick: impl Fn(&ToyDiagRecord) -> &ToyFitBranchData,
-    include_ratio: bool,
-) -> Tree {
-    let n = records.len();
-    let mut cols: Vec<(String, Column)> = Vec::new();
-    cols.push((
-        "iToy".into(),
-        Column::I32(records.iter().map(|r| r.i_toy).collect()),
-    ));
-    cols.push((
-        "fit_status".into(),
-        Column::I32(records.iter().map(|r| pick(r).status).collect()),
-    ));
-    cols.push((
-        poi_name.into(),
-        Column::F64(records.iter().map(|r| pick(r).poi.0).collect()),
-    ));
-    cols.push((
-        format!("{poi_name}Err"),
-        Column::F64(records.iter().map(|r| pick(r).poi.1).collect()),
-    ));
-    cols.push((
-        format!("{poi_name}LoErr"),
-        Column::F64(records.iter().map(|r| pick(r).poi.2).collect()),
-    ));
-    cols.push((
-        format!("{poi_name}HiErr"),
-        Column::F64(records.iter().map(|r| pick(r).poi.3).collect()),
-    ));
-    cols.push((
-        "numbadnll".into(),
-        Column::I32(records.iter().map(|r| pick(r).numbadnll).collect()),
-    ));
-    cols.push((
-        "nll_min".into(),
-        Column::F64(records.iter().map(|r| pick(r).nll_min).collect()),
-    ));
-    if include_ratio {
-        cols.push((
-            "nll_nll0".into(),
-            Column::F64(
-                records
-                    .iter()
-                    .map(|r| pick(r).nll_ratio.unwrap_or(-1.0))
-                    .collect(),
-            ),
+/// The signal-plus-background fit and the yields at it.
+fn signal_fit(
+    model: &Model,
+    o: &Options,
+    options: &FitDiagnosticsOptions,
+) -> Result<(FitResult, DetailedYields), String> {
+    let mut res = fit(model, &[], None, &combine_warn_log)?;
+    if options.robust_hesse || o.robust_hesse_load.is_some() {
+        apply_robust_hesse(model, o, &mut res)?;
+    }
+    let detail = postfit_yields(model, &res, options).map_err(|e| {
+        if res.converged {
+            return format!("FitDiagnostics (fit_s): {e}");
+        }
+        let msg = format!(
+            "FitDiagnostics (fit_s): fit did not converge ({}; EDM = {}); {e}",
+            res.message,
+            g(res.edm, 4)
+        );
+        combine_warn_log(&format!("  WARNING: {msg}"));
+        msg
+    })?;
+    if !detail.cov_valid {
+        res.converged = false;
+        let reason = detail
+            .cov_warning
+            .as_deref()
+            .unwrap_or("parameter covariance is non-finite (Hessian not positive definite)");
+        combine_warn_log(&format!(
+            "  WARNING: FitDiagnostics (fit_s): yield uncertainties are undefined (NaN): {reason}"
         ));
     }
+    Ok((res, detail))
+}
 
-    for nuis in nuisances.iter().filter(|nu| nu.constrained) {
-        let cname = format!("{}_In", nuis.name);
-        if cols.iter().any(|(existing, _)| existing == &cname) {
-            continue;
-        }
-        let mut vals = Vec::with_capacity(n);
-        for rec in records {
-            let d = pick(rec);
-            let v = if d.point.is_none() {
-                -999.0
-            } else {
-                match nuis.param {
-                    Param::Model(k) => rec.gobs.get(k).copied().unwrap_or(-999.0),
-                    Param::Bin(j) => rec.bb_gobs.get(j).copied().unwrap_or(-999.0),
-                }
-            };
-            vals.push(v);
-        }
-        cols.push((cname, Column::F64(vals)));
+/// The fits, yields and intervals of a single `FitDiagnostics` run.
+fn run_fits(
+    model: &Model,
+    o: &Options,
+    options: &FitDiagnosticsOptions,
+) -> Result<CliDiagnostics, String> {
+    if o.skip_b {
+        return fit_diagnostics_skip_b(model, o, options);
     }
-    for nuis in nuisances.iter().filter(|nu| !nu.frozen) {
-        if cols.iter().any(|(existing, _)| existing == &nuis.name) {
-            continue;
+    // a robust Hesse that is saved or loaded is the signal-plus-background fit's alone: the background-only fit and
+    // the pre-fit yields are those of a run without it
+    let kept = o.robust_hesse_save.is_some() || o.robust_hesse_load.is_some();
+    let base = FitDiagnosticsOptions {
+        robust_hesse: options.robust_hesse && !kept,
+        ..options.clone()
+    };
+    // Combine's `FitDiagnostics` either computes toy shape uncertainties (`--saveShapes --saveWithUncertainties`,
+    // `toys > 0`) or writes zero shape uncertainties (`errors = false`) and never writes `diagnostics.json`, so skip
+    // the native linear-mode check here.
+    let profile_options = ProfileDiagnosticsOptions {
+        base,
+        linearity_check: false,
+        ..ProfileDiagnosticsOptions::default()
+    };
+    let mut d = diagnostics::fit_diagnostics_profiled(model, &profile_options, &combine_warn_log)?;
+    if let Some(fs) = d.fit_s.as_mut().filter(|_| kept) {
+        apply_robust_hesse(model, o, &mut fs.result)?;
+        let detail = postfit_yields(model, &fs.result, options)?;
+        fs.yields = detail.yields;
+        d.norm_fit_s = options.save_normalizations.then_some(detail.norms);
+        if let Some(predictions) = d.predictions_per_toy.as_mut() {
+            predictions.fit_s = Some(detail.toy_predictions);
         }
-        let mut vals = Vec::with_capacity(n);
-        for rec in records {
-            let d = pick(rec);
-            let v = match (&d.point, &d.bb_x, nuis.param) {
-                (Some(pt), _, Param::Model(k)) => pt.get(k).copied().unwrap_or(-999.0),
-                (_, Some(x), Param::Bin(j)) => x.get(j).copied().unwrap_or(-999.0),
-                _ => -999.0,
-            };
-            vals.push(v);
-        }
-        cols.push((nuis.name.clone(), Column::F64(vals)));
     }
-    Tree::new(name, cols)
+    Ok(d.into())
+}
+
+/// The fits of one toy.
+struct FittedToy {
+    fit_b: TreeRow,
+    fit_s: TreeRow,
+    limit_rows: Vec<LimitRow>,
+    /// The NLL of the signal-plus-background fit, or else of the background-only fit, above the starting NLL.
+    nll: f64,
+}
+
+fn fit_toy(
+    toy: &ToyDataset,
+    i_toy: i32,
+    model: &Model,
+    nuisances: &[Nuisance],
+    o: &Options,
+) -> Result<FittedToy, String> {
+    let m = toy.to_model(model);
+    let nll0 = starting_nll(&m, o)?;
+    // Only `fb.nll`, `fb.point`, `fb.converged`, and `fb.names` are written to
+    // `tree_fit_b` in toy mode; `fb.covariance` and `fb.errors` are never read, so
+    // `robust_hesse::apply` is not needed here (it still runs on `fs` below for `rErr`).
+    let fb = if o.skip_b {
+        None
+    } else {
+        let background_only = diagnostics::background_only_fixed(model);
+        Some(fit(&m, &background_only, None, &crate::quiet)?)
+    };
+    let b_unfitted = match &fb {
+        Some(fb) => only_r_floats(&m, o, &fb.names)?,
+        None => false,
+    };
+    let fit_b = TreeRow::background(nuisances, &m, fb.as_ref(), b_unfitted, nll0);
+    if o.skip_sb {
+        return Ok(FittedToy {
+            fit_b,
+            fit_s: TreeRow::no_signal(),
+            limit_rows: Vec::new(),
+            nll: fb.map_or(-1.0, |fb| fb.nll - nll0),
+        });
+    }
+    let from_b = o.init_from_bonly && !o.start_from_prefit;
+    let start = fb.as_ref().filter(|_| from_b).map(|fb| &fb.point[..]);
+    let mut fs = fit(&m, &[], start, &crate::quiet)?;
+    if o.robust_hesse {
+        robust_hesse::apply(&m, &mut fs, &crate::quiet);
+    }
+    let poi = m.primary_poi();
+    let variance = diagnostics::full_covariance(&m, &fs)[(poi, poi)];
+    let sigma = if variance > 0.0 { variance.sqrt() } else { 0.0 };
+    let signal = FittedSignal::new(&m, o, &fs, sigma)?;
+    let interval = signal.interval_68()?;
+    let interval_95 = if o.do95 {
+        Some(signal.interval_95()?)
+    } else {
+        None
+    };
+    let summary = (signal.r, signal.error, interval.0, interval.1);
+    let ratio = nll_ratio(fs.nll, fb.map(|fb| fb.nll), nll0);
+    Ok(FittedToy {
+        fit_b,
+        fit_s: TreeRow::fitted(nuisances, &m, &fs, nll0, summary, Some(ratio)),
+        limit_rows: signal.limit_rows(interval, interval_95, i_toy),
+        nll: fs.nll - nll0,
+    })
 }
 
 /// Multi-toy (`-t N` / `--toysFile -t N`) `FitDiagnostics` loop reusing the shared
 /// `Arc<ModelStructure>` via `toy.to_model(&m)` overlays and writing `iToy = 1..=N` entries into
 /// `tree_fit_sb`, `tree_fit_b`, and the `limit` TTree (`CLI-14`, `CLI-22`).
 fn fit_diagnostics_toys(
-    model: &Model,
-    raw_card: Option<&Datacard>,
+    output: &Output,
+    m: &Model,
+    nuisances: &[Nuisance],
     o: &Options,
-    card_path: &str,
-    batch: &[(ToyDataset, i32)],
+    toys: &[ToyDataset],
 ) -> Result<(), String> {
-    let mut m = model.clone();
-    with_r_range(&mut m, o);
-    let mut nuisances = tree_nuisances_opt(raw_card, &m);
-    for n in &mut nuisances {
-        n.frozen = match n.param {
-            Param::Model(k) => m.constant.contains(&k),
-            Param::Bin(j) => m.bb_frozen[j].is_some(),
-        };
-    }
-    let poi_idx = m.primary_poi();
-    let minos = o.minos.to_ascii_lowercase();
-    let b_fixed = diagnostics::background_only_fixed(&m);
-    let init_from_bonly = o.init_from_bonly && !o.start_from_prefit;
-
-    let records: Vec<ToyDiagRecord> = batch
+    let fitted: Vec<FittedToy> = toys
         .par_iter()
-        .map(|(toy, i_toy)| -> Result<ToyDiagRecord, String> {
-            let toy_m = toy.to_model(&m);
-            let nll0 = if o.rtd.remove_constant_zero_point {
-                0.0
-            } else {
-                toy_m.nll_prefit(&toy_m.with_value(&toy_m.initial, &toy_m.poi, 0.0)?)
-            };
+        .enumerate()
+        .map(|(index, toy)| fit_toy(toy, index as i32 + 1, m, nuisances, o))
+        .collect::<Result<_, String>>()?;
 
-            let fb_opt = if o.skip_b {
-                None
-            } else {
-                // Only `fb.nll`, `fb.point`, `fb.converged`, and `fb.names` are written to
-                // `tree_fit_b` in toy mode; `fb.covariance` and `fb.errors` are never read, so
-                // `robust_hesse::apply` is not needed here (it still runs on `fs` below for `rErr`).
-                Some(fit(&toy_m, &b_fixed, None, &crate::quiet)?)
-            };
-            let b_unfitted = match &fb_opt {
-                Some(fb) => only_r_floats(&toy_m, o, &fb.names)?,
-                None => false,
-            };
-            let fit_b = match &fb_opt {
-                None => ToyFitBranchData {
-                    status: -1,
-                    poi: (0.0, 0.0, 0.0, 0.0),
-                    numbadnll: -1,
-                    nll_min: -1.0,
-                    nll_ratio: None,
-                    point: None,
-                    bb_x: None,
-                },
-                Some(fb) if b_unfitted => ToyFitBranchData {
-                    status: -1,
-                    poi: (0.0, 0.0, 0.0, 0.0),
-                    numbadnll: -1,
-                    nll_min: fb.nll - nll0,
-                    nll_ratio: None,
-                    point: None,
-                    bb_x: None,
-                },
-                Some(fb) => {
-                    let (_, x) = toy_m.expected(&fb.point);
-                    ToyFitBranchData {
-                        status: if fb.converged { 0 } else { -1 },
-                        poi: (0.0, 0.0, 0.0, 0.0),
-                        numbadnll: 0,
-                        nll_min: fb.nll - nll0,
-                        nll_ratio: None,
-                        point: Some(fb.point.clone()),
-                        bb_x: Some(x),
-                    }
-                }
-            };
-
-            let mut limit_rows = Vec::with_capacity(6);
-            let (fit_s, best_nll_delta) = if o.skip_sb {
-                let best_delta = fb_opt.as_ref().map_or(-1.0, |fb| fb.nll - nll0);
-                (
-                    ToyFitBranchData {
-                        status: -1,
-                        poi: (1.0, 0.0, 0.0, 0.0),
-                        numbadnll: -1,
-                        nll_min: -1.0,
-                        nll_ratio: Some(-1.0),
-                        point: None,
-                        bb_x: None,
-                    },
-                    best_delta,
-                )
-            } else {
-                let sb_start = if init_from_bonly {
-                    fb_opt.as_ref().map(|fb| fb.point.as_slice())
-                } else {
-                    None
-                };
-                let mut fs = fit(&toy_m, &[], sb_start, &crate::quiet)?;
-                if o.robust_hesse {
-                    crate::robust_hesse::apply(&toy_m, &mut fs, &crate::quiet);
-                }
-                let r_hat = fs.point[poi_idx];
-                let var = crate::diagnostics::full_covariance(&toy_m, &fs)[(poi_idx, poi_idx)];
-                let sigma = if var > 0.0 { var.sqrt() } else { 0.0 };
-                let slope = if fs.at_bound.contains(&toy_m.poi) {
-                    Some(toy_m.nll_and_grad(&fs.point).1[poi_idx])
-                } else {
-                    None
-                };
-                let r_err = match fs.names.iter().position(|n| *n == toy_m.poi) {
-                    None => 0.0,
-                    Some(at) if o.robust_hesse => fs.errors[at],
-                    Some(_) => {
-                        minuit_error(r_hat, toy_m.bounds[poi_idx], sigma, slope, minuit_level(o))
-                    }
-                };
-                let unfound = o.robust_fit && only_r_floats(&toy_m, o, &fs.names)?;
-                let (lo, hi) = if o.robust_hesse || unfound {
-                    (
-                        (r_hat - toy_m.bounds[poi_idx].0).max(0.0),
-                        (toy_m.bounds[poi_idx].1 - r_hat).max(0.0),
-                    )
-                } else if minos == "none" {
-                    (
-                        (r_hat - toy_m.bounds[poi_idx].0).min(r_err).max(0.0),
-                        (toy_m.bounds[poi_idx].1 - r_hat).min(r_err).max(0.0),
-                    )
-                } else {
-                    r_interval_with_opts(&toy_m, r_hat, interval_rise(o), o)?
-                };
-                limit_rows.push((r_hat, 0.0, *i_toy, 0.5f32));
-                limit_rows.push((r_hat - lo, 0.0, *i_toy, 0.16));
-                limit_rows.push((r_hat + hi, 0.0, *i_toy, 0.84));
-                if o.do95 {
-                    let (lo95, hi95) = if o.robust_hesse || unfound {
-                        (
-                            (r_hat - toy_m.bounds[poi_idx].0).max(0.0),
-                            (toy_m.bounds[poi_idx].1 - r_hat).max(0.0),
-                        )
-                    } else if minos == "none" {
-                        let e95 = 1.959_963_984_540_054 * r_err;
-                        (
-                            (r_hat - toy_m.bounds[poi_idx].0).min(e95).max(0.0),
-                            (toy_m.bounds[poi_idx].1 - r_hat).min(e95).max(0.0),
-                        )
-                    } else {
-                        r_interval_with_opts(&toy_m, r_hat, diagnostics::delta_nll_95(), o)?
-                    };
-                    limit_rows.push((r_hat - lo95, 0.0, *i_toy, 0.025));
-                    limit_rows.push((r_hat + hi95, 0.0, *i_toy, 0.975));
-                }
-                limit_rows.push((
-                    r_hat,
-                    if o.robust_hesse || unfound {
-                        r_err
-                    } else {
-                        hi.max(lo).max(r_err)
-                    },
-                    *i_toy,
-                    -1.0,
-                ));
-                let ratio = match &fb_opt {
-                    None => fs.nll - nll0 + 1.0,
-                    Some(fb) => fs.nll - fb.nll,
-                };
-                let (_, x) = toy_m.expected(&fs.point);
-                let best_delta = fs.nll - nll0;
-                (
-                    ToyFitBranchData {
-                        status: if fs.converged { 0 } else { -1 },
-                        poi: (r_hat, r_err, lo, hi),
-                        numbadnll: 0,
-                        nll_min: fs.nll - nll0,
-                        nll_ratio: Some(ratio),
-                        point: Some(fs.point),
-                        bb_x: Some(x),
-                    },
-                    best_delta,
-                )
-            };
-
-            Ok(ToyDiagRecord {
-                i_toy: *i_toy,
-                gobs: toy_m.gobs.clone(),
-                bb_gobs: toy_m.bb_gobs.clone(),
-                fit_b,
-                fit_s,
-                limit_rows,
-                best_nll_delta,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let tree_sb = build_multi_toy_fit_tree(
-        "tree_fit_sb",
-        &m.poi,
-        &nuisances,
-        &records,
-        |r| &r.fit_s,
-        true,
-    );
-    let tree_b = build_multi_toy_fit_tree(
-        "tree_fit_b",
-        &m.poi,
-        &nuisances,
-        &records,
-        |r| &r.fit_b,
-        false,
-    );
-    let mut trees = vec![tree_sb, tree_b];
-    let zeros = vec![0.0; m.bins.len()];
-    let prefit = nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)));
-    if !prefit.is_empty() {
-        trees.push(Tree::new("tree_prefit", prefit));
-    }
-
-    let fd_stem = fit_diagnostics_stem(o);
-    write(&PathBuf::from(format!("{fd_stem}.root")), Vec::new(), trees)?;
-
-    let mut all_rows = Vec::with_capacity(records.len() * 6);
-    let mut nll_col = Vec::with_capacity(records.len() * 6);
-    let mut r_hats = Vec::with_capacity(records.len());
-    let nll0_base = if o.rtd.remove_constant_zero_point {
-        0.0
-    } else {
-        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0)?)
+    let toys_tree = |name: &str, pick: fn(&FittedToy) -> &TreeRow| {
+        let rows: Vec<&TreeRow> = fitted.iter().map(pick).collect();
+        let mut tree = nuisance_fit_tree(name, m, nuisances, &rows);
+        let i_toy = Column::I32((1..=fitted.len() as i32).collect());
+        tree.columns.insert(0, ("iToy".into(), i_toy));
+        tree
     };
-    for rec in &records {
-        if rec.fit_s.point.is_some() && rec.fit_s.poi.0.is_finite() {
-            r_hats.push(rec.fit_s.poi.0);
-        }
-        for row in &rec.limit_rows {
-            all_rows.push(*row);
-            nll_col.push(rec.best_nll_delta as f32);
-        }
-    }
+    let mut trees = vec![
+        toys_tree("tree_fit_sb", |toy| &toy.fit_s),
+        toys_tree("tree_fit_b", |toy| &toy.fit_b),
+    ];
+    trees.extend(prefit_tree(nuisances, m));
+    let path = format!("{}.root", fit_diagnostics_stem(o));
+    write(Path::new(&path), Vec::new(), trees)?;
+
+    let r_hats: Vec<f64> = fitted
+        .iter()
+        .filter(|toy| toy.fit_s.nuisances.is_some())
+        .map(|toy| toy.fit_s.fit.poi.0)
+        .filter(|r| r.is_finite())
+        .collect();
     println!("\n --- FitDiagnostics ---");
-    if !r_hats.is_empty() {
-        let mean_r = r_hats.iter().sum::<f64>() / r_hats.len() as f64;
+    if r_hats.is_empty() {
+        println!("{} toys fitted (background-only)", fitted.len());
+    } else {
+        let mean = r_hats.iter().sum::<f64>() / r_hats.len() as f64;
         println!(
             "{} toys fitted; mean best-fit {}: {}",
-            records.len(),
+            fitted.len(),
             m.poi,
-            g(mean_r, 6)
+            g(mean, 6)
         );
-    } else {
-        println!("{} toys fitted (background-only)", records.len());
     }
-    let mut lim_tree = limit_tree(&all_rows, mh(o), o.seed);
-    if o.save_nll {
-        let n_rows = all_rows.len();
-        lim_tree.columns.push(("nll".into(), Column::F32(nll_col)));
-        lim_tree
-            .columns
-            .push(("nll0".into(), Column::F32(vec![nll0_base as f32; n_rows])));
+    let mut rows = Vec::with_capacity(6 * fitted.len());
+    let mut nlls = Vec::with_capacity(6 * fitted.len());
+    for toy in &fitted {
+        rows.extend_from_slice(&toy.limit_rows);
+        nlls.resize(rows.len(), toy.nll as f32);
     }
-    lim_tree = finalize_limit_tree(lim_tree, &m, o, None)?;
-    let root_path = file_name(o, "FitDiagnostics");
-    let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
-    write_result_with_toys(&root_path, lim_tree, &m, o, Some((&raw_toys, false)))?;
-    if o.save_workspace {
-        save_workspace_snapshot(&root_path, card_path, &m, None, &o.method, mh(o))?;
+    let mut tree = limit_tree(&rows, o);
+    add_nll_branches(&mut tree, o, nlls, starting_nll(m, o)?);
+    output.add_run_branches(&mut tree, None)?;
+    output.write_tree(tree, toys)?;
+    output.save_snapshot(None)
+}
+
+/// CLI-12: autoMCStats runaway-minimum scan, opt-in via `--runawayScan` (or `--deepest`), never run by default and
+/// never run when `--skipBOnlyFit` is requested. The start `--deepest` asks for, where there is a deeper minimum.
+fn deeper_start(m: &Model, o: &Options) -> Result<Option<Vec<f64>>, String> {
+    let asked = (o.runaway_scan || o.deepest) && !o.no_scan && !o.skip_b;
+    if !asked || !m.bb.iter().any(|&b| b) {
+        return Ok(None);
     }
-    Ok(())
+    let b_only = diagnostics::background_only_fixed(m);
+    let local = fit(m, &b_only, None, &crate::quiet)?;
+    let Some((name, value, gain, point)) = runaway_scan(m, &b_only, &local) else {
+        return Ok(None);
+    };
+    println!(
+        "WARNING: a deeper background-only minimum exists: NLL lower by {} with {name} near {}.",
+        g(gain, 5),
+        g(value, 3)
+    );
+    println!(
+        "         With autoMCStats a process's MC error grows with its rate, so an inflated process can absorb the data."
+    );
+    println!(
+        "         This fit stays in the minimum it reaches from the start; Combine's fit may reach either. See --deepest."
+    );
+    Ok(o.deepest.then_some(point))
 }
 
 /// Binned `FitDiagnostics` / `MaxLikelihoodFit` CLI entry point (single dataset, `-t -1`,
@@ -1110,194 +1030,50 @@ pub(super) fn fit_diagnostics(
     raw_card: Option<&Datacard>,
     o: &Options,
     card_path: &str,
-    toy_batch: Option<&[(ToyDataset, i32)]>,
+    toys: Option<&[ToyDataset]>,
 ) -> Result<(), String> {
-    if let Some(batch) = toy_batch {
-        return fit_diagnostics_toys(model, raw_card, o, card_path, batch);
+    let m = with_r_range(model);
+    let nuisances = tree_nuisances(raw_card, &m);
+    let mut output = Output::new("FitDiagnostics", Source::Binned(&m, card_path), o);
+    output.label = &o.method;
+    if let Some(toys) = toys {
+        return fit_diagnostics_toys(&output, &m, &nuisances, o, toys);
     }
-    let mut m = model.clone();
-    with_r_range(&mut m, o);
-    let toys = if (o.save_shapes && o.with_uncertainties) || o.save_predictions_per_toy {
-        o.shape_toys
-    } else {
-        0
-    };
-    // CLI-12: autoMCStats runaway-minimum scan is opt-in via `--runawayScan` (or `--deepest`),
-    // never run by default and never run when `--skipBOnlyFit` is requested.
-    let mut deep_start = None;
-    if (o.runaway_scan || o.deepest) && !o.no_scan && !o.skip_b && m.bb.iter().any(|&b| b) {
-        let b_only = diagnostics::background_only_fixed(&m);
-        let local = fit(&m, &b_only, None, &crate::quiet)?;
-        if let Some((name, value, gain, point)) = runaway_scan(&m, &b_only, &local) {
-            println!(
-                "WARNING: a deeper background-only minimum exists: NLL lower by {} with {name} near {}.",
-                g(gain, 5),
-                g(value, 3)
-            );
-            println!(
-                "         With autoMCStats a process's MC error grows with its rate, so an inflated process can absorb the data."
-            );
-            println!(
-                "         This fit stays in the minimum it reaches from the start; Combine's fit may reach either. See --deepest."
-            );
-            if o.deepest {
-                deep_start = Some(point);
-            }
-        }
-    }
-    let nominal_model = m.clone();
-    if let Some(p) = deep_start {
-        m.initial = p;
-    }
-    // (Minuit's covariance, from which Combine draws the uncertainties of the yields, is the fit's times twice
-    // Minuit's error level; the covariance of the robust Hesse is its own)
-    let drawn = if o.robust_hesse {
-        1.0
-    } else {
-        2.0 * minuit_level(o)
-    };
-    let fd_opts = FitDiagnosticsOptions {
-        toys,
+    let options = FitDiagnosticsOptions {
+        toys: if (o.save_shapes && o.with_uncertainties) || o.save_predictions_per_toy {
+            o.shape_toys
+        } else {
+            0
+        },
         seed: o.seed as u64,
         skip_sb: o.skip_sb,
         robust_hesse: o.robust_hesse,
-        cov_scale: drawn,
+        // (Minuit's covariance, from which Combine draws the uncertainties of the yields, is the fit's times twice
+        // Minuit's error level; the covariance of the robust Hesse is its own)
+        cov_scale: if o.robust_hesse {
+            1.0
+        } else {
+            2.0 * minuit_level(o)
+        },
         do95: o.do95,
         save_normalizations: o.save_normalizations,
         save_predictions_per_toy: o.save_predictions_per_toy,
         init_from_bonly: o.init_from_bonly && !o.start_from_prefit,
     };
-    let mut diag = if o.skip_b {
-        fit_diagnostics_skip_b(&m, o, &fd_opts)?
-    } else if o.robust_hesse_save.is_some() || o.robust_hesse_load.is_some() {
-        // When --robustHesseSave / --robustHesseLoad is active, apply load/save on fit_s directly
-        // while keeping normal fit_b and prefit yields identical.
-        let mut opts_no_rh = fd_opts.clone();
-        opts_no_rh.robust_hesse = false;
-        let mut d = diagnostics::fit_diagnostics_profiled(
-            &m,
-            &diagnostics::ProfileDiagnosticsOptions {
-                base: opts_no_rh,
-                linearity_check: false,
-                ..diagnostics::ProfileDiagnosticsOptions::default()
-            },
-            &combine_warn_log,
-        )?;
-        if let Some(fs) = d.fit_s.as_mut() {
-            if let Some(load_path) = &o.robust_hesse_load {
-                let loaded = crate::robust_hesse::load_robust_hesse_json(load_path)?;
-                loaded.apply_to_fit(&mut fs.result)?;
-            } else if let Some(save_path) = &o.robust_hesse_save {
-                let captured =
-                    crate::robust_hesse::apply_and_capture(&m, &mut fs.result, &combine_warn_log)?;
-                crate::robust_hesse::save_robust_hesse_json(&captured, save_path)?;
-            }
-            let cov = diagnostics::full_covariance(&m, &fs.result) * fd_opts.cov_scale;
-            let extras = YieldExtras {
-                norms: fd_opts.save_normalizations,
-                process_covariances: true,
-                toy_predictions: fd_opts.save_predictions_per_toy,
-                allow_nan_covariance: fd_opts.toys == 0,
-                bin_totals_only: false,
-            };
-            let detail = diagnostics::yields_detailed(
-                &m,
-                &fs.result.point,
-                &cov,
-                fd_opts.toys,
-                fd_opts.seed,
-                false,
-                fd_opts.cov_scale,
-                extras,
-            )?;
-            fs.yields = detail.yields;
-            d.norm_fit_s = fd_opts.save_normalizations.then_some(detail.norms);
-            if let Some(tp) = d.predictions_per_toy.as_mut() {
-                tp.fit_s = Some(detail.toy_predictions);
-            }
-        }
-        CliDiagnostics {
-            bins: d.bins,
-            masked_bins: d.masked_bins,
-            prefit: d.prefit,
-            fit_b: Some(d.fit_b),
-            fit_s: d.fit_s,
-            r_err_95_lo: d.r_err_95_lo,
-            r_err_95_hi: d.r_err_95_hi,
-            norm_prefit: d.norm_prefit,
-            norm_fit_b: d.norm_fit_b,
-            norm_fit_s: d.norm_fit_s,
-            predictions_per_toy: d.predictions_per_toy,
-        }
-    } else {
-        // Combine's `FitDiagnostics` either computes toy shape uncertainties (`--saveShapes
-        // --saveWithUncertainties`, `toys > 0`) or writes zero shape uncertainties (`errors = false`)
-        // and never writes `diagnostics.json`, so skip the native linear-mode check here.
-        let d = diagnostics::fit_diagnostics_profiled(
-            &m,
-            &diagnostics::ProfileDiagnosticsOptions {
-                base: fd_opts.clone(),
-                linearity_check: false,
-                ..diagnostics::ProfileDiagnosticsOptions::default()
-            },
-            &combine_warn_log,
-        )?;
-        CliDiagnostics {
-            bins: d.bins,
-            masked_bins: d.masked_bins,
-            prefit: d.prefit,
-            fit_b: Some(d.fit_b),
-            fit_s: d.fit_s,
-            r_err_95_lo: d.r_err_95_lo,
-            r_err_95_hi: d.r_err_95_hi,
-            norm_prefit: d.norm_prefit,
-            norm_fit_b: d.norm_fit_b,
-            norm_fit_s: d.norm_fit_s,
-            predictions_per_toy: d.predictions_per_toy,
+    let diag = match deeper_start(&m, o)? {
+        None => run_fits(&m, o, &options)?,
+        Some(point) => {
+            let mut deeper = m.clone();
+            deeper.initial = point;
+            let mut diag = run_fits(&deeper, o, &options)?;
+            // pre-fit means the card's nominal point, wherever the fit started
+            let nominal = prefit_yields(&m, &options)?;
+            diag.prefit = Some(nominal.yields);
+            diag.norm_prefit = o.save_normalizations.then_some(nominal.norms);
+            diag
         }
     };
-    if o.deepest && !o.skip_b {
-        // pre-fit means the card's nominal point, wherever the fit started
-        let pre_extras = YieldExtras {
-            norms: o.save_normalizations,
-            process_covariances: false,
-            toy_predictions: false,
-            allow_nan_covariance: false,
-            bin_totals_only: false,
-        };
-        let prior = diagnostics::prior_covariance(&nominal_model);
-        let pre = diagnostics::yields_detailed(
-            &nominal_model,
-            &nominal_model.with_value(&nominal_model.initial, &nominal_model.poi, 1.0)?,
-            &prior,
-            fd_opts.toys,
-            fd_opts.seed,
-            true,
-            1.0,
-            pre_extras,
-        )?;
-        diag.prefit = pre.yields;
-        if o.save_normalizations {
-            diag.norm_prefit = Some(pre.norms);
-        }
-    }
-    let m = nominal_model;
-    let mut nuisances = tree_nuisances_opt(raw_card, &m);
-    // Combine makes its pre-fit shapes when the card has a constrained nuisance, held or not
-    let has_prefit = nuisances.iter().any(|n| n.constrained);
-    for n in &mut nuisances {
-        n.frozen = match n.param {
-            Param::Model(k) => m.constant.contains(&k),
-            Param::Bin(j) => m.bb_frozen[j].is_some(),
-        };
-    }
-    // nll_min is measured from where the run starts: the values of --setParameters, r = 0
-    // (or 0.0 when `--X-rtd REMOVE_CONSTANT_ZERO_POINT=1` is set).
-    let nll0 = if o.rtd.remove_constant_zero_point {
-        0.0
-    } else {
-        m.nll_prefit(&m.with_value(&m.initial, &m.poi, 0.0)?)
-    };
+    let nll0 = starting_nll(&m, o)?;
     let fb = diag.fit_b.as_ref().map(|f| &f.result);
     // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics
     // parameters are not the minimiser's, unless Combine is told to minimise them itself) is no fit to Combine's
@@ -1306,241 +1082,58 @@ pub(super) fn fit_diagnostics(
         Some(fb) => only_r_floats(&m, o, &fb.names)?,
         None => false,
     };
-    if let Some(fb) = fb {
-        if !b_unfitted {
-            check_fit_quality("FitDiagnostics (fit_b)", fb, Some(&m), false)?;
-        }
+    if let Some(fb) = fb.filter(|_| !b_unfitted) {
+        check_fit_quality("FitDiagnostics (fit_b)", fb, Some(&m))?;
     }
     if let Some(fs) = &diag.fit_s {
-        check_fit_quality("FitDiagnostics (fit_s)", &fs.result, Some(&m), false)?;
+        check_fit_quality("FitDiagnostics (fit_s)", &fs.result, Some(&m))?;
     }
-    let mut trees = vec![match fb {
-        None => unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, -1.0, None),
-        Some(fb) if b_unfitted => {
-            unfitted_tree("tree_fit_b", &m, &nuisances, 0.0, fb.nll - nll0, None)
-        }
-        Some(fb) => fit_tree(
-            "tree_fit_b",
-            &m,
-            &nuisances,
-            fb,
-            nll0,
-            (0.0, 0.0, 0.0, 0.0),
-            None,
-        ),
-    }];
     println!("\n --- FitDiagnostics ---");
-    if diag.masked_bins.iter().any(|&masked| masked) {
-        let masked_list: Vec<String> = diag
+    if m.channel_mask.iter().any(|&masked| masked) {
+        let masked: Vec<String> = m
             .bins
             .iter()
-            .enumerate()
-            .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
-            .map(|(_, name)| format!("[MASKED] {name}"))
+            .zip(&m.channel_mask)
+            .filter(|(_, &masked)| masked)
+            .map(|(name, _)| format!("[MASKED] {name}"))
             .collect();
         println!(
             "Masked bins (excluded from fit and chi2): {}",
-            masked_list.join(", ")
+            masked.join(", ")
         );
     }
-    let toy = active_i_toy(o);
     let mut rows = Vec::new();
-    let poi_idx = m.primary_poi();
-    if let Some(fs) = &diag.fit_s {
-        let r_hat = fs.result.point[poi_idx];
-        // rErr: the error Minuit gives r in its range, from r's variance with what the fit holds at a bound held
-        // there, or on a bound itself from the slope of the NLL
-        let sigma = crate::diagnostics::full_covariance(&m, &fs.result)[(poi_idx, poi_idx)].sqrt();
-        let slope = if fs.result.at_bound.contains(&m.poi) {
-            Some(m.nll_and_grad(&fs.result.point).1[poi_idx])
-        } else {
-            None
-        };
-        // (--robustHesse gives r the error of its own covariance, on a bound too, without Minuit's transformation)
-        let r_err = match fs.result.names.iter().position(|n| *n == m.poi) {
-            None => 0.0,
-            Some(at) if o.robust_hesse => fs.result.errors[at],
-            Some(_) => minuit_error(r_hat, m.bounds[poi_idx], sigma, slope, minuit_level(o)),
-        };
-        // Combine's robust Hesse puts a fit result of its own in the place of the fit's, and that one has no
-        // interval of r: FitDiagnostics then reports the distances to the ends of r's range. So it does where the
-        // robust fit finds no end (`ROBUST_FIT_UNFOUND`)
-        let unfound = o.robust_fit && only_r_floats(&m, o, &fs.result.names)?;
-        let minos = o.minos.to_ascii_lowercase();
-        let (lo, hi) = if o.robust_hesse {
-            eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
-            (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
-        } else if unfound {
-            eprintln!("{ROBUST_FIT_UNFOUND}");
-            (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
-        } else if minos == "none" {
-            (
-                (r_hat - m.bounds[poi_idx].0).min(r_err).max(0.0),
-                (m.bounds[poi_idx].1 - r_hat).min(r_err).max(0.0),
-            )
-        } else {
-            r_interval_with_opts(&m, r_hat, interval_rise(o), o)?
-        };
-        println!(
-            "Best fit {}: {}  {}/+{}  (68% CL)",
-            m.poi,
-            g(r_hat, 6),
-            g(-lo, 6),
-            g(hi, 6)
-        );
-        if minos == "all" && !o.robust_hesse && !unfound {
-            let floating_nuis: Vec<String> = (0..m.names.len())
-                .filter(|&k| !m.pois.contains(&k) && !m.constant.contains(&k))
-                .map(|k| m.names[k].clone())
-                .collect();
-            if !floating_nuis.is_empty() {
-                let minos_opts = MultiDimOptions {
-                    algo: MultiDimAlgo::Singles,
-                    parameters: floating_nuis,
-                    float_other_pois: true,
-                    robust_fit: o.robust_fit,
-                    combine_exact_68: o.no_analytic,
-                    tolerance: effective_crossing_tol(o),
-                    ..MultiDimOptions::default()
-                };
-                if let Ok(minos_res) = multidim::multi_dim_fit(&m, &minos_opts, &crate::quiet) {
-                    println!("MINOS nuisance 68% intervals:");
-                    for iv in &minos_res.singles_intervals {
-                        println!(
-                            "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (68% MINOS)",
-                            iv.name, iv.best, -iv.err_lo_68, iv.err_hi_68
-                        );
-                    }
-                }
-            }
+    let row_s = match &diag.fit_s {
+        Some(fs) => {
+            let fs = &fs.result;
+            let poi = m.primary_poi();
+            let sigma = diagnostics::full_covariance(&m, fs)[(poi, poi)].sqrt();
+            let signal = FittedSignal::new(&m, o, fs, sigma)?;
+            let (interval, interval_95) = report_signal(&signal, diag.interval_95)?;
+            rows = signal.limit_rows(interval, interval_95, active_i_toy(o));
+            let summary = (signal.r, signal.error, interval.0, interval.1);
+            let ratio = nll_ratio(fs.nll, fb.map(|fb| fb.nll), nll0);
+            TreeRow::fitted(&nuisances, &m, fs, nll0, summary, Some(ratio))
         }
-        let bounds_95 = if o.do95 {
-            let (lo95, hi95) = if o.robust_hesse || unfound {
-                (r_hat - m.bounds[poi_idx].0, m.bounds[poi_idx].1 - r_hat)
-            } else if minos == "none" {
-                let e95 = 1.959_963_984_540_054 * r_err;
-                (
-                    (r_hat - m.bounds[poi_idx].0).min(e95).max(0.0),
-                    (m.bounds[poi_idx].1 - r_hat).min(e95).max(0.0),
-                )
-            } else if let (Some(a), Some(b)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
-                (a, b)
-            } else {
-                r_interval_with_opts(&m, r_hat, diagnostics::delta_nll_95(), o)?
-            };
-            println!(
-                "Best fit {}: {}  {}/+{}  (95% CL)",
-                m.poi,
-                g(r_hat, 6),
-                g(-lo95, 6),
-                g(hi95, 6)
-            );
-            Some((lo95, hi95))
-        } else {
-            None
-        };
-        // with the background-only fit skipped, Combine subtracts its unset NLL, -1
-        let ratio = match fb {
-            None => fs.result.nll - nll0 + 1.0,
-            Some(fb) => fs.result.nll - fb.nll,
-        };
-        trees.push(fit_tree(
-            "tree_fit_sb",
-            &m,
-            &nuisances,
-            &fs.result,
-            nll0,
-            (r_hat, r_err, lo, hi),
-            Some(ratio),
-        ));
-        rows.push((r_hat, 0.0, toy, 0.5f32));
-        rows.push((r_hat - lo, 0.0, toy, 0.16));
-        rows.push((r_hat + hi, 0.0, toy, 0.84));
-        if let Some((lo95, hi95)) = bounds_95 {
-            rows.push((r_hat - lo95, 0.0, toy, 0.025));
-            rows.push((r_hat + hi95, 0.0, toy, 0.975));
+        None => {
+            println!("Done with the background-only fit ({} = 0)", m.poi);
+            TreeRow::no_signal()
         }
-        rows.push((
-            r_hat,
-            if o.robust_hesse || unfound {
-                r_err
-            } else {
-                hi.max(lo).max(r_err)
-            },
-            toy,
-            -1.0,
-        ));
-    } else {
-        println!("Done with the background-only fit ({} = 0)", m.poi);
-        trees.push(unfitted_tree(
-            "tree_fit_sb",
-            &m,
-            &nuisances,
-            1.0,
-            -1.0,
-            Some(-1.0),
-        ));
-    }
-    let fd_stem = fit_diagnostics_stem(o);
-    if o.save_normalizations {
-        let norms_path = PathBuf::from(format!("{fd_stem}.norms.json"));
-        let to_obj = |entries: &[diagnostics::NormEntry]| {
-            let mut map = serde_json::Map::new();
-            for e in entries {
-                map.insert(format!("{}/{}", e.channel, e.process), e.to_json());
-            }
-            serde_json::Value::Object(map)
-        };
-        let mut root_obj = serde_json::Map::new();
-        if let Some(np) = &diag.norm_prefit {
-            root_obj.insert("norm_prefit".into(), to_obj(np));
-        }
-        if let Some(nb) = &diag.norm_fit_b {
-            root_obj.insert("norm_fit_b".into(), to_obj(nb));
-        }
-        if let Some(ns) = &diag.norm_fit_s {
-            root_obj.insert("norm_fit_s".into(), to_obj(ns));
-        }
-        let text = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
-            .map_err(|e| format!("{}: {e}", norms_path.display()))?;
-        std::fs::write(&norms_path, text + "\n")
-            .map_err(|e| format!("{}: {e}", norms_path.display()))?;
-        eprintln!(
-            "combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation); wrote JSON summary to {}",
-            norms_path.display()
-        );
-    }
-    if o.save_predictions_per_toy {
-        if let Some(preds) = &diag.predictions_per_toy {
-            let preds_path = PathBuf::from(format!("{fd_stem}.predictions_per_toy.json"));
-            let text = serde_json::to_string_pretty(&preds.to_json())
-                .map_err(|e| format!("{}: {e}", preds_path.display()))?;
-            std::fs::write(&preds_path, text + "\n")
-                .map_err(|e| format!("{}: {e}", preds_path.display()))?;
-            let n_toy_preds = if !preds.fit_b.is_empty() {
-                preds.fit_b.len()
-            } else if let Some(fs) = &preds.fit_s {
-                fs.len()
-            } else {
-                preds.prefit.len()
-            };
-            println!(
-                "Saved per-toy predictions ({n_toy_preds} toys) to {}",
-                preds_path.display()
-            );
-        }
-    }
-    // the pre-fit tree: every nuisance at its starting value. Without a nuisance Combine's has no branch, which
-    // cannot be written: the file is then without the tree
-    let zeros = vec![0.0; m.bins.len()];
-    let prefit = nuisance_columns(&nuisances, &m, Some((&m.initial, &zeros)));
-    if prefit.is_empty() {
-        eprintln!(
+    };
+    let row_b = TreeRow::background(&nuisances, &m, fb, b_unfitted, nll0);
+    // Combine's order: the directories, then the trees, the s+b fit's first
+    let mut trees = vec![
+        nuisance_fit_tree("tree_fit_sb", &m, &nuisances, &[&row_s]),
+        nuisance_fit_tree("tree_fit_b", &m, &nuisances, &[&row_b]),
+    ];
+    let stem = fit_diagnostics_stem(o);
+    save_norms_and_predictions(&diag, o, &stem)?;
+    match prefit_tree(&nuisances, &m) {
+        Some(tree) => trees.push(tree),
+        None => eprintln!(
             "{}: no nuisance parameter: Combine's tree_prefit has no branch then, and is not written",
             o.card
-        );
-    } else {
-        trees.push(Tree::new("tree_prefit", prefit));
+        ),
     }
     let mut dirs = Vec::new();
     if o.save_shapes {
@@ -1551,354 +1144,332 @@ pub(super) fn fit_diagnostics(
                 o.card
             );
         }
-        if has_prefit {
-            dirs.push((
-                "shapes_prefit",
-                shapes_dir(&m, &channels, &diag.prefit, o.with_uncertainties),
-            ));
-        }
-        if let Some(fb_entry) = &diag.fit_b {
-            if !b_unfitted {
+        // Combine makes its pre-fit shapes when the card has a constrained nuisance, held or not
+        let has_prefit = nuisances.iter().any(|n| n.constrained);
+        let fit_b = diag.fit_b.as_ref().filter(|_| !b_unfitted);
+        for (name, yields) in [
+            ("shapes_prefit", diag.prefit.as_ref().filter(|_| has_prefit)),
+            ("shapes_fit_b", fit_b.map(|f| &f.yields)),
+            ("shapes_fit_s", diag.fit_s.as_ref().map(|f| &f.yields)),
+        ] {
+            if let Some(yields) = yields {
                 dirs.push((
-                    "shapes_fit_b",
-                    shapes_dir(&m, &channels, &fb_entry.yields, o.with_uncertainties),
+                    name,
+                    shapes_dir(&m, &channels, yields, o.with_uncertainties),
                 ));
             }
         }
-        if let Some(fs) = &diag.fit_s {
-            dirs.push((
-                "shapes_fit_s",
-                shapes_dir(&m, &channels, &fs.yields, o.with_uncertainties),
-            ));
+    }
+    write(Path::new(&format!("{stem}.root")), dirs, trees)?;
+
+    let best_fit = diag.fit_s.as_ref().map(|f| &f.result).or(fb);
+    let nll = best_fit.map_or(-1.0, |f| f.nll - nll0);
+    let mut tree = limit_tree(&rows, o);
+    add_nll_branches(&mut tree, o, vec![nll as f32; rows.len()], nll0);
+    output.add_run_branches(&mut tree, best_fit)?;
+    output.write_tree(tree, &asimov_saved_toy(&m, o))?;
+    output.save_snapshot(best_fit)
+}
+
+fn print_best_fit(poi: &str, r: f64, (lo, hi): Interval, level: &str) {
+    println!(
+        "Best fit {poi}: {}  {}/+{}  ({level} CL)",
+        g(r, 6),
+        g(-lo, 6),
+        g(hi, 6)
+    );
+}
+
+/// Print r and its 68% and, with `--do95`, 95% intervals, and return the intervals. `interval_95` is the latter, where
+/// the fit has it.
+fn report_signal(
+    signal: &FittedSignal,
+    interval_95: Option<Interval>,
+) -> Result<(Interval, Option<Interval>), String> {
+    let (m, o) = (signal.model, signal.o);
+    if o.robust_hesse {
+        eprintln!("combine: --robustHesse: r's interval is the distance to each end of its range, as Combine's is then (its robust Hesse result has no interval); run without --robustHesse for the 68% interval");
+    } else if signal.no_interval {
+        eprintln!("{ROBUST_FIT_UNFOUND}");
+    }
+    let interval = signal.interval_68()?;
+    print_best_fit(&m.poi, signal.r, interval, "68%");
+    if o.minos.eq_ignore_ascii_case("all") && !signal.no_interval {
+        print_nuisance_intervals(m, o);
+    }
+    if !o.do95 {
+        return Ok((interval, None));
+    }
+    let profiled = !signal.no_interval && !o.minos.eq_ignore_ascii_case("none");
+    let interval_95 = match interval_95.filter(|_| profiled) {
+        Some(found) => found,
+        None => signal.interval_95()?,
+    };
+    print_best_fit(&m.poi, signal.r, interval_95, "95%");
+    Ok((interval, Some(interval_95)))
+}
+
+/// `--minos all`: print the 68% interval of every floating nuisance.
+fn print_nuisance_intervals(m: &Model, o: &Options) {
+    let floating: Vec<String> = (0..m.names.len())
+        .filter(|k| !m.pois.contains(k) && !m.constant.contains(k))
+        .map(|k| m.names[k].clone())
+        .collect();
+    if floating.is_empty() {
+        return;
+    }
+    let options = MultiDimOptions {
+        algo: MultiDimAlgo::Singles,
+        parameters: floating,
+        float_other_pois: true,
+        robust_fit: o.robust_fit,
+        combine_exact_68: o.no_analytic,
+        tolerance: effective_crossing_tol(o),
+        ..MultiDimOptions::default()
+    };
+    if let Ok(res) = multidim::multi_dim_fit(m, &options, &crate::quiet) {
+        println!("MINOS nuisance 68% intervals:");
+        for iv in &res.singles_intervals {
+            println!(
+                "   {} :  {:+8.3}   {:+6.3}/{:+6.3} (68% MINOS)",
+                iv.name, iv.best, -iv.err_lo_68, iv.err_hi_68
+            );
         }
     }
-    // Combine's order: the directories, then the trees, the s+b fit's first
-    trees.swap(0, 1);
-    write(&PathBuf::from(format!("{fd_stem}.root")), dirs, trees)?;
-    let best_fit_ref = diag.fit_s.as_ref().map(|f| &f.result).or(fb);
-    let mut lim_tree = limit_tree(&rows, mh(o), o.seed);
-    if o.save_nll {
-        let n_rows = rows.len();
-        let best_nll_delta = best_fit_ref.map_or(-1.0, |f| f.nll - nll0);
-        lim_tree.columns.push((
-            "nll".into(),
-            Column::F32(vec![best_nll_delta as f32; n_rows]),
-        ));
-        lim_tree
-            .columns
-            .push(("nll0".into(), Column::F32(vec![nll0 as f32; n_rows])));
+}
+
+/// Write the JSON companions of the `<stem>.root` file: `--saveNormalizations` and `--savePredictionsPerToy`.
+fn save_norms_and_predictions(
+    diag: &CliDiagnostics,
+    o: &Options,
+    stem: &str,
+) -> Result<(), String> {
+    if o.save_normalizations {
+        let path = PathBuf::from(format!("{stem}.norms.json"));
+        let mut sets = serde_json::Map::new();
+        for (name, norms) in [
+            ("norm_prefit", &diag.norm_prefit),
+            ("norm_fit_b", &diag.norm_fit_b),
+            ("norm_fit_s", &diag.norm_fit_s),
+        ] {
+            if let Some(norms) = norms {
+                let entries = norms
+                    .iter()
+                    .map(|e| (format!("{}/{}", e.channel, e.process), e.to_json()));
+                sets.insert(name.into(), serde_json::Value::Object(entries.collect()));
+            }
+        }
+        write_json(&path, &serde_json::Value::Object(sets))?;
+        eprintln!(
+            "combine: --saveNormalizations: the norm_prefit, norm_fit_b and norm_fit_s sets are RooFit objects and are not written (--saveShapes writes each process's histogram, whose integral is its normalisation); wrote JSON summary to {}",
+            path.display()
+        );
     }
-    lim_tree = finalize_limit_tree(lim_tree, &m, o, best_fit_ref)?;
-    let root_path = file_name(o, "FitDiagnostics");
-    let asimov_toys = asimov_saved_toy(&m, o);
-    write_result_with_toys(
-        &root_path,
-        lim_tree,
-        &m,
-        o,
-        asimov_toys.as_deref().map(|ts| (ts, true)),
-    )?;
-    if o.save_workspace {
-        save_workspace_snapshot(&root_path, card_path, &m, best_fit_ref, &o.method, mh(o))?;
+    if let Some(predictions) = &diag.predictions_per_toy {
+        let path = PathBuf::from(format!("{stem}.predictions_per_toy.json"));
+        write_json(&path, &predictions.to_json())?;
+        let n_toys = if !predictions.fit_b.is_empty() {
+            predictions.fit_b.len()
+        } else if let Some(fit_s) = &predictions.fit_s {
+            fit_s.len()
+        } else {
+            predictions.prefit.len()
+        };
+        println!(
+            "Saved per-toy predictions ({n_toys} toys) to {}",
+            path.display()
+        );
     }
     Ok(())
 }
 
+/// r in a signal-plus-background fit of a workspace.
+struct WorkspaceSignal {
+    r: f64,
+    error: f64,
+    /// The distances from r to the ends of its 68% interval.
+    interval: Interval,
+    interval_95: Option<Interval>,
+    /// The discrete indices at the ends of the intervals, the 68% one's first.
+    combos: Vec<Vec<usize>>,
+}
+
+/// r's intervals on the envelope of the floating discrete indices.
+fn envelope_signal(
+    dm: &DiscreteModel,
+    poi_name: &str,
+    best: &WorkspaceFit,
+    o: &Options,
+) -> Result<WorkspaceSignal, String> {
+    let poi_idx = dm.base.primary_poi()?;
+    let r = best.fit.point[poi_idx];
+    let at = best.fit.names.iter().position(|n| n == poi_name);
+    let error = at.map_or(0.0, |at| best.fit.errors[at]);
+    let mut combos = Vec::new();
+    let mut interval = |rise: f64| -> Result<Interval, String> {
+        let ((lo, lo_combo), (hi, hi_combo)) = discrete_poi_interval(dm, poi_name, best, rise)?;
+        combos.extend([lo_combo, hi_combo]);
+        Ok(((r - lo).max(0.0), (hi - r).max(0.0)))
+    };
+    let interval_68 = if o.minos.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(interval(DELTA_NLL_1SIGMA)?)
+    };
+    let interval_95 = if o.do95 {
+        Some(interval(DELTA_NLL_95_1D)?)
+    } else {
+        None
+    };
+    let interval = interval_68.unwrap_or_else(|| {
+        combos.splice(0..0, [best.combo.clone(), best.combo.clone()]);
+        let (bottom, top) = dm.base.bounds[poi_idx];
+        let (lo, hi) = ((r - error).max(bottom), (r + error).min(top));
+        ((r - lo).max(0.0), (hi - r).max(0.0))
+    });
+    Ok(WorkspaceSignal {
+        r,
+        error,
+        interval,
+        interval_95,
+        combos,
+    })
+}
+
+/// r's intervals in a workspace without floating discrete indices.
+fn parametric_signal(
+    fitter: &WorkspaceFitter,
+    poi_name: &str,
+    o: &Options,
+) -> Result<WorkspaceSignal, String> {
+    let poi = [poi_name.to_string()];
+    let intervals = parametric::singles_parametric(&fitter.locked, &poi, &[], &crate::quiet)?;
+    let iv = &intervals[0];
+    let r = iv.best;
+    let error = if iv.hesse_err.is_finite() {
+        iv.hesse_err
+    } else {
+        0.0
+    };
+    let interval = if o.minos.eq_ignore_ascii_case("none") {
+        let (bottom, top) = fitter.dm.base.bounds[fitter.dm.base.primary_poi()?];
+        (
+            (r - bottom).min(error).max(0.0),
+            (top - r).min(error).max(0.0),
+        )
+    } else {
+        (iv.err_lo_68, iv.err_hi_68)
+    };
+    let interval_95 = ((r - iv.lo_95).max(0.0), (iv.hi_95 - r).max(0.0));
+    Ok(WorkspaceSignal {
+        r,
+        error,
+        interval,
+        interval_95: o.do95.then_some(interval_95),
+        combos: vec![fitter.dm.default_combo(); if o.do95 { 4 } else { 2 }],
+    })
+}
+
 /// Parametric & discrete-profiling `FitDiagnostics` / `MaxLikelihoodFit` CLI entry point.
 pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
-    let poi_idx = dm.base.primary_poi()?;
-    let poi_name = dm.base.names[poi_idx].clone();
-    let floating_discrete = has_floating_discrete(dm);
-    let mat_default = materialize_locked(dm)?;
+    let poi_name = dm.base.primary_poi_name()?.to_string();
+    let fitter = WorkspaceFitter::new(dm)?;
     let nll0 = if o.rtd.remove_constant_zero_point {
         0.0
     } else {
-        mat_default.nll(&mat_default.nominal(0.0))
+        fitter.locked.nll(&fitter.locked.nominal(0.0))
     };
-    let toy = active_i_toy(o);
+    let checked_fit = |what: &str, fixed: &[(String, f64)]| -> Result<WorkspaceFit, String> {
+        let best = fitter.fit(fixed, &combine_warn_log)?;
+        check_fit_quality(&format!("FitDiagnostics ({what})"), &best.fit, None)?;
+        Ok(best)
+    };
 
-    // 1. Background-only fit (POI = 0)
-    let (fit_b, combo_b, pen_nll_b) = if o.skip_b {
-        (None, None, f64::NAN)
-    } else if floating_discrete {
-        let fb = discrete::fit_discrete(
-            dm,
-            &[(poi_name.clone(), 0.0)],
-            EnvelopeStrategy::Auto,
-            &combine_warn_log,
-        )?;
-        check_fit_quality("FitDiagnostics (fit_b)", &fb.best_fit, None, false)?;
-        let pen = fb.penalized_nll;
-        (Some(fb.best_fit), Some(fb.best_combo), pen)
+    let fit_b = if o.skip_b {
+        None
     } else {
-        let fb = parametric::fit_parametric(
-            &mat_default,
-            &[(poi_name.clone(), 0.0)],
-            None,
-            &combine_warn_log,
-        )?;
-        check_fit_quality("FitDiagnostics (fit_b)", &fb, None, false)?;
-        let nll = fb.nll;
-        (Some(fb), Some(dm.default_combo()), nll)
+        Some(checked_fit("fit_b", &[(poi_name.clone(), 0.0)])?)
+    };
+    let row_b = match &fit_b {
+        Some(fb) => FitRow::fitted(&fb.fit, nll0, (0.0, 0.0, 0.0, 0.0), None),
+        None => FitRow::unfitted(0.0, -1.0, None),
     };
 
-    // 2. Signal + Background fit
     println!("\n --- FitDiagnostics ---");
     let mut rows = Vec::new();
-    let mut row_combos: Vec<Vec<usize>> = Vec::new();
-    let mut best_fit_for_track: Option<FitResult> = None;
-
-    let mut push_sb_summary =
-        |r_hat: f64,
-         r_err: f64,
-         lo: f64,
-         hi: f64,
-         best_combo: &[usize],
-         lo68_c: Vec<usize>,
-         hi68_c: Vec<usize>,
-         bounds_95: Option<(f64, f64, Vec<usize>, Vec<usize>)>| {
-            println!(
-                "Best fit {poi_name}: {}  {}/+{}  (68% CL)",
-                g(r_hat, 6),
-                g(-lo, 6),
-                g(hi, 6)
-            );
-            if let Some((lo95, hi95, _, _)) = &bounds_95 {
-                println!(
-                    "Best fit {poi_name}: {}  {}/+{}  (95% CL)",
-                    g(r_hat, 6),
-                    g(-lo95, 6),
-                    g(*hi95, 6)
-                );
-            }
-            rows.push((r_hat, 0.0, toy, 0.5f32));
-            row_combos.push(best_combo.to_vec());
-            rows.push((r_hat - lo, 0.0, toy, 0.16f32));
-            row_combos.push(lo68_c);
-            rows.push((r_hat + hi, 0.0, toy, 0.84f32));
-            row_combos.push(hi68_c);
-            if let Some((lo95, hi95, lo95_c, hi95_c)) = bounds_95 {
-                rows.push((r_hat - lo95, 0.0, toy, 0.025f32));
-                row_combos.push(lo95_c);
-                rows.push((r_hat + hi95, 0.0, toy, 0.975f32));
-                row_combos.push(hi95_c);
-            }
-            rows.push((r_hat, hi.max(lo).max(r_err), toy, -1.0f32));
-            row_combos.push(best_combo.to_vec());
-        };
-
-    let tree_sb = if o.skip_sb {
+    let mut combos = Vec::new();
+    let (fit_s, row_s) = if o.skip_sb {
         println!("Done with the background-only fit ({poi_name} = 0)");
-        wave3_fit_tree(
-            "tree_fit_sb",
-            dm,
-            &poi_name,
-            None,
-            None,
-            nll0,
-            (1.0, 0.0, 0.0, 0.0),
-            Some(-1.0),
-        )
-    } else if floating_discrete {
-        let fs = discrete::fit_discrete(dm, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
-        check_fit_quality("FitDiagnostics (fit_s)", &fs.best_fit, None, false)?;
-        let r_hat = fs.best_fit.point[poi_idx];
-        let r_err = fs
-            .best_fit
-            .names
-            .iter()
-            .position(|n| n == &poi_name)
-            .map_or(0.0, |p| fs.best_fit.errors[p]);
-        let ((lo68_x, lo68_c), (hi68_x, hi68_c)) = if o.minos.eq_ignore_ascii_case("none") {
-            let (lo_b, hi_b) = dm.base.bounds[poi_idx];
-            (
-                ((r_hat - r_err).max(lo_b), fs.best_combo.clone()),
-                ((r_hat + r_err).min(hi_b), fs.best_combo.clone()),
-            )
+        (None, FitRow::unfitted(1.0, -1.0, Some(-1.0)))
+    } else {
+        let best = checked_fit("fit_s", &[])?;
+        let signal = if fitter.floating {
+            envelope_signal(dm, &poi_name, &best, o)?
         } else {
-            discrete_poi_interval(dm, &poi_name, &fs, DELTA_NLL_1SIGMA, EnvelopeStrategy::Auto)?
+            parametric_signal(&fitter, &poi_name, o)?
         };
-        let lo = (r_hat - lo68_x).max(0.0);
-        let hi = (hi68_x - r_hat).max(0.0);
-        let bounds_95 = if o.do95 {
-            let ((lo95_x, lo95_c), (hi95_x, hi95_c)) =
-                discrete_poi_interval(dm, &poi_name, &fs, DELTA_NLL_95_1D, EnvelopeStrategy::Auto)?;
-            Some((
-                (r_hat - lo95_x).max(0.0),
-                (hi95_x - r_hat).max(0.0),
-                lo95_c,
-                hi95_c,
-            ))
-        } else {
-            None
-        };
-        push_sb_summary(
-            r_hat,
-            r_err,
-            lo,
-            hi,
-            &fs.best_combo,
-            lo68_c,
-            hi68_c,
-            bounds_95,
-        );
-        if !dm.slots.is_empty() {
-            let desc: Vec<String> = dm
+        print_best_fit(&poi_name, signal.r, signal.interval, "68%");
+        if let Some(interval) = signal.interval_95 {
+            print_best_fit(&poi_name, signal.r, interval, "95%");
+        }
+        if fitter.floating {
+            let labels = dm.combo_names(&best.combo);
+            let chosen: Vec<String> = dm
                 .slots
                 .iter()
-                .zip(&fs.best_combo)
-                .zip(&fs.best_labels)
-                .map(|((slot, &idx), lbl)| format!("{} = {idx} ({lbl})", slot.index_name))
+                .zip(&best.combo)
+                .zip(&labels)
+                .map(|((slot, index), label)| format!("{} = {index} ({label})", slot.index_name))
                 .collect();
             println!(
                 "Best discrete PDF: {}  (penalized NLL = {}, penalty = {})",
-                desc.join(", "),
-                g(fs.penalized_nll, 6),
-                g(fs.penalty, 4)
+                chosen.join(", "),
+                g(best.nll, 6),
+                g(best.penalty, 4)
             );
         }
-        let ratio = if o.skip_b {
-            fs.penalized_nll - nll0 + 1.0
-        } else {
-            fs.penalized_nll - pen_nll_b
-        };
-        let tree = wave3_fit_tree(
-            "tree_fit_sb",
-            dm,
-            &poi_name,
-            Some(&fs.best_fit),
-            Some(&fs.best_combo),
-            nll0,
-            (r_hat, r_err, lo, hi),
-            Some(ratio),
+        let (lo, hi) = signal.interval;
+        let error = hi.max(lo).max(signal.error);
+        rows = limit_rows(
+            signal.r,
+            signal.interval,
+            signal.interval_95,
+            error,
+            active_i_toy(o),
         );
-        best_fit_for_track = Some(fs.best_fit);
-        tree
-    } else {
-        let fs = parametric::fit_parametric(&mat_default, &[], None, &combine_warn_log)?;
-        check_fit_quality("FitDiagnostics (fit_s)", &fs, None, false)?;
-        let singles = parametric::singles_parametric(
-            &mat_default,
-            std::slice::from_ref(&poi_name),
-            &[],
-            &crate::quiet,
-        )?;
-        let iv = &singles[0];
-        let r_hat = iv.best;
-        let r_err = if iv.hesse_err.is_finite() {
-            iv.hesse_err
-        } else {
-            0.0
-        };
-        let (lo, hi) = if o.minos.eq_ignore_ascii_case("none") {
-            let (lo_b, hi_b) = dm.base.bounds[poi_idx];
-            (
-                (r_hat - lo_b).min(r_err).max(0.0),
-                (hi_b - r_hat).min(r_err).max(0.0),
-            )
-        } else {
-            (iv.err_lo_68, iv.err_hi_68)
-        };
-        let def_c = dm.default_combo();
-        let bounds_95 = o.do95.then(|| {
-            (
-                (r_hat - iv.lo_95).max(0.0),
-                (iv.hi_95 - r_hat).max(0.0),
-                def_c.clone(),
-                def_c.clone(),
-            )
-        });
-        push_sb_summary(
-            r_hat,
-            r_err,
-            lo,
-            hi,
-            &def_c,
-            def_c.clone(),
-            def_c.clone(),
-            bounds_95,
-        );
-        let ratio = if o.skip_b {
-            fs.nll - nll0 + 1.0
-        } else {
-            fs.nll - pen_nll_b
-        };
-        let tree = wave3_fit_tree(
-            "tree_fit_sb",
-            dm,
-            &poi_name,
-            Some(&fs),
-            Some(&def_c),
-            nll0,
-            (r_hat, r_err, lo, hi),
-            Some(ratio),
-        );
-        best_fit_for_track = Some(fs);
-        tree
+        combos.push(best.combo.clone());
+        combos.extend(signal.combos);
+        combos.push(best.combo.clone());
+        let ratio = nll_ratio(best.nll, fit_b.as_ref().map(|fb| fb.nll), nll0);
+        let summary = (signal.r, signal.error, lo, hi);
+        let row = FitRow::fitted(&best.fit, nll0, summary, Some(ratio));
+        (Some(best), row)
     };
 
-    let tree_b = wave3_fit_tree(
-        "tree_fit_b",
-        dm,
-        &poi_name,
-        fit_b.as_ref(),
-        combo_b.as_deref(),
-        nll0,
-        (0.0, 0.0, 0.0, 0.0),
-        None,
-    );
-
-    let mut prefit_cols: Vec<(String, Column)> = Vec::new();
-    let mut seen_gobs = std::collections::HashSet::new();
+    let mut trees = vec![
+        wave3_fit_tree("tree_fit_sb", dm, &poi_name, fit_s.as_ref(), &row_s),
+        wave3_fit_tree("tree_fit_b", dm, &poi_name, fit_b.as_ref(), &row_b),
+    ];
+    let mut prefit = Tree::new("tree_prefit", Vec::new());
     for c in &dm.base.constraints {
-        if seen_gobs.insert(c.index) {
-            prefit_cols.push((
-                format!("{}_In", dm.base.names[c.index]),
-                Column::F64(vec![dm.base.gobs[c.index]]),
-            ));
+        let name = format!("{}_In", dm.base.names[c.index]);
+        add_branch(&mut prefit, name, Column::F64(vec![dm.base.gobs[c.index]]));
+    }
+    for (idx, name) in dm.base.names.iter().enumerate() {
+        if !dm.base.constant.contains(&idx) && !dm.base.pois.contains(&idx) {
+            add_branch(&mut prefit, name, Column::F64(vec![dm.base.initial[idx]]));
         }
     }
-    for (idx, pname) in dm.base.names.iter().enumerate() {
-        if !dm.base.constant.contains(&idx)
-            && !dm.base.pois.contains(&idx)
-            && !prefit_cols.iter().any(|(n, _)| n == pname)
-        {
-            prefit_cols.push((pname.clone(), Column::F64(vec![dm.base.initial[idx]])));
-        }
+    if !prefit.columns.is_empty() {
+        trees.push(prefit);
     }
-    let mut trees = vec![tree_sb, tree_b];
-    if !prefit_cols.is_empty() {
-        trees.push(Tree::new("tree_prefit", prefit_cols));
-    }
+    let path = format!("{}.root", fit_diagnostics_stem(o));
+    write(Path::new(&path), Vec::new(), trees)?;
 
-    write(
-        &PathBuf::from(format!("{}.root", fit_diagnostics_stem(o))),
-        Vec::new(),
-        trees,
-    )?;
-
-    let mut lim_tree = limit_tree(&rows, mh(o), o.seed);
-    if o.save_nll {
-        let best_nll = best_fit_for_track
-            .as_ref()
-            .or(fit_b.as_ref())
-            .map_or(nll0, |f| f.nll);
-        let n_rows = rows.len();
-        lim_tree.columns.push((
-            "nll".into(),
-            Column::F32(vec![(best_nll - nll0) as f32; n_rows]),
-        ));
-        lim_tree
-            .columns
-            .push(("nll0".into(), Column::F32(vec![nll0 as f32; n_rows])));
-    }
-    append_wave3_extra_branches(
-        &mut lim_tree,
-        o,
-        dm,
-        (!dm.slots.is_empty()).then_some(&row_combos),
-        best_fit_for_track.as_ref().or(fit_b.as_ref()),
-    )?;
-    let root_path = file_name(o, "FitDiagnostics");
-    write_result(&root_path, lim_tree)
+    let best_fit = fit_s.as_ref().or(fit_b.as_ref()).map(|best| &best.fit);
+    let nll = best_fit.map_or(nll0, |f| f.nll) - nll0;
+    let mut tree = limit_tree(&rows, o);
+    add_nll_branches(&mut tree, o, vec![nll as f32; rows.len()], nll0);
+    add_workspace_branches(&mut tree, o, dm, &combos, best_fit)?;
+    Output::new("FitDiagnostics", Source::Workspace(dm), o).write_tree(tree, &[])
 }

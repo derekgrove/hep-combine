@@ -4,112 +4,94 @@
 
 use std::path::PathBuf;
 
-use hep_root::write::Tree;
 use rayon::prelude::*;
+use serde_json::Value;
 
-use crate::discrete::{self, DiscreteModel, EnvelopeStrategy};
+use crate::discrete::DiscreteModel;
 use crate::fit::fit;
 use crate::likelihood::{
     self, asymptotic_limits_with_flags, significance_generic, single_point_generic,
     ProfileableLikelihood,
 };
 use crate::model::Model;
-use crate::parametric;
 use crate::pyfmt::g;
 use crate::stats::{
     self, LimitRule, Limits, LimitsOptions, SignificanceOptions, SinglePointResult, QUANTILES,
 };
 use crate::toys::ToyDataset;
 
-use super::options::{parse_limit_rule, save_workspace_snapshot, Options};
-use super::root_out::{
-    active_i_toy, append_wave3_extra_branches, file_name, finalize_limit_tree, grid_companion_path,
-    limit_tree, mh, set_limit_syst, write_result, write_result_with_toys,
-};
-use super::wave4::{has_floating_discrete, materialize_locked};
+use super::options::{parse_limit_rule, Options};
+use super::root_out::{active_i_toy, grid_companion_path, LimitRow, Output, Source};
+use super::wave4::WorkspaceFitter;
 use super::{
-    asimov_saved_toy, check_fit_quality, check_likelihood_fit_quality, check_profile_best_fit,
-    combine_warn_log, fit_capturing_warnings, split_path_list, with_r_range,
+    asimov_saved_toy, check_cl, check_profile_best_fit, checked_fit, combine_warn_log,
+    split_path_list, with_r_range,
 };
+
+/// The quantiles of the expected limits, as `quantileExpected` has them.
+const EXPECTED_QUANTILES: [f32; 5] = [0.025, 0.16, 0.5, 0.84, 0.975];
 
 /// Parse one or more `SinglePointResult` objects from a JSON value (single object, array, or `{"points": [...]}`).
-fn parse_single_point_json(
-    val: &serde_json::Value,
-    ctx: &str,
-) -> Result<Vec<SinglePointResult>, String> {
-    let parse_one =
-        |obj: &serde_json::Map<String, serde_json::Value>| -> Result<SinglePointResult, String> {
-            let r = obj
-                .get("r")
-                .and_then(serde_json::Value::as_f64)
-                .ok_or_else(|| format!("{ctx}: grid entry missing finite 'r'"))?;
-            let cls = obj
-                .get("cls")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(f64::NAN);
-            let clsb = obj
-                .get("clsb")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(f64::NAN);
-            let clb = obj
-                .get("clb")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(f64::NAN);
-            let cls_obs = obj
-                .get("cls_obs")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(cls);
-            let mut expected = [f64::NAN; 5];
-            if let Some(exp) = obj.get("expected") {
-                if let Some(map) = exp.as_object() {
-                    for (idx, (key, _)) in QUANTILES.iter().enumerate() {
-                        if let Some(v) = map.get(*key).and_then(serde_json::Value::as_f64) {
-                            expected[idx] = v;
-                        }
-                    }
-                } else if let Some(arr) = exp.as_array() {
-                    for (idx, item) in arr.iter().take(5).enumerate() {
-                        if let Some(v) = item.as_f64() {
-                            expected[idx] = v;
-                        }
-                    }
-                }
+fn parse_single_point_json(val: &Value, ctx: &str) -> Result<Vec<SinglePointResult>, String> {
+    let points = val.get("points").and_then(Value::as_array);
+    let (entries, ctx_of_entry) = match (val, points) {
+        (Value::Array(entries), _) => (entries, ctx.to_string()),
+        (_, Some(entries)) => (entries, format!("{ctx}.points")),
+        (Value::Object(_), None) => return Ok(vec![parse_single_point(val, ctx)?]),
+        _ => return Err(format!("{ctx}: expected JSON object or array")),
+    };
+    entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            if !entry.is_object() {
+                return Err(format!("{ctx_of_entry}[{i}]: expected JSON object"));
             }
-            Ok(SinglePointResult {
-                r,
-                cls,
-                cls_obs,
-                clsb,
-                clb,
-                expected,
-            })
-        };
+            parse_single_point(entry, ctx)
+        })
+        .collect()
+}
 
-    if let Some(arr) = val.as_array() {
-        arr.iter()
-            .enumerate()
-            .map(|(i, v)| {
-                v.as_object()
-                    .ok_or_else(|| format!("{ctx}[{i}]: expected JSON object"))
-                    .and_then(parse_one)
-            })
-            .collect()
-    } else if let Some(obj) = val.as_object() {
-        if let Some(arr) = obj.get("points").and_then(serde_json::Value::as_array) {
-            arr.iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    v.as_object()
-                        .ok_or_else(|| format!("{ctx}.points[{i}]: expected JSON object"))
-                        .and_then(parse_one)
-                })
-                .collect()
-        } else {
-            Ok(vec![parse_one(obj)?])
+fn parse_single_point(entry: &Value, ctx: &str) -> Result<SinglePointResult, String> {
+    let number = |key: &str| entry.get(key).and_then(Value::as_f64);
+    let r = number("r").ok_or_else(|| format!("{ctx}: grid entry missing finite 'r'"))?;
+    let cls = number("cls").unwrap_or(f64::NAN);
+    let mut expected = [f64::NAN; 5];
+    if let Some(given) = entry.get("expected") {
+        for (idx, (key, _)) in QUANTILES.iter().enumerate() {
+            let value = given.get(*key).or_else(|| given.get(idx));
+            if let Some(v) = value.and_then(Value::as_f64) {
+                expected[idx] = v;
+            }
         }
-    } else {
-        Err(format!("{ctx}: expected JSON object or array"))
     }
+    Ok(SinglePointResult {
+        r,
+        cls,
+        cls_obs: number("cls_obs").unwrap_or(cls),
+        clsb: number("clsb").unwrap_or(f64::NAN),
+        clb: number("clb").unwrap_or(f64::NAN),
+        expected,
+    })
+}
+
+/// The exclusion rule of `--rule` and its name, with a confidence level a limit can have.
+fn rule_and_label(o: &Options) -> Result<(LimitRule, &'static str), String> {
+    let rule = parse_limit_rule(&o.rule)?;
+    // (Combine prints a number at any level: the end of a search that has found nothing. The level is a float:
+    // 0.99999998 is 1. And below 1.1e-16 one minus the level is 1, and Combine's searches find nothing either)
+    check_cl(o, "a limit has")?;
+    if 1.0 - o.cl >= 1.0 {
+        return Err(format!(
+            "--cl {}: too near 0 for a limit (one minus the level is 1)",
+            g(o.cl, 6)
+        ));
+    }
+    let label = match rule {
+        LimitRule::Cls => "CLs",
+        LimitRule::Pmu => "Pmu",
+    };
+    Ok((rule, label))
 }
 
 /// Validated `AsymptoticLimits` execution configuration shared across all likelihood backends.
@@ -124,28 +106,10 @@ struct AsymptoticPlan {
 
 impl AsymptoticPlan {
     fn from_options(o: &Options) -> Result<Self, String> {
-        let rule = parse_limit_rule(&o.rule)?;
-        let rule_label = match rule {
-            LimitRule::Cls => "CLs",
-            LimitRule::Pmu => "Pmu",
-        };
-        // (Combine prints a number at any level: the end of a search that has found nothing. The level is a float:
-        // 0.99999998 is 1. And below 1.1e-16 one minus the level is 1, and Combine's searches find nothing either)
-        if !(o.cl > 0.0 && o.cl < 1.0) {
-            return Err(format!(
-                "--cl {}: a limit has a confidence level above 0 and below 1",
-                g(o.cl, 6)
-            ));
-        }
-        if 1.0 - o.cl >= 1.0 {
-            return Err(format!(
-                "--cl {}: too near 0 for a limit (one minus the level is 1)",
-                g(o.cl, 6)
-            ));
-        }
+        let (rule, rule_label) = rule_and_label(o)?;
         // --bypassFrequentistFit counts as --noFitAsimov here, as in Combine
         let prefit = o.run == "blind" || o.no_fit_asimov || o.bypass_frequentist_fit;
-        let observed = matches!(o.run.as_str(), "both" | "observed") && o.run != "blind";
+        let observed = matches!(o.run.as_str(), "both" | "observed");
         let expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
         let legacy_pmu_compat = rule == LimitRule::Pmu && o.quirks.is_strict();
         if legacy_pmu_compat {
@@ -173,23 +137,42 @@ impl AsymptoticPlan {
             legacy_pmu_compat: self.legacy_pmu_compat,
         }
     }
+
+    /// The options of `--singlePoint`, which takes what `--run` says as it stands.
+    fn single_point_options(&self, o: &Options) -> LimitsOptions {
+        LimitsOptions {
+            blind: o.run == "blind",
+            expected_only: o.run == "expected",
+            observed_only: o.run == "observed",
+            ..self.limits_options(o)
+        }
+    }
+
+    /// The rows of the `limit` tree: the expected quantiles, and then the observed value, of those `--run` asks for.
+    fn rows(&self, expected: &[f64; 5], observed: Option<f64>, toy: i32) -> Vec<LimitRow> {
+        let mut rows = Vec::with_capacity(6);
+        if self.expected {
+            let quantiles = EXPECTED_QUANTILES.iter().zip(expected);
+            rows.extend(quantiles.map(|(q, v)| (*v, 0.0, toy, *q)));
+        }
+        if self.observed {
+            rows.extend(observed.map(|v| (v, 0.0, toy, -1.0)));
+        }
+        rows
+    }
 }
 
-/// Interpolate `AsymptoticLimits` from `--getLimitFromGrid` JSON files (with or without a datacard).
-pub(super) fn asymptotic_from_grid(o: &Options, model: Option<&Model>) -> Result<(), String> {
-    let rule = parse_limit_rule(&o.rule)?;
-    if !(o.cl > 0.0 && o.cl < 1.0) {
-        return Err(format!(
-            "--cl {}: a limit has a confidence level above 0 and below 1",
-            g(o.cl, 6)
-        ));
-    }
-    if 1.0 - o.cl >= 1.0 {
-        return Err(format!(
-            "--cl {}: too near 0 for a limit (one minus the level is 1)",
-            g(o.cl, 6)
-        ));
-    }
+/// Whether AsymptoticLimits is to interpolate a saved grid.
+fn wants_saved_grid(o: &Options) -> bool {
+    o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty()
+}
+
+/// Interpolate `AsymptoticLimits` from `--getLimitFromGrid` JSON files, with the model of a datacard or without one.
+pub(super) fn asymptotic_from_grid(
+    o: &Options,
+    card: Option<(&Model, &str)>,
+) -> Result<(), String> {
+    let (rule, rule_label) = rule_and_label(o)?;
     let mut raw_paths = split_path_list(&o.get_limit_from_grid);
     if raw_paths.is_empty() {
         raw_paths = split_path_list(&o.grid_files);
@@ -205,47 +188,35 @@ pub(super) fn asymptotic_from_grid(o: &Options, model: Option<&Model>) -> Result
         if raw.ends_with(".root") && grid_companion_path(&path).is_file() {
             path = grid_companion_path(&path);
         }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| format!("--getLimitFromGrid {}: {e}", path.display()))?;
-        let val: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|e| format!("--getLimitFromGrid {}: {e}", path.display()))?;
+        let fail = |e: String| format!("--getLimitFromGrid {}: {e}", path.display());
+        let text = std::fs::read_to_string(&path).map_err(|e| fail(e.to_string()))?;
+        let val: Value = serde_json::from_str(&text).map_err(|e| fail(e.to_string()))?;
         points.extend(parse_single_point_json(&val, &path.display().to_string())?);
     }
     let lim = likelihood::limit_from_grid(&points, o.cl, rule)?;
-    let rule_label = match rule {
-        LimitRule::Cls => "CLs",
-        LimitRule::Pmu => "Pmu",
-    };
-    let show_observed = matches!(o.run.as_str(), "both" | "observed");
-    let show_expected = matches!(o.run.as_str(), "both" | "blind" | "expected");
-    let poi_name = model.map_or("r", |m| m.poi.as_str());
+    let observed = lim
+        .observed
+        .filter(|_| matches!(o.run.as_str(), "both" | "observed"));
+    let poi_name = card.map_or("r", |(model, _)| model.poi.as_str());
     println!("\n -- AsymptoticLimits ( {rule_label} ) --");
     let mut rows = Vec::new();
-    if show_observed {
-        if let Some(v) = lim.observed {
-            println!("Observed Limit: {poi_name} < {v:6.4}");
-        }
+    if let Some(v) = observed {
+        println!("Observed Limit: {poi_name} < {v:6.4}");
     }
-    if show_expected {
-        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&lim.expected) {
+    if matches!(o.run.as_str(), "both" | "blind" | "expected") {
+        for (q, v) in EXPECTED_QUANTILES.iter().zip(&lim.expected) {
             if v.is_finite() {
                 println!("Expected {:4.1}%: {poi_name} < {v:6.4}", q * 100.0);
                 rows.push((*v, 0.0, 0, *q));
             }
         }
     }
-    if show_observed {
-        if let Some(v) = lim.observed {
-            rows.push((v, 0.0, 0, -1.0));
-        }
-    }
-    let root_path = file_name(o, "AsymptoticLimits");
-    let mut tree = limit_tree(&rows, mh(o), o.seed);
-    set_limit_syst(&mut tree, o.systematics);
-    if let Some(m) = model {
-        tree = finalize_limit_tree(tree, m, o, None)?;
-    }
-    write_result(&root_path, tree)
+    rows.extend(observed.map(|v| (v, 0.0, 0, -1.0)));
+    let source = match card {
+        Some((model, card_path)) => Source::Binned(model, card_path),
+        None => Source::Grid,
+    };
+    Output::new("AsymptoticLimits", source, o).write(&rows, None, &[])
 }
 
 /// Polymorphic `AsymptoticLimits --singlePoint <r>` driver over any [`ProfileableLikelihood`].
@@ -254,59 +225,32 @@ fn run_single_point_generic<L: ProfileableLikelihood>(
     r_pt: f64,
     plan: &AsymptoticPlan,
     o: &Options,
-    finalize_tree: impl FnOnce(Tree, usize) -> Result<Tree, String>,
-) -> Result<PathBuf, String> {
-    let sp_opts = LimitsOptions {
-        cl: o.cl,
-        blind: o.run == "blind",
-        qtilde: o.qtilde,
-        rule: plan.rule,
-        signal_for_expected: o.signal_for_expected,
-        expected_only: o.run == "expected",
-        observed_only: o.run == "observed",
-        legacy_pmu_compat: plan.legacy_pmu_compat,
-    };
-    let sp = single_point_generic(like, r_pt, &sp_opts, &combine_warn_log)?;
+    output: &Output,
+) -> Result<(), String> {
+    let sp = single_point_generic(like, r_pt, &plan.single_point_options(o), &combine_warn_log)?;
     let poi_name = like.primary_poi_name();
-    let toy = active_i_toy(o);
-    println!("\n -- AsymptoticLimits ( {} ) --", plan.rule_label);
+    let rule = plan.rule_label;
+    let r = g(sp.r, 6);
+    println!("\n -- AsymptoticLimits ( {rule} ) --");
     if plan.observed && sp.cls_obs.is_finite() {
         println!(
-            "Single point {poi_name} = {}: {} = {:.4}  (CLs = {:.4}, CLs+b = {:.4}, CLb = {:.4})",
-            g(sp.r, 6),
-            plan.rule_label,
-            sp.cls_obs,
-            sp.cls,
-            sp.clsb,
-            sp.clb
+            "Single point {poi_name} = {r}: {rule} = {:.4}  (CLs = {:.4}, CLs+b = {:.4}, CLb = {:.4})",
+            sp.cls_obs, sp.cls, sp.clsb, sp.clb
         );
     }
-    let mut rows = Vec::new();
-    if plan.expected {
-        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&sp.expected) {
-            if v.is_finite() {
-                println!(
-                    "Expected {:4.1}% ({} at {poi_name} = {}): {:.4}",
-                    q * 100.0,
-                    plan.rule_label,
-                    g(sp.r, 6),
-                    v
-                );
-                rows.push((*v, 0.0, toy, *q));
-            }
+    let mut rows = plan.rows(&sp.expected, Some(sp.cls_obs), active_i_toy(o));
+    rows.retain(|row| row.0.is_finite());
+    for (v, _, _, q) in &rows {
+        if *q > 0.0 {
+            println!(
+                "Expected {:4.1}% ({rule} at {poi_name} = {r}): {v:.4}",
+                q * 100.0
+            );
         }
     }
-    if plan.observed && sp.cls_obs.is_finite() {
-        rows.push((sp.cls_obs, 0.0, toy, -1.0));
-    }
-    let root_path = file_name(o, "AsymptoticLimits");
-    let tree = finalize_tree(limit_tree(&rows, mh(o), o.seed), rows.len())?;
-    write_result(&root_path, tree)?;
-    let grid_path = grid_companion_path(&root_path);
-    let text = serde_json::to_string_pretty(&sp.to_json())
-        .map_err(|e| format!("{}: {e}", grid_path.display()))?;
-    std::fs::write(&grid_path, text + "\n").map_err(|e| format!("{}: {e}", grid_path.display()))?;
-    Ok(root_path)
+    output.write(&rows, None, &[])?;
+    output.save_companion("grid", &sp.to_json())?;
+    Ok(())
 }
 
 /// Polymorphic `AsymptoticLimits` driver over any [`ProfileableLikelihood`] (`Model`,
@@ -316,12 +260,14 @@ fn run_asymptotic_generic<L: ProfileableLikelihood>(
     plan: &AsymptoticPlan,
     o: &Options,
     adjust_limits: impl FnOnce(&mut Limits) -> Result<(), String>,
-    finalize_tree: impl FnOnce(Tree, usize) -> Result<Tree, String>,
-) -> Result<PathBuf, String> {
-    let lim_opts = plan.limits_options(o);
+    output: &Output,
+) -> Result<(), String> {
+    if let Some(r_pt) = o.single_point {
+        return run_single_point_generic(like, r_pt, plan, o, output);
+    }
     let mut l = asymptotic_limits_with_flags(
         like,
-        &lim_opts,
+        &plan.limits_options(o),
         plan.prefit,
         plan.expected,
         plan.observed,
@@ -330,29 +276,27 @@ fn run_asymptotic_generic<L: ProfileableLikelihood>(
     adjust_limits(&mut l)?;
 
     let poi_name = like.primary_poi_name();
-    let toy = active_i_toy(o);
     println!("\n -- AsymptoticLimits ( {} ) --", plan.rule_label);
-    let mut rows = Vec::new();
-    if plan.observed {
-        if let Some(v) = l.observed {
-            println!("Observed Limit: {poi_name} < {v:6.4}");
-        }
+    if let Some(v) = l.observed.filter(|_| plan.observed) {
+        println!("Observed Limit: {poi_name} < {v:6.4}");
     }
-    if plan.expected {
-        for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected) {
+    let rows = plan.rows(&l.expected, l.observed, active_i_toy(o));
+    for (v, _, _, q) in &rows {
+        if *q > 0.0 {
             println!("Expected {:4.1}%: {poi_name} < {v:6.4}", q * 100.0);
-            rows.push((*v, 0.0, toy, *q));
         }
     }
-    if plan.observed {
-        if let Some(v) = l.observed {
-            rows.push((v, 0.0, toy, -1.0));
-        }
+    output.write(&rows, None, &[])
+}
+
+fn significance_options(o: &Options) -> SignificanceOptions {
+    SignificanceOptions {
+        expected: false, // `dataset()` / `prepare_wave3_dataset()` already applied `-t -1` or `--toysFile`
+        expect_signal: 0.0,
+        uncapped: o.uncapped,
+        signal_for_significance: o.signal_for_significance,
+        use_minos: o.use_minos,
     }
-    let root_path = file_name(o, "AsymptoticLimits");
-    let tree = finalize_tree(limit_tree(&rows, mh(o), o.seed), rows.len())?;
-    write_result(&root_path, tree)?;
-    Ok(root_path)
 }
 
 /// Polymorphic `Significance` driver over any [`ProfileableLikelihood`] (`Model`,
@@ -360,19 +304,12 @@ fn run_asymptotic_generic<L: ProfileableLikelihood>(
 fn run_significance_generic<L: ProfileableLikelihood>(
     like: &L,
     o: &Options,
-    finalize_tree: impl FnOnce(Tree) -> Result<Tree, String>,
-) -> Result<PathBuf, String> {
+    output: &Output,
+) -> Result<(), String> {
     if o.toys > 0 && o.toys_file.is_none() {
         return Err("Significance with -t N (N > 0) is not supported yet".into());
     }
-    let opts = SignificanceOptions {
-        expected: false, // `dataset()` / `prepare_wave3_dataset()` already applied `-t -1` or `--toysFile`
-        expect_signal: 0.0,
-        uncapped: o.uncapped,
-        signal_for_significance: o.signal_for_significance,
-        use_minos: o.use_minos,
-    };
-    let s = significance_generic(like, &opts, &combine_warn_log)?;
+    let s = significance_generic(like, &significance_options(o), &combine_warn_log)?;
     println!("\n -- Significance -- ");
     let stored = if o.pvalue {
         println!("p-value of background: {}", g(s.pvalue, 6));
@@ -382,11 +319,7 @@ fn run_significance_generic<L: ProfileableLikelihood>(
         println!("Significance: {}", g(s.significance, 6));
         s.significance
     };
-    let row = (stored, 0.0, active_i_toy(o), -1.0);
-    let root_path = file_name(o, "Significance");
-    let tree = finalize_tree(limit_tree(&[row], mh(o), o.seed))?;
-    write_result(&root_path, tree)?;
-    Ok(root_path)
+    output.write(&[(stored, 0.0, active_i_toy(o), -1.0)], None, &[])
 }
 
 /// Combine's binned standard-CLs range-widening check & warning diagnostics when the observed
@@ -478,136 +411,99 @@ fn adjust_binned_observed_range(
     Ok(())
 }
 
+/// Refuse a range of the POI that AsymptoticLimits has no limit in.
+fn check_poi_range(o: &Options, (lo, hi): (f64, f64)) -> Result<(), String> {
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!(
+            "AsymptoticLimits: invalid/inverted POI bounds [{}, {}]",
+            g(lo, 6),
+            g(hi, 6)
+        ));
+    }
+    if o.qtilde && hi < 0.0 {
+        return Err(format!("--rMax ({}) must be >= 0 when qtilde=1", g(hi, 6)));
+    }
+    Ok(())
+}
+
+/// The lower end of the POI's range in the fit of the data: 0 for q-tilde, and none for q where it would stop at 0.
+fn data_fit_lower_end(o: &Options, lo: f64) -> f64 {
+    if o.qtilde {
+        0.0
+    } else if lo >= 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        lo
+    }
+}
+
 /// Binned `AsymptoticLimits` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N` toy loop).
 pub(super) fn asymptotic(
     model: &Model,
     o: &Options,
     card_path: &str,
-    toy_batch: Option<&[(ToyDataset, i32)]>,
+    toy_batch: Option<&[ToyDataset]>,
 ) -> Result<(), String> {
-    if o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty() {
-        return asymptotic_from_grid(o, Some(model));
+    if wants_saved_grid(o) {
+        return asymptotic_from_grid(o, Some((model, card_path)));
     }
     let plan = AsymptoticPlan::from_options(o)?;
     // with -t -1 the data are an Asimov dataset, and the limit is "observed" on it. The fits of r on the data and on
     // the Asimov dataset stay in r's range, as Combine's do: where the data's best r is beyond it, the limit is
     // further out than with a range that holds it
-    let mut m = model.clone();
-    with_r_range(&mut m, o);
-    let poi_idx = m.primary_poi();
-    let (r_lo, r_hi) = m.bounds[poi_idx];
-    if r_lo.is_nan() || r_hi.is_nan() || r_lo > r_hi {
-        return Err(format!(
-            "AsymptoticLimits: invalid/inverted POI bounds [{}, {}]",
-            g(r_lo, 6),
-            g(r_hi, 6)
-        ));
-    }
-    if o.qtilde && r_hi < 0.0 {
-        return Err(format!(
-            "--rMax ({}) must be >= 0 when qtilde=1",
-            g(r_hi, 6)
-        ));
-    }
-    let model = &m;
+    let model = &with_r_range(model);
+    let poi_idx = model.primary_poi();
+    check_poi_range(o, model.bounds[poi_idx])?;
+    let output = Output::new("AsymptoticLimits", Source::Binned(model, card_path), o);
 
     if let Some(batch) = toy_batch {
-        let lim_opts = plan.limits_options(o);
-        let sp_opts = LimitsOptions {
-            cl: o.cl,
-            blind: o.run == "blind",
-            qtilde: o.qtilde,
-            rule: plan.rule,
-            signal_for_expected: o.signal_for_expected,
-            expected_only: o.run == "expected",
-            observed_only: o.run == "observed",
-            legacy_pmu_compat: plan.legacy_pmu_compat,
-        };
-        let per_toy: Vec<Vec<(f64, f64, i32, f32)>> = batch
-            .par_iter()
-            .map(
-                |(toy, i_toy)| -> Result<Vec<(f64, f64, i32, f32)>, String> {
-                    let toy_model = toy.to_model(model);
-                    let mut rows = Vec::with_capacity(6);
-                    if let Some(r_pt) = o.single_point {
-                        let sp = single_point_generic(&toy_model, r_pt, &sp_opts, &crate::quiet)?;
-                        if plan.expected {
-                            for (q, v) in
-                                [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&sp.expected)
-                            {
-                                if v.is_finite() {
-                                    rows.push((*v, 0.0, *i_toy, *q));
-                                }
-                            }
-                        }
-                        if plan.observed && sp.cls_obs.is_finite() {
-                            rows.push((sp.cls_obs, 0.0, *i_toy, -1.0));
-                        }
-                    } else {
-                        let l = asymptotic_limits_with_flags(
-                            &toy_model,
-                            &lim_opts,
-                            plan.prefit,
-                            plan.expected,
-                            plan.observed,
-                            &crate::quiet,
-                        )?;
-                        if plan.expected {
-                            for (q, v) in [0.025f32, 0.16, 0.5, 0.84, 0.975].iter().zip(&l.expected)
-                            {
-                                if v.is_finite() {
-                                    rows.push((*v, 0.0, *i_toy, *q));
-                                }
-                            }
-                        }
-                        if plan.observed {
-                            if let Some(v) = l.observed {
-                                rows.push((v, 0.0, *i_toy, -1.0));
-                            }
-                        }
-                    }
-                    Ok(rows)
-                },
-            )
-            .collect::<Result<Vec<_>, String>>()?;
-
-        let mut all_rows = Vec::with_capacity(batch.len() * 6);
-        let mut obs_vals = Vec::with_capacity(batch.len());
-        for rows in per_toy {
-            for r in &rows {
-                if (r.3 + 1.0).abs() < 1e-6 && r.0.is_finite() {
-                    obs_vals.push(r.0);
-                }
+        let limits_options = plan.limits_options(o);
+        let single_point_options = plan.single_point_options(o);
+        let limits_of_toy = |(k, toy): (usize, &ToyDataset)| -> Result<Vec<LimitRow>, String> {
+            let toy_model = toy.to_model(model);
+            let i_toy = k as i32 + 1;
+            if let Some(r_pt) = o.single_point {
+                let sp =
+                    single_point_generic(&toy_model, r_pt, &single_point_options, &crate::quiet)?;
+                let observed = Some(sp.cls_obs).filter(|v| v.is_finite());
+                return Ok(plan.rows(&sp.expected, observed, i_toy));
             }
-            all_rows.extend(rows);
-        }
+            let l = asymptotic_limits_with_flags(
+                &toy_model,
+                &limits_options,
+                plan.prefit,
+                plan.expected,
+                plan.observed,
+                &crate::quiet,
+            )?;
+            Ok(plan.rows(&l.expected, l.observed, i_toy))
+        };
+        let per_toy = batch
+            .par_iter()
+            .enumerate()
+            .map(limits_of_toy)
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut rows = per_toy.concat();
+        let is_observed = |row: &LimitRow| row.3 == -1.0;
+        rows.retain(|row| is_observed(row) || row.0.is_finite());
+        let observed: Vec<f64> = rows
+            .iter()
+            .filter(|row| is_observed(row) && row.0.is_finite())
+            .map(|row| row.0)
+            .collect();
         println!("\n -- AsymptoticLimits ( {} ) --", plan.rule_label);
-        if !obs_vals.is_empty() {
-            let mean = obs_vals.iter().sum::<f64>() / obs_vals.len() as f64;
+        if observed.is_empty() {
+            println!("{} toys evaluated.", batch.len());
+        } else {
             println!(
                 "{} toys; mean observed limit: {} < {:6.4}",
                 batch.len(),
                 model.poi,
-                mean
+                observed.iter().sum::<f64>() / observed.len() as f64
             );
-        } else {
-            println!("{} toys evaluated.", batch.len());
         }
-        let root_path = file_name(o, "AsymptoticLimits");
-        let tree = finalize_limit_tree(limit_tree(&all_rows, mh(o), o.seed), model, o, None)?;
-        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
-        write_result_with_toys(&root_path, tree, model, o, Some((&raw_toys, false)))?;
-        if o.save_workspace {
-            save_workspace_snapshot(
-                &root_path,
-                card_path,
-                model,
-                None,
-                "AsymptoticLimits",
-                mh(o),
-            )?;
-        }
-        return Ok(());
+        output.write(&rows, None, batch)?;
+        return output.save_snapshot(None);
     }
 
     if plan.prefit {
@@ -619,82 +515,45 @@ pub(super) fn asymptotic(
                     .into(),
             );
         }
-        if let Some((k, _)) = o.set.iter().find(|(k, _)| {
-            model
-                .names
-                .iter()
-                .position(|n| n == k)
-                .is_some_and(|at| at < model.n_lnn)
-        }) {
+        if let Some((k, _)) = o
+            .set
+            .iter()
+            .find(|(k, _)| model.names[..model.n_lnn].contains(k))
+        {
             return Err(format!(
                 "AsymptoticLimits --run blind or --noFitAsimov with --setParameters {k}: not supported yet"
             ));
         }
-    }
-
-    // Check primary fit quality honestly (`EXT-15`) without ever touching observed data when blinded.
-    if !plan.prefit {
-        let (b_fit, b_logs) = fit_capturing_warnings(model, &[(model.poi.clone(), 0.0)], None)?;
-        if !b_fit.converged || !b_fit.warnings.is_empty() {
-            for line in &b_logs {
-                if !line.to_ascii_lowercase().starts_with("warning:") {
-                    eprintln!("combine: warning (AsymptoticLimits B-only fit): {line}");
-                }
-            }
-        }
-        check_fit_quality("AsymptoticLimits (B-only fit)", &b_fit, Some(model), false)?;
+    } else {
+        // Check primary fit quality honestly (`EXT-15`) without ever touching observed data when blinded.
+        let r_at_0 = [(model.poi.clone(), 0.0)];
+        checked_fit("AsymptoticLimits", "B-only fit", model, &r_at_0, None)?;
     }
     if plan.observed {
         let mut data_check = model.clone();
-        let poi_idx = data_check.primary_poi();
-        if o.qtilde {
-            data_check.bounds[poi_idx].0 = 0.0;
-        } else if data_check.bounds[poi_idx].0 >= 0.0 {
-            data_check.bounds[poi_idx].0 = f64::NEG_INFINITY;
-        }
-        let _ = check_profile_best_fit("AsymptoticLimits (data fit)", &data_check, None)?;
+        let bounds = &mut data_check.bounds[poi_idx];
+        bounds.0 = data_fit_lower_end(o, bounds.0);
+        check_profile_best_fit("AsymptoticLimits (data fit)", &data_check, None)?;
     }
 
-    let finalize = |tree: Tree, _n_rows: usize| finalize_limit_tree(tree, model, o, None);
-    let root_path = if let Some(r_pt) = o.single_point {
-        run_single_point_generic(model, r_pt, &plan, o, finalize)?
-    } else {
-        let is_standard_cls =
-            o.qtilde && plan.rule == LimitRule::Cls && o.signal_for_expected == 0.0;
-        run_asymptotic_generic(
-            model,
-            &plan,
-            o,
-            |lim| {
-                if is_standard_cls {
-                    adjust_binned_observed_range(model, o, plan.prefit, lim)
-                } else {
-                    Ok(())
-                }
-            },
-            finalize,
-        )?
-    };
-    if let Some(asimov_toys) = asimov_saved_toy(model, o) {
-        let sidecar = super::root_out::toys_companion_path(&root_path);
-        crate::toys::save_toys(&asimov_toys, &sidecar)?;
-    }
-    if o.save_workspace {
-        let best_fit = if plan.observed {
-            fit(model, &[], None, &crate::quiet).ok()
+    let is_standard_cls = o.qtilde && plan.rule == LimitRule::Cls && o.signal_for_expected == 0.0;
+    let adjust = |limits: &mut Limits| {
+        if is_standard_cls {
+            adjust_binned_observed_range(model, o, plan.prefit, limits)
         } else {
-            None
-        };
-        save_workspace_snapshot(
-            &root_path,
-            card_path,
-            model,
-            best_fit.as_ref(),
-            "AsymptoticLimits",
-            mh(o),
-        )?;
+            Ok(())
+        }
+    };
+    run_asymptotic_generic(model, &plan, o, adjust, &output)?;
+    let asimov = asimov_saved_toy(model, o);
+    if !asimov.is_empty() {
+        output.save_toys(&asimov)?;
     }
-    Ok(())
+    if plan.observed {
+        output.save_snapshot_of_fit(&[])
+    } else {
+        output.save_snapshot(None)
+    }
 }
 
 /// The top of r's range when Combine's AsymptoticLimits comes to fit the data. Its search for the expected limits
@@ -809,315 +668,141 @@ fn top_after_expected_search(asimov: &Model, o: &Options) -> Result<f64, String>
     Ok(reached)
 }
 
+/// The POI's range in the fits of the significance: from the null hypothesis up, or uncapped without an end at or
+/// above it.
+fn significance_range(o: &Options, (lo, hi): (f64, f64)) -> Result<(f64, f64), String> {
+    let mu0 = o.signal_for_significance;
+    if o.uncapped {
+        let ends_the_search = lo >= mu0 || lo == 0.0;
+        return Ok((
+            if ends_the_search {
+                f64::NEG_INFINITY
+            } else {
+                lo
+            },
+            hi,
+        ));
+    }
+    if mu0 > hi {
+        return Err(format!(
+            "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
+            g(hi, 6),
+            g(mu0, 6)
+        ));
+    }
+    Ok((mu0, hi))
+}
+
 /// Binned `Significance` CLI entry point (single dataset, `-t -1`, `--toysFile`, or `-t N` toy loop).
 pub(super) fn significance(
     model: &Model,
     o: &Options,
     card_path: &str,
-    toy_batch: Option<&[(ToyDataset, i32)]>,
+    toy_batch: Option<&[ToyDataset]>,
 ) -> Result<(), String> {
     let mut m = model.clone();
+    let poi_idx = m.primary_poi();
     if o.redefine_signal_pois.is_empty()
         && o.physics_model.is_none()
         && o.physics_model_file.is_none()
         && !o.snapshot_loaded
     {
-        let poi_idx = m.primary_poi();
         m.bounds[poi_idx].1 = m.r_max.unwrap_or(f64::INFINITY);
     }
-    if !o.uncapped {
-        let poi_idx = m.primary_poi();
-        if o.signal_for_significance > m.bounds[poi_idx].1 {
-            return Err(format!(
-                "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
-                g(m.bounds[poi_idx].1, 6),
-                g(o.signal_for_significance, 6)
-            ));
-        }
-    }
+    let fit_range = significance_range(o, m.bounds[poi_idx])?;
+    let output = Output::new("Significance", Source::Binned(&m, card_path), o);
 
     if let Some(batch) = toy_batch {
-        let opts = SignificanceOptions {
-            expected: false,
-            expect_signal: 0.0,
-            uncapped: o.uncapped,
-            signal_for_significance: o.signal_for_significance,
-            use_minos: o.use_minos,
-        };
-        let rows: Vec<(f64, f64, i32, f32)> = batch
+        let opts = significance_options(o);
+        let rows = batch
             .par_iter()
-            .map(|(toy, i_toy)| -> Result<(f64, f64, i32, f32), String> {
-                let toy_model = toy.to_model(&m);
-                let s = significance_generic(&toy_model, &opts, &crate::quiet)?;
+            .enumerate()
+            .map(|(k, toy)| -> Result<LimitRow, String> {
+                let s = significance_generic(&toy.to_model(&m), &opts, &crate::quiet)?;
                 let stored = if o.pvalue { s.pvalue } else { s.significance };
-                Ok((stored, 0.0, *i_toy, -1.0f32))
+                Ok((stored, 0.0, k as i32 + 1, -1.0))
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mean = rows.iter().map(|r| r.0).sum::<f64>() / rows.len().max(1) as f64;
         println!("\n -- Significance -- ");
-        if o.pvalue {
-            println!(
-                "{} toys; mean p-value of background: {}",
-                rows.len(),
-                g(mean, 6)
-            );
+        let what = if o.pvalue {
+            "p-value of background"
         } else {
-            println!("{} toys; mean Significance: {}", rows.len(), g(mean, 6));
-        }
-        let root_path = file_name(o, "Significance");
-        let tree = finalize_limit_tree(limit_tree(&rows, mh(o), o.seed), &m, o, None)?;
-        let raw_toys: Vec<ToyDataset> = batch.iter().map(|(t, _)| t.clone()).collect();
-        write_result_with_toys(&root_path, tree, &m, o, Some((&raw_toys, false)))?;
-        if o.save_workspace {
-            save_workspace_snapshot(&root_path, card_path, &m, None, "Significance", mh(o))?;
-        }
-        return Ok(());
-    }
-    // Verify primary free and null fits converged honestly (`EXT-15`).
-    {
-        let mut m_check = m.clone();
-        let poi_idx = m_check.primary_poi();
-        let mu0 = o.signal_for_significance;
-        if o.uncapped {
-            if m_check.bounds[poi_idx].0 >= mu0 || m_check.bounds[poi_idx].0 == 0.0 {
-                m_check.bounds[poi_idx].0 = f64::NEG_INFINITY;
-            }
-        } else {
-            if mu0 > m_check.bounds[poi_idx].1 {
-                return Err(format!(
-                    "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
-                    g(m_check.bounds[poi_idx].1, 6),
-                    g(mu0, 6)
-                ));
-            }
-            m_check.bounds[poi_idx].0 = mu0;
-        }
-        let hint = (mu0 != 0.0).then_some(mu0);
-        let best_fit = check_profile_best_fit("Significance (free fit)", &m_check, hint)?;
-        let (null_fit, null_logs) = fit_capturing_warnings(
-            &m_check,
-            &[(m_check.poi.clone(), mu0)],
-            Some(&best_fit.point),
-        )?;
-        if !null_fit.converged || !null_fit.warnings.is_empty() {
-            for line in &null_logs {
-                if !line.to_ascii_lowercase().starts_with("warning:") {
-                    eprintln!("combine: warning (Significance null fit): {line}");
-                }
-            }
-        }
-        check_fit_quality("Significance (null fit)", &null_fit, Some(&m_check), false)?;
+            "Significance"
+        };
+        println!("{} toys; mean {what}: {}", rows.len(), g(mean, 6));
+        output.write(&rows, None, batch)?;
+        return output.save_snapshot(None);
     }
 
-    let root_path = run_significance_generic(&m, o, |tree| finalize_limit_tree(tree, &m, o, None))?;
-    if let Some(asimov_toys) = asimov_saved_toy(&m, o) {
-        let sidecar = super::root_out::toys_companion_path(&root_path);
-        crate::toys::save_toys(&asimov_toys, &sidecar)?;
+    // Verify primary free and null fits converged honestly (`EXT-15`).
+    let mut m_check = m.clone();
+    m_check.bounds[poi_idx] = fit_range;
+    let mu0 = o.signal_for_significance;
+    let hint = (mu0 != 0.0).then_some(mu0);
+    let best_fit = check_profile_best_fit("Significance (free fit)", &m_check, hint)?;
+    let null = [(m_check.poi.clone(), mu0)];
+    let start = Some(best_fit.point.as_slice());
+    checked_fit("Significance", "null fit", &m_check, &null, start)?;
+
+    run_significance_generic(&m, o, &output)?;
+    let asimov = asimov_saved_toy(&m, o);
+    if !asimov.is_empty() {
+        output.save_toys(&asimov)?;
     }
-    if o.save_workspace {
-        let best_fit = fit(&m, &[], None, &crate::quiet).ok();
-        save_workspace_snapshot(
-            &root_path,
-            card_path,
-            &m,
-            best_fit.as_ref(),
-            "Significance",
-            mh(o),
-        )?;
-    }
-    Ok(())
+    output.save_snapshot_of_fit(&[])
 }
 
 /// Parametric & discrete-profiling `Significance` CLI entry point, dispatching cleanly through
 /// [`run_significance_generic`] over [`ProfileableLikelihood`].
 pub(super) fn wave3_significance(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
     // Verify primary free and null fits converged honestly (`EXT-29`).
-    {
-        let poi_idx = dm.base.primary_poi()?;
-        let poi_name = dm.base.names[poi_idx].clone();
-        let mu0 = o.signal_for_significance;
-        let mut dm_check = dm.clone();
-        if o.uncapped {
-            if dm_check.base.bounds[poi_idx].0 >= mu0 || dm_check.base.bounds[poi_idx].0 == 0.0 {
-                dm_check.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
-            }
-        } else {
-            if mu0 > dm_check.base.bounds[poi_idx].1 {
-                return Err(format!(
-                    "Significance: --rMax ({}) must be >= --signalForSignificance ({})",
-                    g(dm_check.base.bounds[poi_idx].1, 6),
-                    g(mu0, 6)
-                ));
-            }
-            dm_check.base.bounds[poi_idx].0 = mu0;
-        }
-        if has_floating_discrete(&dm_check) {
-            let free =
-                discrete::fit_discrete(&dm_check, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
-            let (win_free, _, _) = dm_check.materialize(&free.best_combo)?;
-            check_likelihood_fit_quality(
-                "Significance (free fit)",
-                &free.best_fit,
-                Some(&win_free),
-                false,
-            )?;
-            let null = discrete::fit_discrete(
-                &dm_check,
-                &[(poi_name, mu0)],
-                EnvelopeStrategy::Auto,
-                &combine_warn_log,
-            )?;
-            let (win_null, _, _) = dm_check.materialize(&null.best_combo)?;
-            check_likelihood_fit_quality(
-                "Significance (null fit)",
-                &null.best_fit,
-                Some(&win_null),
-                false,
-            )?;
-        } else {
-            let mat = materialize_locked(&dm_check)?;
-            let free = parametric::fit_parametric(&mat, &[], None, &combine_warn_log)?;
-            check_likelihood_fit_quality("Significance (free fit)", &free, Some(&mat), false)?;
-            let null = parametric::fit_parametric(
-                &mat,
-                &[(poi_name, mu0)],
-                Some(&free.point),
-                &combine_warn_log,
-            )?;
-            check_likelihood_fit_quality("Significance (null fit)", &null, Some(&mat), false)?;
-        }
-    }
+    let poi_idx = dm.base.primary_poi()?;
+    let mut dm_check = dm.clone();
+    dm_check.base.bounds[poi_idx] = significance_range(o, dm.base.bounds[poi_idx])?;
+    let checks = WorkspaceFitter::new(&dm_check)?;
+    let free = checks.checked_fit("Significance (free fit)", &[], None)?;
+    let null = [(dm.base.names[poi_idx].clone(), o.signal_for_significance)];
+    checks.checked_fit("Significance (null fit)", &null, Some(&free.fit.point))?;
 
-    let finalize = |mut tree: Tree| -> Result<Tree, String> {
-        let def_rows = vec![dm.default_combo()];
-        append_wave3_extra_branches(
-            &mut tree,
-            o,
-            dm,
-            (!dm.slots.is_empty()).then_some(&def_rows),
-            None,
-        )?;
-        Ok(tree)
-    };
-    if has_floating_discrete(dm) {
-        run_significance_generic(dm, o, finalize)?;
+    let output = Output::new("Significance", Source::Workspace(dm), o);
+    let fitter = WorkspaceFitter::new(dm)?;
+    if fitter.floating {
+        run_significance_generic(dm, o, &output)
     } else {
-        let mat = materialize_locked(dm)?;
-        run_significance_generic(&mat, o, finalize)?;
+        run_significance_generic(&fitter.locked, o, &output)
     }
-    Ok(())
 }
 
 /// Parametric & discrete-profiling `AsymptoticLimits` CLI entry point, dispatching cleanly through
-/// [`run_asymptotic_generic`] and [`run_single_point_generic`] over [`ProfileableLikelihood`].
+/// [`run_asymptotic_generic`] over [`ProfileableLikelihood`].
 pub(super) fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result<(), String> {
-    if o.get_limit_from_grid_flag || !o.get_limit_from_grid.is_empty() {
+    if wants_saved_grid(o) {
         return asymptotic_from_grid(o, None);
     }
     let plan = AsymptoticPlan::from_options(o)?;
     let poi_idx = dm.base.primary_poi()?;
-    let poi_name = dm.base.names[poi_idx].clone();
-    let (r_lo, r_hi) = dm.base.bounds[poi_idx];
-    if r_lo.is_nan() || r_hi.is_nan() || r_lo > r_hi {
-        return Err(format!(
-            "AsymptoticLimits: invalid/inverted POI bounds [{}, {}]",
-            g(r_lo, 6),
-            g(r_hi, 6)
-        ));
-    }
-    if o.qtilde && r_hi < 0.0 {
-        return Err(format!(
-            "--rMax ({}) must be >= 0 when qtilde=1",
-            g(r_hi, 6)
-        ));
-    }
+    check_poi_range(o, dm.base.bounds[poi_idx])?;
+    let fitter = WorkspaceFitter::new(dm)?;
 
     // Verify primary B-only and observed data fits converged honestly (`EXT-29`) without touching
     // observed data when strictly blinded.
     if !plan.prefit {
-        if has_floating_discrete(dm) {
-            let b_fit = discrete::fit_discrete(
-                dm,
-                &[(poi_name.clone(), 0.0)],
-                EnvelopeStrategy::Auto,
-                &combine_warn_log,
-            )?;
-            let (win_b, _, _) = dm.materialize(&b_fit.best_combo)?;
-            check_likelihood_fit_quality(
-                "AsymptoticLimits (B-only fit)",
-                &b_fit.best_fit,
-                Some(&win_b),
-                false,
-            )?;
-        } else {
-            let mat = materialize_locked(dm)?;
-            let b_fit = parametric::fit_parametric(
-                &mat,
-                &[(poi_name.clone(), 0.0)],
-                None,
-                &combine_warn_log,
-            )?;
-            check_likelihood_fit_quality(
-                "AsymptoticLimits (B-only fit)",
-                &b_fit,
-                Some(&mat),
-                false,
-            )?;
-        }
+        let r_at_0 = [(dm.base.names[poi_idx].clone(), 0.0)];
+        fitter.checked_fit("AsymptoticLimits (B-only fit)", &r_at_0, None)?;
     }
     if plan.observed {
         let mut dm_check = dm.clone();
-        if o.qtilde {
-            dm_check.base.bounds[poi_idx].0 = 0.0;
-        } else if dm_check.base.bounds[poi_idx].0 >= 0.0 {
-            dm_check.base.bounds[poi_idx].0 = f64::NEG_INFINITY;
-        }
-        if has_floating_discrete(&dm_check) {
-            let data_fit =
-                discrete::fit_discrete(&dm_check, &[], EnvelopeStrategy::Auto, &combine_warn_log)?;
-            let (win_d, _, _) = dm_check.materialize(&data_fit.best_combo)?;
-            check_likelihood_fit_quality(
-                "AsymptoticLimits (data fit)",
-                &data_fit.best_fit,
-                Some(&win_d),
-                false,
-            )?;
-        } else {
-            let mat = materialize_locked(&dm_check)?;
-            let data_fit = parametric::fit_parametric(&mat, &[], None, &combine_warn_log)?;
-            check_likelihood_fit_quality(
-                "AsymptoticLimits (data fit)",
-                &data_fit,
-                Some(&mat),
-                false,
-            )?;
-        }
+        let bounds = &mut dm_check.base.bounds[poi_idx];
+        bounds.0 = data_fit_lower_end(o, bounds.0);
+        let checks = WorkspaceFitter::new(&dm_check)?;
+        checks.checked_fit("AsymptoticLimits (data fit)", &[], None)?;
     }
 
-    let finalize = |mut tree: Tree, n_rows: usize| -> Result<Tree, String> {
-        let def_rows = vec![dm.default_combo(); n_rows];
-        append_wave3_extra_branches(
-            &mut tree,
-            o,
-            dm,
-            (!dm.slots.is_empty()).then_some(&def_rows),
-            None,
-        )?;
-        Ok(tree)
-    };
-    if has_floating_discrete(dm) {
-        if let Some(r_pt) = o.single_point {
-            run_single_point_generic(dm, r_pt, &plan, o, finalize)?;
-        } else {
-            run_asymptotic_generic(dm, &plan, o, |_| Ok(()), finalize)?;
-        }
+    let output = Output::new("AsymptoticLimits", Source::Workspace(dm), o);
+    if fitter.floating {
+        run_asymptotic_generic(dm, &plan, o, |_| Ok(()), &output)
     } else {
-        let mat = materialize_locked(dm)?;
-        if let Some(r_pt) = o.single_point {
-            run_single_point_generic(&mat, r_pt, &plan, o, finalize)?;
-        } else {
-            run_asymptotic_generic(&mat, &plan, o, |_| Ok(()), finalize)?;
-        }
+        run_asymptotic_generic(&fitter.locked, &plan, o, |_| Ok(()), &output)
     }
-    Ok(())
 }
