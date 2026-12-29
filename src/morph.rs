@@ -19,11 +19,26 @@
 //!   `RooSplineND` $M^{1/N}/\text{range}_j$ coordinate rescaling, regularized Cholesky/SVD solve,
 //!   and exact analytic gradient `eval_and_grad`.
 
+use std::f64::consts::FRAC_PI_2;
+
 use nalgebra::{DMatrix, DVector};
 
 // ============================================================================
 // Validation helpers
 // ============================================================================
+
+/// `label` starts the error for a pair of values that does not increase.
+pub(crate) fn check_increasing(xs: &[f64], label: &str) -> Result<(), String> {
+    for w in xs.windows(2) {
+        if w[1] <= w[0] {
+            return Err(format!(
+                "{label} must be strictly increasing ({} >= {})",
+                w[0], w[1]
+            ));
+        }
+    }
+    Ok(())
+}
 
 fn validate_edges(edges: &[f64], ctx: &str) -> Result<usize, String> {
     if edges.len() < 2 {
@@ -32,15 +47,29 @@ fn validate_edges(edges: &[f64], ctx: &str) -> Result<usize, String> {
     if edges.iter().any(|v| !v.is_finite()) {
         return Err(format!("{ctx}: edges contain non-finite value"));
     }
-    for w in edges.windows(2) {
-        if w[1] <= w[0] {
-            return Err(format!(
-                "{ctx}: edges must be strictly increasing ({} >= {})",
-                w[0], w[1]
-            ));
-        }
-    }
+    check_increasing(edges, &format!("{ctx}: edges"))?;
     Ok(edges.len() - 1)
+}
+
+/// Check the parameter values of `n_templates` templates, and the value called `val_name` to
+/// morph to.
+fn validate_grid(
+    grid_vals: &[f64],
+    n_templates: usize,
+    val: f64,
+    val_name: &str,
+    ctx: &str,
+) -> Result<(), String> {
+    if n_templates < 2 || grid_vals.len() != n_templates {
+        return Err(format!(
+            "{ctx}: need >= 2 templates matching grid_vals len ({n_templates} vs {})",
+            grid_vals.len()
+        ));
+    }
+    if !val.is_finite() || grid_vals.iter().any(|v| !v.is_finite()) {
+        return Err(format!("{ctx}: grid_vals and {val_name} must be finite"));
+    }
+    check_increasing(grid_vals, &format!("{ctx}: grid_vals"))
 }
 
 fn validate_hist(h: &[f64], n_bins: usize, label: &str, ctx: &str) -> Result<f64, String> {
@@ -61,6 +90,22 @@ fn validate_hist(h: &[f64], n_bins: usize, label: &str, ctx: &str) -> Result<f64
         sum += v;
     }
     Ok(sum)
+}
+
+/// The segment `i < n_segments` with `at_or_below(i)` true and `at_or_below(i + 1)` false, found
+/// by bisection; the first or last segment if there is none.
+fn find_segment(n_segments: usize, at_or_below: impl Fn(usize) -> bool) -> usize {
+    let mut lo = 0;
+    let mut hi = n_segments;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if at_or_below(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 // ============================================================================
@@ -122,10 +167,10 @@ fn eval_morphed_cdf(knots: &[CdfKnot], x: f64) -> (f64, f64) {
     if m < 2 {
         return (0.0, 0.0);
     }
-    let scale = (knots[m - 1].x - knots[0].x).abs().max(1.0);
-    let tol = 1e-13 * scale;
+    let (first, last) = (&knots[0], &knots[m - 1]);
+    let tol = 1e-13 * (last.x - first.x).abs().max(1.0);
 
-    // Helper: density on segment [k, k+1] (0 if degenerate)
+    // Density on segment [k, k+1], 0 if it is degenerate.
     let seg_density = |k: usize| -> f64 {
         let dx = knots[k + 1].x - knots[k].x;
         let dy = knots[k + 1].y - knots[k].y;
@@ -135,62 +180,47 @@ fn eval_morphed_cdf(knots: &[CdfKnot], x: f64) -> (f64, f64) {
             0.0
         }
     };
+    // On a knot, where the density jumps: the mean of both sides, with 0 beyond the ends.
+    let at_knot = |k: usize| -> (f64, f64) {
+        let rho_l = if k > 0 { seg_density(k - 1) } else { 0.0 };
+        let rho_r = if k + 1 < m { seg_density(k) } else { 0.0 };
+        (knots[k].y, -0.5 * (rho_l + rho_r) * knots[k].dx_dw)
+    };
 
-    if x < knots[0].x - tol {
+    if x < first.x - tol {
         return (0.0, 0.0);
     }
-    if (x - knots[0].x).abs() <= tol {
-        let rho_r = seg_density(0);
-        return (knots[0].y, -0.5 * rho_r * knots[0].dx_dw);
+    if (x - first.x).abs() <= tol {
+        return at_knot(0);
     }
-    if x > knots[m - 1].x + tol {
+    if x > last.x + tol {
         return (1.0, 0.0);
     }
-    if (x - knots[m - 1].x).abs() <= tol {
-        let rho_l = seg_density(m - 2);
-        return (knots[m - 1].y, -0.5 * rho_l * knots[m - 1].dx_dw);
+    if (x - last.x).abs() <= tol {
+        return at_knot(m - 1);
     }
 
-    // Binary search for largest index lo with knots[lo].x <= x
-    let mut lo = 0usize;
-    let mut hi = m - 1;
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
-        if knots[mid].x <= x {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-
+    let mut k = find_segment(m - 1, |i| knots[i].x <= x);
     // Advance past zero-width segments if any
-    while lo + 1 < m && knots[lo + 1].x <= knots[lo].x {
-        lo += 1;
+    while k + 1 < m && knots[k + 1].x <= knots[k].x {
+        k += 1;
     }
-    if lo + 1 >= m {
+    if k + 1 >= m {
         return (1.0, 0.0);
     }
-
-    if (x - knots[lo].x).abs() <= tol {
-        let rho_l = if lo > 0 { seg_density(lo - 1) } else { 0.0 };
-        let rho_r = seg_density(lo);
-        return (knots[lo].y, -0.5 * (rho_l + rho_r) * knots[lo].dx_dw);
+    if (x - knots[k].x).abs() <= tol {
+        return at_knot(k);
     }
-    if (x - knots[lo + 1].x).abs() <= tol {
-        let rho_l = seg_density(lo);
-        let rho_r = if lo + 2 < m { seg_density(lo + 1) } else { 0.0 };
-        return (
-            knots[lo + 1].y,
-            -0.5 * (rho_l + rho_r) * knots[lo + 1].dx_dw,
-        );
+    if (x - knots[k + 1].x).abs() <= tol {
+        return at_knot(k + 1);
     }
 
-    let dx = knots[lo + 1].x - knots[lo].x;
-    let dy = knots[lo + 1].y - knots[lo].y;
-    let t = (x - knots[lo].x) / dx;
-    let f = knots[lo].y + t * dy;
+    let dx = knots[k + 1].x - knots[k].x;
+    let dy = knots[k + 1].y - knots[k].y;
+    let t = (x - knots[k].x) / dx;
+    let f = knots[k].y + t * dy;
     let rho = dy / dx;
-    let x_prime = (1.0 - t) * knots[lo].dx_dw + t * knots[lo + 1].dx_dw;
+    let x_prime = (1.0 - t) * knots[k].dx_dw + t * knots[k + 1].dx_dw;
     (f, -rho * x_prime)
 }
 
@@ -239,43 +269,32 @@ pub fn horizontal_morph_1d(
     if i1 == 0.0 && i2 == 0.0 {
         return Ok((vec![0.0; n], vec![0.0; n]));
     }
+    let scaled = |h: &[f64], factor: f64| -> Vec<f64> { h.iter().map(|&v| factor * v).collect() };
     if i1 == 0.0 {
-        let counts: Vec<f64> = h2.iter().map(|&v| w * v).collect();
-        let deriv: Vec<f64> = h2.iter().map(|&v| dw_dm * v).collect();
-        return Ok((counts, deriv));
+        return Ok((scaled(h2, w), scaled(h2, dw_dm)));
     }
     if i2 == 0.0 {
-        let w1 = 1.0 - w;
-        let counts: Vec<f64> = h1.iter().map(|&v| w1 * v).collect();
-        let deriv: Vec<f64> = h1.iter().map(|&v| -dw_dm * v).collect();
-        return Ok((counts, deriv));
+        return Ok((scaled(h1, 1.0 - w), scaled(h1, -dw_dm)));
     }
 
     let segs1 = build_active_segments(edges, h1, i1);
     let segs2 = build_active_segments(edges, h2, i2);
 
     // Merge CDF quantile segments of h1 and h2
+    let knot = |x1: f64, x2: f64, y: f64| CdfKnot {
+        x: (1.0 - w) * x1 + w * x2,
+        dx_dw: x2 - x1,
+        y,
+    };
     let mut knots: Vec<CdfKnot> = Vec::with_capacity(segs1.len() + segs2.len() + 4);
-    let x1_0 = segs1[0].x0;
-    let x2_0 = segs2[0].x0;
-    knots.push(CdfKnot {
-        x: (1.0 - w) * x1_0 + w * x2_0,
-        dx_dw: x2_0 - x1_0,
-        y: 0.0,
-    });
+    knots.push(knot(segs1[0].x0, segs2[0].x0, 0.0));
 
     let (mut i, mut j) = (0usize, 0usize);
     let mut y_cur = 0.0;
     while i < segs1.len() && j < segs2.len() {
         let y_next = segs1[i].y1.min(segs2[j].y1);
         if y_next > y_cur {
-            let x1_e = segs1[i].x_at(y_next);
-            let x2_e = segs2[j].x_at(y_next);
-            knots.push(CdfKnot {
-                x: (1.0 - w) * x1_e + w * x2_e,
-                dx_dw: x2_e - x1_e,
-                y: y_next,
-            });
+            knots.push(knot(segs1[i].x_at(y_next), segs2[j].x_at(y_next), y_next));
             y_cur = y_next;
         }
         let adv1 = segs1[i].y1 <= y_next + 1e-15;
@@ -295,16 +314,10 @@ pub fn horizontal_morph_1d(
             }
         }
         if i < segs1.len() && j < segs2.len() {
-            let x1_s = segs1[i].x_at(y_cur);
-            let x2_s = segs2[j].x_at(y_cur);
-            let x_s = (1.0 - w) * x1_s + w * x2_s;
-            let last_x = knots.last().map(|k| k.x).unwrap_or(x_s);
-            if x_s > last_x + 1e-15 {
-                knots.push(CdfKnot {
-                    x: x_s,
-                    dx_dw: x2_s - x1_s,
-                    y: y_cur,
-                });
+            // The quantile jumps over empty bins.
+            let start = knot(segs1[i].x_at(y_cur), segs2[j].x_at(y_cur), y_cur);
+            if knots.last().is_some_and(|last| start.x > last.x + 1e-15) {
+                knots.push(start);
             }
         }
     }
@@ -312,30 +325,20 @@ pub fn horizontal_morph_1d(
         last.y = 1.0;
     }
 
-    // Evaluate F and dF/dw at all bin edges E_0 .. E_n
-    let mut cdf = vec![0.0; n + 1];
-    let mut dcdf = vec![0.0; n + 1];
-    cdf[0] = 0.0;
-    dcdf[0] = 0.0;
-    cdf[n] = 1.0;
-    dcdf[n] = 0.0;
-    for k in 1..n {
-        let (f, df) = eval_morphed_cdf(&knots, edges[k]);
-        cdf[k] = f;
-        dcdf[k] = df;
-    }
+    // F and dF/dw at all bin edges E_0 .. E_n
+    let mut cdf = vec![(0.0, 0.0)];
+    cdf.extend(edges[1..n].iter().map(|&x| eval_morphed_cdf(&knots, x)));
+    cdf.push((1.0, 0.0));
 
     let integral = (1.0 - w) * i1 + w * i2;
     let d_integral_dm = (i2 - i1) * dw_dm;
-    let mut counts = vec![0.0; n];
-    let mut deriv = vec![0.0; n];
-    for b in 0..n {
-        let p = (cdf[b + 1] - cdf[b]).max(0.0);
-        let dp_dw = dcdf[b + 1] - dcdf[b];
-        counts[b] = integral * p;
-        deriv[b] = d_integral_dm * p + integral * dp_dw * dw_dm;
-    }
-    Ok((counts, deriv))
+    let bins = cdf.windows(2).map(|edge| {
+        let p = (edge[1].0 - edge[0].0).max(0.0);
+        let dp_dw = edge[1].1 - edge[0].1;
+        let deriv = d_integral_dm * p + integral * dp_dw * dw_dm;
+        (integral * p, deriv)
+    });
+    Ok(bins.unzip())
 }
 
 /// Multi-template piecewise [`horizontal_morph_1d`] across a sorted parameter grid `grid_vals`.
@@ -349,67 +352,20 @@ pub fn horizontal_morph_grid<T: AsRef<[f64]>>(
     param_val: f64,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
     let n = validate_edges(edges, "horizontal_morph_grid")?;
+    let ctx = "horizontal_morph_grid";
     let m = templates.len();
-    if m < 2 || grid_vals.len() != m {
-        return Err(format!(
-            "horizontal_morph_grid: need >= 2 templates matching grid_vals len ({m} vs {})",
-            grid_vals.len()
-        ));
-    }
-    if !param_val.is_finite() || grid_vals.iter().any(|v| !v.is_finite()) {
-        return Err("horizontal_morph_grid: grid_vals and param_val must be finite".into());
-    }
-    for w in grid_vals.windows(2) {
-        if w[1] <= w[0] {
-            return Err(format!(
-                "horizontal_morph_grid: grid_vals must be strictly increasing ({} >= {})",
-                w[0], w[1]
-            ));
-        }
-    }
+    validate_grid(grid_vals, m, param_val, "param_val", ctx)?;
     for (idx, tpl) in templates.iter().enumerate() {
-        validate_hist(
-            tpl.as_ref(),
-            n,
-            &format!("templates[{idx}]"),
-            "horizontal_morph_grid",
-        )?;
+        validate_hist(tpl.as_ref(), n, &format!("templates[{idx}]"), ctx)?;
     }
 
-    if param_val <= grid_vals[0] {
-        if param_val < grid_vals[0] {
-            return Ok((templates[0].as_ref().to_vec(), vec![0.0; n]));
-        }
-        return horizontal_morph_1d(
-            edges,
-            templates[0].as_ref(),
-            templates[1].as_ref(),
-            grid_vals[0],
-            grid_vals[1],
-            param_val,
-        );
+    if param_val < grid_vals[0] {
+        return Ok((templates[0].as_ref().to_vec(), vec![0.0; n]));
     }
-    if param_val >= grid_vals[m - 1] {
-        if param_val > grid_vals[m - 1] {
-            return Ok((templates[m - 1].as_ref().to_vec(), vec![0.0; n]));
-        }
-        return horizontal_morph_1d(
-            edges,
-            templates[m - 2].as_ref(),
-            templates[m - 1].as_ref(),
-            grid_vals[m - 2],
-            grid_vals[m - 1],
-            param_val,
-        );
+    if param_val > grid_vals[m - 1] {
+        return Ok((templates[m - 1].as_ref().to_vec(), vec![0.0; n]));
     }
-
-    let mut seg = 0;
-    for k in 0..(m - 1) {
-        if param_val >= grid_vals[k] && param_val <= grid_vals[k + 1] {
-            seg = k;
-            break;
-        }
-    }
+    let seg = segment_up_to(grid_vals, param_val);
     horizontal_morph_1d(
         edges,
         templates[seg].as_ref(),
@@ -418,6 +374,12 @@ pub fn horizontal_morph_grid<T: AsRef<[f64]>>(
         grid_vals[seg + 1],
         param_val,
     )
+}
+
+/// The first `k` with `x <= xs[k + 1]`, for `x` within the knots `xs`.
+fn segment_up_to(xs: &[f64], x: f64) -> usize {
+    let above = xs[1..].iter().position(|&upper| x <= upper);
+    above.unwrap_or(xs.len() - 2)
 }
 
 // ============================================================================
@@ -450,21 +412,9 @@ fn eval_hist_cdf_and_density(edges: &[f64], cdf: &[f64], probs: &[f64], x: f64) 
     if x >= edges[n] {
         return (1.0, 0.0);
     }
-    // Binary search for bin b with edges[b] <= x < edges[b+1]
-    let mut lo = 0usize;
-    let mut hi = n;
-    while lo + 1 < hi {
-        let mid = lo + (hi - lo) / 2;
-        if edges[mid] <= x {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let width = edges[lo + 1] - edges[lo];
-    let dens = probs[lo] / width;
-    let val = cdf[lo] + (x - edges[lo]) * dens;
-    (val, dens)
+    let b = find_segment(n, |i| edges[i] <= x);
+    let dens = probs[b] / (edges[b + 1] - edges[b]);
+    (cdf[b] + (x - edges[b]) * dens, dens)
 }
 
 /// Exact Lagrange basis weights $L_i(x)$ and derivatives $L'_i(x)$ at `x` for distinct knots `xs`.
@@ -520,76 +470,196 @@ fn lagrange_weights_and_derivs(xs: &[f64], x: f64) -> (Vec<f64>, Vec<f64>) {
     (l_vals, dl_vals)
 }
 
-fn piecewise_linear_weights(xs: &[f64], x: f64) -> (Vec<f64>, Vec<f64>) {
-    let m = xs.len();
-    let mut w = vec![0.0; m];
-    let mut dw = vec![0.0; m];
-    if x <= xs[0] {
+/// Weights of the two templates around `x`, and their derivatives; the upper one gets `blend(t)`,
+/// given with `d blend / dt`, at the fraction `t` of the way between them.
+fn bracketing_weights(
+    xs: &[f64],
+    x: f64,
+    blend: impl Fn(f64) -> (f64, f64),
+) -> (Vec<f64>, Vec<f64>) {
+    let last = xs.len() - 1;
+    let mut w = vec![0.0; xs.len()];
+    let mut dw = vec![0.0; xs.len()];
+    if x < xs[0] {
         w[0] = 1.0;
-        if x == xs[0] && m >= 2 {
-            let d = 1.0 / (xs[1] - xs[0]);
-            dw[0] = -d;
-            dw[1] = d;
-        }
-        return (w, dw);
-    }
-    if x >= xs[m - 1] {
-        w[m - 1] = 1.0;
-        if x == xs[m - 1] && m >= 2 {
-            let d = 1.0 / (xs[m - 1] - xs[m - 2]);
-            dw[m - 2] = -d;
-            dw[m - 1] = d;
-        }
-        return (w, dw);
-    }
-    for k in 0..(m - 1) {
-        if x >= xs[k] && x <= xs[k + 1] {
-            let h = xs[k + 1] - xs[k];
-            let t = (x - xs[k]) / h;
-            w[k] = 1.0 - t;
-            w[k + 1] = t;
-            dw[k] = -1.0 / h;
-            dw[k + 1] = 1.0 / h;
-            break;
-        }
+    } else if x > xs[last] {
+        w[last] = 1.0;
+    } else {
+        let k = segment_up_to(xs, x);
+        let h = xs[k + 1] - xs[k];
+        let (upper, d_upper) = blend((x - xs[k]) / h);
+        w[k] = 1.0 - upper;
+        w[k + 1] = upper;
+        dw[k] = -(d_upper / h);
+        dw[k + 1] = d_upper / h;
     }
     (w, dw)
 }
 
+fn piecewise_linear_weights(xs: &[f64], x: f64) -> (Vec<f64>, Vec<f64>) {
+    bracketing_weights(xs, x, |t| (t, 1.0))
+}
+
+/// Exact RooFit `RooMomentMorph::Setting::SineLinear` weighting (`EXT-41`): `w_hi = sin(pi/2 * t)`,
+/// `w_lo = 1 - sin(pi/2 * t)`.
 fn piecewise_sine_weights(xs: &[f64], x: f64) -> (Vec<f64>, Vec<f64>) {
-    let m = xs.len();
-    let mut w = vec![0.0; m];
-    let mut dw = vec![0.0; m];
-    let half_pi = std::f64::consts::FRAC_PI_2;
-    if x <= xs[0] {
-        w[0] = 1.0;
-        if x == xs[0] && m >= 2 {
-            let d = half_pi / (xs[1] - xs[0]);
-            dw[0] = -d;
-            dw[1] = d;
-        }
-        return (w, dw);
-    }
-    if x >= xs[m - 1] {
-        w[m - 1] = 1.0;
-        return (w, dw);
-    }
-    // Exact RooFit `RooMomentMorph::Setting::SineLinear` weighting (`EXT-41`):
-    // w_hi = sin(pi/2 * t), w_lo = 1 - sin(pi/2 * t), dw_hi/dx = (pi/2) * cos(pi/2 * t) / h.
-    for k in 0..(m - 1) {
-        if x >= xs[k] && x <= xs[k + 1] {
-            let h = xs[k + 1] - xs[k];
-            let t = (x - xs[k]) / h;
-            let s = (half_pi * t).sin();
-            let ds = half_pi * (half_pi * t).cos() / h;
-            w[k] = 1.0 - s;
-            w[k + 1] = s;
-            dw[k] = -ds;
-            dw[k + 1] = ds;
-            break;
-        }
+    let (w, mut dw) = bracketing_weights(xs, x, |t| {
+        let angle = FRAC_PI_2 * t;
+        (angle.sin(), FRAC_PI_2 * angle.cos())
+    });
+    if x == xs[xs.len() - 1] {
+        dw.fill(0.0); // cos(pi/2) only rounds to about zero
     }
     (w, dw)
+}
+
+/// Weights of the templates in the target moments and in the mixture, each with its derivatives.
+struct MorphWeights {
+    moments: (Vec<f64>, Vec<f64>),
+    fractions: (Vec<f64>, Vec<f64>),
+}
+
+impl MorphWeights {
+    fn new(mode: MomentMorphMode, grid_vals: &[f64], val: f64) -> Self {
+        let linear = || piecewise_linear_weights(grid_vals, val);
+        let moments = match mode {
+            MomentMorphMode::Linear => linear(),
+            MomentMorphMode::SineLinear => piecewise_sine_weights(grid_vals, val),
+            MomentMorphMode::NonLinear
+            | MomentMorphMode::NonLinearLinFractions
+            | MomentMorphMode::NonLinearPosFractions => lagrange_weights_and_derivs(grid_vals, val),
+        };
+        let fractions = match mode {
+            MomentMorphMode::NonLinearLinFractions => linear(),
+            MomentMorphMode::NonLinearPosFractions => {
+                positive_fractions(&moments).unwrap_or_else(linear)
+            }
+            _ => moments.clone(),
+        };
+        Self { moments, fractions }
+    }
+}
+
+/// Positive weights, renormalized; `None` if there are none.
+fn positive_fractions((w, dw): &(Vec<f64>, Vec<f64>)) -> Option<(Vec<f64>, Vec<f64>)> {
+    let pos: Vec<f64> = w.iter().map(|&v| v.max(0.0)).collect();
+    let dpos: Vec<f64> = w
+        .iter()
+        .zip(dw)
+        .map(|(&v, &dv)| if v > 0.0 { dv } else { 0.0 })
+        .collect();
+    let s: f64 = pos.iter().sum();
+    let ds: f64 = dpos.iter().sum();
+    let fractions = pos.iter().zip(&dpos);
+    (s > 0.0).then(|| {
+        fractions
+            .map(|(&p, &dp)| (p / s, (dp * s - p * ds) / (s * s)))
+            .unzip()
+    })
+}
+
+/// A template as a probability distribution, with its integral and moments.
+struct MomentTemplate {
+    integral: f64,
+    probs: Vec<f64>,
+    cdf: Vec<f64>,
+    mean: f64,
+    /// Sum over the bins of the `spread` given to [`Self::new`].
+    spread: f64,
+}
+
+impl MomentTemplate {
+    /// `spread(p, d, width)` is the contribution to the variance of a bin with probability `p`
+    /// whose centre is `d` away from the mean.
+    fn new(
+        edges: &[f64],
+        counts: &[f64],
+        label: &str,
+        ctx: &str,
+        spread: impl Fn(f64, f64, f64) -> f64,
+    ) -> Result<Self, String> {
+        let n = edges.len() - 1;
+        let integral = validate_hist(counts, n, label, ctx)?;
+        if integral <= 0.0 {
+            return Err(format!("{ctx}: {label} has zero integral"));
+        }
+        let probs: Vec<f64> = counts.iter().map(|&v| v / integral).collect();
+        let mut cdf = vec![0.0; n + 1];
+        for b in 0..n {
+            cdf[b + 1] = cdf[b] + probs[b];
+        }
+        cdf[n] = 1.0;
+
+        let bins = || probs.iter().zip(edges.windows(2));
+        let mut mean = 0.0;
+        for (&p, edge) in bins() {
+            mean += p * (0.5 * (edge[0] + edge[1]));
+        }
+        let mut variance = 0.0;
+        for (&p, edge) in bins() {
+            let center = 0.5 * (edge[0] + edge[1]);
+            variance += spread(p, center - mean, edge[1] - edge[0]);
+        }
+        Ok(Self {
+            integral,
+            probs,
+            cdf,
+            mean,
+            spread: variance,
+        })
+    }
+}
+
+/// A target moment and its derivative: `sum_i w_i moment(i)`.
+fn weighted_moment(
+    (w, dw): &(Vec<f64>, Vec<f64>),
+    templates: &[MomentTemplate],
+    moment: impl Fn(&MomentTemplate) -> f64,
+) -> (f64, f64) {
+    let sum = |w: &[f64]| w.iter().zip(templates).map(|(w, t)| w * moment(t)).sum();
+    (sum(w), sum(dw))
+}
+
+/// Mixture, on the bins `edges`, of the templates moved to the mean `mu` and scaled to the spread
+/// `width` (each given with its derivative), and the derivative of that mixture; template `i`
+/// counts `norm(i)` times its fraction.
+fn mix_shifted_templates(
+    edges: &[f64],
+    templates: &[MomentTemplate],
+    fractions: &(Vec<f64>, Vec<f64>),
+    (mu, dmu): (f64, f64),
+    (width, dwidth): (f64, f64),
+    norm: impl Fn(&MomentTemplate) -> f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = edges.len() - 1;
+    let mut counts = vec![0.0; n];
+    let mut deriv = vec![0.0; n];
+    for ((template, &frac), &dfrac) in templates.iter().zip(&fractions.0).zip(&fractions.1) {
+        if frac == 0.0 && dfrac == 0.0 {
+            continue;
+        }
+        let slope = template.spread / width;
+        let d_slope = -template.spread * dwidth / (width * width);
+        let norm = norm(template);
+        // The template's CDF at the edges mapped back onto it.
+        let cdf_at = |x: f64| {
+            let x_mapped = slope * (x - mu) + template.mean;
+            let dx = d_slope * (x - mu) - slope * dmu;
+            let (cdf, density) =
+                eval_hist_cdf_and_density(edges, &template.cdf, &template.probs, x_mapped);
+            (cdf, density * dx)
+        };
+        let mut lower = cdf_at(edges[0]);
+        for b in 0..n {
+            let upper = cdf_at(edges[b + 1]);
+            let p = upper.0 - lower.0;
+            let dp = upper.1 - lower.1;
+            counts[b] += frac * norm * p;
+            deriv[b] += (dfrac * p + frac * dp) * norm;
+            lower = upper;
+        }
+    }
+    (counts, deriv)
 }
 
 /// 1D Moment Morphing (`RooMomentMorph`-style mean + RMS affine shifting with exact derivative).
@@ -606,169 +676,45 @@ pub fn moment_morph_1d<T: AsRef<[f64]>>(
     val: f64,
     mode: MomentMorphMode,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let n = validate_edges(edges, "moment_morph_1d")?;
-    let m = templates.len();
-    if m < 2 || grid_vals.len() != m {
+    let ctx = "moment_morph_1d";
+    let n = validate_edges(edges, ctx)?;
+    validate_grid(grid_vals, templates.len(), val, "val", ctx)?;
+    let templates = templates
+        .iter()
+        .enumerate()
+        .map(|(i, counts)| {
+            let label = format!("templates[{i}]");
+            let variance = |p, d: f64, width| p * (d * d + width * width / 12.0);
+            let mut template = MomentTemplate::new(edges, counts.as_ref(), &label, ctx, variance)?;
+            template.spread = template.spread.sqrt();
+            Ok(template)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let MorphWeights { moments, fractions } = MorphWeights::new(mode, grid_vals, val);
+    let mean = weighted_moment(&moments, &templates, |t| t.mean);
+    let sigma = weighted_moment(&moments, &templates, |t| t.spread);
+    if sigma.0 <= 0.0 {
         return Err(format!(
-            "moment_morph_1d: need >= 2 templates matching grid_vals len ({m} vs {})",
-            grid_vals.len()
+            "{ctx}: interpolated standard deviation is non-positive ({})",
+            sigma.0
         ));
     }
-    if !val.is_finite() || grid_vals.iter().any(|v| !v.is_finite()) {
-        return Err("moment_morph_1d: grid_vals and val must be finite".into());
-    }
-    for w in grid_vals.windows(2) {
-        if w[1] <= w[0] {
-            return Err(format!(
-                "moment_morph_1d: grid_vals must be strictly increasing ({} >= {})",
-                w[0], w[1]
-            ));
-        }
-    }
+    let (integral, d_integral) = weighted_moment(&fractions, &templates, |t| t.integral);
+    let (raw, d_raw) = mix_shifted_templates(edges, &templates, &fractions, mean, sigma, |_| 1.0);
 
-    let mut integrals = Vec::with_capacity(m);
-    let mut probs_all = Vec::with_capacity(m);
-    let mut cdfs_all = Vec::with_capacity(m);
-    let mut means = Vec::with_capacity(m);
-    let mut sigmas = Vec::with_capacity(m);
-
-    for (idx, tpl) in templates.iter().enumerate() {
-        let h = tpl.as_ref();
-        let integ = validate_hist(h, n, &format!("templates[{idx}]"), "moment_morph_1d")?;
-        if integ <= 0.0 {
-            return Err(format!(
-                "moment_morph_1d: templates[{idx}] has zero integral"
-            ));
-        }
-        let probs: Vec<f64> = h.iter().map(|&v| v / integ).collect();
-        let mut cdf = vec![0.0; n + 1];
-        for b in 0..n {
-            cdf[b + 1] = cdf[b] + probs[b];
-        }
-        cdf[n] = 1.0;
-
-        let mut mu = 0.0;
-        for b in 0..n {
-            let center = 0.5 * (edges[b] + edges[b + 1]);
-            mu += probs[b] * center;
-        }
-        let mut var = 0.0;
-        for b in 0..n {
-            let center = 0.5 * (edges[b] + edges[b + 1]);
-            let width = edges[b + 1] - edges[b];
-            var += probs[b] * ((center - mu).powi(2) + width * width / 12.0);
-        }
-        integrals.push(integ);
-        probs_all.push(probs);
-        cdfs_all.push(cdf);
-        means.push(mu);
-        sigmas.push(var.sqrt());
-    }
-
-    // Determine moment weights (c_mom) and template mixture weights (c_frac)
-    let (c_mom, dc_mom, c_frac, dc_frac) = match mode {
-        MomentMorphMode::Linear => {
-            let (w, dw) = piecewise_linear_weights(grid_vals, val);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::SineLinear => {
-            let (w, dw) = piecewise_sine_weights(grid_vals, val);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::NonLinear => {
-            let (w, dw) = lagrange_weights_and_derivs(grid_vals, val);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::NonLinearLinFractions => {
-            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, val);
-            let (wf, dwf) = piecewise_linear_weights(grid_vals, val);
-            (wm, dwm, wf, dwf)
-        }
-        MomentMorphMode::NonLinearPosFractions => {
-            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, val);
-            let pos: Vec<f64> = wm.iter().map(|&v| v.max(0.0)).collect();
-            let dpos: Vec<f64> = wm
-                .iter()
-                .zip(&dwm)
-                .map(|(&v, &dv)| if v > 0.0 { dv } else { 0.0 })
-                .collect();
-            let s: f64 = pos.iter().sum();
-            let ds: f64 = dpos.iter().sum();
-            if s > 0.0 {
-                let wf: Vec<f64> = pos.iter().map(|&p| p / s).collect();
-                let dwf: Vec<f64> = pos
-                    .iter()
-                    .zip(&dpos)
-                    .map(|(&p, &dp)| (dp * s - p * ds) / (s * s))
-                    .collect();
-                (wm, dwm, wf, dwf)
-            } else {
-                let (wf, dwf) = piecewise_linear_weights(grid_vals, val);
-                (wm, dwm, wf, dwf)
-            }
-        }
-    };
-
-    let mu_t: f64 = c_mom.iter().zip(&means).map(|(w, u)| w * u).sum();
-    let dmu_t: f64 = dc_mom.iter().zip(&means).map(|(dw, u)| dw * u).sum();
-    let sig_raw: f64 = c_mom.iter().zip(&sigmas).map(|(w, s)| w * s).sum();
-    let dsig_raw: f64 = dc_mom.iter().zip(&sigmas).map(|(dw, s)| dw * s).sum();
-    if sig_raw <= 0.0 {
-        return Err(format!(
-            "moment_morph_1d: interpolated standard deviation is non-positive ({sig_raw})"
-        ));
-    }
-    let sig_t = sig_raw;
-    let dsig_t = dsig_raw;
-
-    let target_integral: f64 = c_frac.iter().zip(&integrals).map(|(w, i)| w * i).sum();
-    let d_target_integral: f64 = dc_frac.iter().zip(&integrals).map(|(dw, i)| dw * i).sum();
-
-    // Combine shifted/scaled normalized templates over target bin edges
-    let mut raw_bins = vec![0.0; n];
-    let mut d_raw_bins = vec![0.0; n];
-
-    for i in 0..m {
-        if c_frac[i] == 0.0 && dc_frac[i] == 0.0 {
-            continue;
-        }
-        let alpha = sigmas[i] / sig_t;
-        let d_alpha = -sigmas[i] * dsig_t / (sig_t * sig_t);
-
-        let mut f_edge = vec![0.0; n + 1];
-        let mut df_edge = vec![0.0; n + 1];
-        for k in 0..=n {
-            let x_mapped = alpha * (edges[k] - mu_t) + means[i];
-            let dx_dm = d_alpha * (edges[k] - mu_t) - alpha * dmu_t;
-            let (cdf_v, dens_v) =
-                eval_hist_cdf_and_density(edges, &cdfs_all[i], &probs_all[i], x_mapped);
-            f_edge[k] = cdf_v;
-            df_edge[k] = dens_v * dx_dm;
-        }
-        for b in 0..n {
-            let pb = f_edge[b + 1] - f_edge[b];
-            let dpb = df_edge[b + 1] - df_edge[b];
-            raw_bins[b] += c_frac[i] * pb;
-            d_raw_bins[b] += dc_frac[i] * pb + c_frac[i] * dpb;
-        }
-    }
-
-    // Renormalize to exact target_integral (handles any shifted tail extending outside [e_0, e_n])
-    let total: f64 = raw_bins.iter().sum();
-    let d_total: f64 = d_raw_bins.iter().sum();
+    // Renormalize to the exact integral (handles any shifted tail extending outside [e_0, e_n])
+    let total: f64 = raw.iter().sum();
+    let d_total: f64 = d_raw.iter().sum();
     if total <= 0.0 {
         return Ok((vec![0.0; n], vec![0.0; n]));
     }
-    let mut counts = vec![0.0; n];
-    let mut deriv = vec![0.0; n];
-    for b in 0..n {
-        let p = raw_bins[b] / total;
-        let dp = (d_raw_bins[b] * total - raw_bins[b] * d_total) / (total * total);
-        counts[b] = target_integral * p;
-        deriv[b] = d_target_integral * p + target_integral * dp;
-    }
-
-    Ok((counts, deriv))
+    let bins = raw.iter().zip(&d_raw).map(|(&bin, &d_bin)| {
+        let p = bin / total;
+        let dp = (d_bin * total - bin * d_total) / (total * total);
+        (integral * p, d_integral * p + integral * dp)
+    });
+    Ok(bins.unzip())
 }
 
 /// CMS Combine v10.3.1 `CMSHistFunc::Moment` horizontal morphing (`htype == 2`).
@@ -786,160 +732,42 @@ pub(crate) fn moment_morph_1d_combine<T: AsRef<[f64]>>(
     val: f64,
     mode: MomentMorphMode,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
-    let n = validate_edges(edges, "moment_morph_1d_combine")?;
-    let m = templates.len();
-    if m < 2 || grid_vals.len() != m {
+    let ctx = "moment_morph_1d_combine";
+    validate_edges(edges, ctx)?;
+    validate_grid(grid_vals, templates.len(), val, "val", ctx)?;
+    let templates = templates
+        .iter()
+        .enumerate()
+        .map(|(i, counts)| {
+            let label = format!("templates[{i}]");
+            let variance = |p, d, _width| p * d * d;
+            MomentTemplate::new(edges, counts.as_ref(), &label, ctx, variance)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let clamped_val = val.clamp(grid_vals[0], grid_vals[grid_vals.len() - 1]);
+    let mut weights = MorphWeights::new(mode, grid_vals, clamped_val);
+    if clamped_val != val {
+        weights.moments.1.fill(0.0);
+        weights.fractions.1.fill(0.0);
+    }
+    let mean = weighted_moment(&weights.moments, &templates, |t| t.mean);
+    let variance = weighted_moment(&weights.moments, &templates, |t| t.spread);
+    if variance.0 <= 0.0 {
         return Err(format!(
-            "moment_morph_1d_combine: need >= 2 templates matching grid_vals len ({m} vs {})",
-            grid_vals.len()
+            "{ctx}: interpolated variance is non-positive ({})",
+            variance.0
         ));
     }
-    if !val.is_finite() || grid_vals.iter().any(|v| !v.is_finite()) {
-        return Err("moment_morph_1d_combine: grid_vals and val must be finite".into());
-    }
-    for w in grid_vals.windows(2) {
-        if w[1] <= w[0] {
-            return Err(format!(
-                "moment_morph_1d_combine: grid_vals must be strictly increasing ({} >= {})",
-                w[0], w[1]
-            ));
-        }
-    }
-
-    let mut integrals = Vec::with_capacity(m);
-    let mut probs_all = Vec::with_capacity(m);
-    let mut cdfs_all = Vec::with_capacity(m);
-    let mut means = Vec::with_capacity(m);
-    let mut vars = Vec::with_capacity(m);
-
-    for (idx, tpl) in templates.iter().enumerate() {
-        let h = tpl.as_ref();
-        let integ = validate_hist(
-            h,
-            n,
-            &format!("templates[{idx}]"),
-            "moment_morph_1d_combine",
-        )?;
-        if integ <= 0.0 {
-            return Err(format!(
-                "moment_morph_1d_combine: templates[{idx}] has zero integral"
-            ));
-        }
-        let probs: Vec<f64> = h.iter().map(|&v| v / integ).collect();
-        let mut cdf = vec![0.0; n + 1];
-        for b in 0..n {
-            cdf[b + 1] = cdf[b] + probs[b];
-        }
-        cdf[n] = 1.0;
-
-        let mut mu = 0.0;
-        for b in 0..n {
-            let center = 0.5 * (edges[b] + edges[b + 1]);
-            mu += probs[b] * center;
-        }
-        let mut var = 0.0;
-        for b in 0..n {
-            let center = 0.5 * (edges[b] + edges[b + 1]);
-            let d = center - mu;
-            var += probs[b] * d * d;
-        }
-        integrals.push(integ);
-        probs_all.push(probs);
-        cdfs_all.push(cdf);
-        means.push(mu);
-        vars.push(var);
-    }
-
-    let clamped = val < grid_vals[0] || val > grid_vals[m - 1];
-    let v_eff = val.clamp(grid_vals[0], grid_vals[m - 1]);
-
-    let (c_mom, mut dc_mom, c_frac, mut dc_frac) = match mode {
-        MomentMorphMode::Linear => {
-            let (w, dw) = piecewise_linear_weights(grid_vals, v_eff);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::SineLinear => {
-            let (w, dw) = piecewise_sine_weights(grid_vals, v_eff);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::NonLinear => {
-            let (w, dw) = lagrange_weights_and_derivs(grid_vals, v_eff);
-            (w.clone(), dw.clone(), w, dw)
-        }
-        MomentMorphMode::NonLinearLinFractions => {
-            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, v_eff);
-            let (wf, dwf) = piecewise_linear_weights(grid_vals, v_eff);
-            (wm, dwm, wf, dwf)
-        }
-        MomentMorphMode::NonLinearPosFractions => {
-            let (wm, dwm) = lagrange_weights_and_derivs(grid_vals, v_eff);
-            let pos: Vec<f64> = wm.iter().map(|&v| v.max(0.0)).collect();
-            let dpos: Vec<f64> = wm
-                .iter()
-                .zip(&dwm)
-                .map(|(&v, &dv)| if v > 0.0 { dv } else { 0.0 })
-                .collect();
-            let s: f64 = pos.iter().sum();
-            let ds: f64 = dpos.iter().sum();
-            if s > 0.0 {
-                let wf: Vec<f64> = pos.iter().map(|&p| p / s).collect();
-                let dwf: Vec<f64> = pos
-                    .iter()
-                    .zip(&dpos)
-                    .map(|(&p, &dp)| (dp * s - p * ds) / (s * s))
-                    .collect();
-                (wm, dwm, wf, dwf)
-            } else {
-                let (wf, dwf) = piecewise_linear_weights(grid_vals, v_eff);
-                (wm, dwm, wf, dwf)
-            }
-        }
-    };
-    if clamped {
-        dc_mom.fill(0.0);
-        dc_frac.fill(0.0);
-    }
-
-    let mu_t: f64 = c_mom.iter().zip(&means).map(|(w, u)| w * u).sum();
-    let dmu_t: f64 = dc_mom.iter().zip(&means).map(|(dw, u)| dw * u).sum();
-    let var_t: f64 = c_mom.iter().zip(&vars).map(|(w, s)| w * s).sum();
-    let dvar_t: f64 = dc_mom.iter().zip(&vars).map(|(dw, s)| dw * s).sum();
-    if var_t <= 0.0 {
-        return Err(format!(
-            "moment_morph_1d_combine: interpolated variance is non-positive ({var_t})"
-        ));
-    }
-
-    let mut counts = vec![0.0; n];
-    let mut deriv = vec![0.0; n];
-
-    for i in 0..m {
-        if c_frac[i] == 0.0 && dc_frac[i] == 0.0 {
-            continue;
-        }
-        let slope = vars[i] / var_t;
-        let d_slope = -vars[i] * dvar_t / (var_t * var_t);
-
-        let mut f_edge = vec![0.0; n + 1];
-        let mut df_edge = vec![0.0; n + 1];
-        for k in 0..=n {
-            let x_mapped = slope * (edges[k] - mu_t) + means[i];
-            let dx_dm = d_slope * (edges[k] - mu_t) - slope * dmu_t;
-            let (cdf_v, dens_v) =
-                eval_hist_cdf_and_density(edges, &cdfs_all[i], &probs_all[i], x_mapped);
-            f_edge[k] = cdf_v;
-            df_edge[k] = dens_v * dx_dm;
-        }
-        let integ_i = integrals[i];
-        for b in 0..n {
-            let pb = f_edge[b + 1] - f_edge[b];
-            let dpb = df_edge[b + 1] - df_edge[b];
-            counts[b] += c_frac[i] * integ_i * pb;
-            deriv[b] += (dc_frac[i] * pb + c_frac[i] * dpb) * integ_i;
-        }
-    }
-
-    Ok((counts, deriv))
+    let fractions = &weights.fractions;
+    Ok(mix_shifted_templates(
+        edges,
+        &templates,
+        fractions,
+        mean,
+        variance,
+        |t| t.integral,
+    ))
 }
 
 // ============================================================================
@@ -980,11 +808,8 @@ pub enum Extrapolation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spline1D {
     xs: Vec<f64>,
-    /// Per-interval cubic coefficients: $S_i(t) = a_i + b_i t + c_i t^2 + d_i t^3$, $t = x - x_i$.
-    a: Vec<f64>,
-    b: Vec<f64>,
-    c: Vec<f64>,
-    d: Vec<f64>,
+    /// Per-interval coefficients `[a, b, c, d]`: $S_i(t) = a + b t + c t^2 + d t^3$, $t = x - x_i$.
+    coeffs: Vec<[f64; 4]>,
     extrapolation: Extrapolation,
 }
 
@@ -1023,50 +848,18 @@ fn solve_tridiagonal(
     Ok(x)
 }
 
-/// Convert knot values `ys` and knot slopes `slopes` to Hermite cubic coefficients `(a, b, c, d)`.
-fn hermite_coeffs(
-    xs: &[f64],
-    ys: &[f64],
-    slopes: &[f64],
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let n_seg = xs.len() - 1;
-    let mut a = Vec::with_capacity(n_seg);
-    let mut b = Vec::with_capacity(n_seg);
-    let mut c = Vec::with_capacity(n_seg);
-    let mut d = Vec::with_capacity(n_seg);
-    for i in 0..n_seg {
-        let h = xs[i + 1] - xs[i];
-        let delta = (ys[i + 1] - ys[i]) / h;
-        let m0 = slopes[i];
-        let m1 = slopes[i + 1];
-        a.push(ys[i]);
-        b.push(m0);
-        c.push((3.0 * delta - 2.0 * m0 - m1) / h);
-        d.push((m0 + m1 - 2.0 * delta) / (h * h));
-    }
-    (a, b, c, d)
+/// Cubic coefficients `[a, b, c, d]` of an interval of length `h` with the secant slope `delta`,
+/// from the slopes at its ends.
+fn hermite_coeffs(h: f64, delta: f64, y0: f64, m0: f64, m1: f64) -> [f64; 4] {
+    let c = (3.0 * delta - 2.0 * m0 - m1) / h;
+    let d = (m0 + m1 - 2.0 * delta) / (h * h);
+    [y0, m0, c, d]
 }
 
-/// Convert second derivatives `m_dd[0..n]` to cubic spline coefficients `(a, b, c, d)`.
-fn second_deriv_coeffs(
-    xs: &[f64],
-    ys: &[f64],
-    m_dd: &[f64],
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-    let n_seg = xs.len() - 1;
-    let mut a = Vec::with_capacity(n_seg);
-    let mut b = Vec::with_capacity(n_seg);
-    let mut c = Vec::with_capacity(n_seg);
-    let mut d = Vec::with_capacity(n_seg);
-    for i in 0..n_seg {
-        let h = xs[i + 1] - xs[i];
-        let delta = (ys[i + 1] - ys[i]) / h;
-        a.push(ys[i]);
-        b.push(delta - (h / 6.0) * (2.0 * m_dd[i] + m_dd[i + 1]));
-        c.push(0.5 * m_dd[i]);
-        d.push((m_dd[i + 1] - m_dd[i]) / (6.0 * h));
-    }
-    (a, b, c, d)
+/// The same from the second derivatives at the ends.
+fn second_deriv_coeffs(h: f64, delta: f64, y0: f64, dd0: f64, dd1: f64) -> [f64; 4] {
+    let b = delta - (h / 6.0) * (2.0 * dd0 + dd1);
+    [y0, b, 0.5 * dd0, (dd1 - dd0) / (6.0 * h)]
 }
 
 fn pchip_endpoint_slope(h0: f64, h1: f64, del0: f64, del1: f64) -> f64 {
@@ -1092,75 +885,58 @@ impl Spline1D {
         if xs.iter().any(|v| !v.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
             return Err("Spline1D::new: xs and ys must be finite".into());
         }
-        for w in xs.windows(2) {
-            if w[1] <= w[0] {
-                return Err(format!(
-                    "Spline1D::new: xs must be strictly increasing ({} >= {})",
-                    w[0], w[1]
-                ));
-            }
-        }
+        check_increasing(xs, "Spline1D::new: xs")?;
 
         let h: Vec<f64> = (0..(n - 1)).map(|i| xs[i + 1] - xs[i]).collect();
         let delta: Vec<f64> = (0..(n - 1)).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
 
-        let (a, b, c, d) = match kind {
+        // From the slopes, or from the second derivatives, at the knots.
+        let from_slopes = |m: &[f64]| -> Vec<[f64; 4]> {
+            let segment = |i| hermite_coeffs(h[i], delta[i], ys[i], m[i], m[i + 1]);
+            (0..(n - 1)).map(segment).collect()
+        };
+        let from_second_derivs = |dd: &[f64]| -> Vec<[f64; 4]> {
+            let segment = |i| second_deriv_coeffs(h[i], delta[i], ys[i], dd[i], dd[i + 1]);
+            (0..(n - 1)).map(segment).collect()
+        };
+
+        let coeffs = match kind {
+            // Without end slopes, a straight line.
+            _ if n == 2 && !matches!(kind, Spline1DKind::CubicClamped(..)) => {
+                vec![[ys[0], delta[0], 0.0, 0.0]]
+            }
             Spline1DKind::CubicNatural => {
-                if n == 2 {
-                    (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
-                } else {
-                    let m_int = n - 2;
-                    let mut lower = vec![0.0; m_int.saturating_sub(1)];
-                    let mut diag = vec![0.0; m_int];
-                    let mut upper = vec![0.0; m_int.saturating_sub(1)];
-                    let mut rhs = vec![0.0; m_int];
-                    for k in 0..m_int {
-                        let i = k + 1;
-                        diag[k] = 2.0 * (h[i - 1] + h[i]);
-                        rhs[k] = 6.0 * (delta[i] - delta[i - 1]);
-                        if k > 0 {
-                            lower[k - 1] = h[i - 1];
-                        }
-                        if k + 1 < m_int {
-                            upper[k] = h[i];
-                        }
-                    }
-                    let sol = solve_tridiagonal(&lower, &diag, &upper, &rhs)?;
-                    let mut m_dd = vec![0.0; n];
-                    m_dd[1..=m_int].copy_from_slice(&sol[..m_int]);
-                    second_deriv_coeffs(xs, ys, &m_dd)
-                }
+                // Unknown second derivatives at the inner knots 1..=n-2, zero at the ends.
+                let inner = 1..(n - 1);
+                let diag: Vec<f64> = inner.clone().map(|i| 2.0 * (h[i - 1] + h[i])).collect();
+                let rhs: Vec<f64> = inner.map(|i| 6.0 * (delta[i] - delta[i - 1])).collect();
+                let off_diag = &h[1..(n - 2)];
+                let mut m_dd = vec![0.0; n];
+                m_dd[1..(n - 1)]
+                    .copy_from_slice(&solve_tridiagonal(off_diag, &diag, off_diag, &rhs)?);
+                from_second_derivs(&m_dd)
             }
             Spline1DKind::CubicClamped(dy0, dyn_end) => {
                 if !dy0.is_finite() || !dyn_end.is_finite() {
                     return Err("Spline1D::new: clamped slopes must be finite".into());
                 }
-                let mut lower = vec![0.0; n - 1];
                 let mut diag = vec![0.0; n];
-                let mut upper = vec![0.0; n - 1];
                 let mut rhs = vec![0.0; n];
                 diag[0] = 2.0 * h[0];
-                upper[0] = h[0];
                 rhs[0] = 6.0 * (delta[0] - dy0);
                 for i in 1..(n - 1) {
-                    lower[i - 1] = h[i - 1];
                     diag[i] = 2.0 * (h[i - 1] + h[i]);
-                    upper[i] = h[i];
                     rhs[i] = 6.0 * (delta[i] - delta[i - 1]);
                 }
-                lower[n - 2] = h[n - 2];
                 diag[n - 1] = 2.0 * h[n - 2];
                 rhs[n - 1] = 6.0 * (dyn_end - delta[n - 2]);
-                let m_dd = solve_tridiagonal(&lower, &diag, &upper, &rhs)?;
-                second_deriv_coeffs(xs, ys, &m_dd)
+                from_second_derivs(&solve_tridiagonal(&h, &diag, &h, &rhs)?)
             }
             Spline1DKind::CubicNotAKnot => {
-                if n == 2 {
-                    (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
-                } else if n == 3 {
+                if n == 3 {
                     // Unique quadratic through 3 knots: constant second derivative M
                     let m2 = 2.0 * (delta[1] - delta[0]) / (h[0] + h[1]);
-                    second_deriv_coeffs(xs, ys, &[m2, m2, m2])
+                    from_second_derivs(&[m2, m2, m2])
                 } else {
                     // Dense banded solve for not-a-knot conditions at x_1 and x_{n-2}
                     let mut mat = DMatrix::zeros(n, n);
@@ -1182,63 +958,50 @@ impl Spline1D {
                     let sol = mat.lu().solve(&rhs).ok_or_else(|| {
                         "Spline1D::new: singular not-a-knot cubic system".to_string()
                     })?;
-                    let m_dd: Vec<f64> = (0..n).map(|i| sol[i]).collect();
-                    second_deriv_coeffs(xs, ys, &m_dd)
+                    from_second_derivs(sol.as_slice())
                 }
             }
             Spline1DKind::Akima => {
-                if n == 2 {
-                    (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
-                } else {
-                    // Padded secant array s[i + 2] = delta[i]
-                    let n_seg = n - 1;
-                    let mut s = vec![0.0; n_seg + 4];
-                    s[2..(n_seg + 2)].copy_from_slice(&delta[..n_seg]);
-                    s[1] = 2.0 * s[2] - s[3];
-                    s[0] = 2.0 * s[1] - s[2];
-                    s[n_seg + 2] = 2.0 * s[n_seg + 1] - s[n_seg];
-                    s[n_seg + 3] = 2.0 * s[n_seg + 2] - s[n_seg + 1];
+                // Padded secant array s[i + 2] = delta[i]
+                let n_seg = n - 1;
+                let mut s = vec![0.0; n_seg + 4];
+                s[2..(n_seg + 2)].copy_from_slice(&delta);
+                s[1] = 2.0 * s[2] - s[3];
+                s[0] = 2.0 * s[1] - s[2];
+                s[n_seg + 2] = 2.0 * s[n_seg + 1] - s[n_seg];
+                s[n_seg + 3] = 2.0 * s[n_seg + 2] - s[n_seg + 1];
 
-                    let mut slopes = vec![0.0; n];
-                    for i in 0..n {
-                        let w1 = (s[i + 3] - s[i + 2]).abs();
-                        let w2 = (s[i + 1] - s[i]).abs();
-                        let denom = w1 + w2;
-                        slopes[i] = if denom > 0.0 {
-                            (w1 * s[i + 1] + w2 * s[i + 2]) / denom
-                        } else {
-                            0.5 * (s[i + 1] + s[i + 2])
-                        };
+                let slope = |i: usize| {
+                    let w1 = (s[i + 3] - s[i + 2]).abs();
+                    let w2 = (s[i + 1] - s[i]).abs();
+                    let denom = w1 + w2;
+                    if denom > 0.0 {
+                        (w1 * s[i + 1] + w2 * s[i + 2]) / denom
+                    } else {
+                        0.5 * (s[i + 1] + s[i + 2])
                     }
-                    hermite_coeffs(xs, ys, &slopes)
-                }
+                };
+                from_slopes(&(0..n).map(slope).collect::<Vec<_>>())
             }
             Spline1DKind::Pchip => {
-                if n == 2 {
-                    (vec![ys[0]], vec![delta[0]], vec![0.0], vec![0.0])
-                } else {
-                    let mut slopes = vec![0.0; n];
-                    for i in 1..(n - 1) {
-                        if delta[i - 1] * delta[i] > 0.0 {
-                            let w1 = 2.0 * h[i] + h[i - 1];
-                            let w2 = h[i] + 2.0 * h[i - 1];
-                            slopes[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
-                        }
+                let mut slopes = vec![0.0; n];
+                for i in 1..(n - 1) {
+                    if delta[i - 1] * delta[i] > 0.0 {
+                        let w1 = 2.0 * h[i] + h[i - 1];
+                        let w2 = h[i] + 2.0 * h[i - 1];
+                        slopes[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
                     }
-                    slopes[0] = pchip_endpoint_slope(h[0], h[1], delta[0], delta[1]);
-                    slopes[n - 1] =
-                        pchip_endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
-                    hermite_coeffs(xs, ys, &slopes)
                 }
+                slopes[0] = pchip_endpoint_slope(h[0], h[1], delta[0], delta[1]);
+                slopes[n - 1] =
+                    pchip_endpoint_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
+                from_slopes(&slopes)
             }
         };
 
         Ok(Self {
             xs: xs.to_vec(),
-            a,
-            b,
-            c,
-            d,
+            coeffs,
             extrapolation: Extrapolation::Linear,
         })
     }
@@ -1254,32 +1017,29 @@ impl Spline1D {
         (self.xs[0], self.xs[self.xs.len() - 1])
     }
 
-    fn locate_segment(&self, x: f64) -> usize {
-        let last_seg = self.a.len() - 1;
-        if x <= self.xs[0] {
-            return 0;
-        }
-        if x >= self.xs[last_seg] {
-            return last_seg;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.xs.len() - 1;
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.xs[mid] <= x {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo.min(last_seg)
+    /// `(S(x), S'(x), S''(x))` from the cubic of the interval of `x`, or of the closest one.
+    fn eval_cubic(&self, x: f64) -> (f64, f64, f64) {
+        let i = find_segment(self.coeffs.len(), |i| self.xs[i] <= x);
+        let [a, b, c, d] = self.coeffs[i];
+        let t = x - self.xs[i];
+        let val = a + t * (b + t * (c + t * d));
+        let d1 = b + t * (2.0 * c + 3.0 * t * d);
+        let d2 = 2.0 * c + 6.0 * t * d;
+        (val, d1, d2)
     }
 
-    fn eval_seg(&self, i: usize, t: f64) -> (f64, f64, f64) {
-        let val = self.a[i] + t * (self.b[i] + t * (self.c[i] + t * self.d[i]));
-        let d1 = self.b[i] + t * (2.0 * self.c[i] + 3.0 * t * self.d[i]);
-        let d2 = 2.0 * self.c[i] + 6.0 * t * self.d[i];
-        (val, d1, d2)
+    /// The end of the domain that `x` is beyond, unless the boundary cubics extend there.
+    fn boundary_beyond(&self, x: f64) -> Option<f64> {
+        let (x_min, x_max) = self.domain();
+        if self.extrapolation == Extrapolation::Polynomial {
+            None
+        } else if x < x_min {
+            Some(x_min)
+        } else if x > x_max {
+            Some(x_max)
+        } else {
+            None
+        }
     }
 
     /// Evaluate the spline value $S(x)$.
@@ -1289,54 +1049,24 @@ impl Spline1D {
 
     /// Evaluate both value and exact first derivative `(S(x), S'(x))`.
     pub fn eval_and_deriv(&self, x: f64) -> (f64, f64) {
-        let x_min = self.xs[0];
-        let x_max = self.xs[self.xs.len() - 1];
-        if x < x_min {
-            match self.extrapolation {
-                Extrapolation::Clamp => return (self.a[0], 0.0),
-                Extrapolation::Linear => {
-                    let y0 = self.a[0];
-                    let s0 = self.b[0];
-                    return (y0 + s0 * (x - x_min), s0);
-                }
-                Extrapolation::Polynomial => {
-                    let (v, d1, _) = self.eval_seg(0, x - x_min);
-                    return (v, d1);
-                }
-            }
+        let Some(end) = self.boundary_beyond(x) else {
+            let (val, slope, _) = self.eval_cubic(x);
+            return (val, slope);
+        };
+        let (val, slope, _) = self.eval_cubic(end);
+        if self.extrapolation == Extrapolation::Clamp {
+            (val, 0.0)
+        } else {
+            (val + slope * (x - end), slope)
         }
-        if x > x_max {
-            let last = self.a.len() - 1;
-            let h_last = x_max - self.xs[last];
-            match self.extrapolation {
-                Extrapolation::Clamp => {
-                    let (y_end, _, _) = self.eval_seg(last, h_last);
-                    return (y_end, 0.0);
-                }
-                Extrapolation::Linear => {
-                    let (y_end, s_end, _) = self.eval_seg(last, h_last);
-                    return (y_end + s_end * (x - x_max), s_end);
-                }
-                Extrapolation::Polynomial => {
-                    let (v, d1, _) = self.eval_seg(last, x - self.xs[last]);
-                    return (v, d1);
-                }
-            }
-        }
-        let i = self.locate_segment(x);
-        let (v, d1, _) = self.eval_seg(i, x - self.xs[i]);
-        (v, d1)
     }
 
     /// Evaluate the exact second derivative $S''(x)$.
     pub fn eval_deriv2(&self, x: f64) -> f64 {
-        let x_min = self.xs[0];
-        let x_max = self.xs[self.xs.len() - 1];
-        if (x < x_min || x > x_max) && self.extrapolation != Extrapolation::Polynomial {
+        if self.boundary_beyond(x).is_some() {
             return 0.0;
         }
-        let i = self.locate_segment(x);
-        self.eval_seg(i, x - self.xs[i]).2
+        self.eval_cubic(x).2
     }
 }
 
@@ -1400,6 +1130,48 @@ impl RbfKernel {
             }
         }
     }
+}
+
+fn distance_sq(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(&a, &b)| (a - b) * (a - b)).sum()
+}
+
+fn max_abs<'a>(vals: impl IntoIterator<Item = &'a f64>) -> f64 {
+    vals.into_iter().map(|v| v.abs()).fold(0.0_f64, f64::max)
+}
+
+/// Solve `system * weights = rhs` by SVD. An ill-conditioned system is an error if the solution
+/// misses one of the first `n_nodes` right-hand sides by more than `1e-5 * val_scale`, unless it
+/// is `regularized`.
+fn solve_svd(
+    system: &DMatrix<f64>,
+    rhs: &DVector<f64>,
+    n_nodes: usize,
+    regularized: bool,
+    val_scale: f64,
+) -> Result<DVector<f64>, String> {
+    let svd = system.clone().svd(true, true);
+    let singular_values = svd.singular_values.iter().copied();
+    let max_sv = singular_values.clone().fold(0.0_f64, f64::max);
+    let min_sv = singular_values.fold(f64::INFINITY, f64::min);
+    let tol = 1e-12 * max_sv.max(1.0);
+    let sol = svd
+        .solve(rhs, tol)
+        .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?;
+    if sol.iter().any(|v| !v.is_finite()) {
+        return Err("SplineND: SVD solve produced non-finite weights".into());
+    }
+    if !regularized && min_sv < tol {
+        let resid = max_abs((system * &sol - rhs).rows(0, n_nodes).iter());
+        if resid > 1e-5 * val_scale {
+            return Err(format!(
+                "SplineND: ill-conditioned RBF system (min/max singular value = {:.3e}, max node residual = {:.3e}); set SplineNDOptions::regularization > 0 or adjust kernel shape parameter",
+                min_sv / max_sv.max(f64::MIN_POSITIVE),
+                resid
+            ));
+        }
+    }
+    Ok(sol)
 }
 
 /// Configuration options for [`SplineND::with_options`].
@@ -1520,15 +1292,12 @@ impl SplineND {
         // Guard against duplicate or near-duplicate nodes when unregularized (`EXT-41`):
         // nodes closer than 1e-6 in scaled coordinates make the unregularized RBF Gram matrix
         // severely ill-conditioned (producing O(1e6) blowups on O(1) data).
-        if opts.regularization == 0.0 {
+        let regularized = opts.regularization != 0.0;
+        if !regularized {
             const MIN_SCALED_DIST_SQ: f64 = 1e-12; // scaled distance 1e-6
             for i in 0..m {
                 for j in (i + 1)..m {
-                    let r2: f64 = scaled_pts[i]
-                        .iter()
-                        .zip(&scaled_pts[j])
-                        .map(|(&a, &b)| (a - b) * (a - b))
-                        .sum();
+                    let r2 = distance_sq(&scaled_pts[i], &scaled_pts[j]);
                     if r2 < MIN_SCALED_DIST_SQ {
                         return Err(format!(
                             "SplineND: points {i} and {j} are duplicate or nearly coincident (scaled distance {:.3e} < 1e-6); remove near-duplicate nodes or set SplineNDOptions::regularization > 0",
@@ -1543,19 +1312,14 @@ impl SplineND {
         let mut phi = DMatrix::zeros(m, m);
         for i in 0..m {
             for j in i..m {
-                let r2: f64 = scaled_pts[i]
-                    .iter()
-                    .zip(&scaled_pts[j])
-                    .map(|(&a, &b)| (a - b) * (a - b))
-                    .sum();
-                let (v, _) = kernel.eval_and_psi(r2);
+                let (v, _) = kernel.eval_and_psi(distance_sq(&scaled_pts[i], &scaled_pts[j]));
                 phi[(i, j)] = v;
                 phi[(j, i)] = v;
             }
             phi[(i, i)] += opts.regularization;
         }
 
-        let val_scale = values.iter().map(|v| v.abs()).fold(1.0_f64, f64::max);
+        let val_scale = max_abs(values).max(1.0);
 
         let (weights, poly) = if opts.linear_polynomial {
             let p_dim = ndim + 1;
@@ -1574,101 +1338,28 @@ impl SplineND {
                 }
             }
             let mut rhs = DVector::zeros(sz);
-            for i in 0..m {
-                rhs[i] = values[i];
-            }
-            let svd = a.clone().svd(true, true);
-            let max_sv = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-            let min_sv = svd
-                .singular_values
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            let tol = 1e-12 * max_sv.max(1.0);
-            let sol = svd
-                .solve(&rhs, tol)
-                .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?;
-            if sol.iter().any(|v| !v.is_finite()) {
-                return Err("SplineND: SVD solve produced non-finite weights".into());
-            }
-            if opts.regularization == 0.0 && min_sv < tol {
-                let resid = (&a * &sol - &rhs)
-                    .rows(0, m)
-                    .iter()
-                    .map(|v| v.abs())
-                    .fold(0.0_f64, f64::max);
-                if resid > 1e-5 * val_scale {
-                    return Err(format!(
-                        "SplineND: ill-conditioned RBF system (min/max singular value = {:.3e}, max node residual = {:.3e}); set SplineNDOptions::regularization > 0 or adjust kernel shape parameter",
-                        min_sv / max_sv.max(f64::MIN_POSITIVE),
-                        resid
-                    ));
-                }
-            }
-            let w: Vec<f64> = (0..m).map(|i| sol[i]).collect();
-            let p: Vec<f64> = (0..p_dim).map(|k| sol[m + k]).collect();
-            (w, Some(p))
+            rhs.rows_mut(0, m).copy_from_slice(values);
+            let sol = solve_svd(&a, &rhs, m, regularized, val_scale)?;
+            let (weights, poly) = sol.as_slice().split_at(m);
+            (weights.to_vec(), Some(poly.to_vec()))
         } else {
             let rhs = DVector::from_column_slice(values);
             // Try regularized Cholesky first for SPD Gaussian kernels; verify conditioning and
             // residual before accepting (falling back to SVD or failing loudly on blowup).
-            let sol_opt = if matches!(kernel, RbfKernel::Gaussian(_)) {
-                phi.clone().cholesky().and_then(|chol| {
-                    let s = chol.solve(&rhs);
-                    if !s.iter().all(|v| v.is_finite()) {
-                        return None;
-                    }
-                    let resid = (&phi * &s - &rhs)
-                        .iter()
-                        .map(|v| v.abs())
-                        .fold(0.0_f64, f64::max);
-                    let max_w = s.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
-                    if resid > 1e-6 * val_scale
-                        || (opts.regularization == 0.0 && max_w > 1e9 * val_scale)
-                    {
-                        None
-                    } else {
-                        Some(s)
-                    }
-                })
-            } else {
-                None
+            let cholesky = matches!(kernel, RbfKernel::Gaussian(_))
+                .then(|| phi.clone().cholesky())
+                .flatten()
+                .map(|factor| factor.solve(&rhs))
+                .filter(|sol| {
+                    sol.iter().all(|v| v.is_finite())
+                        && max_abs((&phi * sol - &rhs).iter()) <= 1e-6 * val_scale
+                        && (regularized || max_abs(sol.iter()) <= 1e9 * val_scale)
+                });
+            let sol = match cholesky {
+                Some(sol) => sol,
+                None => solve_svd(&phi, &rhs, m, regularized, val_scale)?,
             };
-            let sol = match sol_opt {
-                Some(s) => s,
-                None => {
-                    let svd = phi.clone().svd(true, true);
-                    let max_sv = svd.singular_values.iter().copied().fold(0.0_f64, f64::max);
-                    let min_sv = svd
-                        .singular_values
-                        .iter()
-                        .copied()
-                        .fold(f64::INFINITY, f64::min);
-                    let tol = 1e-12 * max_sv.max(1.0);
-                    let s = svd
-                        .solve(&rhs, tol)
-                        .map_err(|e| format!("SplineND: SVD solve failed: {e}"))?;
-                    if s.iter().any(|v| !v.is_finite()) {
-                        return Err("SplineND: SVD solve produced non-finite weights".into());
-                    }
-                    if opts.regularization == 0.0 && min_sv < tol {
-                        let resid = (&phi * &s - &rhs)
-                            .iter()
-                            .map(|v| v.abs())
-                            .fold(0.0_f64, f64::max);
-                        if resid > 1e-5 * val_scale {
-                            return Err(format!(
-                                "SplineND: ill-conditioned RBF system (min/max singular value = {:.3e}, max node residual = {:.3e}); set SplineNDOptions::regularization > 0 or adjust kernel shape parameter",
-                                min_sv / max_sv.max(f64::MIN_POSITIVE),
-                                resid
-                            ));
-                        }
-                    }
-                    s
-                }
-            };
-            let w: Vec<f64> = (0..m).map(|i| sol[i]).collect();
-            (w, None)
+            (sol.as_slice().to_vec(), None)
         };
 
         Ok(Self {
