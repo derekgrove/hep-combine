@@ -5,10 +5,33 @@
 //! [`render_usage`] (`ARCH-08`, `CLI-24`). CMS Combine drop-in CLI invocations (`hep-combine combine ...`
 //! or symlink `combine ...`) dispatch directly to [`hep_combine::combine_cli::main`].
 
+// Without the plots feature a command stops where it would draw, and what it read for the plot goes unused.
+#![cfg_attr(not(feature = "plots"), allow(dead_code, unused_variables))]
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{json, Map, Value};
+
+use hep_combine::combine_cli::{self, BinnedJsonKind};
+use hep_combine::diagnostics::{self, FitDiagnosticsOptions, ProfileDiagnosticsOptions};
+use hep_combine::discrete::{self, DiscreteModel, EnvelopeStrategy};
+use hep_combine::impacts::{self, ImpactApprox};
+use hep_combine::multidim::{self, MultiDimAlgo};
+use hep_combine::parametric::{self, ParametricChannel, ParametricFitOptions};
+#[cfg(feature = "plots")]
+use hep_combine::plots::{self, Group};
+use hep_combine::pyfmt::g;
+use hep_combine::selector::{self, ParamRef};
+use hep_combine::stats::{self, LimitRule, LimitsOptions, SignificanceOptions};
+use hep_combine::toys::{self, HybridRule, TestStatKind, ToyMode};
+use hep_combine::unfolding::{self, UnfoldConfig, UnfoldResult};
+use hep_combine::workspace::{self, CompileOptions};
+use hep_combine::{
+    bayesian, cards, ccc, datacard, fast_scan, global_impacts, gof_extra, hs3, html_viewer, krylov,
+    lint, names, physics_model, postfit_shapes, print, provenance, pulls, quiet, quirks, shapes,
+    signal_grid, simplified, snapshot, transfer, validate, zscore, Datacard, FitResult, Model,
+};
 
 /// Distinct exit code for fit / numerical / interval non-convergence (CLI usage errors use exit 2; runtime/IO errors use exit 1).
 const EXIT_FIT_FAILED: u8 = 3;
@@ -26,15 +49,29 @@ enum PositionalArity {
     OneOrZeroIfOption(&'static str),
 }
 
-/// Single source of truth describing one native `hep-combine` subcommand: name, usage synopsis,
-/// allowed options `(flag, takes_value)`, required options, positional arity, and handler (`ARCH-08`, `CLI-24`).
+/// Single source of truth describing one native `hep-combine` subcommand (`ARCH-08`, `CLI-24`).
 struct CommandSpec {
     name: &'static str,
+    handler: fn(&Args) -> Result<u8, String>,
+    /// What follows the name in the usage text.
     synopsis: &'static str,
-    options: &'static [(&'static str, bool)],
+    /// The options allowed, in groups separated by spaces: `--name=` takes a value, `--name` is a flag.
+    options: &'static [&'static str],
     required_options: &'static [&'static str],
     arity: PositionalArity,
-    handler: fn(&Args) -> Result<u8, String>,
+}
+
+impl CommandSpec {
+    /// Every option allowed, and whether it takes a value.
+    fn options(&self) -> impl Iterator<Item = (&'static str, bool)> {
+        self.options
+            .iter()
+            .flat_map(|group| group.split(' '))
+            .map(|option| match option.strip_suffix('=') {
+                Some(name) => (name, true),
+                None => (option, false),
+            })
+    }
 }
 
 const OPTION_DOCS: &str = "\
@@ -175,767 +212,408 @@ options:
   --no-significance   signal-grid: skip observed and expected discovery significances
   --serial            signal-grid: evaluate signal points sequentially instead of in parallel";
 
-/// Authoritative registry of all 40 native `hep-combine` subcommands (`ARCH-08`, `CLI-24`).
+/// The options that change a binned model once it is loaded ([`apply_model_options`]).
+const MODEL_OPTIONS: &str = "--model= --po= --model-file= --abcd-spec= --unfold-pois= --mask=";
+
+/// The default of a command: exactly one positional argument and no required option.
+const ONE_CARD: CommandSpec = CommandSpec {
+    name: "",
+    handler: |_| Ok(0),
+    synopsis: "",
+    options: &[],
+    required_options: &[],
+    arity: PositionalArity::One,
+};
+
+/// Every native subcommand (`ARCH-08`, `CLI-24`).
 const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "summary",
-        synopsis: "<card>",
-        options: &[("--mass", true)],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: summary_cmd,
+        synopsis: "<card>",
+        options: &["--mass="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "lint",
-        synopsis: "<card> [--max-kappa 3]",
-        options: &[("--mass", true), ("--max-kappa", true)],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: lint_cmd,
+        synopsis: "<card> [--max-kappa 3]",
+        options: &["--mass= --max-kappa="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "validate",
+        handler: validate_cmd,
         synopsis: "<card> [--json FILE] [--official-json FILE] [--print-level 1] [--check-uncert-over 0.1]\n                              [--report-sig-under 0.001] [--report-bin-err-over 2] [--max-kappa 3]",
         options: &[
-            ("--mass", true),
-            ("--json", true),
-            ("--official-json", true),
-            ("--print-level", true),
-            ("--check-uncert-over", true),
-            ("--report-sig-under", true),
-            ("--report-bin-err-over", true),
-            ("--max-kappa", true),
+            "--mass= --json= --official-json= --print-level= --check-uncert-over=",
+            "--report-sig-under= --report-bin-err-over= --max-kappa=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: validate,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "fit",
+        handler: fit_cmd,
         synopsis: "<card> [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R] [--r-max R]\n                              [--fix r=0] [--freeze SEL] [--freeze-groups GRP] [--starts N] [--json out.json] [--provenance]",
         options: &[
-            ("--mass", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--fix", true),
-            ("--freeze", true),
-            ("--freeze-groups", true),
-            ("--starts", true),
-            ("--json", true),
-            ("--provenance", false),
+            MODEL_OPTIONS,
+            "--mass= --r-min= --r-max= --fix= --freeze= --freeze-groups= --starts= --json=",
+            "--provenance",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: fit,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "limits",
+        handler: limits_or_significance_cmd,
         synopsis: "<card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--qtilde 0|1] [--rule CLs|Pmu] [--signal-for-expected R] [--single-point R]\n                              [--json limits.json] [--provenance] [--blind] [--cl 0.95]",
         options: &[
-            ("--mass", true),
-            ("--ws", true),
-            ("--data", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--r-min", true),
-            ("--cl", true),
-            ("--blind", false),
-            ("--qtilde", true),
-            ("--rule", true),
-            ("--signal-for-expected", true),
-            ("--single-point", true),
-            ("--json", true),
-            ("--provenance", false),
+            MODEL_OPTIONS,
+            "--mass= --ws= --data= --r-min= --cl= --blind --qtilde= --rule=",
+            "--signal-for-expected= --single-point= --json= --provenance",
         ],
-        required_options: &[],
         arity: PositionalArity::Many,
-        handler: limits_or_significance,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "significance",
+        handler: limits_or_significance_cmd,
         synopsis: "<card> [<card> ...] [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--uncapped] [--pvalue] [--null-signal R] [--expected [--expect-signal 1]] [--json out.json] [--provenance]",
         options: &[
-            ("--mass", true),
-            ("--ws", true),
-            ("--data", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--r-min", true),
-            ("--uncapped", false),
-            ("--pvalue", false),
-            ("--null-signal", true),
-            ("--expected", false),
-            ("--expect-signal", true),
-            ("--json", true),
-            ("--provenance", false),
+            MODEL_OPTIONS,
+            "--mass= --ws= --data= --r-min= --uncapped --pvalue --null-signal= --expected",
+            "--expect-signal= --json= --provenance",
         ],
-        required_options: &[],
         arity: PositionalArity::Many,
-        handler: limits_or_significance,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "diagnostics",
+        handler: diagnostics_cmd,
         synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--r-min R]\n                              [--toys N] [--seed S] [--groups groups.toml] [--skip-sb] [--robust-hesse] [--profile-nuisances]\n                              [--freeze SEL] [--freeze-groups GRP] [--do95] [--init-from-bonly] [--save-norms] [--no-plots] [--no-linearity-check]",
         options: &[
-            ("--mass", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--r-min", true),
-            ("--out", true),
-            ("--toys", true),
-            ("--seed", true),
-            ("--groups", true),
-            ("--skip-sb", false),
-            ("--robust-hesse", false),
-            ("--profile-nuisances", false),
-            ("--freeze", true),
-            ("--freeze-groups", true),
-            ("--do95", false),
-            ("--init-from-bonly", false),
-            ("--save-norms", false),
-            ("--no-plots", false),
-            ("--no-linearity-check", false),
-            ("--format", true),
+            MODEL_OPTIONS,
+            "--mass= --r-min= --out= --toys= --seed= --groups= --skip-sb --robust-hesse",
+            "--profile-nuisances --freeze= --freeze-groups= --do95 --init-from-bonly --save-norms",
+            "--no-plots --no-linearity-check --format=",
         ],
         required_options: &["--out"],
-        arity: PositionalArity::One,
-        handler: diagnostics,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "impacts",
+        handler: impacts_cmd,
         synopsis: "<card> --out DIR [--model SPEC] [--po OPT] [--model-file FILE] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC]\n                              [--poi P1[,P2,...]] [--approx profile|hesse|robust|linear-exact|linear-newton] [--r-min 0] [--expected [--expect-signal 1]] [--top 30]",
         options: &[
-            ("--mass", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--out", true),
-            ("--poi", true),
-            ("--approx", true),
-            ("--r-min", true),
-            ("--expected", false),
-            ("--expect-signal", true),
-            ("--top", true),
-            ("--format", true),
+            MODEL_OPTIONS,
+            "--mass= --out= --poi= --approx= --r-min= --expected --expect-signal= --top=",
+            "--format=",
         ],
         required_options: &["--out"],
-        arity: PositionalArity::One,
-        handler: impacts,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "combine-cards",
-        synopsis: "[label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]",
-        options: &[
-            ("--out", true),
-            ("--no-prune", false),
-            ("--xc", true),
-            ("--ic", true),
-        ],
-        required_options: &[],
-        arity: PositionalArity::Many,
         handler: combine_cards_cmd,
+        synopsis: "[label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]",
+        options: &["--out= --no-prune --xc= --ic="],
+        arity: PositionalArity::Many,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "breakdown",
-        synopsis: "<card> [--groups g1,g2,...] [--mass M] [--json FILE]",
-        options: &[
-            ("--groups", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
-            ("--json", true),
-        ],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: breakdown_cmd,
+        synopsis: "<card> [--groups g1,g2,...] [--mass M] [--json FILE]",
+        options: &["--groups= --abcd-spec= --unfold-pois= --mass= --json="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "fast-scan",
+        handler: fast_scan_cmd,
         synopsis: "<card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--mass M] [--json FILE]",
         options: &[
-            ("--points", true),
-            ("--n-sigma", true),
-            ("--match", true),
-            ("--exclude", true),
-            ("--fix", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
-            ("--json", true),
+            "--points= --n-sigma= --match= --exclude= --fix= --abcd-spec= --unfold-pois= --mass=",
+            "--json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: fast_scan_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "postfit-shapes",
+        handler: postfit_shapes_cmd,
         synopsis: "<card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--json summary.json] [--mass M]",
         options: &[
-            ("--out", true),
-            ("--toys", true),
-            ("--covariance", false),
-            ("--freeze", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--json", true),
-            ("--mass", true),
+            "--out= --toys= --covariance --freeze= --abcd-spec= --unfold-pois= --json= --mass=",
         ],
         required_options: &["--out"],
-        arity: PositionalArity::One,
-        handler: postfit_shapes_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "pulls",
+        handler: pulls_cmd,
         synopsis: "<card> [--pull-def relDiffAsymErrs|diffPullAsym|unconstPullAsym|compatAsym] [--combine-bug-compat] [--profile-nuisances]\n                              [--sort abs_pull|constraint|impact|name] [--format text|markdown|latex|json] [--top N] [--mass M]",
         options: &[
-            ("--pull-def", true),
-            ("--combine-bug-compat", false),
-            ("--profile-nuisances", false),
-            ("--sort", true),
-            ("--format", true),
-            ("--top", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
+            "--pull-def= --combine-bug-compat --profile-nuisances --sort= --format= --top=",
+            "--abcd-spec= --unfold-pois= --mass=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: pulls_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "scan",
+        handler: scan_cmd,
         synopsis: "<card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC]\n                              [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...]\n                              [--out scan.pdf] [--json scan.json] [--mass M]",
         options: &[
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--points", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--breakdown", true),
-            ("--out", true),
-            ("--json", true),
-            ("--mass", true),
+            MODEL_OPTIONS,
+            "--points= --r-min= --r-max= --breakdown= --out= --json= --mass=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: scan_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "plot-scan",
-        synopsis: "<scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]",
-        options: &[("--out", true), ("--breakdown", true), ("--title", true)],
-        required_options: &["--out"],
-        arity: PositionalArity::One,
         handler: plot_scan_cmd,
+        synopsis: "<scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]",
+        options: &["--out= --breakdown= --title="],
+        required_options: &["--out"],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "gof",
+        handler: gof_cmd,
         synopsis: "<card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]",
         options: &[
-            ("--algo", true),
-            ("--toys", true),
-            ("--seed", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--mass", true),
-            ("--json", true),
-            ("--plot", true),
+            "--algo= --toys= --seed= --abcd-spec= --unfold-pois= --mask= --mass= --json= --plot=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: gof_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "plot-gof",
-        synopsis: "<gof.json> --out FILE [--mass M] [--title TEXT]",
-        options: &[("--out", true), ("--mass", true), ("--title", true)],
-        required_options: &["--out"],
-        arity: PositionalArity::One,
         handler: plot_gof_cmd,
+        synopsis: "<gof.json> --out FILE [--mass M] [--title TEXT]",
+        options: &["--out= --mass= --title="],
+        required_options: &["--out"],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "plot-limits",
+        handler: plot_limits_cmd,
         synopsis: "<limits.json> --out FILE [--xsec xsec.csv] [--br 1] [--process generic] [--bands]\n                              [--expected-only] [--lumi TEXT] [--note TEXT]",
-        options: &[
-            ("--out", true),
-            ("--xsec", true),
-            ("--br", true),
-            ("--process", true),
-            ("--bands", false),
-            ("--expected-only", false),
-            ("--lumi", true),
-            ("--note", true),
-        ],
+        options: &["--out= --xsec= --br= --process= --bands --expected-only --lumi= --note="],
         required_options: &["--out"],
-        arity: PositionalArity::One,
-        handler: plot_limits,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "unfold",
+        handler: unfold_cmd,
         synopsis: "<card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...]\n                              [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]",
         options: &[
-            ("--pois", true),
-            ("--order", true),
-            ("--delta", true),
-            ("--scan-deltas", true),
-            ("--widths", true),
-            ("--bias-truth", true),
-            ("--no-negative", false),
-            ("--allow-negative", false),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--mask", true),
-            ("--mass", true),
-            ("--json", true),
+            "--pois= --order= --delta= --scan-deltas= --widths= --bias-truth= --no-negative",
+            "--allow-negative --model= --po= --model-file= --abcd-spec= --mask= --mass= --json=",
         ],
         required_options: &["--pois"],
-        arity: PositionalArity::One,
-        handler: unfold_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "hybrid-limits",
+        handler: hybrid_limits_cmd,
         synopsis: "<card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]\n                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]\n                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]",
         options: &[
-            ("--test-stat", true),
-            ("--mode", true),
-            ("--rule", true),
-            ("--toys", true),
-            ("--cl", true),
-            ("--expected", false),
-            ("--significance", false),
-            ("--pvalue", false),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--seed", true),
-            ("--grid-out", true),
-            ("--from-grid", true),
-            ("--plot", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--mass", true),
-            ("--json", true),
+            MODEL_OPTIONS,
+            "--test-stat= --mode= --rule= --toys= --cl= --expected --significance --pvalue",
+            "--r-min= --r-max= --seed= --grid-out= --from-grid= --plot= --mass= --json=",
         ],
-        required_options: &[],
         arity: PositionalArity::OneOrZeroIfOption("--from-grid"),
-        handler: hybrid_limits_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "feldman-cousins",
+        handler: feldman_cousins_cmd,
         synopsis: "<card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]\n                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]",
         options: &[
-            ("--cl", true),
-            ("--toys", true),
-            ("--points", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--mode", true),
-            ("--seed", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--mass", true),
-            ("--json", true),
+            MODEL_OPTIONS,
+            "--cl= --toys= --points= --r-min= --r-max= --mode= --seed= --mass= --json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: feldman_cousins_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "lee",
-        synopsis: "<scan.json> [--c0 1.0] [--z-max Z] [--json FILE]",
-        options: &[("--c0", true), ("--z-max", true), ("--json", true)],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: lee_cmd,
+        synopsis: "<scan.json> [--c0 1.0] [--z-max Z] [--json FILE]",
+        options: &["--c0= --z-max= --json="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "contour",
+        handler: contour_cmd,
         synopsis: "<card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE]\n                              [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y]\n                              [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]",
         options: &[
-            ("--pois", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--algo", true),
-            ("--points", true),
-            ("--sm", true),
-            ("--float-other-pois", false),
-            ("--fast-scan", false),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--cl", true),
-            ("--seed", true),
-            ("--title", true),
-            ("--out", true),
-            ("--mass", true),
-            ("--json", true),
+            MODEL_OPTIONS,
+            "--pois= --algo= --points= --sm= --float-other-pois --fast-scan --r-min= --r-max=",
+            "--cl= --seed= --title= --out= --mass= --json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: contour_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "toys",
-        synopsis: "<card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE",
-        options: &[
-            ("--toys", true),
-            ("--r", true),
-            ("--mode", true),
-            ("--seed", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--mass", true),
-            ("--out", true),
-        ],
-        required_options: &["--out", "--toys"],
-        arity: PositionalArity::One,
         handler: toys_cmd,
+        synopsis: "<card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE",
+        options: &[MODEL_OPTIONS, "--toys= --r= --mode= --seed= --mass= --out="],
+        required_options: &["--out", "--toys"],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "abcd",
+        handler: abcd_cmd,
         synopsis: "<card> --spec FILE [--mass M] [--json FILE]",
         options: &[
-            ("--spec", true),
-            ("--model", true),
-            ("--po", true),
-            ("--model-file", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--r-min", true),
-            ("--mass", true),
-            ("--json", true),
+            "--spec= --model= --po= --model-file= --unfold-pois= --mask= --r-min= --mass= --json=",
         ],
         required_options: &["--spec"],
-        arity: PositionalArity::One,
-        handler: abcd_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "batch-script",
+        handler: batch_script_cmd,
         synopsis: "--backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]",
         options: &[
-            ("--backend", true),
-            ("--command", true),
-            ("--grid-points", true),
-            ("--out", true),
-            ("--name", true),
-            ("--toys", true),
-            ("--jobs-per-point", true),
-            ("--seed", true),
-            ("--test-stat", true),
-            ("--mode", true),
-            ("--rule", true),
-            ("--cl", true),
-            ("--threads", true),
-            ("--walltime", true),
-            ("--partition", true),
-            ("--memory-mb", true),
+            "--backend= --command= --grid-points= --out= --name= --toys= --jobs-per-point=",
+            "--seed= --test-stat= --mode= --rule= --cl= --threads= --walltime= --partition=",
+            "--memory-mb=",
         ],
         required_options: &["--out", "--backend", "--grid-points"],
         arity: PositionalArity::ZeroOrOne,
-        handler: batch_script_cmd,
     },
     CommandSpec {
         name: "inspect-workspace",
-        synopsis: "<file> [--ws NAME] [--export-hs3 OUT.json] [--json]",
-        options: &[("--ws", true), ("--export-hs3", true), ("--json", false)],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: inspect_workspace_cmd,
+        synopsis: "<file> [--ws NAME] [--export-hs3 OUT.json] [--json]",
+        options: &["--ws= --export-hs3= --json"],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "parametric-fit",
+        handler: parametric_fit_cmd,
         synopsis: "<file> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X]\n                              [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb]\n                              [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]",
         options: &[
-            ("--ws", true),
-            ("--data", true),
-            ("--pois", true),
-            ("--fix", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--mass", true),
-            ("--snapshot", true),
-            ("--sumw2", false),
-            ("--asymptotic-error", false),
-            ("--strategy", true),
-            ("--json", true),
-            ("--plot", true),
-            ("--channel", true),
-            ("--bins", true),
-            ("--log-y", false),
+            "--ws= --data= --pois= --fix= --r-min= --r-max= --mass= --snapshot= --sumw2",
+            "--asymptotic-error --strategy= --json= --plot= --channel= --bins= --log-y",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: parametric_fit_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "envelope-scan",
+        handler: envelope_scan_cmd,
         synopsis: "<file> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N]\n                              [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M]\n                              [--json OUT] [--plot OUT]",
         options: &[
-            ("--ws", true),
-            ("--data", true),
-            ("--poi", true),
-            ("--min", true),
-            ("--max", true),
-            ("--points", true),
-            ("--strategy", true),
-            ("--fix", true),
-            ("--stat-only", false),
-            ("--mass", true),
-            ("--json", true),
-            ("--plot", true),
+            "--ws= --data= --poi= --min= --max= --points= --strategy= --fix= --stat-only --mass=",
+            "--json= --plot=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: envelope_scan_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "bias-study",
+        handler: bias_study_cmd,
         synopsis: "<file> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1]\n                              [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb]\n                              [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]",
         options: &[
-            ("--ws", true),
-            ("--data", true),
-            ("--poi", true),
-            ("--toys", true),
-            ("--inject", true),
-            ("--truth", true),
-            ("--fit-fixed", false),
-            ("--fix", true),
-            ("--strategy", true),
-            ("--seed", true),
-            ("--threshold", true),
-            ("--mass", true),
-            ("--json", true),
-            ("--plot", true),
+            "--ws= --data= --poi= --toys= --inject= --truth= --fit-fixed --fix= --strategy=",
+            "--seed= --threshold= --mass= --json= --plot=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: bias_study_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "krylov-fit",
+        handler: krylov_fit_cmd,
         synopsis: "<card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--mass M] [--json OUT]",
         options: &[
-            ("--fix", true),
-            ("--tol", true),
-            ("--max-iter", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
-            ("--json", true),
+            "--fix= --tol= --max-iter= --r-min= --r-max= --abcd-spec= --unfold-pois= --mass=",
+            "--json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: krylov_fit_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "global-impacts",
+        handler: global_impacts_cmd,
         synopsis: "<card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--mask SPEC] [--krylov] [--mass M] [--json OUT]",
         options: &[
-            ("--poi", true),
-            ("--groups", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mask", true),
-            ("--krylov", false),
-            ("--mass", true),
-            ("--json", true),
+            "--poi= --groups= --r-min= --r-max= --abcd-spec= --unfold-pois= --mask= --krylov",
+            "--mass= --json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: global_impacts_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "hs3",
-        synopsis: "<input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]",
-        options: &[
-            ("--to-hs3", true),
-            ("--to-pyhf", true),
-            ("--patch", true),
-            ("--name", true),
-            ("--fit", false),
-            ("--limits", false),
-            ("--mass", true),
-            ("--json", true),
-        ],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: hs3_cmd,
+        synopsis: "<input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]",
+        options: &["--to-hs3= --to-pyhf= --patch= --name= --fit --limits --mass= --json="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "simplified",
+        handler: simplified_cmd,
         synopsis: "<input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]",
         options: &[
-            ("--toys", true),
-            ("--seed", true),
-            ("--mask", true),
-            ("--allow-clamp", false),
-            ("--json", true),
-            ("--mode", true),
-            ("--fit", false),
-            ("--limits", false),
-            ("--significance", false),
-            ("--mass", true),
+            "--toys= --seed= --mask= --allow-clamp --json= --mode= --fit --limits --significance",
+            "--mass=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: simplified_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "bayesian",
+        handler: bayesian_cmd,
         synopsis: "<card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform]\n                              [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N]\n                              [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]",
         options: &[
-            ("--method", true),
-            ("--prior", true),
-            ("--interval", true),
-            ("--cl", true),
-            ("--chains", true),
-            ("--samples", true),
-            ("--burn-in", true),
-            ("--toys", true),
-            ("--seed", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
-            ("--json", true),
-            ("--chains-json", true),
+            "--method= --prior= --interval= --cl= --chains= --samples= --burn-in= --toys= --seed=",
+            "--r-min= --r-max= --abcd-spec= --unfold-pois= --mass= --json= --chains-json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: bayesian_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "ccc",
+        handler: ccc_cmd,
         synopsis: "<card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--mass M] [--json OUT]",
         options: &[
-            ("--group", true),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--fixed-r", true),
-            ("--abcd-spec", true),
-            ("--unfold-pois", true),
-            ("--mass", true),
-            ("--json", true),
+            "--group= --r-min= --r-max= --fixed-r= --abcd-spec= --unfold-pois= --mass= --json=",
         ],
-        required_options: &[],
-        arity: PositionalArity::One,
-        handler: ccc_cmd,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "html-report",
-        synopsis: "<card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]",
-        options: &[
-            ("--out", true),
-            ("--mode", true),
-            ("--blind", false),
-            ("--mask", true),
-            ("--title", true),
-            ("--mass", true),
-        ],
-        required_options: &["--out"],
-        arity: PositionalArity::One,
         handler: html_report_cmd,
+        synopsis: "<card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]",
+        options: &["--out= --mode= --blind --mask= --title= --mass="],
+        required_options: &["--out"],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "prune-card",
-        synopsis: "<card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]",
-        options: &[
-            ("--out", true),
-            ("--min-lnn", true),
-            ("--drop-zero-bkg", false),
-            ("--csv", true),
-            ("--json", true),
-        ],
-        required_options: &[],
-        arity: PositionalArity::One,
         handler: prune_card_cmd,
+        synopsis: "<card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]",
+        options: &["--out= --min-lnn= --drop-zero-bkg --csv= --json="],
+        ..ONE_CARD
     },
     CommandSpec {
         name: "quirks",
-        synopsis: "[--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)",
-        options: &[("--json", false)],
-        required_options: &[],
-        arity: PositionalArity::ZeroOrOne,
         handler: quirks_cmd,
+        synopsis: "[--json]   list all documented CMS Combine compatibility quirks (`combine --quirks strict|safe|list`)",
+        options: &["--json"],
+        arity: PositionalArity::ZeroOrOne,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "migrate",
-        synopsis: "[--json]   print a CMS Combine -> hep-combine migration cheat-sheet (flags, quirks, native commands)",
-        options: &[("--json", false)],
-        required_options: &[],
-        arity: PositionalArity::ZeroOrOne,
         handler: migrate_cmd,
+        synopsis: "[--json]   print a CMS Combine -> hep-combine migration cheat-sheet (flags, quirks, native commands)",
+        options: &["--json"],
+        arity: PositionalArity::ZeroOrOne,
+        ..ONE_CARD
     },
     CommandSpec {
         name: "signal-grid",
+        handler: signal_grid_cmd,
         synopsis: "<base-card> --grid <grid.json> [--out <results.json>] [--blind] [--r-min X] [--r-max Y]\n                              [--no-limits] [--no-significance] [--cl 0.95] [--qtilde 0|1] [--rule CLs|Pmu]\n                              [--expect-signal R] [--uncapped] [--serial] [--mass M]",
         options: &[
-            ("--grid", true),
-            ("--out", true),
-            ("--json", true),
-            ("--blind", false),
-            ("--r-min", true),
-            ("--r-max", true),
-            ("--no-limits", false),
-            ("--no-significance", false),
-            ("--cl", true),
-            ("--qtilde", true),
-            ("--rule", true),
-            ("--expect-signal", true),
-            ("--uncapped", false),
-            ("--serial", false),
-            ("--mass", true),
+            "--grid= --out= --json= --blind --r-min= --r-max= --no-limits --no-significance --cl=",
+            "--qtilde= --rule= --expect-signal= --uncapped --serial --mass=",
         ],
         required_options: &["--grid"],
-        arity: PositionalArity::One,
-        handler: signal_grid_cmd,
+        ..ONE_CARD
     },
 ];
 
@@ -987,17 +665,62 @@ impl Args {
             .collect()
     }
 
+    fn strings(&self, name: &str) -> Vec<String> {
+        self.all(name).into_iter().map(String::from).collect()
+    }
+
+    /// Every item of the comma-separated lists given for `name`, brace groups kept whole (`rgx{a{1,2}}`).
+    fn list(&self, name: &str) -> Result<Vec<String>, String> {
+        let mut items = Vec::new();
+        for raw in self.all(name) {
+            for part in selector::split_top_level(raw, ',')? {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    items.push(trimmed.to_string());
+                }
+            }
+        }
+        Ok(items)
+    }
+
     fn flag(&self, name: &str) -> bool {
         self.flags.iter().any(|f| f == name)
     }
 
+    /// The value of `name` read as a number, if one is given.
+    fn optional_number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, String> {
+        self.get(name)
+            .map(|v| {
+                v.parse()
+                    .map_err(|_| format!("{name}: not a valid value: {v}"))
+            })
+            .transpose()
+    }
+
     /// The value of `name` read as a number, or `default`.
     fn number<T: std::str::FromStr>(&self, name: &str, default: T) -> Result<T, String> {
-        match self.get(name) {
-            None => Ok(default),
-            Some(v) => v
-                .parse()
-                .map_err(|_| format!("{name}: not a valid value: {v}")),
+        Ok(self.optional_number(name)?.unwrap_or(default))
+    }
+
+    /// The comma-separated finite numbers of `name`, if it is given.
+    fn numbers(&self, name: &str) -> Result<Option<Vec<f64>>, String> {
+        self.get(name)
+            .map(|raw| parse_csv_f64(name, raw))
+            .transpose()
+    }
+
+    /// The value of `name`, or `default`, trimmed and in lower case.
+    fn word(&self, name: &str, default: &str) -> String {
+        self.get(name)
+            .unwrap_or(default)
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    fn toy_mode(&self) -> Result<ToyMode, String> {
+        match self.word("--mode", "frequentist").as_str() {
+            "no-syst" | "nosyst" | "no-systematics" => Ok(ToyMode::NoSystematics),
+            other => ToyMode::parse(other),
         }
     }
 
@@ -1007,6 +730,28 @@ impl Args {
 
     fn card(&self) -> &str {
         &self.positional[0]
+    }
+
+    /// `--out`, for the commands that require it.
+    fn out(&self) -> &str {
+        self.get("--out").expect("checked in parse_args")
+    }
+
+    /// Write `value` to the `--json` file, if one is asked for.
+    fn save_json(&self, value: impl FnOnce() -> Value) -> Result<(), String> {
+        if let Some(path) = self.get("--json") {
+            write_json(Path::new(path), &value())?;
+            println!("wrote {path}");
+        }
+        Ok(())
+    }
+
+    /// [`Args::save_json`], making the file's directory first.
+    fn save_json_with_dirs(&self, value: impl FnOnce() -> Value) -> Result<(), String> {
+        if let Some(path) = self.get("--json") {
+            create_parent_dirs(Path::new(path))?;
+        }
+        self.save_json(value)
     }
 }
 
@@ -1034,7 +779,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             Some((n, v)) => (n.to_string(), Some(v.to_string())),
             None => (word.clone(), None),
         };
-        let Some(&(_, takes_value)) = spec.options.iter().find(|(n, _)| *n == name) else {
+        let Some((_, takes_value)) = spec.options().find(|(n, _)| *n == name) else {
             return Err(format!("{command}: unknown option {name}"));
         };
         if !takes_value {
@@ -1054,17 +799,16 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         };
         args.options.push((name, value));
     }
-    let many = matches!(spec.arity, PositionalArity::Many);
     let zero_ok = match spec.arity {
         PositionalArity::ZeroOrOne => true,
-        PositionalArity::OneOrZeroIfOption(opt) => !args.all(opt).is_empty(),
+        PositionalArity::OneOrZeroIfOption(opt) => args.get(opt).is_some(),
         PositionalArity::One | PositionalArity::Many => false,
     };
-    match (args.positional.len(), many, zero_ok) {
-        (0, _, true) => {}
-        (0, _, false) => return Err(format!("{command}: expected a card")),
-        (1, _, _) | (_, true, _) => {}
-        _ => return Err(format!("{command}: expected one card")),
+    if args.positional.is_empty() && !zero_ok {
+        return Err(format!("{command}: expected a card"));
+    }
+    if args.positional.len() > 1 && spec.arity != PositionalArity::Many {
+        return Err(format!("{command}: expected one card"));
     }
     for &req in spec.required_options {
         if args.get(req).is_none() {
@@ -1072,6 +816,73 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         }
     }
     Ok(args)
+}
+
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+}
+
+/// Print the warnings that `shown` does not have yet, and add them to it.
+fn print_new_warnings(shown: &mut Vec<String>, warnings: &[String]) {
+    for w in warnings {
+        if !shown.contains(w) {
+            eprintln!("warning: {w}");
+            shown.push(w.clone());
+        }
+    }
+}
+
+/// What a command says where it would draw, in a build without the plots feature.
+#[cfg(not(feature = "plots"))]
+fn no_plots(what: &str) -> Result<u8, String> {
+    Err(format!(
+        "{what}: hep-combine was built without the plots feature"
+    ))
+}
+
+#[cfg(not(feature = "plots"))]
+fn plot_cmd_without_plots(args: &Args) -> Result<u8, String> {
+    no_plots(&args.command)
+}
+
+#[cfg(not(feature = "plots"))]
+use self::{
+    plot_cmd_without_plots as plot_scan_cmd, plot_cmd_without_plots as plot_gof_cmd,
+    plot_cmd_without_plots as plot_limits_cmd,
+};
+
+fn read_text(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+fn read_json(path: &str) -> Result<Value, String> {
+    serde_json::from_str(&read_text(path)?).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Make the directory that `path` is in, if it names one.
+fn create_parent_dirs(path: &Path) -> Result<(), String> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => create_dirs(parent),
+        _ => Ok(()),
+    }
+}
+
+fn create_dirs(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn write_text(path: &Path, text: impl AsRef<[u8]>) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write `text` to the file `out`, making its directory first, and say so.
+fn save_text_with_dirs(out: &str, text: &str) -> Result<(), String> {
+    create_parent_dirs(Path::new(out))?;
+    write_text(Path::new(out), text)?;
+    println!("wrote {out}");
+    Ok(())
 }
 
 /// JSON with one space of indentation, as the Python reference writes it.
@@ -1083,11 +894,24 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     value
         .serialize(&mut serializer)
         .map_err(|e| e.to_string())?;
-    std::fs::write(path, buffer).map_err(|e| format!("{}: {e}", path.display()))
+    write_text(path, buffer)
+}
+
+fn print_json(value: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    println!("{text}");
+    Ok(())
+}
+
+/// The file's name without its extension.
+fn file_stem(path: &str) -> String {
+    Path::new(path)
+        .file_stem()
+        .map_or_else(|| path.to_string(), |s| s.to_string_lossy().into_owned())
 }
 
 /// The signal process's name when it carries its masses (`..._<m1>_<m2>`), else the card's file name.
-fn signal_key(card: &hep_combine::Datacard, model: &hep_combine::Model, path: &str) -> String {
+fn signal_key(card: &Datacard, model: &Model, path: &str) -> String {
     let mut signals: Vec<&str> = model
         .cells
         .iter()
@@ -1096,156 +920,139 @@ fn signal_key(card: &hep_combine::Datacard, model: &hep_combine::Model, path: &s
         .collect();
     signals.sort();
     signals.dedup();
-    let carries_masses =
-        |name: &str| name.contains('_') && hep_combine::names::masses(name).is_ok();
-    if signals.len() == 1 && carries_masses(signals[0]) {
-        signals[0].to_string()
-    } else {
-        Path::new(path)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string())
+    match signals[..] {
+        [name] if name.contains('_') && names::masses(name).is_ok() => name.to_string(),
+        _ => file_stem(path),
     }
+}
+
+/// The strings of a TOML array; none if it is no array.
+fn toml_strings(value: Option<&toml::Value>) -> Vec<String> {
+    value
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `[[key]]` tables of a plot-group file; a name and the included globs may stand under older keys.
+fn read_plot_groups(
+    path: &str,
+    table: &toml::Table,
+    key: &str,
+    name_keys: &[&str],
+    glob_keys: &[&str],
+) -> Result<Vec<Group>, String> {
+    let Some(list) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| format!("{path}: [[{key}]] must be an array of tables"))?;
+    list.iter()
+        .map(|entry| {
+            let first_of = |keys: &[&str]| keys.iter().find_map(|k| entry.get(*k));
+            let name = first_of(name_keys)
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format!("{path}: a [[{key}]] without {}", name_keys[0]))?;
+            Ok(Group {
+                name: name.to_string(),
+                include: toml_strings(first_of(glob_keys)),
+                exclude: toml_strings(entry.get("exclude")),
+            })
+        })
+        .collect()
 }
 
 /// The plot groups and process merges for the stack plots: from a TOML file (`[[group]] name, include, exclude`
 /// with bin globs; `[[merge]] name, include, exclude` with process globs; the older keys `bins`, `label` and
 /// `processes` are read too), or by default one group for a card of up to 60 bins, else one per region (the first
 /// four name tokens after `Bin_`).
-#[cfg_attr(not(feature = "plots"), allow(dead_code))]
 fn groups(path: Option<&str>, bins: &[String]) -> Result<(Vec<Group>, Vec<Group>), String> {
     if let Some(path) = path {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let table: toml::Table = text.parse().map_err(|e| format!("{path}: {e}"))?;
-        let read =
-            |key: &str, name_keys: &[&str], glob_keys: &[&str]| -> Result<Vec<Group>, String> {
-                let Some(list) = table.get(key) else {
-                    return Ok(Vec::new());
-                };
-                let list = list
-                    .as_array()
-                    .ok_or_else(|| format!("{path}: [[{key}]] must be an array of tables"))?;
-                let mut out = Vec::new();
-                for entry in list {
-                    let text_of = |keys: &[&str]| keys.iter().find_map(|k| entry.get(*k));
-                    let name = text_of(name_keys)
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| format!("{path}: a [[{key}]] without {}", name_keys[0]))?;
-                    let globs = |keys: &[&str]| -> Vec<String> {
-                        text_of(keys)
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|g| g.as_str().map(String::from))
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    };
-                    out.push(Group {
-                        name: name.to_string(),
-                        include: globs(glob_keys),
-                        exclude: globs(&["exclude"]),
-                    });
-                }
-                Ok(out)
-            };
+        let table: toml::Table = read_text(path)?
+            .parse()
+            .map_err(|e| format!("{path}: {e}"))?;
         return Ok((
-            read("group", &["name"], &["include", "bins"])?,
-            read("merge", &["name", "label"], &["include", "processes"])?,
+            read_plot_groups(path, &table, "group", &["name"], &["include", "bins"])?,
+            read_plot_groups(
+                path,
+                &table,
+                "merge",
+                &["name", "label"],
+                &["include", "processes"],
+            )?,
         ));
     }
-    if bins.len() <= 60 {
-        return Ok((vec![Group::new("all", vec!["*".into()])], Vec::new()));
+    Ok((default_plot_groups(bins), Vec::new()))
+}
+
+fn default_plot_groups(bins: &[String]) -> Vec<Group> {
+    const MAX_PER_GROUP: usize = 60;
+    if bins.len() <= MAX_PER_GROUP {
+        return vec![Group::new("all", vec!["*".into()])];
     }
     // Preserve CMS `Bin_*` 4-token region grouping when all bins follow that convention.
     if bins.iter().all(|b| b.starts_with("Bin_")) {
-        let mut keys: Vec<String> = Vec::new();
+        let mut regions: Vec<String> = Vec::new();
         for b in bins {
-            let stripped = b.strip_prefix("Bin_").unwrap_or(b);
-            let k = stripped.split('_').take(4).collect::<Vec<_>>().join("_");
-            if !keys.contains(&k) {
-                keys.push(k);
+            let tokens: Vec<&str> = b["Bin_".len()..].split('_').take(4).collect();
+            let region = tokens.join("_");
+            if !regions.contains(&region) {
+                regions.push(region);
             }
         }
-        return Ok((
-            keys.iter()
-                .map(|k| Group::new(k, vec![format!("Bin_{k}_*"), format!("Bin_{k}")]))
-                .collect(),
-            Vec::new(),
-        ));
+        return regions
+            .iter()
+            .map(|k| Group::new(k, vec![format!("Bin_{k}_*"), format!("Bin_{k}")]))
+            .collect();
     }
 
     // For arbitrary >60-bin cards (`REV-UX-10.1`), group by channel prefix when present
     // (`<ch>__b<k>` multi-bin shapes or shared `<prefix>_*` channel groups), sub-chunking any
     // group above 60 bins; otherwise chunk directly into readable groups of <= 60 bins.
-    const MAX_PER_GROUP: usize = 60;
-    let push_chunked = |out: &mut Vec<Group>, base_name: &str, members: &[String]| {
-        if members.len() <= MAX_PER_GROUP {
-            out.push(Group::new(base_name, members.to_vec()));
-        } else {
-            for (idx, chunk) in members.chunks(MAX_PER_GROUP).enumerate() {
-                out.push(Group::new(
-                    &format!("{base_name}_part_{}", idx + 1),
-                    chunk.to_vec(),
-                ));
-            }
-        }
+    let chunked = |base: &str, members: &[String]| -> Vec<Group> {
+        members
+            .chunks(MAX_PER_GROUP)
+            .enumerate()
+            .map(|(i, chunk)| Group::new(&format!("{base}part_{}", i + 1), chunk.to_vec()))
+            .collect()
     };
-
-    let prefix_groups =
-        |extract: &dyn Fn(&str) -> Option<&str>| -> Option<Vec<(String, Vec<String>)>> {
-            let mut order: Vec<String> = Vec::new();
-            let mut map: std::collections::HashMap<String, Vec<String>> =
-                std::collections::HashMap::new();
-            for b in bins {
-                let p = extract(b)?;
-                if p.is_empty() {
-                    return None;
-                }
-                if !map.contains_key(p) {
-                    order.push(p.to_string());
-                }
-                map.entry(p.to_string()).or_default().push(b.clone());
-            }
-            // Only accept a prefix grouping if it genuinely groups multiple bins (fewer groups than bins).
-            if order.len() < bins.len() && order.len() <= 60 {
-                Some(
-                    order
-                        .into_iter()
-                        .map(|k| {
-                            let members = map.remove(&k).unwrap_or_default();
-                            (k, members)
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            }
-        };
-
-    if let Some(grouped) = prefix_groups(&|b| b.split_once("__b").map(|(ch, _)| ch))
-        .or_else(|| prefix_groups(&|b| b.split_once('_').map(|(p, _)| p)))
-    {
-        let mut out = Vec::new();
-        for (name, members) in grouped {
-            push_chunked(&mut out, &name, &members);
+    let by_prefix = |separator: &str| -> Option<Vec<(String, Vec<String>)>> {
+        let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
+        let mut place: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for b in bins {
+            let (prefix, _) = b.split_once(separator).filter(|(p, _)| !p.is_empty())?;
+            let at = *place.entry(prefix).or_insert_with(|| {
+                grouped.push((prefix.to_string(), Vec::new()));
+                grouped.len() - 1
+            });
+            grouped[at].1.push(b.clone());
         }
-        return Ok((out, Vec::new()));
+        // Only accept a prefix grouping if it genuinely groups multiple bins (fewer groups than bins).
+        (grouped.len() < bins.len() && grouped.len() <= MAX_PER_GROUP).then_some(grouped)
+    };
+    match by_prefix("__b").or_else(|| by_prefix("_")) {
+        Some(grouped) => grouped
+            .iter()
+            .flat_map(|(name, members)| {
+                if members.len() <= MAX_PER_GROUP {
+                    vec![Group::new(name, members.clone())]
+                } else {
+                    chunked(&format!("{name}_"), members)
+                }
+            })
+            .collect(),
+        None => chunked("", bins),
     }
-
-    let mut out = Vec::new();
-    for (idx, chunk) in bins.chunks(MAX_PER_GROUP).enumerate() {
-        out.push(Group::new(&format!("part_{}", idx + 1), chunk.to_vec()));
-    }
-    Ok((out, Vec::new()))
 }
-
-#[cfg(feature = "plots")]
-use hep_combine::plots::Group;
 
 /// A plot group without the plots feature (only its shape is needed to read the configuration).
 #[cfg(not(feature = "plots"))]
-#[allow(dead_code)]
 struct Group {
     name: String,
     include: Vec<String>,
@@ -1263,50 +1070,34 @@ impl Group {
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.include
-            .iter()
-            .any(|p| hep_combine::datacard::matches(p, name))
-            && !self
-                .exclude
-                .iter()
-                .any(|p| hep_combine::datacard::matches(p, name))
+        let any = |globs: &[String]| globs.iter().any(|p| datacard::matches(p, name));
+        any(&self.include) && !any(&self.exclude)
     }
 }
 
 fn summary_cmd(args: &Args) -> Result<u8, String> {
-    println!(
-        "{}",
-        hep_combine::read(args.card())
-            .map_err(|e| e.to_string())?
-            .summary()
-    );
+    println!("{}", datacard::read_typed(args.card())?.summary());
     Ok(0)
 }
 
 fn lint_cmd(args: &Args) -> Result<u8, String> {
-    let (card, model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    let findings = hep_combine::lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
+    let (card, model) = hep_combine::load(args.card(), args.mass(), &print)?;
+    let findings = lint::lint(&model, args.number("--max-kappa", 3.0)?, 5);
     println!("{}", card.summary());
     if findings.is_empty() {
         println!("no findings");
-    } else {
-        let lines: Vec<String> = findings.iter().map(|f| format!("- {f}")).collect();
-        println!("{}", lines.join("\n"));
+        return Ok(0);
     }
-    Ok(if findings.is_empty() { 0 } else { 1 })
-}
-
-fn run(args: &Args) -> Result<u8, String> {
-    let Some(spec) = find_command_spec(&args.command) else {
-        return Err(format!("unknown command {}", args.command));
-    };
-    (spec.handler)(args)
+    for f in &findings {
+        println!("- {f}");
+    }
+    Ok(1)
 }
 
 /// `hep-combine quirks [--json]`: print the centralized CMS Combine quirk registry.
 fn quirks_cmd(args: &Args) -> Result<u8, String> {
     if args.flag("--json") {
-        let items: Vec<Value> = hep_combine::quirks::REGISTRY
+        let items: Vec<Value> = quirks::REGISTRY
             .iter()
             .map(|q| {
                 json!({
@@ -1318,10 +1109,9 @@ fn quirks_cmd(args: &Args) -> Result<u8, String> {
                 })
             })
             .collect();
-        let text = serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?;
-        println!("{text}");
+        print_json(&json!(items))?;
     } else {
-        print!("{}", hep_combine::quirks::format_registry_table());
+        print!("{}", quirks::format_registry_table());
     }
     Ok(0)
 }
@@ -1426,7 +1216,7 @@ fn migrate_cmd(args: &Args) -> Result<u8, String> {
     ];
 
     if args.flag("--json") {
-        let payload = json!({
+        print_json(&json!({
             "version": env!("CARGO_PKG_VERSION"),
             "drop_in_symlink": "ln -s \"$(which hep-combine)\" combine",
             "quirk_modes": {
@@ -1451,335 +1241,390 @@ fn migrate_cmd(args: &Args) -> Result<u8, String> {
                 "Pass `--provenance` on `fit`, `limits`, and `significance` to record SHA-256 input digests."
             ],
             "doc_path": "docs/MIGRATION_FROM_COMBINE.md",
-        });
-        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        println!("{text}");
+        }))?;
         return Ok(0);
     }
 
     println!(
-        "CMS Combine -> hep-combine Migration Cheat-Sheet (v{})\n",
+        "CMS Combine -> hep-combine Migration Cheat-Sheet (v{})
+
+1. Drop-In Mode (zero script changes):
+   ln -s \"$(which hep-combine)\" combine
+   ./combine -M AsymptoticLimits card.txt -m 125
+   (or run `hep-combine combine -M <Method> ...` directly)
+
+2. Quirk Policy (`--quirks strict|safe|list`):
+   - `hep-combine combine` defaults to `--quirks strict` (exact Combine parity + `[quirk Qxxx]` stderr notices).
+   - Pass `--quirks safe` for statistically exact behavior (e.g., exact Pmu -2sigma=0, exact profile dof).
+   - Native `hep-combine <subcommand>` commands always use statistically exact behavior.
+   - Inspect all 7 documented quirks: `hep-combine quirks` (or `hep-combine --quirks list`).
+
+3. Native Subcommand Equivalents:",
         env!("CARGO_PKG_VERSION")
     );
-    println!("1. Drop-In Mode (zero script changes):");
-    println!("   ln -s \"$(which hep-combine)\" combine");
-    println!("   ./combine -M AsymptoticLimits card.txt -m 125");
-    println!("   (or run `hep-combine combine -M <Method> ...` directly)\n");
-
-    println!("2. Quirk Policy (`--quirks strict|safe|list`):");
-    println!("   - `hep-combine combine` defaults to `--quirks strict` (exact Combine parity + `[quirk Qxxx]` stderr notices).");
-    println!("   - Pass `--quirks safe` for statistically exact behavior (e.g., exact Pmu -2sigma=0, exact profile dof).");
-    println!(
-        "   - Native `hep-combine <subcommand>` commands always use statistically exact behavior."
-    );
-    println!("   - Inspect all 7 documented quirks: `hep-combine quirks` (or `hep-combine --quirks list`).\n");
-
-    println!("3. Native Subcommand Equivalents:");
     for (comb, native, notes) in COMMAND_MAP {
         println!("   Combine:     {comb}");
         println!("   hep-combine: {native}");
         println!("                -> {notes}");
     }
-    println!();
-
-    println!("4. Flag Mapping (Combine -> Native hep-combine):");
+    println!("\n4. Flag Mapping (Combine -> Native hep-combine):");
     for (cflag, nflag) in FLAG_MAP {
         println!("   {:<42} -> {}", cflag, nflag);
     }
-    println!();
-
-    println!("5. Performance & Reproducibility Tips:");
-    println!("   - Skip text2workspace.py: pass datacards, --model/--po, or binary .root workspaces directly.");
     println!(
-        "   - Check cards early with `hep-combine lint <card>` and `hep-combine validate <card>`."
+        "
+5. Performance & Reproducibility Tips:
+   - Skip text2workspace.py: pass datacards, --model/--po, or binary .root workspaces directly.
+   - Check cards early with `hep-combine lint <card>` and `hep-combine validate <card>`.
+   - Use `hep-combine krylov-fit` and `hep-combine global-impacts --krylov` on 1,000+ nuisance cards.
+   - Stamp SHA-256 run provenance into JSON outputs with `--provenance` on `fit`, `limits`, `significance`.
+   - Full side-by-side guide: docs/MIGRATION_FROM_COMBINE.md"
     );
-    println!("   - Use `hep-combine krylov-fit` and `hep-combine global-impacts --krylov` on 1,000+ nuisance cards.");
-    println!("   - Stamp SHA-256 run provenance into JSON outputs with `--provenance` on `fit`, `limits`, `significance`.");
-    println!("   - Full side-by-side guide: docs/MIGRATION_FROM_COMBINE.md");
     Ok(0)
 }
 
-/// Build a deterministic [`hep_combine::provenance::RunProvenance`] stamp for a native CLI command,
-/// including SHA-256 hashes of every opened shape ROOT file (`CLI-15`).
-fn build_cli_provenance(
-    command: &str,
-    input_path: &str,
-    mass: &str,
-    seed: Option<u64>,
-    shape_files: &[PathBuf],
-) -> Result<hep_combine::provenance::RunProvenance, String> {
-    let mut prov = hep_combine::provenance::RunProvenance::for_file(command, input_path)
-        .map_err(|e| e.to_string())?
-        .with_quirk_mode("native")
-        .with_extra("mass", mass);
-    if let Some(s) = seed {
-        prov = prov.with_seed(s);
-    }
-    if !shape_files.is_empty() {
-        prov = prov
-            .with_shape_files(shape_files)
-            .map_err(|e| e.to_string())?;
-        let mut entries: Vec<String> = prov
-            .shape_files
-            .iter()
-            .map(|d| format!("{}={}", d.path, d.sha256))
-            .collect();
-        entries.sort();
-        entries.dedup();
-        prov = prov.with_extra("shape_files", entries.join(";"));
-    }
-    Ok(prov)
-}
-
-/// Load a text datacard and return `(card, model, opened_shape_files)` via `shapes::expand_with_files` (`CLI-15`).
-fn load_datacard_with_shape_files(
-    path: &str,
-    mass: &str,
-    log: &dyn Fn(&str),
-) -> Result<(hep_combine::Datacard, hep_combine::Model, Vec<PathBuf>), String> {
-    let card = hep_combine::read(path).map_err(|e| e.to_string())?;
-    let (expanded_opt, shape_files) = hep_combine::shapes::expand_with_files(&card, mass, log)?;
-    if let Some((expanded, mc, extra)) = expanded_opt {
-        let model = hep_combine::Model::build(&expanded, Some(&mc), Some(extra))?;
-        return Ok((expanded, model, shape_files));
-    }
-    let model = hep_combine::Model::new(&card, None)?;
-    Ok((card, model, shape_files))
-}
-
 /// Collect any ROOT files referenced on `shapes` lines of a workspace-bound text datacard for provenance hashing (`CLI-15`).
-fn workspace_datacard_shape_files(path: &Path) -> Vec<PathBuf> {
-    let is_direct_ws_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        matches!(
-            e.to_ascii_lowercase().as_str(),
-            "root" | "toml" | "json" | "hs3"
-        )
-    });
-    if is_direct_ws_ext {
+fn workspace_datacard_shape_files(path: &str) -> Vec<PathBuf> {
+    if has_extension(Path::new(path), &["root", "toml", "json", "hs3"]) {
         return Vec::new();
     }
-    let Some(path_str) = path.to_str() else {
+    let Ok(card) = datacard::read_typed(path) else {
         return Vec::new();
     };
-    let Ok(card) = hep_combine::read(path_str) else {
-        return Vec::new();
-    };
-    let base = path.parent().unwrap_or_else(|| Path::new(""));
-    let mut files: Vec<PathBuf> = Vec::new();
-    for s in &card.shapes {
-        if s.file == "FAKE" || s.file.is_empty() {
-            continue;
-        }
-        let p = Path::new(&s.file);
-        let resolved = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            base.join(p)
-        };
-        if resolved.is_file() {
-            let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-            files.push(canon);
-        }
-    }
+    let base = Path::new(path).parent().unwrap_or(Path::new(""));
+    let mut files: Vec<PathBuf> = card
+        .shapes
+        .iter()
+        .filter(|s| s.file != "FAKE" && !s.file.is_empty())
+        .map(|s| base.join(&s.file))
+        .filter(|file| file.is_file())
+        .map(|file| std::fs::canonicalize(&file).unwrap_or(file))
+        .collect();
     files.sort();
     files.dedup();
     files
 }
 
-/// Parse and apply an ABCD or CR->SR transfer-factor TOML/JSON spec onto `model`,
-/// surfacing BOTH parse errors when neither schema matches (`VAL-05`).
-fn apply_abcd_or_transfer_spec(
-    model: &mut hep_combine::Model,
-    spec_path: &Path,
-) -> Result<(&'static str, hep_combine::transfer::TransferSummary), String> {
-    match hep_combine::transfer::AbcdSpec::load(spec_path) {
-        Ok(spec) => Ok(("abcd", hep_combine::transfer::apply_abcd(model, &spec)?)),
-        Err(abcd_err) => match hep_combine::transfer::TransferRegionSpec::load(spec_path) {
-            Ok(tf_spec) => Ok((
-                "transfer",
-                hep_combine::transfer::apply_transfer_factors(model, &tf_spec)?,
-            )),
-            Err(tf_err) => Err(format!(
-                "failed to parse '{}' as either ABCD spec or transfer-factor spec:\n  - AbcdSpec error: {abcd_err}\n  - TransferRegionSpec error: {tf_err}",
-                spec_path.display()
-            )),
-        },
+/// Whether the path's extension is one of `extensions` (given in lower case), in any case.
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Detect binned JSON (`pyhf` or HS3 `v0.2`) and refuse invalid `.json`/`.hs3` files directly
+/// rather than letting them fall through to the text datacard parser (`EXT-37`).
+fn detect_or_error_binned_json(path: &str) -> Result<Option<BinnedJsonKind>, String> {
+    let p = Path::new(path);
+    if let Some(kind) = combine_cli::detect_binned_json(p) {
+        return Ok(Some(kind));
+    }
+    if path.ends_with(".snapshot.json") || !has_extension(p, &["json", "hs3"]) {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&read_text(path)?)
+        .map_err(|e| format!("{path}: invalid JSON: {e}"))?;
+    Err(if value.is_object() {
+        format!("{path}: unrecognized JSON workspace (expected pyhf v1.0.0 with 'channels'+'observations' or binned HS3 v0.2 with 'distributions')")
+    } else {
+        format!("{path}: expected top-level JSON object for pyhf or HS3 v0.2 workspace")
+    })
+}
+
+/// A binned pyhf or HS3 JSON as a model, and the import's warnings, which are printed.
+fn import_binned_json(kind: BinnedJsonKind, text: &str) -> Result<(Model, Vec<String>), String> {
+    match kind {
+        BinnedJsonKind::Pyhf => {
+            let (model, warnings) = hs3::import_pyhf_json_with_warnings(text)?;
+            print_warnings(&warnings);
+            Ok((model, warnings))
+        }
+        BinnedJsonKind::BinnedHs3 => Ok((hs3::import_model_from_hs3_json(text)?, Vec::new())),
     }
 }
 
-/// Apply native `--model`, `--po`, `--model-file`, `--unfold-pois`, `--abcd-spec`, and `--mask`
-/// options onto `model`, logging summaries through `log`.
-fn apply_native_physics_and_masks_with_log(
-    model: &mut hep_combine::Model,
-    args: &Args,
+/// A binned input file: a datacard, a pyhf JSON or a binned HS3 `v0.2` JSON (`CLI-15`, `PHYS-13`).
+struct BinnedInput {
+    model: Model,
+    /// The datacard, its shapes expanded; `None` for a JSON.
+    card: Option<Datacard>,
+    /// The ROOT files opened for the card's shapes.
+    shape_files: Vec<PathBuf>,
+}
+
+impl BinnedInput {
+    fn load(path: &str, mass: &str) -> Result<Self, String> {
+        if let Some(kind) = detect_or_error_binned_json(path)? {
+            let (model, _) = import_binned_json(kind, &read_text(path)?)?;
+            return Ok(BinnedInput {
+                model,
+                card: None,
+                shape_files: Vec::new(),
+            });
+        }
+        let card = datacard::read_typed(path)?;
+        let (expanded, shape_files) = shapes::expand_with_files_typed(&card, mass, &print)?;
+        let (model, card) = match expanded {
+            Some((expanded, errors, extra)) => (
+                Model::build(&expanded, Some(&errors), Some(extra))?,
+                expanded,
+            ),
+            None => (Model::new(&card, None)?, card),
+        };
+        Ok(BinnedInput {
+            model,
+            card: Some(card),
+            shape_files,
+        })
+    }
+}
+
+/// The command's datacard as a model, with the options of [`apply_model_options`] applied.
+fn load_card_model(args: &Args) -> Result<Model, String> {
+    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &print)?;
+    apply_model_options(&mut model, args, &print)?;
+    Ok(model)
+}
+
+/// [`load_card_model`] for the commands that also take a binned pyhf or HS3 JSON.
+fn load_binned_model(args: &Args) -> Result<Model, String> {
+    let mut model = BinnedInput::load(args.card(), args.mass())?.model;
+    apply_model_options(&mut model, args, &print)?;
+    Ok(model)
+}
+
+/// Parse and apply an ABCD or CR->SR transfer-factor TOML/JSON spec onto `model`,
+/// surfacing BOTH parse errors when neither schema matches (`VAL-05`).
+fn apply_abcd_or_transfer_spec(
+    model: &mut Model,
+    path: &str,
     log: &dyn Fn(&str),
-) -> Result<(), String> {
-    let model_name = args.get("--model");
-    let model_file = args.get("--model-file");
-    let pos: Vec<String> = args.all("--po").into_iter().map(String::from).collect();
-    if model_name.is_some() && model_file.is_some() {
-        return Err("cannot specify both --model and --model-file".into());
-    }
-    if let Some(file) = model_file {
-        let decl =
-            hep_combine::physics_model::declarative::DeclarativeModel::load(Path::new(file))?;
-        let summary = decl.apply(model)?;
-        log(&format!(
-            "physics model '{}': POIs = [{}]",
-            summary.model_name,
-            summary.pois.join(", ")
-        ));
-    } else if let Some(name) = model_name {
-        let mut spec = hep_combine::physics_model::PhysicsModelSpec::new(name, pos);
-        if args.get("--mass").is_some() {
-            let m: f64 = args.number("--mass", 125.0f64)?;
-            if !m.is_finite() {
-                return Err(format!("--mass: must be finite, got {m}"));
+) -> Result<(&'static str, transfer::TransferSummary), String> {
+    let spec_path = Path::new(path);
+    let (kind, summary) = match transfer::AbcdSpec::load(spec_path) {
+        Ok(spec) => ("abcd", transfer::apply_abcd(model, &spec)?),
+        Err(abcd_err) => match transfer::TransferRegionSpec::load(spec_path) {
+            Ok(spec) => ("transfer", transfer::apply_transfer_factors(model, &spec)?),
+            Err(tf_err) => {
+                return Err(format!(
+                    "failed to parse '{path}' as either ABCD spec or transfer-factor spec:\n  - AbcdSpec error: {abcd_err}\n  - TransferRegionSpec error: {tf_err}"
+                ))
             }
-            spec = spec.with_mass(m);
+        },
+    };
+    log(&format!(
+        "{kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
+        summary.n_bins,
+        summary.bin_params.len(),
+        summary.linked_cells
+    ));
+    Ok((kind, summary))
+}
+
+/// Apply the physics model of `--model`, `--po` or `--model-file`, if one is asked for.
+fn apply_physics_model(
+    model: &mut Model,
+    args: &Args,
+) -> Result<Option<physics_model::PhysicsModelSummary>, String> {
+    let name = args.get("--model");
+    let options = args.strings("--po");
+    if let Some(file) = args.get("--model-file") {
+        if name.is_some() {
+            return Err("cannot specify both --model and --model-file".into());
         }
-        let summary = hep_combine::physics_model::apply_physics_model(model, &spec)?;
-        log(&format!(
-            "physics model '{}': POIs = [{}]",
-            summary.model_name,
-            summary.pois.join(", ")
-        ));
-    } else if !pos.is_empty() {
-        let mut spec = hep_combine::physics_model::PhysicsModelSpec::new("default", pos);
-        if args.get("--mass").is_some() {
-            let m: f64 = args.number("--mass", 125.0f64)?;
-            if !m.is_finite() {
-                return Err(format!("--mass: must be finite, got {m}"));
-            }
-            spec = spec.with_mass(m);
+        let declared = physics_model::declarative::DeclarativeModel::load(Path::new(file))?;
+        return Ok(Some(declared.apply(model)?));
+    }
+    if name.is_none() && options.is_empty() {
+        return Ok(None);
+    }
+    let mut spec = physics_model::PhysicsModelSpec::new(name.unwrap_or("default"), options);
+    if let Some(mass) = args.optional_number::<f64>("--mass")? {
+        if !mass.is_finite() {
+            return Err(format!("--mass: must be finite, got {mass}"));
         }
-        let summary = hep_combine::physics_model::apply_physics_model(model, &spec)?;
+        spec = spec.with_mass(mass);
+    }
+    Ok(Some(physics_model::apply_physics_model(model, &spec)?))
+}
+
+/// Apply `--model`, `--po`, `--model-file`, `--unfold-pois`, `--abcd-spec`, and `--mask` onto `model`,
+/// logging summaries through `log`.
+fn apply_model_options(model: &mut Model, args: &Args, log: &dyn Fn(&str)) -> Result<(), String> {
+    if let Some(summary) = apply_physics_model(model, args)? {
         log(&format!(
             "physics model '{}': POIs = [{}]",
             summary.model_name,
             summary.pois.join(", ")
         ));
     }
-    if !args.all("--unfold-pois").is_empty() {
-        let truth_pois = split_csv_options(&args.all("--unfold-pois"))?;
+    if args.get("--unfold-pois").is_some() {
+        let truth_pois = args.list("--unfold-pois")?;
         if truth_pois.is_empty() {
             return Err("--unfold-pois must list at least one POI".into());
         }
-        let cfg = hep_combine::unfolding::UnfoldConfig::new(
-            truth_pois,
-            hep_combine::unfolding::RegOrder::Second,
-            None,
-        );
-        let unfolded = hep_combine::unfolding::build_unfolding_model(model, &cfg)?;
-        *model = unfolded;
-        let poi_names: Vec<&str> = model
+        let config = UnfoldConfig::new(truth_pois, unfolding::RegOrder::Second, None);
+        *model = unfolding::build_unfolding_model(model, &config)?;
+        let names: Vec<&str> = model
             .pois
             .iter()
             .map(|&i| model.names[i].as_str())
             .collect();
-        log(&format!(
-            "unfolding POIs applied: [{}]",
-            poi_names.join(", ")
-        ));
+        log(&format!("unfolding POIs applied: [{}]", names.join(", ")));
     }
-    if let Some(spec_path) = args.get("--abcd-spec") {
-        let (mode_kind, summary) = apply_abcd_or_transfer_spec(model, Path::new(spec_path))?;
-        log(&format!(
-            "{mode_kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
-            summary.n_bins,
-            summary.bin_params.len(),
-            summary.linked_cells
-        ));
+    if let Some(path) = args.get("--abcd-spec") {
+        apply_abcd_or_transfer_spec(model, path, log)?;
     }
-    for mask_spec in args.all("--mask") {
-        let pairs = hep_combine::transfer::parse_channel_masks(mask_spec)?;
-        hep_combine::transfer::apply_channel_masks(model, &pairs)?;
+    apply_masks(model, args)
+}
+
+/// Apply every `--mask`.
+fn apply_masks(model: &mut Model, args: &Args) -> Result<(), String> {
+    for spec in args.all("--mask") {
+        transfer::apply_channel_masks(model, &transfer::parse_channel_masks(spec)?)?;
     }
     Ok(())
 }
 
-/// Apply native `--model`, `--po`, `--model-file`, `--unfold-pois`, `--abcd-spec`, and `--mask` options onto `model`.
-fn apply_native_physics_and_masks(
-    model: &mut hep_combine::Model,
+/// Set the bounds of the parameter at `poi` to `--r-min` and `--r-max`, where they are given.
+/// `context` opens the message for a range that is none.
+fn apply_poi_bounds(
     args: &Args,
+    context: &str,
+    bounds: &mut [(f64, f64)],
+    initial: &mut [f64],
+    poi: usize,
 ) -> Result<(), String> {
-    apply_native_physics_and_masks_with_log(model, args, &hep_combine::print)
+    let r_min = args.optional_number("--r-min")?;
+    let r_max = args.optional_number("--r-max")?;
+    if r_min.is_none() && r_max.is_none() {
+        return Ok(());
+    }
+    let lo: f64 = r_min.unwrap_or(bounds[poi].0);
+    let hi: f64 = r_max.unwrap_or(bounds[poi].1);
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return Err(format!("{context}invalid POI bounds [{lo}, {hi}]"));
+    }
+    bounds[poi] = (lo, hi);
+    initial[poi] = initial[poi].clamp(lo, hi);
+    Ok(())
+}
+
+/// [`apply_poi_bounds`] for the model's primary POI.
+fn apply_primary_poi_bounds(model: &mut Model, args: &Args) -> Result<(), String> {
+    let poi = model.primary_poi();
+    apply_poi_bounds(args, "", &mut model.bounds, &mut model.initial, poi)
+}
+
+/// Move the ends of `bounds` out to `lo` and `hi`, never in.
+fn widen_bounds(bounds: &mut (f64, f64), lo: Option<f64>, hi: Option<f64>) {
+    if let Some(lo) = lo.filter(|lo| *lo < bounds.0) {
+        bounds.0 = lo;
+    }
+    if let Some(hi) = hi.filter(|hi| *hi > bounds.1) {
+        bounds.1 = hi;
+    }
+}
+
+/// Apply native `--freeze` and `--freeze-groups` selectors onto `model` using the Combine v11 selector engine.
+fn apply_native_freezes(model: &mut Model, args: &Args) -> Result<(), String> {
+    let config = selector::ParamConfig {
+        freeze_parameters: args.strings("--freeze"),
+        freeze_nuisance_groups: args.strings("--freeze-groups"),
+        ..Default::default()
+    };
+    if !config.freeze_parameters.is_empty() || !config.freeze_nuisance_groups.is_empty() {
+        selector::apply_combine_v11_config(model, &config)?;
+    }
+    Ok(())
 }
 
 /// Fail closed when binned-only physics-model/ABCD/unfolding options are passed for workspace/parametric inputs (`CLI-03`).
 fn reject_unsupported_workspace_options(args: &Args) -> Result<(), String> {
-    let cmd = &args.command;
-    if args.get("--model").is_some() {
-        return Err(format!(
-            "{cmd}: --model is not supported on workspace/parametric inputs; stopping rather than ignoring it"
-        ));
-    }
-    if args.get("--model-file").is_some() {
-        return Err(format!(
-            "{cmd}: --model-file is not supported on workspace/parametric inputs; stopping rather than ignoring it"
-        ));
-    }
-    if !args.all("--po").is_empty() {
-        return Err(format!(
-            "{cmd}: --po is not supported on workspace/parametric inputs; stopping rather than ignoring it"
-        ));
-    }
-    if args.get("--abcd-spec").is_some() {
-        return Err(format!(
-            "{cmd}: --abcd-spec is not supported on workspace/parametric inputs; stopping rather than ignoring it"
-        ));
-    }
-    if !args.all("--unfold-pois").is_empty() {
-        return Err(format!(
-            "{cmd}: --unfold-pois is not supported on workspace/parametric inputs; stopping rather than ignoring it"
-        ));
+    for option in [
+        "--model",
+        "--model-file",
+        "--po",
+        "--abcd-spec",
+        "--unfold-pois",
+    ] {
+        if args.get(option).is_some() {
+            return Err(format!(
+                "{}: {option} is not supported on workspace/parametric inputs; stopping rather than ignoring it",
+                args.command
+            ));
+        }
     }
     Ok(())
 }
 
-/// Apply `--mask` specifications directly to a workspace [`hep_combine::discrete::DiscreteModel`],
-/// rejecting unknown channel names so blinding is never silently bypassed (`CLI-03`).
-fn apply_parametric_channel_masks(
-    dm: &mut hep_combine::discrete::DiscreteModel,
-    mask_specs: &[&str],
-) -> Result<(), String> {
-    let matches_ch = |ch_name: &str, pat: &str| -> bool {
-        let is_glob = pat.contains('*') || pat.contains('?') || pat.contains('[');
-        if is_glob {
-            hep_combine::datacard::matches(pat, ch_name)
-        } else {
-            ch_name == pat
-        }
+/// The workspace at `path`, compiled with `--ws`, `--data`, `--mass` and `--snapshot`, and the
+/// deduplicated warnings of the compilation, which are printed (`WS-10`).
+fn load_workspace(
+    path: &str,
+    args: &Args,
+    pois: Option<Vec<String>>,
+) -> Result<(DiscreteModel, Vec<String>), String> {
+    let options = CompileOptions {
+        data_name: args.get("--data").map(String::from),
+        pois,
+        mass: args.optional_number("--mass")?,
+        apply_snapshot: args.get("--snapshot").map(String::from),
+        ..CompileOptions::default()
     };
-    for raw_spec in mask_specs {
-        let pairs = hep_combine::transfer::parse_channel_masks(raw_spec)?;
-        for (raw_name, masked) in pairs {
+    let mut compiled =
+        workspace::load_and_compile(Path::new(path), args.get("--ws"), &options, &print)?;
+    // `load_and_compile` has printed `compiled.warnings`, not the model's own.
+    let mut warnings = compiled.warnings.clone();
+    print_new_warnings(&mut warnings, &compiled.model.warnings);
+    combine_cli::ensure_primary_poi(&mut compiled.model);
+    Ok((DiscreteModel::from_compiled(&compiled)?, warnings))
+}
+
+/// [`apply_poi_bounds`] for the workspace's primary POI, which it has to have only if a bound is given.
+fn apply_workspace_poi_bounds(dm: &mut DiscreteModel, args: &Args) -> Result<(), String> {
+    if args.get("--r-min").is_none() && args.get("--r-max").is_none() {
+        return Ok(());
+    }
+    let poi = dm.base.primary_poi()?;
+    apply_poi_bounds(args, "", &mut dm.base.bounds, &mut dm.base.initial, poi)
+}
+
+/// Apply `--mask` specifications directly to a workspace [`DiscreteModel`],
+/// rejecting unknown channel names so blinding is never silently bypassed (`CLI-03`).
+fn apply_parametric_channel_masks(dm: &mut DiscreteModel, args: &Args) -> Result<(), String> {
+    fn set_masked(channels: &mut [ParametricChannel], pattern: &str, masked: bool) -> bool {
+        let is_glob = pattern.contains(['*', '?', '[']);
+        let mut matched = false;
+        for ch in channels {
+            let matches = if is_glob {
+                datacard::matches(pattern, ch.name())
+            } else {
+                ch.name() == pattern
+            };
+            if matches {
+                ch.set_masked(masked);
+                matched = true;
+            }
+        }
+        matched
+    }
+    let channels = &mut dm.base.channels;
+    for spec in args.all("--mask") {
+        for (raw_name, masked) in transfer::parse_channel_masks(spec)? {
             let name = raw_name.trim();
             if name.is_empty() {
                 return Err("channel mask name must not be empty".into());
             }
-            let mut matched = false;
-            for ch in &mut dm.base.channels {
-                if matches_ch(ch.name(), name) {
-                    ch.set_masked(masked);
-                    matched = true;
-                }
-            }
+            let matched = set_masked(channels, name, masked)
+                || name
+                    .strip_prefix("mask_")
+                    .is_some_and(|stripped| set_masked(channels, stripped, masked));
             if !matched {
-                if let Some(stripped) = name.strip_prefix("mask_") {
-                    for ch in &mut dm.base.channels {
-                        if matches_ch(ch.name(), stripped) {
-                            ch.set_masked(masked);
-                            matched = true;
-                        }
-                    }
-                }
-            }
-            if !matched {
-                let avail: Vec<&str> = dm.base.channels.iter().map(|c| c.name()).collect();
+                let available: Vec<&str> = channels.iter().map(|c| c.name()).collect();
                 return Err(format!(
                     "channel mask '{raw_name}' matched no channel in workspace (available channels: {})",
-                    avail.join(", ")
+                    available.join(", ")
                 ));
             }
         }
@@ -1787,80 +1632,31 @@ fn apply_parametric_channel_masks(
     Ok(())
 }
 
-/// Collect deduplicated compile + model warnings from a `CompiledWorkspace`, surfacing any
-/// `compiled.model.warnings` not already logged by `load_and_compile` (`WS-10`).
-fn collect_and_surface_compile_warnings(
-    compiled: &hep_combine::workspace::CompiledWorkspace,
-) -> Vec<String> {
-    let mut all = compiled.warnings.clone();
-    for w in &compiled.model.warnings {
-        if !all.contains(w) {
-            eprintln!("warning: {w}");
-            all.push(w.clone());
-        }
-    }
-    all
-}
-
 /// Merge additional workspace compile warnings into a JSON object's `"warnings"` array (`WS-10`).
 fn merge_json_warnings(raw_json: String, extra_warnings: &[String]) -> Result<String, String> {
     if extra_warnings.is_empty() {
         return Ok(raw_json);
     }
-    let mut val: Value = serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
-    if let Some(obj) = val.as_object_mut() {
-        let mut combined: Vec<String> = extra_warnings.to_vec();
-        if let Some(existing) = obj.get("warnings").and_then(Value::as_array) {
-            for item in existing {
-                if let Some(s) = item.as_str() {
-                    if !combined.iter().any(|w| w == s) {
-                        combined.push(s.to_string());
-                    }
-                }
+    let mut value: Value = serde_json::from_str(&raw_json).map_err(|e| e.to_string())?;
+    if let Some(obj) = value.as_object_mut() {
+        let mut combined: Vec<&str> = extra_warnings.iter().map(String::as_str).collect();
+        let existing = obj.get("warnings").and_then(Value::as_array);
+        for w in existing.into_iter().flatten().filter_map(Value::as_str) {
+            if !combined.contains(&w) {
+                combined.push(w);
             }
         }
-        obj.insert("warnings".into(), json!(combined));
+        let combined = json!(combined);
+        obj.insert("warnings".into(), combined);
     }
-    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
 }
 
-/// Apply optional `--r-min` and `--r-max` bounds onto `model`'s primary POI.
-fn apply_native_poi_bounds(model: &mut hep_combine::Model, args: &Args) -> Result<(), String> {
-    let r_min = match args.get("--r-min") {
-        Some(_) => Some(args.number("--r-min", 0.0f64)?),
-        None => None,
-    };
-    let r_max = match args.get("--r-max") {
-        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
-        None => None,
-    };
-    if r_min.is_some() || r_max.is_some() {
-        let poi_idx = model.primary_poi();
-        let lo = r_min.unwrap_or(model.bounds[poi_idx].0);
-        let hi = r_max.unwrap_or(model.bounds[poi_idx].1);
-        if lo.is_nan() || hi.is_nan() || lo > hi {
-            return Err(format!("invalid POI bounds [{lo}, {hi}]"));
-        }
-        model.bounds[poi_idx] = (lo, hi);
-        model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
-    }
-    Ok(())
-}
-
-/// Parse a boolean flag value (`0|1|true|false|on|off|yes|no`).
-fn parse_bool_opt(name: &str, raw: &str) -> Result<bool, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!("{name}: expected 0/1/true/false, got '{raw}'")),
-    }
-}
-
-/// Parse a toy generation mode (`frequentist|prior|no-syst` and aliases).
-fn parse_native_toy_mode(raw: &str) -> Result<hep_combine::toys::ToyMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "no-syst" | "nosyst" | "no-systematics" => Ok(hep_combine::toys::ToyMode::NoSystematics),
-        other => hep_combine::toys::ToyMode::parse(other),
+/// Write a workspace command's `--json` file: its result, with the compile warnings merged in.
+fn save_workspace_json(args: &Args, result: String, warnings: &[String]) -> Result<(), String> {
+    match args.get("--json") {
+        Some(out) => save_text_with_dirs(out, &(merge_json_warnings(result, warnings)? + "\n")),
+        None => Ok(()),
     }
 }
 
@@ -1882,45 +1678,72 @@ fn parse_csv_f64(flag: &str, raw: &str) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
-/// Apply native `--freeze` and `--freeze-groups` selectors onto `model` using the Combine v11 selector engine.
-fn apply_native_freezes(model: &mut hep_combine::Model, args: &Args) -> Result<(), String> {
-    let freeze_parameters: Vec<String> =
-        args.all("--freeze").into_iter().map(String::from).collect();
-    let freeze_nuisance_groups: Vec<String> = args
-        .all("--freeze-groups")
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if freeze_parameters.is_empty() && freeze_nuisance_groups.is_empty() {
-        return Ok(());
-    }
-    let cfg = hep_combine::selector::ParamConfig {
-        freeze_parameters,
-        freeze_nuisance_groups,
-        ..Default::default()
-    };
-    hep_combine::selector::apply_combine_v11_config(model, &cfg)?;
-    Ok(())
+/// The two sides of a `--fix name=value`.
+fn split_fix(item: &str) -> Result<(&str, &str), String> {
+    item.split_once('=')
+        .ok_or_else(|| format!("--fix wants name=value, got {item}"))
 }
 
-/// Split comma-separated / repeatable option values preserving brace groups (`rgx{a{1,2}}`).
-fn split_csv_options(values: &[&str]) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for raw in values {
-        for part in hep_combine::selector::split_top_level(raw, ',')? {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
-            }
-        }
-    }
-    Ok(out)
+/// The number of a `--fix name=value`.
+fn fix_value(name: &str, raw: &str) -> Result<f64, String> {
+    raw.parse()
+        .map_err(|_| format!("--fix {name}: not a number: {raw}"))
+}
+
+/// `points` values from `lo` to `hi`, both included, evenly spaced.
+fn evenly_spaced(lo: f64, hi: f64, points: usize) -> Vec<f64> {
+    (0..points)
+        .map(|i| lo + (hi - lo) * (i as f64) / ((points - 1) as f64))
+        .collect()
+}
+
+/// The fit's error on `name`, if it is a free parameter.
+fn fitted_error(fit: &FitResult, name: &str) -> Option<f64> {
+    fit.names
+        .iter()
+        .position(|n| n == name)
+        .map(|i| fit.errors[i])
+}
+
+/// The fit's error on `name`, if it is good for the size of a scan range: finite and above `floor`.
+fn usable_error(fit: &FitResult, name: &str, floor: f64) -> Option<f64> {
+    fitted_error(fit, name).filter(|e| e.is_finite() && *e > floor)
+}
+
+fn all_finite<'a>(values: impl IntoIterator<Item = &'a f64>) -> bool {
+    values.into_iter().all(|v| v.is_finite())
+}
+
+/// Whether the fit converged to finite values and errors.
+fn fit_is_sound(fit: &FitResult) -> bool {
+    fit.converged && fit.nll.is_finite() && all_finite(&fit.values) && all_finite(&fit.errors)
+}
+
+/// `{"name": {"value": v, "error": e}, ...}` for the fit's free parameters.
+fn parameters_json(fit: &FitResult) -> Map<String, Value> {
+    fit.names
+        .iter()
+        .zip(fit.values.iter().zip(&fit.errors))
+        .map(|(name, (value, error))| (name.clone(), json!({"value": value, "error": error})))
+        .collect()
+}
+
+fn covariance_json(fit: &FitResult) -> Value {
+    let n = fit.names.len();
+    let rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|c| fit.covariance[(r, c)]).collect())
+        .collect();
+    json!(rows)
+}
+
+fn fixed_json(fixed: &[(String, f64)]) -> Map<String, Value> {
+    fixed.iter().map(|(n, v)| (n.clone(), json!(v))).collect()
 }
 
 /// `hep-combine validate`: the summary at `--print-level`, the reports asked for, and 1 if there is an error.
-fn validate(args: &Args) -> Result<u8, String> {
-    let defaults = hep_combine::validate::Options::default();
-    let options = hep_combine::validate::Options {
+fn validate_cmd(args: &Args) -> Result<u8, String> {
+    let defaults = validate::Options::default();
+    let options = validate::Options {
         check_uncert_over: args.number("--check-uncert-over", defaults.check_uncert_over)?,
         report_sig_under: args.number("--report-sig-under", defaults.report_sig_under)?,
         report_bin_err_over: args.number("--report-bin-err-over", defaults.report_bin_err_over)?,
@@ -1931,7 +1754,7 @@ fn validate(args: &Args) -> Result<u8, String> {
     if level > 3 {
         return Err(format!("--print-level: 0 to 3, not {level}"));
     }
-    let report = hep_combine::validate::validate(args.card(), &options);
+    let report = validate::validate(args.card(), &options);
     let text = report.summary(level);
     if !text.is_empty() {
         println!("{text}");
@@ -1940,7 +1763,7 @@ fn validate(args: &Args) -> Result<u8, String> {
         write_json(Path::new(path), &report.to_json())?;
     }
     if let Some(path) = args.get("--official-json") {
-        std::fs::write(path, report.to_official_json()).map_err(|e| format!("{path}: {e}"))?;
+        write_text(Path::new(path), report.to_official_json())?;
     }
     Ok(if report.has_errors() { 1 } else { 0 })
 }
@@ -1948,418 +1771,289 @@ fn validate(args: &Args) -> Result<u8, String> {
 /// Parsed `limits` or `significance` mode shared identically across binned and workspace inputs (`ARCH-03`).
 enum LimitsSigMode {
     Limits {
-        opts: hep_combine::stats::LimitsOptions,
+        opts: LimitsOptions,
         single_point: Option<f64>,
     },
     Significance {
-        opts: hep_combine::stats::SignificanceOptions,
+        opts: SignificanceOptions,
         print_pvalue: bool,
     },
 }
 
-/// Prepared model backend for `limits` / `significance` after unified option validation, masking,
-/// and POI bound application (`ARCH-03`, `CLI-03`).
-enum PreparedLimitsSigTarget {
-    Workspace {
-        dm: Box<hep_combine::discrete::DiscreteModel>,
-        compile_warnings: Vec<String>,
-        shape_files: Vec<PathBuf>,
-    },
-    Binned {
-        model: Box<hep_combine::Model>,
-        shape_files: Vec<PathBuf>,
-    },
-}
-
-fn parse_limits_or_significance_mode(args: &Args) -> Result<LimitsSigMode, String> {
-    if args.command == "limits" {
-        let blind = args.flag("--blind");
+impl LimitsSigMode {
+    fn parse(args: &Args) -> Result<Self, String> {
+        if args.command != "limits" {
+            return Ok(LimitsSigMode::Significance {
+                opts: SignificanceOptions::default()
+                    .with_expected(args.flag("--expected"))
+                    .with_expect_signal(args.number("--expect-signal", 1.0)?)
+                    .with_uncapped(args.flag("--uncapped"))
+                    .with_signal_for_significance(args.number("--null-signal", 0.0)?)
+                    .with_use_minos(true),
+                print_pvalue: args.flag("--pvalue"),
+            });
+        }
         let cl = args.number("--cl", 0.95)?;
-        let qtilde = match args.get("--qtilde") {
-            Some(raw) => parse_bool_opt("--qtilde", raw)?,
-            None => true,
+        let qtilde = match args.word("--qtilde", "1").as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(format!(
+                    "--qtilde: expected 0/1/true/false, got '{}'",
+                    args.get("--qtilde").unwrap_or_default()
+                ))
+            }
         };
-        let rule = match args.get("--rule") {
-            None => hep_combine::stats::LimitRule::Cls,
-            Some(raw) => match hep_combine::toys::HybridRule::parse(raw)? {
-                hep_combine::toys::HybridRule::Cls => hep_combine::stats::LimitRule::Cls,
-                hep_combine::toys::HybridRule::Pmu => hep_combine::stats::LimitRule::Pmu,
-            },
-        };
-        let signal_for_expected = args.number("--signal-for-expected", 0.0)?;
-        let single_point = match args.get("--single-point") {
-            Some(_) => Some(args.number("--single-point", 1.0)?),
-            None => None,
+        let rule = match HybridRule::parse(args.get("--rule").unwrap_or("CLs"))? {
+            HybridRule::Cls => LimitRule::Cls,
+            HybridRule::Pmu => LimitRule::Pmu,
         };
         Ok(LimitsSigMode::Limits {
-            opts: hep_combine::stats::LimitsOptions::default()
+            opts: LimitsOptions::default()
                 .with_cl(cl)
-                .with_blind(blind)
+                .with_blind(args.flag("--blind"))
                 .with_qtilde(qtilde)
                 .with_rule(rule)
-                .with_signal_for_expected(signal_for_expected),
-            single_point,
-        })
-    } else {
-        Ok(LimitsSigMode::Significance {
-            opts: hep_combine::stats::SignificanceOptions::default()
-                .with_expected(args.flag("--expected"))
-                .with_expect_signal(args.number("--expect-signal", 1.0)?)
-                .with_uncapped(args.flag("--uncapped"))
-                .with_signal_for_significance(args.number("--null-signal", 0.0)?)
-                .with_use_minos(true),
-            print_pvalue: args.flag("--pvalue"),
+                .with_signal_for_expected(args.number("--signal-for-expected", 0.0)?),
+            single_point: args.optional_number("--single-point")?,
         })
     }
 }
 
-fn prepare_limits_or_significance_input(
+/// The significance as JSON, its p-value printed if `--pvalue` asks for it.
+fn significance_json(sig: &stats::Significance, print_pvalue: bool) -> Value {
+    if print_pvalue {
+        println!(
+            "  p-value = {} (Z = {})",
+            g(sig.pvalue, 6),
+            g(sig.significance, 6)
+        );
+    }
+    sig.to_json()
+}
+
+/// `limits` or `significance` of one workspace: its key in the JSON, the result, and the files it was read from.
+fn workspace_limits_or_significance(
     path: &str,
     args: &Args,
     mode: &LimitsSigMode,
-) -> Result<(String, PreparedLimitsSigTarget), String> {
-    let p = Path::new(path);
-    if hep_combine::combine_cli::is_workspace_or_parametric_path(p) {
-        reject_unsupported_workspace_options(args)?;
-        if matches!(
-            mode,
-            LimitsSigMode::Limits {
-                single_point: Some(_),
-                ..
-            }
-        ) {
-            return Err(
-                "limits --single-point on workspace/parametric inputs is not supported yet".into(),
-            );
-        }
-        let mass_opt = match args.get("--mass") {
-            Some(_) => Some(args.number("--mass", 125.0f64)?),
-            None => None,
-        };
-        let compile_opts = hep_combine::workspace::CompileOptions {
-            data_name: args.get("--data").map(String::from),
-            mass: mass_opt,
-            ..hep_combine::workspace::CompileOptions::default()
-        };
-        let mut compiled = hep_combine::workspace::load_and_compile(
-            p,
-            args.get("--ws"),
-            &compile_opts,
-            &hep_combine::print,
-        )?;
-        let compile_warnings = collect_and_surface_compile_warnings(&compiled);
-        hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
-        let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
-        apply_parametric_channel_masks(&mut dm, &args.all("--mask"))?;
-        if args.get("--r-min").is_some() {
-            let lo = args.number("--r-min", 0.0f64)?;
-            let poi_idx = dm.base.primary_poi()?;
-            let hi = dm.base.bounds[poi_idx].1;
-            if lo.is_nan() || lo > hi {
-                return Err(format!("invalid POI bounds [{lo}, {hi}]"));
-            }
-            dm.base.bounds[poi_idx].0 = lo;
-            dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
-        }
-        let key = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string());
-        let shape_files = workspace_datacard_shape_files(p);
-        return Ok((
-            key,
-            PreparedLimitsSigTarget::Workspace {
-                dm: Box::new(dm),
-                compile_warnings,
-                shape_files,
-            },
-        ));
+) -> Result<(String, Value, Vec<PathBuf>), String> {
+    reject_unsupported_workspace_options(args)?;
+    if let LimitsSigMode::Limits {
+        single_point: Some(_),
+        ..
+    } = mode
+    {
+        return Err(
+            "limits --single-point on workspace/parametric inputs is not supported yet".into(),
+        );
     }
-
-    let (key, mut model, shape_files) = match detect_or_error_binned_json(p)? {
-        Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
-            for w in &warns {
-                eprintln!("warning: {w}");
-            }
-            let k = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            (k, m, Vec::new())
+    let (mut dm, warnings) = load_workspace(path, args, None)?;
+    apply_parametric_channel_masks(&mut dm, args)?;
+    apply_workspace_poi_bounds(&mut dm, args)?;
+    let key = file_stem(path);
+    let shape_files = workspace_datacard_shape_files(path);
+    println!("{key} ({path})");
+    let locked = if combine_cli::has_floating_discrete(&dm) {
+        None
+    } else {
+        Some(combine_cli::materialize_locked(&dm)?)
+    };
+    let mut value = match mode {
+        LimitsSigMode::Limits { opts, .. } => match &locked {
+            Some(model) => parametric::asymptotic_limits_parametric(model, opts, &print)?,
+            None => discrete::envelope_limits(&dm, opts, EnvelopeStrategy::Auto, &print)?,
         }
-        Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            let m = hep_combine::hs3::import_model_from_hs3_json(&text)?;
-            let k = p
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string());
-            (k, m, Vec::new())
-        }
-        None => {
-            let (card, m, shape_files) =
-                load_datacard_with_shape_files(path, args.mass(), &hep_combine::print)?;
-            let k = signal_key(&card, &m, path);
-            (k, m, shape_files)
+        .to_json(),
+        LimitsSigMode::Significance { opts, print_pvalue } => {
+            let sig = match &locked {
+                Some(model) => parametric::significance_parametric(model, opts, &print)?,
+                None => discrete::envelope_significance(&dm, opts, EnvelopeStrategy::Auto, &print)?,
+            };
+            significance_json(&sig, *print_pvalue)
         }
     };
-    apply_native_physics_and_masks(&mut model, args)?;
-    apply_native_poi_bounds(&mut model, args)?;
-    Ok((
-        key,
-        PreparedLimitsSigTarget::Binned {
-            model: Box::new(model),
-            shape_files,
-        },
-    ))
+    value["warnings"] = json!(warnings);
+    Ok((key, value, shape_files))
 }
 
-fn attach_cli_provenance(
-    value: &mut Value,
+/// [`workspace_limits_or_significance`] of a binned input.
+fn binned_limits_or_significance(
+    path: &str,
+    args: &Args,
+    mode: &LimitsSigMode,
+) -> Result<(String, Value, Vec<PathBuf>), String> {
+    let input = BinnedInput::load(path, args.mass())?;
+    let mut model = input.model;
+    let key = match &input.card {
+        Some(card) => signal_key(card, &model, path),
+        None => file_stem(path),
+    };
+    apply_model_options(&mut model, args, &print)?;
+    apply_primary_poi_bounds(&mut model, args)?;
+    println!("{key} ({path})");
+    let value = match mode {
+        LimitsSigMode::Limits { opts, single_point } => match single_point {
+            Some(r) => stats::single_point(&model, *r, opts, &print)?.to_json(),
+            None => stats::limits_with(&model, opts, &print)?.to_json(),
+        },
+        LimitsSigMode::Significance { opts, print_pvalue } => {
+            let sig = stats::significance_with(&model, opts, &print)?;
+            significance_json(&sig, *print_pvalue)
+        }
+    };
+    Ok((key, value, input.shape_files))
+}
+
+/// `--provenance`: a deterministic stamp of the run, with the SHA-256 of the input and of every shape file
+/// opened (`CLI-15`). Its hashes are printed, each line after `indent`. `starts` is `fit --starts`.
+fn provenance_stamp(
     args: &Args,
     path: &str,
     shape_files: &[PathBuf],
-) -> Result<(), String> {
+    starts: usize,
+    indent: &str,
+) -> Result<Option<Value>, String> {
     if !args.flag("--provenance") {
-        return Ok(());
+        return Ok(None);
     }
-    let prov = build_cli_provenance(&args.command, path, args.mass(), None, shape_files)?;
-    if let Some(sha) = &prov.input_sha256 {
+    let mut stamp = provenance::RunProvenance::for_file(&args.command, path)
+        .map_err(|e| e.to_string())?
+        .with_quirk_mode("native")
+        .with_extra("mass", args.mass());
+    if starts > 0 {
+        stamp = stamp.with_seed(1).with_extra("starts", starts.to_string());
+    }
+    if !shape_files.is_empty() {
+        stamp = stamp
+            .with_shape_files(shape_files)
+            .map_err(|e| e.to_string())?;
+        let mut hashes: Vec<String> = stamp
+            .shape_files
+            .iter()
+            .map(|d| format!("{}={}", d.path, d.sha256))
+            .collect();
+        hashes.sort();
+        hashes.dedup();
+        stamp = stamp.with_extra("shape_files", hashes.join(";"));
+    }
+    if let Some(sha) = &stamp.input_sha256 {
         println!(
-            "  provenance: {} {} sha256={sha}",
-            prov.crate_name, prov.crate_version
+            "{indent}provenance: {} {} sha256={sha}",
+            stamp.crate_name, stamp.crate_version
         );
     }
-    if let Some(sf) = prov.extra.get("shape_files") {
-        println!("  provenance shape_files: {sf}");
+    if let Some(hashes) = stamp.extra.get("shape_files") {
+        println!("{indent}provenance shape_files: {hashes}");
     }
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert(
-            "provenance".into(),
-            serde_json::to_value(&prov).map_err(|e| e.to_string())?,
-        );
-    }
-    Ok(())
+    let value = serde_json::to_value(&stamp).map_err(|e| e.to_string())?;
+    Ok(Some(value))
 }
 
-fn limits_or_significance(args: &Args) -> Result<u8, String> {
-    let mode = parse_limits_or_significance_mode(args)?;
+fn limits_or_significance_cmd(args: &Args) -> Result<u8, String> {
+    let mode = LimitsSigMode::parse(args)?;
     let mut results = Map::new();
     for path in &args.positional {
-        let (key, target) = prepare_limits_or_significance_input(path, args, &mode)?;
-        println!("{key} ({path})");
-        let (mut value, shape_files) = match target {
-            PreparedLimitsSigTarget::Workspace {
-                dm,
-                compile_warnings,
-                shape_files,
-            } => {
-                let floating_discrete = hep_combine::combine_cli::has_floating_discrete(&dm);
-                let mut val = match &mode {
-                    LimitsSigMode::Limits { opts, .. } => {
-                        let lim = if floating_discrete {
-                            hep_combine::discrete::envelope_limits(
-                                &dm,
-                                opts,
-                                hep_combine::discrete::EnvelopeStrategy::Auto,
-                                &hep_combine::print,
-                            )?
-                        } else {
-                            let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
-                            hep_combine::parametric::asymptotic_limits_parametric(
-                                &mat,
-                                opts,
-                                &hep_combine::print,
-                            )?
-                        };
-                        lim.to_json()
-                    }
-                    LimitsSigMode::Significance { opts, print_pvalue } => {
-                        let sig = if floating_discrete {
-                            hep_combine::discrete::envelope_significance(
-                                &dm,
-                                opts,
-                                hep_combine::discrete::EnvelopeStrategy::Auto,
-                                &hep_combine::print,
-                            )?
-                        } else {
-                            let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
-                            hep_combine::parametric::significance_parametric(
-                                &mat,
-                                opts,
-                                &hep_combine::print,
-                            )?
-                        };
-                        if *print_pvalue {
-                            println!(
-                                "  p-value = {} (Z = {})",
-                                hep_combine::pyfmt::g(sig.pvalue, 6),
-                                hep_combine::pyfmt::g(sig.significance, 6)
-                            );
-                        }
-                        sig.to_json()
-                    }
-                };
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert("warnings".into(), json!(compile_warnings));
-                }
-                (val, shape_files)
-            }
-            PreparedLimitsSigTarget::Binned { model, shape_files } => {
-                let val = match &mode {
-                    LimitsSigMode::Limits {
-                        opts,
-                        single_point: Some(r_pt),
-                    } => {
-                        hep_combine::stats::single_point(&model, *r_pt, opts, &hep_combine::print)?
-                            .to_json()
-                    }
-                    LimitsSigMode::Limits {
-                        opts,
-                        single_point: None,
-                    } => hep_combine::stats::limits_with(&model, opts, &hep_combine::print)?
-                        .to_json(),
-                    LimitsSigMode::Significance { opts, print_pvalue } => {
-                        let sig = hep_combine::stats::significance_with(
-                            &model,
-                            opts,
-                            &hep_combine::print,
-                        )?;
-                        if *print_pvalue {
-                            println!(
-                                "  p-value = {} (Z = {})",
-                                hep_combine::pyfmt::g(sig.pvalue, 6),
-                                hep_combine::pyfmt::g(sig.significance, 6)
-                            );
-                        }
-                        sig.to_json()
-                    }
-                };
-                (val, shape_files)
-            }
-        };
-        attach_cli_provenance(&mut value, args, path, &shape_files)?;
+        let (key, mut value, shape_files) =
+            if combine_cli::is_workspace_or_parametric_path(Path::new(path)) {
+                workspace_limits_or_significance(path, args, &mode)?
+            } else {
+                binned_limits_or_significance(path, args, &mode)?
+            };
+        if let Some(stamp) = provenance_stamp(args, path, &shape_files, 0, "  ")? {
+            value["provenance"] = stamp;
+        }
         results.insert(key, value);
     }
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &Value::Object(results))?;
-        println!("wrote {path}");
-    }
+    args.save_json(|| Value::Object(results))?;
     Ok(0)
 }
 
 /// The plots' file extension, from `--format`.
-fn format(args: &Args) -> Result<String, String> {
-    let f = args.get("--format").unwrap_or("pdf");
-    if !matches!(f, "pdf" | "png" | "svg") {
-        return Err(format!("--format: pdf, png or svg, not {f}"));
+fn plot_format(args: &Args) -> Result<&str, String> {
+    match args.get("--format").unwrap_or("pdf") {
+        f @ ("pdf" | "png" | "svg") => Ok(f),
+        f => Err(format!("--format: pdf, png or svg, not {f}")),
     }
-    Ok(f.to_string())
 }
 
 /// Format the z-scores table with masked bins (`diag.masked_bins`) clearly tagged `[MASKED]` and
 /// excluded from observed counts, z-scores, and the saturated chi-square total (`REV-UX-04`).
 fn format_zscores_table(
-    diag: &hep_combine::diagnostics::Diagnostics,
-    z: &hep_combine::zscore::ZScores,
+    diag: &diagnostics::Diagnostics,
+    z: &zscore::ZScores,
     top: Option<usize>,
 ) -> String {
-    if !diag.masked_bins.iter().any(|&m| m) {
-        return hep_combine::zscore::table(z, top);
-    }
-    let masked_set: std::collections::HashSet<&str> = diag
+    let masked: Vec<(usize, &str)> = diag
         .bins
         .iter()
         .enumerate()
         .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
-        .map(|(_, name)| name.as_str())
+        .map(|(i, name)| (i, name.as_str()))
         .collect();
-    let unmasked_rows: Vec<&hep_combine::zscore::ZRow> = z
+    if masked.is_empty() {
+        return zscore::table(z, top);
+    }
+    let masked_names: std::collections::HashSet<&str> = masked.iter().map(|m| m.1).collect();
+    let unmasked: Vec<&zscore::ZRow> = z
         .rows
         .iter()
-        .filter(|r| !masked_set.contains(r.bin.as_str()))
+        .filter(|r| !masked_names.contains(r.bin.as_str()))
         .collect();
-    let masked_entries: Vec<(&str, f64, f64)> = diag
-        .bins
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| diag.masked_bins.get(*i).copied().unwrap_or(false))
-        .map(|(i, name)| {
-            let [b, b_err] = diag.fit_b.yields.bins[i].total_background;
-            (name.as_str(), b, b_err)
-        })
-        .collect();
-    let unmasked_chi2: f64 = unmasked_rows.iter().map(|r| r.sat_chi2).sum();
-    let unmasked_count = unmasked_rows.len();
-    let masked_count = masked_entries.len();
-
-    let total_rows = unmasked_count + masked_count;
-    let shown = top.unwrap_or(total_rows).min(total_rows);
+    let mut rows: Vec<String> = Vec::with_capacity(unmasked.len() + masked.len());
+    for r in &unmasked {
+        rows.push(format!(
+            "{:55} {:7.0} {:10.3} {:9.3} {:+7.2} {:9.3}",
+            r.bin, r.n, r.b, r.b_err, r.z, r.sat_chi2
+        ));
+    }
+    for &(i, name) in &masked {
+        let [b, b_err] = diag.fit_b.yields.bins[i].total_background;
+        let label = format!("{name} [MASKED]");
+        rows.push(format!(
+            "{label:55} {:>7} {b:10.3} {b_err:9.3} {:>7} {:>9}",
+            "-", "-", "-"
+        ));
+    }
     let mut lines = vec![format!(
         "{:>4} {:55} {:>7} {:>10} {:>9} {:>7} {:>9}",
         "rank", "bin", "n", "b", "b err", "z", "sat chi2"
     )];
-    let mut rank = 0usize;
-    for r in &unmasked_rows {
-        if rank >= shown {
-            break;
-        }
-        rank += 1;
-        lines.push(format!(
-            "{:4} {:55} {:7.0} {:10.3} {:9.3} {:+7.2} {:9.3}",
-            rank, r.bin, r.n, r.b, r.b_err, r.z, r.sat_chi2
-        ));
-    }
-    for (bin_name, b, b_err) in &masked_entries {
-        if rank >= shown {
-            break;
-        }
-        rank += 1;
-        let label = format!("{bin_name} [MASKED]");
-        lines.push(format!(
-            "{:4} {:55} {:>7} {:10.3} {:9.3} {:>7} {:>9}",
-            rank, label, "-", b, b_err, "-", "-"
-        ));
-    }
+    let shown = rows.iter().take(top.unwrap_or(rows.len())).enumerate();
+    lines.extend(shown.map(|(i, row)| format!("{:4} {row}", i + 1)));
     lines.push(format!(
         "saturated chi-square total {:.2} over {} unmasked bins ({} masked bin(s) excluded)",
-        unmasked_chi2, unmasked_count, masked_count
+        unmasked.iter().map(|r| r.sat_chi2).sum::<f64>(),
+        unmasked.len(),
+        masked.len()
     ));
     lines.join("\n")
 }
 
-fn diagnostics(args: &Args) -> Result<u8, String> {
-    let ext = format(args)?;
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    apply_native_poi_bounds(&mut model, args)?;
+fn diagnostics_cmd(args: &Args) -> Result<u8, String> {
+    let ext = plot_format(args)?;
+    let mut model = load_card_model(args)?;
+    apply_primary_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
-    let out = PathBuf::from(args.get("--out").expect("checked"));
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let opts = hep_combine::diagnostics::FitDiagnosticsOptions {
-        toys: args.number("--toys", 0)?,
-        seed: args.number("--seed", 1u64)?,
-        skip_sb: args.flag("--skip-sb"),
-        robust_hesse: args.flag("--robust-hesse"),
-        cov_scale: 1.0,
-        do95: args.flag("--do95"),
-        save_normalizations: args.flag("--save-norms"),
-        save_predictions_per_toy: false,
-        init_from_bonly: args.flag("--init-from-bonly"),
-    };
-    let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
-        base: opts,
+    let out = PathBuf::from(args.out());
+    create_dirs(&out)?;
+    let opts = ProfileDiagnosticsOptions {
+        base: FitDiagnosticsOptions {
+            toys: args.number("--toys", 0)?,
+            seed: args.number("--seed", 1)?,
+            skip_sb: args.flag("--skip-sb"),
+            robust_hesse: args.flag("--robust-hesse"),
+            cov_scale: 1.0,
+            do95: args.flag("--do95"),
+            save_normalizations: args.flag("--save-norms"),
+            save_predictions_per_toy: false,
+            init_from_bonly: args.flag("--init-from-bonly"),
+        },
         profile_nuisances: args.flag("--profile-nuisances"),
         linearity_check: !args.flag("--no-linearity-check"),
-        ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
+        ..ProfileDiagnosticsOptions::default()
     };
-    let diag = hep_combine::diagnostics::fit_diagnostics_profiled(
-        &model,
-        &profile_opts,
-        &hep_combine::print,
-    )?;
+    let diag = diagnostics::fit_diagnostics_profiled(&model, &opts, &print)?;
     if diag.uncertainty_toys > 0 {
         println!(
             "yield uncertainties: {} parameter draws (seed {}), the spread about each fitted yield as Combine's --saveWithUncertainties",
@@ -2368,55 +2062,36 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
     } else {
         println!("yield uncertainties: linear propagation (J C J^T); --toys N for Combine's draw-based ones");
         for (which, entry) in [("fit_b", Some(&diag.fit_b)), ("fit_s", diag.fit_s.as_ref())] {
-            if let Some(entry) = entry {
-                for w in entry
-                    .result
-                    .warnings
-                    .iter()
-                    .filter(|w| w.starts_with("yield uncertainties are linear"))
-                {
+            for w in entry.iter().flat_map(|entry| &entry.result.warnings) {
+                if w.starts_with("yield uncertainties are linear") {
                     eprintln!("hep-combine: warning: {which}: {w}");
                 }
             }
         }
     }
     if let (Some(fs), Some(lo68), Some(hi68)) = (&diag.fit_s, diag.r_err_68_lo, diag.r_err_68_hi) {
-        let r_hat = fs.result.point[model.primary_poi()];
-        if let (Some(lo95), Some(hi95)) = (diag.r_err_95_lo, diag.r_err_95_hi) {
-            println!(
-                "{} = {}  -{}/+{} (68% CL),  -{}/+{} (95% CL)",
-                model.poi,
-                hep_combine::pyfmt::g(r_hat, 6),
-                hep_combine::pyfmt::g(lo68, 6),
-                hep_combine::pyfmt::g(hi68, 6),
-                hep_combine::pyfmt::g(lo95, 6),
-                hep_combine::pyfmt::g(hi95, 6),
-            );
-        } else {
-            println!(
-                "{} = {}  -{}/+{} (68% CL)",
-                model.poi,
-                hep_combine::pyfmt::g(r_hat, 6),
-                hep_combine::pyfmt::g(lo68, 6),
-                hep_combine::pyfmt::g(hi68, 6),
-            );
-        }
+        let at_95 = match (diag.r_err_95_lo, diag.r_err_95_hi) {
+            (Some(lo95), Some(hi95)) => format!(",  -{}/+{} (95% CL)", g(lo95, 6), g(hi95, 6)),
+            _ => String::new(),
+        };
+        println!(
+            "{} = {}  -{}/+{} (68% CL){at_95}",
+            model.poi,
+            g(fs.result.point[model.primary_poi()], 6),
+            g(lo68, 6),
+            g(hi68, 6),
+        );
     }
-    write_json(&out.join("diagnostics.json"), &diag.to_json())?;
-    let zpath =
-        hep_combine::diagnostics::prepost_csv(&diag, &out.join("fitDiagnosticsCSV.csv"), "fit_b")?;
-    let z = hep_combine::zscore::zscores(&diag, "fit_b")?;
+    let json_path = out.join("diagnostics.json");
+    write_json(&json_path, &diag.to_json())?;
+    let csv_path = out.join("fitDiagnosticsCSV.csv");
+    let zpath = diagnostics::prepost_csv(&diag, &csv_path, "fit_b")?;
+    let z = zscore::zscores(&diag, "fit_b")?;
     let ztable = out.join("zscores.txt");
-    std::fs::write(&ztable, format_zscores_table(&diag, &z, None) + "\n")
-        .map_err(|e| format!("{}: {e}", ztable.display()))?;
+    write_text(&ztable, format_zscores_table(&diag, &z, None) + "\n")?;
     println!("{}", format_zscores_table(&diag, &z, Some(15)));
     #[cfg_attr(not(feature = "plots"), allow(unused_mut, clippy::useless_vec))]
-    let mut written = vec![
-        out.join("diagnostics.json"),
-        out.join("fitDiagnosticsCSV.csv"),
-        zpath,
-        ztable,
-    ];
+    let mut written = vec![json_path, csv_path, zpath, ztable];
     if !args.flag("--no-plots") {
         let (groups, merge) = groups(args.get("--groups"), &diag.bins)?;
         for g in &groups {
@@ -2429,247 +2104,170 @@ fn diagnostics(args: &Args) -> Result<u8, String> {
         }
         #[cfg(feature = "plots")]
         {
+            let stacks = out.join("stacks");
             for which in ["prefit", "fit_b"] {
-                written.extend(hep_combine::plots::stack(
-                    &diag,
-                    &out.join("stacks"),
-                    which,
-                    &groups,
-                    &merge,
-                    &ext,
-                )?);
+                written.extend(plots::stack(&diag, &stacks, which, &groups, &merge, ext)?);
             }
             let pulls = out.join(format!("pulls_fit_b.{ext}"));
-            hep_combine::plots::pulls_plot(&diag, &pulls, "fit_b")?;
+            plots::pulls_plot(&diag, &pulls, "fit_b")?;
             written.push(pulls);
         }
         #[cfg(not(feature = "plots"))]
-        {
-            let _ = (groups, merge, &ext);
-            println!("(built without the plots feature: no plots)");
-        }
+        println!("(built without the plots feature: no plots)");
     }
     let lines: Vec<String> = written.iter().map(|w| w.display().to_string()).collect();
     println!("wrote:\n  {}", lines.join("\n  "));
     Ok(0)
 }
 
-fn impacts(args: &Args) -> Result<u8, String> {
-    let ext = format(args)?;
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let out = PathBuf::from(args.get("--out").expect("checked"));
-    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+fn impacts_cmd(args: &Args) -> Result<u8, String> {
+    let ext = plot_format(args)?;
+    let model = load_card_model(args)?;
+    let out = PathBuf::from(args.out());
+    create_dirs(&out)?;
     let expect_signal = if args.flag("--expected") {
         Some(args.number("--expect-signal", 1.0)?)
     } else {
         None
     };
     let approx = match args.get("--approx") {
-        None => hep_combine::impacts::ImpactApprox::Profile,
-        Some(raw) => hep_combine::impacts::ImpactApprox::parse(raw)?,
+        None => ImpactApprox::Profile,
+        Some(raw) => ImpactApprox::parse(raw)?,
     };
-    let poi_list: Vec<String> = match args.get("--poi") {
-        None => Vec::new(),
-        Some(raw) => raw
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect(),
-    };
+    let pois: Vec<String> = args
+        .get("--poi")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
     let json_path = out.join("impacts.json");
-    if poi_list.len() > 1 {
-        let multi = hep_combine::impacts::impacts_multi_poi(
-            &model,
-            &poi_list,
-            &[],
-            expect_signal,
-            approx,
-            &hep_combine::print,
-        )?;
+    // One plot per POI: the impacts, and the plot's name
+    let (results, separator) = if pois.len() > 1 {
+        let multi = impacts::impacts_multi_poi(&model, &pois, &[], expect_signal, approx, &print)?;
         write_json(&json_path, &multi.to_json())?;
-        #[cfg(feature = "plots")]
-        {
-            let top = args.number("--top", 30)?;
-            let mut written = vec![json_path.display().to_string()];
-            for imp in &multi.pois {
-                let plot = out.join(format!("impacts_{}.{ext}", imp.poi));
-                hep_combine::plots::impacts_plot(imp, &plot, top)?;
-                written.push(plot.display().to_string());
-            }
-            println!("wrote {}", written.join(", "));
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            println!(
-                "wrote {} (built without the plots feature: no plot)",
-                json_path.display()
-            );
-        }
-        return Ok(0);
-    }
-    let imp = if poi_list.is_empty() && approx == hep_combine::impacts::ImpactApprox::Profile {
-        hep_combine::impacts::impacts(
-            &model,
-            args.number("--r-min", 0.0)?,
-            &[],
-            expect_signal,
-            &hep_combine::print,
-        )?
+        let named = multi
+            .pois
+            .into_iter()
+            .map(|imp| (format!("impacts_{}.{ext}", imp.poi), imp));
+        (named.collect::<Vec<_>>(), ", ")
     } else {
-        let poi_name = poi_list
-            .first()
-            .map(String::as_str)
-            .unwrap_or(model.poi.as_str());
-        let r_min_override = if args.get("--r-min").is_some() {
-            Some(args.number("--r-min", 0.0)?)
-        } else if poi_list.is_empty() {
-            Some(0.0)
+        let imp = if pois.is_empty() && approx == ImpactApprox::Profile {
+            let r_min = args.number("--r-min", 0.0)?;
+            impacts::impacts(&model, r_min, &[], expect_signal, &print)?
         } else {
-            None
+            let poi = pois.first().unwrap_or(&model.poi);
+            // r starts at 0 unless a POI is named
+            let r_min = args
+                .optional_number("--r-min")?
+                .or(pois.is_empty().then_some(0.0));
+            impacts::impacts_for_poi(&model, poi, r_min, &[], expect_signal, approx, &print)?
         };
-        hep_combine::impacts::impacts_for_poi(
-            &model,
-            poi_name,
-            r_min_override,
-            &[],
-            expect_signal,
-            approx,
-            &hep_combine::print,
-        )?
+        write_json(&json_path, &imp.to_json_with_method(approx))?;
+        (vec![(format!("impacts.{ext}"), imp)], " and ")
     };
-    write_json(&json_path, &imp.to_json_with_method(approx))?;
-    let plot = out.join(format!("impacts.{ext}"));
     #[cfg(feature = "plots")]
     {
-        hep_combine::plots::impacts_plot(&imp, &plot, args.number("--top", 30)?)?;
-        println!("wrote {} and {}", json_path.display(), plot.display());
+        let top = args.number("--top", 30)?;
+        let mut written = vec![json_path.display().to_string()];
+        for (name, imp) in &results {
+            let plot = out.join(name);
+            plots::impacts_plot(imp, &plot, top)?;
+            written.push(plot.display().to_string());
+        }
+        println!("wrote {}", written.join(separator));
     }
     #[cfg(not(feature = "plots"))]
-    {
-        let _ = plot;
-        println!(
-            "wrote {} (built without the plots feature: no plot)",
-            json_path.display()
-        );
-    }
+    println!(
+        "wrote {} (built without the plots feature: no plot)",
+        json_path.display()
+    );
     Ok(0)
 }
 
-/// `hep-combine combine-cards [label=]card1.txt [label=]card2.txt ... [--out FILE] [--no-prune] [--xc REGEX] [--ic REGEX]`
 fn combine_cards_cmd(args: &Args) -> Result<u8, String> {
     let mut inputs: Vec<(Option<String>, PathBuf)> = Vec::with_capacity(args.positional.len());
     for raw in &args.positional {
-        if let Some((lbl, path)) = raw.split_once('=') {
-            if lbl.is_empty() || path.is_empty() {
+        inputs.push(match raw.split_once('=') {
+            None => (None, PathBuf::from(raw)),
+            Some((label, path)) if !label.is_empty() && !path.is_empty() => {
+                (Some(label.to_string()), PathBuf::from(path))
+            }
+            Some(_) => {
                 return Err(format!(
                     "combine-cards: invalid card specification '{raw}' (expected [label=]path)"
-                ));
+                ))
             }
-            inputs.push((Some(lbl.to_string()), PathBuf::from(path)));
-        } else {
-            inputs.push((None, PathBuf::from(raw)));
-        }
+        });
     }
-    let out_dir = args.get("--out").map(|p| {
-        let path = Path::new(p);
-        path.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf()
-    });
-    let opts = hep_combine::cards::CombineCardsOptions {
+    let opts = cards::CombineCardsOptions {
         prune_unused_systematics: !args.flag("--no-prune"),
-        out_dir,
-        xc: args.all("--xc").into_iter().map(String::from).collect(),
-        ic: args.all("--ic").into_iter().map(String::from).collect(),
+        out_dir: args.get("--out").map(|out| directory_of(out).to_path_buf()),
+        xc: args.strings("--xc"),
+        ic: args.strings("--ic"),
     };
-    let merged = hep_combine::cards::combine_cards(&inputs, &opts)?;
-    let text = hep_combine::cards::format_datacard(&merged);
-    if let Some(out) = args.get("--out") {
-        let out_path = Path::new(out);
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(out_path, text).map_err(|e| format!("{out}: {e}"))?;
-        println!("wrote {out}");
-    } else {
-        print!("{text}");
+    let text = cards::format_datacard(&cards::combine_cards(&inputs, &opts)?);
+    match args.get("--out") {
+        Some(out) => save_text_with_dirs(out, &text)?,
+        None => print!("{text}"),
     }
     Ok(0)
 }
 
-/// `hep-combine breakdown <card> [--groups g1,g2,...] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json FILE]`
+/// The directory that the file `path` is in, `.` if it names none.
+fn directory_of(path: &str) -> &Path {
+    Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 fn breakdown_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let groups = split_csv_options(&args.all("--groups"))?;
-    let bd = hep_combine::snapshot::breakdown(&model, &groups, &hep_combine::print)?;
+    let model = load_card_model(args)?;
+    let groups = args.list("--groups")?;
+    let bd = snapshot::breakdown(&model, &groups, &print)?;
     println!("\n{}", bd.table());
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &bd.to_json())?;
-        println!("wrote {path}");
-    }
+    args.save_json(|| bd.to_json())?;
     Ok(0)
 }
 
-/// `hep-combine fast-scan <card> [--points 51] [--n-sigma 3] [--match PAT] [--exclude PAT] [--fix p=v] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json FILE]`
 fn fast_scan_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
+    let model = load_card_model(args)?;
     let mut reference = model.initial.clone();
     for item in args.all("--fix") {
-        let (n, v) = item
-            .split_once('=')
-            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
-        let v: f64 = v
-            .parse()
-            .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
-        if !v.is_finite() {
-            return Err(format!("--fix {n}: value must be finite"));
+        let (name, raw) = split_fix(item)?;
+        let value = fix_value(name, raw)?;
+        if !value.is_finite() {
+            return Err(format!("--fix {name}: value must be finite"));
         }
-        let Some(idx) = model.names.iter().position(|name| name == n) else {
-            return Err(format!("--fix: unknown parameter '{n}'"));
-        };
-        reference[idx] = v;
+        let index = model
+            .index(name)
+            .ok_or_else(|| format!("--fix: unknown parameter '{name}'"))?;
+        reference[index] = value;
     }
-    let config = hep_combine::fast_scan::FastScanConfig {
-        points: args.number("--points", 51usize)?,
-        n_sigma: args.number("--n-sigma", 3.0f64)?,
-        match_patterns: args.all("--match").into_iter().map(String::from).collect(),
-        exclude_patterns: args
-            .all("--exclude")
-            .into_iter()
-            .map(String::from)
-            .collect(),
+    let config = fast_scan::FastScanConfig {
+        points: args.number("--points", 51)?,
+        n_sigma: args.number("--n-sigma", 3.0)?,
+        match_patterns: args.strings("--match"),
+        exclude_patterns: args.strings("--exclude"),
         ..Default::default()
     };
-    let result = hep_combine::fast_scan::fast_scan(&model, &reference, &config)?;
+    let result = fast_scan::fast_scan(&model, &reference, &config)?;
     println!("{}", result.table());
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &result.to_json())?;
-        println!("wrote {path}");
-    }
+    args.save_json(|| result.to_json())?;
     Ok(0)
 }
 
-/// `hep-combine postfit-shapes <card> --out shapes.root [--toys N] [--covariance] [--freeze p1,p2] [--abcd-spec FILE] [--unfold-pois LIST] [--json summary.json] [--mass M]`
 fn postfit_shapes_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model, bin_edges) = hep_combine::postfit_shapes::load_with_bin_edges(
-        args.card(),
-        args.mass(),
-        &hep_combine::print,
-    )?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let out = args.get("--out").expect("checked");
-    let out_path = Path::new(out);
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    let frozen_params = split_csv_options(&args.all("--freeze"))?;
-    let opts = hep_combine::postfit_shapes::PostFitShapesOptions {
-        toys: args.number("--toys", 0usize)?,
+    let (_, mut model, bin_edges) =
+        postfit_shapes::load_with_bin_edges(args.card(), args.mass(), &print)?;
+    apply_model_options(&mut model, args, &print)?;
+    let out = Path::new(args.out());
+    create_parent_dirs(out)?;
+    let frozen_params = args.list("--freeze")?;
+    let opts = postfit_shapes::PostFitShapesOptions {
+        toys: args.number("--toys", 0)?,
         seed: 1,
         covariance: args.flag("--covariance"),
         frozen_params,
@@ -2677,110 +2275,129 @@ fn postfit_shapes_cmd(args: &Args) -> Result<u8, String> {
         include_fit_b: true,
         include_fit_s: true,
     };
-    let summary = hep_combine::postfit_shapes::write_postfit_shapes(
-        &model,
-        Some(&bin_edges),
-        out_path,
-        &opts,
-        &hep_combine::print,
-    )?;
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &summary.to_json())?;
-        println!("wrote {path}");
-    }
-    println!("wrote {out}");
+    let summary =
+        postfit_shapes::write_postfit_shapes(&model, Some(&bin_edges), out, &opts, &print)?;
+    args.save_json(|| summary.to_json())?;
+    println!("wrote {}", args.out());
     Ok(0)
 }
 
-/// `hep-combine pulls <card> [--pull-def ...] [--sort ...] [--format text|markdown|latex|json] [--top N] [--mass M]`
 fn pulls_cmd(args: &Args) -> Result<u8, String> {
-    let pull_def =
-        hep_combine::pulls::PullDef::parse(args.get("--pull-def").unwrap_or("relDiffAsymErrs"))?;
-    let sort = hep_combine::pulls::PullSort::parse(args.get("--sort").unwrap_or("abs_pull"))?;
+    let pull_def = pulls::PullDef::parse(args.get("--pull-def").unwrap_or("relDiffAsymErrs"))?;
+    let sort = pulls::PullSort::parse(args.get("--sort").unwrap_or("abs_pull"))?;
     let fmt = args.get("--format").unwrap_or("text");
     if !matches!(fmt, "text" | "markdown" | "latex" | "json") {
         return Err(format!(
             "--format: expected text, markdown, latex, or json, got '{fmt}'"
         ));
     }
-    let top: Option<usize> = match args.get("--top") {
-        None => None,
-        Some(v) => Some(
-            v.parse()
-                .map_err(|_| format!("--top: not a valid value: {v}"))?,
-        ),
-    };
+    let top: Option<usize> = args.optional_number("--top")?;
     let convention = if args.flag("--combine-bug-compat") {
-        hep_combine::pulls::PullConvention::CombineBugCompat
+        pulls::PullConvention::CombineBugCompat
     } else {
-        hep_combine::pulls::PullConvention::Exact
+        pulls::PullConvention::Exact
     };
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::quiet)?;
-    apply_native_physics_and_masks_with_log(&mut model, args, &hep_combine::quiet)?;
-    let profile_opts = hep_combine::diagnostics::ProfileDiagnosticsOptions {
-        base: hep_combine::diagnostics::FitDiagnosticsOptions::default(),
+    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &quiet)?;
+    apply_model_options(&mut model, args, &quiet)?;
+    let opts = ProfileDiagnosticsOptions {
+        base: FitDiagnosticsOptions::default(),
         profile_nuisances: args.flag("--profile-nuisances"),
         linearity_check: false,
-        ..hep_combine::diagnostics::ProfileDiagnosticsOptions::default()
+        ..ProfileDiagnosticsOptions::default()
     };
-    let diag = hep_combine::diagnostics::fit_diagnostics_profiled(
-        &model,
-        &profile_opts,
-        &hep_combine::quiet,
-    )?;
-    let mut table = hep_combine::pulls::PullTable::from_diagnostics_with_convention(
-        &model, &diag, pull_def, convention,
-    );
+    let diag = diagnostics::fit_diagnostics_profiled(&model, &opts, &quiet)?;
+    let mut table =
+        pulls::PullTable::from_diagnostics_with_convention(&model, &diag, pull_def, convention);
     table.sort_by(sort);
     match fmt {
         "text" => println!("{}", table.format_text(top)),
         "markdown" => println!("{}", table.format_markdown(top)),
         "latex" => println!("{}", table.format_latex(top)),
-        "json" => {
-            if let Some(n) = top {
-                table.rows.truncate(n);
-            }
-            let text = serde_json::to_string_pretty(&table.to_json()).map_err(|e| e.to_string())?;
-            println!("{text}");
+        _ => {
+            table.rows.truncate(top.unwrap_or(usize::MAX));
+            print_json(&table.to_json())?;
         }
-        _ => unreachable!(),
     }
     Ok(0)
 }
 
-/// `hep-combine scan <card> [--model SPEC] [--po OPT] [--model-file FILE] [--mask SPEC] [--points 50] [--r-min X] [--r-max Y] [--breakdown grp1,grp2,...] [--out scan.pdf] [--json scan.json] [--mass M]`
+/// Hold `params` at their present values.
+fn freeze_in_place(model: &mut Model, params: &[ParamRef]) {
+    for p in params {
+        match *p {
+            ParamRef::Param(k) => {
+                if !model.constant.contains(&k) {
+                    model.constant.push(k);
+                }
+            }
+            ParamRef::BbBin(b) => {
+                model.bb_frozen[b] = Some(model.bb_frozen[b].unwrap_or(model.bb_initial[b]));
+            }
+        }
+    }
+}
+
+/// A labelled curve: 2 DeltaNLL at each scan point.
+type Curve = (String, Vec<f64>);
+
+/// The scan's curves with nuisance groups frozen at the best fit, one group more each time and all of them
+/// last, and the labels of the breakdown between the curves.
+fn breakdown_curves(
+    model: &Model,
+    best: &FitResult,
+    mass: Option<f64>,
+    groups: &[String],
+    xs: &[f64],
+) -> Result<(Vec<Curve>, Vec<String>), String> {
+    let snap = snapshot::Snapshot::capture_with_mass(model, best, "scan", mass);
+    let mut frozen = model.clone();
+    snap.apply(&mut frozen, false)?;
+    let scan = |model: &Model| -> Result<Vec<f64>, String> {
+        let mut profile = stats::Profile::new(model)?;
+        Ok(xs.iter().map(|&x| profile.q(x)).collect())
+    };
+    let mut curves = Vec::new();
+    let mut labels = Vec::new();
+    let mut active = selector::all_nuisances(&frozen);
+    for group in groups {
+        let is_selector = group == "allConstrainedNuisances"
+            || group.starts_with("rgx{")
+            || group.starts_with("var{");
+        let targets = if is_selector {
+            let scope = selector::SelectorScope::Nuisances;
+            selector::resolve_selector_against(&frozen, group, &active, scope, true)?
+        } else {
+            selector::resolve_group(&frozen, group, &active)?
+        };
+        freeze_in_place(&mut frozen, &targets);
+        active.retain(|p| !targets.contains(p));
+        curves.push((format!("Freeze {group}"), scan(&frozen)?));
+        labels.push(group.clone());
+    }
+    if !active.is_empty() {
+        freeze_in_place(&mut frozen, &active);
+        curves.push(("Stat. only".to_string(), scan(&frozen)?));
+        labels.push("other".to_string());
+    }
+    labels.push("stat".to_string());
+    Ok((curves, labels))
+}
+
 fn scan_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
+    let mut model = load_card_model(args)?;
     let poi_idx = model.primary_poi();
-    if args.get("--r-min").is_some() {
-        let req_lo = args.number("--r-min", 0.0f64)?;
-        if req_lo < model.bounds[poi_idx].0 {
-            model.bounds[poi_idx].0 = req_lo;
-        }
-    }
-    if args.get("--r-max").is_some() {
-        let req_hi = args.number("--r-max", f64::INFINITY)?;
-        if req_hi > model.bounds[poi_idx].1 {
-            model.bounds[poi_idx].1 = req_hi;
-        }
-    }
-    let points: usize = args.number("--points", 50usize)?;
+    let r_min = args.optional_number("--r-min")?;
+    let r_max = args.optional_number("--r-max")?;
+    widen_bounds(&mut model.bounds[poi_idx], r_min, r_max);
+    let points: usize = args.number("--points", 50)?;
     if points < 2 {
         return Err(format!("scan: --points must be at least 2, got {points}"));
     }
-    let mut prof = hep_combine::stats::Profile::new(&model)?;
-    let poi = model.poi.clone();
+    let mut prof = stats::Profile::new(&model)?;
+    let poi = &model.poi;
     let best_r = prof.best_r;
     let (lo_b, hi_b) = model.bounds[poi_idx];
-    let sigma = prof
-        .best
-        .names
-        .iter()
-        .position(|n| n == &poi)
-        .map(|i| prof.best.errors[i])
-        .filter(|e| e.is_finite() && *e > 1e-4)
-        .unwrap_or(1.0);
+    let sigma = usable_error(&prof.best, poi, 1e-4).unwrap_or(1.0);
     let auto_lo = (best_r - 3.0 * sigma).max(if lo_b.is_finite() { lo_b } else { 0.0 });
     let auto_hi = (best_r + 3.0 * sigma)
         .max(auto_lo + 1.0)
@@ -2789,264 +2406,179 @@ fn scan_cmd(args: &Args) -> Result<u8, String> {
         } else {
             f64::INFINITY
         });
-    let r_lo = match args.get("--r-min") {
-        Some(_) => args.number("--r-min", auto_lo)?,
-        None => auto_lo,
-    };
-    let r_hi = match args.get("--r-max") {
-        Some(_) => args.number("--r-max", auto_hi)?,
-        None => auto_hi,
-    };
+    let r_lo = r_min.unwrap_or(auto_lo);
+    let r_hi = r_max.unwrap_or(auto_hi);
     if !(r_lo.is_finite() && r_hi.is_finite() && r_hi > r_lo) {
         return Err(format!("scan: invalid range [{r_lo}, {r_hi}]"));
     }
-    let xs: Vec<f64> = (0..points)
-        .map(|i| r_lo + (r_hi - r_lo) * (i as f64) / ((points - 1) as f64))
-        .collect();
-    let total_y: Vec<f64> = xs.iter().map(|&x| prof.q(x)).collect();
-    let mut curves_data: Vec<(String, Vec<f64>, Vec<f64>)> =
-        vec![("Total".to_string(), xs.clone(), total_y.clone())];
+    let xs = evenly_spaced(r_lo, r_hi, points);
+    let mut curves = vec![(
+        "Total".to_string(),
+        xs.iter().map(|&x| prof.q(x)).collect::<Vec<f64>>(),
+    )];
     let mut breakdown_labels: Vec<String> = Vec::new();
-
-    let groups = split_csv_options(&args.all("--breakdown"))?;
+    let groups = args.list("--breakdown")?;
     if !groups.is_empty() {
-        let mass_val: Option<f64> = args.mass().parse().ok();
-        let snap = hep_combine::snapshot::Snapshot::capture_with_mass(
-            &model, &prof.best, "scan", mass_val,
-        );
-        let mut frozen_model = model.clone();
-        snap.apply(&mut frozen_model, false)?;
-        let mut active_nuis = hep_combine::selector::all_nuisances(&frozen_model);
-        for grp in &groups {
-            let targets = if grp == "allConstrainedNuisances"
-                || grp.starts_with("rgx{")
-                || grp.starts_with("var{")
-            {
-                hep_combine::selector::resolve_selector_against(
-                    &frozen_model,
-                    grp,
-                    &active_nuis,
-                    hep_combine::selector::SelectorScope::Nuisances,
-                    true,
-                )?
-            } else {
-                hep_combine::selector::resolve_group(&frozen_model, grp, &active_nuis)?
-            };
-            for p in &targets {
-                match *p {
-                    hep_combine::selector::ParamRef::Param(k) => {
-                        if !frozen_model.constant.contains(&k) {
-                            frozen_model.constant.push(k);
-                        }
-                    }
-                    hep_combine::selector::ParamRef::BbBin(b) => {
-                        let val = frozen_model.bb_frozen[b].unwrap_or(frozen_model.bb_initial[b]);
-                        frozen_model.bb_frozen[b] = Some(val);
-                    }
-                }
-            }
-            active_nuis.retain(|p| !targets.contains(p));
-            let mut pf = hep_combine::stats::Profile::new(&frozen_model)?;
-            let ys: Vec<f64> = xs.iter().map(|&x| pf.q(x)).collect();
-            curves_data.push((format!("Freeze {grp}"), xs.clone(), ys));
-            breakdown_labels.push(grp.clone());
-        }
-        if !active_nuis.is_empty() {
-            for p in &active_nuis {
-                match *p {
-                    hep_combine::selector::ParamRef::Param(k) => {
-                        if !frozen_model.constant.contains(&k) {
-                            frozen_model.constant.push(k);
-                        }
-                    }
-                    hep_combine::selector::ParamRef::BbBin(b) => {
-                        let val = frozen_model.bb_frozen[b].unwrap_or(frozen_model.bb_initial[b]);
-                        frozen_model.bb_frozen[b] = Some(val);
-                    }
-                }
-            }
-            let mut pf = hep_combine::stats::Profile::new(&frozen_model)?;
-            let ys: Vec<f64> = xs.iter().map(|&x| pf.q(x)).collect();
-            curves_data.push(("Stat. only".to_string(), xs.clone(), ys));
-            breakdown_labels.push("other".to_string());
-        }
-        breakdown_labels.push("stat".to_string());
+        let mass = args.mass().parse().ok();
+        let (frozen, labels) = breakdown_curves(&model, &prof.best, mass, &groups, &xs)?;
+        curves.extend(frozen);
+        breakdown_labels = labels;
     }
 
     println!(
-        "1D profile scan on {poi}: best fit = {}, range = [{}, {}], {} points ({} curve{})",
-        hep_combine::pyfmt::g(best_r, 6),
-        hep_combine::pyfmt::g(r_lo, 6),
-        hep_combine::pyfmt::g(r_hi, 6),
-        points,
-        curves_data.len(),
-        if curves_data.len() == 1 { "" } else { "s" }
+        "1D profile scan on {poi}: best fit = {}, range = [{}, {}], {points} points ({} curve{})",
+        g(best_r, 6),
+        g(r_lo, 6),
+        g(r_hi, 6),
+        curves.len(),
+        if curves.len() == 1 { "" } else { "s" }
     );
-
-    if let Some(path) = args.get("--json") {
-        let curves_json: Vec<Value> = curves_data
+    args.save_json(|| {
+        let curves_json: Vec<Value> = curves
             .iter()
-            .map(|(label, x, y)| {
-                json!({
-                    "label": label,
-                    "x": x,
-                    "two_delta_nll": y,
-                })
-            })
+            .map(|(label, y)| json!({"label": label, "x": xs, "two_delta_nll": y}))
             .collect();
-        let out = json!({
+        json!({
             "poi": poi,
             "best_fit": best_r,
             "label": "Total",
             "x": xs,
-            "two_delta_nll": total_y,
+            "two_delta_nll": curves[0].1,
             "breakdown_labels": breakdown_labels,
             "curves": curves_json,
-        });
-        write_json(Path::new(path), &out)?;
-        println!("wrote {path}");
-    }
+        })
+    })?;
 
     if let Some(out) = args.get("--out") {
+        #[cfg(not(feature = "plots"))]
+        return no_plots("scan --out");
         #[cfg(feature = "plots")]
         {
-            use hep_combine::plots::{plot_scan, ScanCurve, ScanPlotOptions};
-            let plot_curves: Vec<ScanCurve> = curves_data
-                .iter()
-                .map(|(label, x, y)| {
-                    let pts: Vec<(f64, f64)> = x.iter().copied().zip(y.iter().copied()).collect();
-                    ScanCurve::from_points(label.clone(), &pts)
+            let curves: Vec<plots::ScanCurve> = curves
+                .into_iter()
+                .map(|(label, y)| {
+                    let points: Vec<(f64, f64)> = xs.iter().copied().zip(y).collect();
+                    plots::ScanCurve::from_points(label, &points)
                 })
                 .collect();
-            let opts = ScanPlotOptions {
+            let opts = plots::ScanPlotOptions {
                 poi: poi.clone(),
-                breakdown_labels: breakdown_labels.clone(),
+                breakdown_labels,
                 ..Default::default()
             };
-            let res = plot_scan(&plot_curves, Path::new(out), &opts)?;
-            for line in &res.annotations {
-                println!("  {line}");
-            }
-            println!("wrote {out}");
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            let _ = out;
-            return Err("scan --out: hep-combine was built without the plots feature".into());
+            save_scan_plot(&curves, out, &opts)?;
         }
     }
     Ok(0)
 }
 
-/// `hep-combine plot-scan <scan.json> --out FILE [--breakdown label=file.json] [--title TEXT]`
+#[cfg(feature = "plots")]
+fn save_scan_plot(
+    curves: &[plots::ScanCurve],
+    out: &str,
+    opts: &plots::ScanPlotOptions,
+) -> Result<(), String> {
+    let plotted = plots::plot_scan(curves, Path::new(out), opts)?;
+    for line in &plotted.annotations {
+        println!("  {line}");
+    }
+    println!("wrote {out}");
+    Ok(())
+}
+
 #[cfg(feature = "plots")]
 fn plot_scan_cmd(args: &Args) -> Result<u8, String> {
-    use hep_combine::plots::{plot_scan, ScanCurve, ScanPlotOptions};
-    let path = args.card();
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let val: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let poi = val
-        .get("poi")
-        .and_then(Value::as_str)
-        .unwrap_or("r")
-        .to_string();
-    let mut curves: Vec<ScanCurve> = Vec::new();
+    let scan = read_json(args.card())?;
+    let mut curves: Vec<plots::ScanCurve> = Vec::new();
     let mut breakdown_labels: Vec<String> = Vec::new();
-    if let Some(arr) = val.get("curves").and_then(Value::as_array) {
-        for (idx, item) in arr.iter().enumerate() {
-            let default_lbl = if idx == 0 { "Total" } else { "Overlay" };
-            curves.push(ScanCurve::from_json(item, default_lbl)?);
+    if let Some(saved) = scan.get("curves").and_then(Value::as_array) {
+        for (i, curve) in saved.iter().enumerate() {
+            let default_label = if i == 0 { "Total" } else { "Overlay" };
+            curves.push(plots::ScanCurve::from_json(curve, default_label)?);
         }
-        if let Some(lbls) = val.get("breakdown_labels").and_then(Value::as_array) {
-            breakdown_labels = lbls
-                .iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect();
-        }
+        let labels = scan.get("breakdown_labels").and_then(Value::as_array);
+        let labels = labels.into_iter().flatten().filter_map(Value::as_str);
+        breakdown_labels.extend(labels.map(String::from));
     } else {
-        curves.push(ScanCurve::from_json(&val, "Total")?);
+        curves.push(plots::ScanCurve::from_json(&scan, "Total")?);
     }
-    let extra_breakdowns = args.all("--breakdown");
-    if !extra_breakdowns.is_empty() {
-        let mut extra_labels = Vec::new();
-        for spec in extra_breakdowns {
-            let (label, file) = match spec.split_once('=') {
-                Some((l, f)) if !l.is_empty() && !f.is_empty() => (l.to_string(), f),
-                _ => {
-                    let stem = Path::new(spec)
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| spec.to_string());
-                    (stem, spec)
-                }
-            };
-            let t = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
-            let v: Value = serde_json::from_str(&t).map_err(|e| format!("{file}: {e}"))?;
-            let mut curve = ScanCurve::from_json(&v, &label)?;
-            curve.label = label.clone();
-            curves.push(curve);
-            extra_labels.push(label);
-        }
-        if breakdown_labels.is_empty() && curves.len() >= 2 {
-            if extra_labels.len() == 1 {
-                breakdown_labels = vec!["syst".to_string(), extra_labels[0].clone()];
-            } else {
-                breakdown_labels = extra_labels;
-                if breakdown_labels.len() < curves.len() {
-                    breakdown_labels.push("stat".to_string());
-                }
-            }
+    let mut overlays: Vec<String> = Vec::new();
+    for spec in args.all("--breakdown") {
+        let (label, file) = match spec.split_once('=') {
+            Some((l, f)) if !l.is_empty() && !f.is_empty() => (l.to_string(), f),
+            _ => (file_stem(spec), spec),
+        };
+        let mut curve = plots::ScanCurve::from_json(&read_json(file)?, &label)?;
+        curve.label = label.clone();
+        curves.push(curve);
+        overlays.push(label);
+    }
+    if !overlays.is_empty() && breakdown_labels.is_empty() && curves.len() >= 2 {
+        breakdown_labels = overlays;
+        if breakdown_labels.len() == 1 {
+            breakdown_labels.insert(0, "syst".to_string());
+        } else if breakdown_labels.len() < curves.len() {
+            breakdown_labels.push("stat".to_string());
         }
     }
-    let out = args.get("--out").expect("checked");
-    let opts = ScanPlotOptions {
-        poi,
+    let opts = plots::ScanPlotOptions {
+        poi: scan
+            .get("poi")
+            .and_then(Value::as_str)
+            .unwrap_or("r")
+            .to_string(),
         breakdown_labels,
         title: args.get("--title").map(String::from),
         ..Default::default()
     };
-    let res = plot_scan(&curves, Path::new(out), &opts)?;
-    for line in &res.annotations {
-        println!("  {line}");
-    }
-    println!("wrote {out}");
+    save_scan_plot(&curves, args.out(), &opts)?;
     Ok(0)
 }
 
-#[cfg(not(feature = "plots"))]
-fn plot_scan_cmd(_: &Args) -> Result<u8, String> {
-    Err("plot-scan: hep-combine was built without the plots feature".into())
+/// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
+fn parse_native_gof_algo(raw: &str) -> Result<gof_extra::GofAlgorithm, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ks" | "kolmogorov" | "kolmogorovsmirnov" | "kolmogorov-smirnov" | "kolmogorov_smirnov" => {
+            Ok(gof_extra::GofAlgorithm::KolmogorovSmirnov)
+        }
+        "ad" | "anderson" | "andersondarling" | "anderson-darling" | "anderson_darling" => {
+            Ok(gof_extra::GofAlgorithm::AndersonDarling)
+        }
+        other => Err(format!(
+            "gof --algo '{other}': expected saturated, ks, or ad"
+        )),
+    }
 }
 
-/// `hep-combine gof <card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--mass M] [--json gof.json] [--plot gof.pdf]`
 fn gof_cmd(args: &Args) -> Result<u8, String> {
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let algo_raw = args.get("--algo").unwrap_or("saturated");
-    let toys: usize = args.number("--toys", 200usize)?;
-    let seed: u64 = args.number("--seed", 1u64)?;
+    let model = load_binned_model(args)?;
+    let algo = args.get("--algo").unwrap_or("saturated");
+    let toys: usize = args.number("--toys", 200)?;
+    let seed: u64 = args.number("--seed", 1)?;
     let mass: f64 = args
         .mass()
         .parse()
         .map_err(|_| format!("--mass: not a valid number: {}", args.mass()))?;
-    let (summary, extra_json) = if algo_raw.eq_ignore_ascii_case("saturated") {
-        let s = hep_combine::combine_cli::saturated_gof(&model, toys, seed, mass)?;
-        (s, None)
+    let summary = if algo.eq_ignore_ascii_case("saturated") {
+        let summary = combine_cli::saturated_gof(&model, toys, seed, mass)?;
+        println!("{}", summary.summary_line());
+        if let Some(path) = args.get("--json") {
+            summary.write_json(Path::new(path))?;
+            println!("wrote {path}");
+        }
+        summary
     } else {
-        let algo = parse_native_gof_algo(algo_raw)?;
-        let opts = hep_combine::gof_extra::GofExtraOptions {
+        let algo = parse_native_gof_algo(algo)?;
+        let opts = gof_extra::GofExtraOptions {
             n_toys: toys,
             seed,
-            toy_mode: hep_combine::toys::ToyMode::Frequentist,
+            toy_mode: ToyMode::Frequentist,
             fixed_r: None,
             fit_toys: true,
             mass,
         };
-        let extra =
-            hep_combine::gof_extra::run_gof_extra(&model, algo, &opts, &hep_combine::print)?;
-        let s = extra.to_gof_summary();
-        for ch in &extra.observed.channels {
+        let result = gof_extra::run_gof_extra(&model, algo, &opts, &print)?;
+        for ch in &result.observed.channels {
             if ch.empty {
                 println!("  channel {:20}: empty (0 events)", ch.channel);
             } else {
@@ -3054,104 +2586,78 @@ fn gof_cmd(args: &Args) -> Result<u8, String> {
                     "  channel {:20}: {} = {} (n_obs = {}, n_exp = {})",
                     ch.channel,
                     algo.as_str(),
-                    hep_combine::pyfmt::g(ch.statistic, 6),
-                    hep_combine::pyfmt::g(ch.n_obs_total, 6),
-                    hep_combine::pyfmt::g(ch.n_exp_total, 6),
+                    g(ch.statistic, 6),
+                    g(ch.n_obs_total, 6),
+                    g(ch.n_exp_total, 6),
                 );
             }
         }
-        (s, Some(extra.to_json()))
+        let summary = result.to_gof_summary();
+        println!("{}", summary.summary_line());
+        args.save_json_with_dirs(|| result.to_json())?;
+        summary
     };
-    println!("{}", summary.summary_line());
-    if let Some(path) = args.get("--json") {
-        if let Some(val) = extra_json {
-            write_json_with_dirs(Path::new(path), &val)?;
-        } else {
-            summary.write_json(Path::new(path))?;
-        }
-        println!("wrote {path}");
-    }
-    if let Some(plot_path) = args.get("--plot") {
-        #[cfg(feature = "plots")]
-        {
-            let res = hep_combine::plots::plot_gof(
-                &summary,
-                Path::new(plot_path),
-                &hep_combine::plots::GofPlotOptions::default(),
-            )?;
-            println!(
-                "wrote {plot_path} ({} bins, {} toys)",
-                res.counts.len(),
-                res.n_toys
-            );
-        }
+    if let Some(out) = args.get("--plot") {
         #[cfg(not(feature = "plots"))]
-        {
-            let _ = plot_path;
-            return Err("gof --plot: hep-combine was built without the plots feature".into());
-        }
+        return no_plots("gof --plot");
+        #[cfg(feature = "plots")]
+        print_gof_plot(
+            out,
+            &plots::plot_gof(&summary, Path::new(out), &Default::default())?,
+        );
     }
     Ok(0)
 }
 
-/// `hep-combine plot-gof <gof.json> --out FILE [--mass M] [--title TEXT]`
+#[cfg(feature = "plots")]
+fn print_gof_plot(out: &str, plotted: &plots::GofPlotResult) {
+    println!(
+        "wrote {out} ({} bins, {} toys)",
+        plotted.counts.len(),
+        plotted.n_toys
+    );
+}
+
 #[cfg(feature = "plots")]
 fn plot_gof_cmd(args: &Args) -> Result<u8, String> {
-    let summary =
-        hep_combine::zscore::GofSummary::read_json(Path::new(args.card()), args.get("--mass"))?;
-    let out = args.get("--out").expect("checked");
-    let opts = hep_combine::plots::GofPlotOptions {
+    let summary = zscore::GofSummary::read_json(Path::new(args.card()), args.get("--mass"))?;
+    let opts = plots::GofPlotOptions {
         title: args.get("--title").map(String::from),
         ..Default::default()
     };
-    let res = hep_combine::plots::plot_gof(&summary, Path::new(out), &opts)?;
+    let plotted = plots::plot_gof(&summary, Path::new(args.out()), &opts)?;
     println!("{}", summary.summary_line());
-    println!(
-        "wrote {out} ({} bins, {} toys)",
-        res.counts.len(),
-        res.n_toys
-    );
+    print_gof_plot(args.out(), &plotted);
     Ok(0)
 }
 
-#[cfg(not(feature = "plots"))]
-fn plot_gof_cmd(_: &Args) -> Result<u8, String> {
-    Err("plot-gof: hep-combine was built without the plots feature".into())
-}
-
 #[cfg(feature = "plots")]
-fn plot_limits(args: &Args) -> Result<u8, String> {
-    use hep_combine::plots;
+fn plot_limits_cmd(args: &Args) -> Result<u8, String> {
     let path = args.card();
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let limits = plots::read_limits(&text).map_err(|e| format!("{path}: {e}"))?;
+    let mut limits = plots::read_limits(&read_text(path)?).map_err(|e| format!("{path}: {e}"))?;
     let xsec = match args.get("--xsec") {
         Some(p) => Some(plots::XsecTable::read(p, args.number("--br", 1.0)?)?),
         None => None,
     };
-    let out = Path::new(args.get("--out").expect("checked"));
+    let out = Path::new(args.out());
+    let process = args.get("--process");
+    let lumi = args.get("--lumi");
+    let expected_only = args.flag("--expected-only");
     if args.flag("--bands") {
-        let mut limits = limits;
-        if args.flag("--expected-only") {
-            for (_, vals) in &mut limits {
-                vals.remove("obs");
+        if expected_only {
+            for (_, values) in &mut limits {
+                values.remove("obs");
             }
         }
-        plots::limit_bands_with_process(
-            &limits,
-            out,
-            xsec.as_ref(),
-            args.get("--process"),
-            args.get("--lumi"),
-        )?;
+        plots::limit_bands_with_process(&limits, out, xsec.as_ref(), process, lumi)?;
     } else {
         plots::limit_map(
             &limits,
             out,
             xsec.as_ref(),
-            args.get("--process").unwrap_or("generic"),
-            !args.flag("--expected-only"),
-            args.get("--lumi"),
+            process.unwrap_or("generic"),
+            !expected_only,
+            lumi,
             args.get("--note"),
         )?;
     }
@@ -3159,464 +2665,399 @@ fn plot_limits(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-#[cfg(not(feature = "plots"))]
-fn plot_limits(_: &Args) -> Result<u8, String> {
-    Err("plot-limits: hep-combine was built without the plots feature".into())
+/// Whether the unfolding fit converged to finite numbers; `values` and `errors` are the ones reported.
+fn unfolding_is_sound(result: &UnfoldResult, values: &[f64], errors: &[f64]) -> bool {
+    result.fit.converged
+        && result.fit.nll.is_finite()
+        && all_finite(values)
+        && all_finite(errors)
+        && all_finite(&result.covariance)
 }
 
-/// `hep-combine unfold <card> --pois p1,p2,... [--order 0|1|2] [--delta D] [--scan-deltas d1,d2,...] [--widths w1,w2,...] [--bias-truth v1,v2,...] [--no-negative] [--allow-negative] [--mass M] [--json FILE]`
+/// `unfold --scan-deltas`: the regularization scan, and with `--bias-truth` a bias test at `--delta` or the
+/// scan's optimum. The result as JSON, and whether its fits are sound.
+fn unfold_scan(
+    model: &Model,
+    config: &UnfoldConfig,
+    deltas: &[f64],
+    bias_truth: Option<&[f64]>,
+) -> Result<(Value, bool), String> {
+    let scan = unfolding::scan_regularization(model, config, deltas, &print)?;
+    print_warnings(&scan.warnings);
+    println!("\nregularization scan ({} points):", scan.points.len());
+    println!(
+        "  {:>10} {:>12} {:>14} {:>14} {:>14}",
+        "delta", "tau", "mean_rho_glob", "data_dev", "reg_norm_sq"
+    );
+    for p in &scan.points {
+        println!(
+            "  {:>10} {:>12} {:>14.5} {:>14.5} {:>14.5}",
+            g(p.delta, 5),
+            g(p.tau, 5),
+            p.mean_global_corr,
+            p.data_deviance,
+            p.reg_norm_sq
+        );
+    }
+    println!(
+        "optimal delta = {} (min mean_rho_global = {:.5}, unregularized = {:.5})",
+        g(scan.optimal_delta, 5),
+        scan.min_mean_global_corr,
+        scan.unregularized.mean_global_corr
+    );
+    if let Some(corner) = scan.l_curve_corner_delta {
+        println!("L-curve corner delta = {}", g(corner, 5));
+    }
+    let mut ok = scan
+        .points
+        .iter()
+        .any(|p| p.converged && all_finite(&p.values) && all_finite(&p.errors));
+    let mut payload = scan.to_json();
+    if let Some(truth) = bias_truth {
+        let delta = config.delta.unwrap_or(scan.optimal_delta);
+        let config = UnfoldConfig {
+            delta: Some(delta),
+            ..config.clone()
+        };
+        let bias = unfolding::bias_test(model, &config, truth, &print)?;
+        ok = ok && unfolding_is_sound(&bias.result, &bias.fitted, &bias.errors);
+        println!(
+            "bias test (delta = {}): max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
+            g(delta, 5),
+            bias.max_abs_bias,
+            bias.rms_bias,
+            bias.max_abs_pull,
+            bias.chi2_bias
+        );
+        payload["bias_test"] = bias.to_json();
+    }
+    Ok((payload, ok))
+}
+
+/// `unfold --bias-truth`: the bias closure test. The result as JSON, and whether its fit is sound.
+fn unfold_bias(
+    model: &Model,
+    config: &UnfoldConfig,
+    truth: &[f64],
+) -> Result<(Value, bool), String> {
+    let bias = unfolding::bias_test(model, config, truth, &print)?;
+    println!("\nunfolding bias closure test:");
+    println!(
+        "  {:20} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "poi", "injected", "fitted", "error", "bias", "pull"
+    );
+    for i in 0..bias.poi_names.len() {
+        println!(
+            "  {:20} {:>10.4} {:>10.4} {:>10.4} {:>+10.4} {:>+10.4}",
+            bias.poi_names[i],
+            bias.injected[i],
+            bias.fitted[i],
+            bias.errors[i],
+            bias.bias[i],
+            bias.pull[i]
+        );
+    }
+    println!(
+        "summary: max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
+        bias.max_abs_bias, bias.rms_bias, bias.max_abs_pull, bias.chi2_bias
+    );
+    let ok = unfolding_is_sound(&bias.result, &bias.fitted, &bias.errors);
+    Ok((bias.to_json(), ok))
+}
+
+/// `unfold`: the spectrum. The result as JSON, and whether its fit is sound.
+fn unfold_spectrum(model: &Model, config: &UnfoldConfig) -> Result<(Value, bool), String> {
+    let res = unfolding::unfold(model, config, &print)?;
+    println!(
+        "\nunfolded spectrum ({} bins, tau = {}):",
+        res.poi_names.len(),
+        g(res.tau, 5)
+    );
+    println!(
+        "  {:20} {:>12} {:>12} {:>12}",
+        "poi", "value", "error", "rho_global"
+    );
+    for i in 0..res.poi_names.len() {
+        println!(
+            "  {:20} {:>+12.5} {:>12.5} {:>12.5}",
+            res.poi_names[i], res.values[i], res.errors[i], res.global_correlations[i]
+        );
+    }
+    println!(
+        "mean global correlation = {:.5}, max = {:.5}, data_deviance = {:.4}, reg_penalty = {:.4}",
+        res.mean_global_corr, res.max_global_corr, res.data_deviance, res.reg_penalty
+    );
+    let ok = unfolding_is_sound(&res, &res.values, &res.errors);
+    Ok((res.to_json(), ok))
+}
+
 fn unfold_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let truth_pois = split_csv_options(&args.all("--pois"))?;
+    let model = load_card_model(args)?;
+    let truth_pois = args.list("--pois")?;
     if truth_pois.is_empty() {
         return Err("unfold: --pois must list at least one POI".into());
     }
-    let reg_order = hep_combine::unfolding::RegOrder::parse(args.get("--order").unwrap_or("2"))?;
-    let delta = match args.get("--delta") {
-        Some(_) => Some(args.number("--delta", 1.0f64)?),
-        None => None,
-    };
-    let bin_widths = match args.get("--widths") {
-        Some(raw) => Some(parse_csv_f64("--widths", raw)?),
-        None => None,
-    };
     // Default matches library `UnfoldConfig::new` (`allow_negative = true`, `REV-PHYS-09.4`);
     // `--no-negative` constrains POIs >= 0 while `--allow-negative` remains accepted for compatibility.
     let allow_negative = args
         .flags
-        .iter()
-        .rev()
-        .find(|f| f.as_str() == "--no-negative" || f.as_str() == "--allow-negative")
-        .is_none_or(|f| f == "--allow-negative");
-    let cfg = hep_combine::unfolding::UnfoldConfig {
-        truth_pois: truth_pois.clone(),
-        reg_order,
-        delta,
+        .last()
+        .is_none_or(|last| last == "--allow-negative");
+    let config = UnfoldConfig {
+        truth_pois,
+        reg_order: unfolding::RegOrder::parse(args.get("--order").unwrap_or("2"))?,
+        delta: args.optional_number("--delta")?,
         allow_negative,
-        bin_widths,
+        bin_widths: args.numbers("--widths")?,
     };
-    let scan_deltas = match args.get("--scan-deltas") {
-        Some(raw) => Some(parse_csv_f64("--scan-deltas", raw)?),
-        None => None,
+    let scan_deltas = args.numbers("--scan-deltas")?;
+    let bias_truth = args.numbers("--bias-truth")?;
+    let (payload, ok) = match (&scan_deltas, &bias_truth) {
+        (Some(deltas), truth) => unfold_scan(&model, &config, deltas, truth.as_deref())?,
+        (None, Some(truth)) => unfold_bias(&model, &config, truth)?,
+        (None, None) => unfold_spectrum(&model, &config)?,
     };
-    let bias_truth = match args.get("--bias-truth") {
-        Some(raw) => Some(parse_csv_f64("--bias-truth", raw)?),
-        None => None,
-    };
-
-    let (json_payload, unfold_ok) = if let Some(deltas) = scan_deltas {
-        let scan = hep_combine::unfolding::scan_regularization(
-            &model,
-            &cfg,
-            &deltas,
-            &hep_combine::print,
-        )?;
-        for w in &scan.warnings {
-            eprintln!("warning: {w}");
-        }
-        println!("\nregularization scan ({} points):", scan.points.len());
-        println!(
-            "  {:>10} {:>12} {:>14} {:>14} {:>14}",
-            "delta", "tau", "mean_rho_glob", "data_dev", "reg_norm_sq"
-        );
-        for p in &scan.points {
-            println!(
-                "  {:>10} {:>12} {:>14.5} {:>14.5} {:>14.5}",
-                hep_combine::pyfmt::g(p.delta, 5),
-                hep_combine::pyfmt::g(p.tau, 5),
-                p.mean_global_corr,
-                p.data_deviance,
-                p.reg_norm_sq
-            );
-        }
-        println!(
-            "optimal delta = {} (min mean_rho_global = {:.5}, unregularized = {:.5})",
-            hep_combine::pyfmt::g(scan.optimal_delta, 5),
-            scan.min_mean_global_corr,
-            scan.unregularized.mean_global_corr
-        );
-        if let Some(corner) = scan.l_curve_corner_delta {
-            println!(
-                "L-curve corner delta = {}",
-                hep_combine::pyfmt::g(corner, 5)
-            );
-        }
-        let mut ok = scan.points.iter().any(|p| {
-            p.converged
-                && p.values.iter().all(|v| v.is_finite())
-                && p.errors.iter().all(|e| e.is_finite())
-        });
-        let mut obj = scan.to_json();
-        if let Some(truth) = &bias_truth {
-            let mut bcfg = cfg.clone();
-            if bcfg.delta.is_none() {
-                bcfg.delta = Some(scan.optimal_delta);
-            }
-            let bias =
-                hep_combine::unfolding::bias_test(&model, &bcfg, truth, &hep_combine::print)?;
-            let bias_ok = bias.result.fit.converged
-                && bias.result.fit.nll.is_finite()
-                && bias.fitted.iter().all(|v| v.is_finite())
-                && bias.errors.iter().all(|e| e.is_finite())
-                && bias.result.covariance.iter().all(|c| c.is_finite());
-            ok = ok && bias_ok;
-            println!(
-                "bias test (delta = {}): max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
-                bcfg.delta.map(|d| hep_combine::pyfmt::g(d, 5)).unwrap_or_else(|| "none".into()),
-                bias.max_abs_bias,
-                bias.rms_bias,
-                bias.max_abs_pull,
-                bias.chi2_bias
-            );
-            if let Some(map) = obj.as_object_mut() {
-                map.insert("bias_test".into(), bias.to_json());
-            }
-        }
-        (obj, ok)
-    } else if let Some(truth) = &bias_truth {
-        let bias = hep_combine::unfolding::bias_test(&model, &cfg, truth, &hep_combine::print)?;
-        let ok = bias.result.fit.converged
-            && bias.result.fit.nll.is_finite()
-            && bias.fitted.iter().all(|v| v.is_finite())
-            && bias.errors.iter().all(|e| e.is_finite())
-            && bias.result.covariance.iter().all(|c| c.is_finite());
-        println!("\nunfolding bias closure test:");
-        println!(
-            "  {:20} {:>10} {:>10} {:>10} {:>10} {:>10}",
-            "poi", "injected", "fitted", "error", "bias", "pull"
-        );
-        for i in 0..bias.poi_names.len() {
-            println!(
-                "  {:20} {:>10.4} {:>10.4} {:>10.4} {:>+10.4} {:>+10.4}",
-                bias.poi_names[i],
-                bias.injected[i],
-                bias.fitted[i],
-                bias.errors[i],
-                bias.bias[i],
-                bias.pull[i]
-            );
-        }
-        println!(
-            "summary: max |bias| = {:.5}, rms bias = {:.5}, max |pull| = {:.4}, chi2_bias = {:.4}",
-            bias.max_abs_bias, bias.rms_bias, bias.max_abs_pull, bias.chi2_bias
-        );
-        (bias.to_json(), ok)
-    } else {
-        let res = hep_combine::unfolding::unfold(&model, &cfg, &hep_combine::print)?;
-        let ok = res.fit.converged
-            && res.fit.nll.is_finite()
-            && res.values.iter().all(|v| v.is_finite())
-            && res.errors.iter().all(|e| e.is_finite())
-            && res.covariance.iter().all(|c| c.is_finite());
-        println!(
-            "\nunfolded spectrum ({} bins, tau = {}):",
-            res.poi_names.len(),
-            hep_combine::pyfmt::g(res.tau, 5)
-        );
-        println!(
-            "  {:20} {:>12} {:>12} {:>12}",
-            "poi", "value", "error", "rho_global"
-        );
-        for i in 0..res.poi_names.len() {
-            println!(
-                "  {:20} {:>+12.5} {:>12.5} {:>12.5}",
-                res.poi_names[i], res.values[i], res.errors[i], res.global_correlations[i]
-            );
-        }
-        println!(
-            "mean global correlation = {:.5}, max = {:.5}, data_deviance = {:.4}, reg_penalty = {:.4}",
-            res.mean_global_corr, res.max_global_corr, res.data_deviance, res.reg_penalty
-        );
-        (res.to_json(), ok)
-    };
-
-    if !unfold_ok {
+    if !ok {
         eprintln!("unfold: fit did not converge or truth-POI covariance/errors are non-finite");
     }
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &json_payload)?;
-        println!("wrote {path}");
-    }
-    Ok(if unfold_ok { 0 } else { EXIT_FIT_FAILED })
+    args.save_json(|| payload)?;
+    Ok(if ok { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine hybrid-limits <card> [--test-stat ...] [--mode ...] [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S] [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]`
+/// The model and the options that `hybrid-limits` generates toys with, for a limit or a significance.
+fn hybrid_model_and_options(
+    args: &Args,
+    toy_mode: ToyMode,
+    rule: HybridRule,
+    cl: f64,
+) -> Result<(Model, toys::HybridNewOptions), String> {
+    let model = load_card_model(args)?;
+    let r_min = args.number("--r-min", 0.0)?;
+    let r_max = args.number("--r-max", 20.0)?;
+    let opts = toys::HybridNewOptions::default()
+        .with_toy_mode(toy_mode)
+        .with_rule(rule)
+        .with_cl(cl)
+        .with_toys_per_point(args.number("--toys", 500)?)
+        .with_seed(args.number("--seed", 123456)?)
+        .with_r_min(r_min)
+        .with_r_max(r_max);
+    Ok((model, opts))
+}
+
+fn hybrid_significance(
+    args: &Args,
+    toy_mode: ToyMode,
+    rule: HybridRule,
+    cl: f64,
+) -> Result<u8, String> {
+    let (model, opts) = hybrid_model_and_options(args, toy_mode, rule, cl)?;
+    let opts = opts.with_test_stat(TestStatKind::Mlz);
+    let sig = toys::hybrid_new_significance(&model, &opts)?;
+    println!("{}", sig.format_summary(args.flag("--pvalue")));
+    println!("  q0_obs = {}", g(sig.q0_obs, 6));
+    args.save_json(|| {
+        let mut payload = sig.to_json();
+        payload["test_stat"] = json!(TestStatKind::Mlz.as_str());
+        payload["toy_mode"] = json!(toy_mode.as_str());
+        payload["seed"] = json!(opts.seed);
+        payload
+    })?;
+    Ok(0)
+}
+
 fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
-    let test_stat =
-        hep_combine::toys::TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?;
-    let toy_mode = parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?;
-    let rule = hep_combine::toys::HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?;
+    let mut test_stat = TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?;
+    let toy_mode = args.toy_mode()?;
+    let rule = HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?;
     let cl: f64 = args.number("--cl", 0.95)?;
     let want_expected = args.flag("--expected");
-    let want_significance =
-        args.flag("--significance") || matches!(test_stat, hep_combine::toys::TestStatKind::Mlz);
-    let pvalue_mode = args.flag("--pvalue");
     let quantiles: Vec<f64> = if want_expected {
         vec![0.025, 0.16, 0.5, 0.84, 0.975]
     } else {
         Vec::new()
     };
 
-    let from_grids = split_csv_options(&args.all("--from-grid"))?;
-    if want_significance {
+    let from_grids = args.list("--from-grid")?;
+    if args.flag("--significance") || test_stat == TestStatKind::Mlz {
         if !from_grids.is_empty() {
             return Err(
                 "hybrid-limits: --significance / --test-stat MLZ cannot be combined with --from-grid"
                     .into(),
             );
         }
-        let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-        apply_native_physics_and_masks(&mut model, args)?;
-        let r_min: f64 = args.number("--r-min", 0.0)?;
-        let r_max: f64 = args.number("--r-max", 20.0)?;
-        let toys_per_point: usize = args.number("--toys", 500)?;
-        let seed: u64 = args.number("--seed", 123456)?;
-        let opts = hep_combine::toys::HybridNewOptions::default()
-            .with_test_stat(hep_combine::toys::TestStatKind::Mlz)
-            .with_toy_mode(toy_mode)
-            .with_rule(rule)
-            .with_cl(cl)
-            .with_toys_per_point(toys_per_point)
-            .with_seed(seed)
-            .with_r_min(r_min)
-            .with_r_max(r_max);
-        let sig = hep_combine::toys::hybrid_new_significance(&model, &opts)?;
-        println!("{}", sig.format_summary(pvalue_mode));
-        println!("  q0_obs = {}", hep_combine::pyfmt::g(sig.q0_obs, 6));
-        if let Some(path) = args.get("--json") {
-            let mut payload = sig.to_json();
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert(
-                    "test_stat".into(),
-                    json!(hep_combine::toys::TestStatKind::Mlz.as_str()),
-                );
-                obj.insert("toy_mode".into(), json!(toy_mode.as_str()));
-                obj.insert("seed".into(), json!(seed));
-            }
-            write_json(Path::new(path), &payload)?;
-            println!("wrote {path}");
-        }
-        return Ok(0);
+        return hybrid_significance(args, toy_mode, rule, cl);
     }
-    let (observed_opt, expected, grid, iterations, converged, total_toys, eff_ts) = if !from_grids
-        .is_empty()
-    {
-        let mut loaded = Vec::with_capacity(from_grids.len());
-        for p in &from_grids {
-            loaded.push(hep_combine::toys::load_grid(Path::new(p))?);
-        }
-        let merged = hep_combine::toys::merge_grids(&loaded);
-        let obs_opt = if want_expected {
-            None
+    let mut observed: Option<(f64, f64)> = None;
+    let combine_cli::HybridExpectedResult {
+        expected,
+        grid,
+        iterations,
+        converged,
+        total_toys,
+    } = if from_grids.is_empty() {
+        let (model, opts) = hybrid_model_and_options(args, toy_mode, rule, cl)?;
+        let opts = opts
+            .with_test_stat(test_stat)
+            .with_full_b_toys(want_expected)
+            .with_expected_quantiles(quantiles.clone());
+        if want_expected {
+            combine_cli::hybrid_new_expected_search(&model, &opts, &quantiles, &print)?
         } else {
-            Some(hep_combine::toys::limit_from_grid(&merged, cl, rule, None)?)
-        };
-        let mut exp_out = Vec::new();
-        for &q in &quantiles {
-            if let Ok((lim, err)) = hep_combine::toys::limit_from_grid(&merged, cl, rule, Some(q)) {
-                exp_out.push((q, lim, err));
+            let res = toys::hybrid_new_limit(&model, &opts, &print)?;
+            observed = Some((res.observed, res.observed_err));
+            combine_cli::HybridExpectedResult {
+                expected: res.expected,
+                grid: res.grid,
+                iterations: res.iterations,
+                converged: res.converged,
+                total_toys: res.total_toys,
             }
         }
-        let total = merged.total_toys();
-        let ts = merged.test_stat;
-        (obs_opt, exp_out, merged, 0usize, true, total, ts)
     } else {
-        let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-        apply_native_physics_and_masks(&mut model, args)?;
-        let r_min: f64 = args.number("--r-min", 0.0)?;
-        let r_max: f64 = args.number("--r-max", 20.0)?;
-        let toys_per_point: usize = args.number("--toys", 500)?;
-        let seed: u64 = args.number("--seed", 123456)?;
-        let opts = hep_combine::toys::HybridNewOptions::default()
-            .with_test_stat(test_stat)
-            .with_toy_mode(toy_mode)
-            .with_rule(rule)
-            .with_cl(cl)
-            .with_toys_per_point(toys_per_point)
-            .with_seed(seed)
-            .with_full_b_toys(want_expected)
-            .with_expected_quantiles(quantiles.clone())
-            .with_r_min(r_min)
-            .with_r_max(r_max);
-        if want_expected {
-            let res = hep_combine::combine_cli::hybrid_new_expected_search(
-                &model,
-                &opts,
-                &quantiles,
-                &hep_combine::print,
-            )?;
-            (
-                None,
-                res.expected,
-                res.grid,
-                res.iterations,
-                res.converged,
-                res.total_toys,
-                test_stat,
-            )
-        } else {
-            let res = hep_combine::toys::hybrid_new_limit(&model, &opts, &hep_combine::print)?;
-            (
-                Some((res.observed, res.observed_err)),
-                res.expected,
-                res.grid,
-                res.iterations,
-                res.converged,
-                res.total_toys,
-                test_stat,
-            )
+        let loaded = from_grids
+            .iter()
+            .map(|p| toys::load_grid(Path::new(p)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let grid = toys::merge_grids(&loaded);
+        if !want_expected {
+            observed = Some(toys::limit_from_grid(&grid, cl, rule, None)?);
+        }
+        let mut expected = Vec::new();
+        for &q in &quantiles {
+            if let Ok((limit, error)) = toys::limit_from_grid(&grid, cl, rule, Some(q)) {
+                expected.push((q, limit, error));
+            }
+        }
+        test_stat = grid.test_stat;
+        combine_cli::HybridExpectedResult {
+            expected,
+            iterations: 0,
+            converged: true,
+            total_toys: grid.total_toys(),
+            grid,
         }
     };
 
     if !converged {
         eprintln!("warning: hybrid-limits: limit search did not converge");
     }
-    if let Some((observed, observed_err)) = observed_opt {
-        println!(
-            "HybridNew ({}, {}): observed r < {} +/- {} @ {:.1}% CL ({} grid pts, {} toys)",
-            eff_ts.as_str(),
-            rule.as_str(),
-            hep_combine::pyfmt::g(observed, 6),
-            hep_combine::pyfmt::g(observed_err, 4),
-            100.0 * cl,
-            grid.points.len(),
-            total_toys
-        );
-    } else {
-        println!(
-            "HybridNew ({}, {}): expected limits @ {:.1}% CL ({} grid pts, {} toys)",
-            eff_ts.as_str(),
-            rule.as_str(),
-            100.0 * cl,
-            grid.points.len(),
-            total_toys
-        );
-    }
+    let limits = match observed {
+        Some((limit, error)) => format!("observed r < {} +/- {}", g(limit, 6), g(error, 4)),
+        None => "expected limits".to_string(),
+    };
+    println!(
+        "HybridNew ({}, {}): {limits} @ {:.1}% CL ({} grid pts, {} toys)",
+        test_stat.as_str(),
+        rule.as_str(),
+        100.0 * cl,
+        grid.points.len(),
+        total_toys
+    );
     for &(q, lim, err) in &expected {
         println!(
             "  Expected {:4.1}%: r < {} +/- {}",
             q * 100.0,
-            hep_combine::pyfmt::g(lim, 6),
-            hep_combine::pyfmt::g(err, 4)
+            g(lim, 6),
+            g(err, 4)
         );
     }
 
     if let Some(grid_out) = args.get("--grid-out") {
-        hep_combine::toys::save_grid(&grid, Path::new(grid_out))?;
+        toys::save_grid(&grid, Path::new(grid_out))?;
         println!("wrote {grid_out}");
     }
 
     if let Some(plot_path) = args.get("--plot") {
-        let target_r = observed_opt
-            .map(|(obs, _)| obs)
-            .or_else(|| {
-                expected
-                    .iter()
-                    .find(|&&(q, _, _)| (q - 0.5).abs() < 1e-6)
-                    .or_else(|| expected.first())
-                    .map(|&(_, lim, _)| lim)
-            })
+        // The point nearest the limit: the observed one, else the median expected one
+        let median = expected.iter().find(|(q, _, _)| (q - 0.5).abs() < 1e-6);
+        let expected_r = median.or(expected.first()).map(|&(_, limit, _)| limit);
+        let target_r = observed
+            .map(|(limit, _)| limit)
+            .or(expected_r)
             .unwrap_or(1.0);
-        let best_pt = grid
+        let nearest = grid
             .points
             .iter()
             .min_by(|a, b| (a.r - target_r).abs().total_cmp(&(b.r - target_r).abs()))
-            .ok_or_else(|| "hybrid-limits --plot: grid has no points to plot".to_string())?;
+            .ok_or("hybrid-limits --plot: grid has no points to plot")?;
+        #[cfg(not(feature = "plots"))]
+        return no_plots("hybrid-limits --plot");
         #[cfg(feature = "plots")]
         {
-            let popts = hep_combine::plots::ToyPlotOptions {
-                test_stat: Some(eff_ts),
+            let opts = plots::ToyPlotOptions {
+                test_stat: Some(test_stat),
                 ..Default::default()
             };
-            hep_combine::plots::plot_hypo_test(best_pt, Path::new(plot_path), &popts)?;
-            println!(
-                "wrote {plot_path} (r = {})",
-                hep_combine::pyfmt::g(best_pt.r, 5)
-            );
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            let _ = (best_pt, plot_path);
-            return Err(
-                "hybrid-limits --plot: hep-combine was built without the plots feature".into(),
-            );
+            plots::plot_hypo_test(nearest, Path::new(plot_path), &opts)?;
+            println!("wrote {plot_path} (r = {})", g(nearest.r, 5));
         }
     }
 
-    if let Some(path) = args.get("--json") {
-        let exp_json: Vec<Value> = expected
+    args.save_json(|| {
+        let expected: Vec<Value> = expected
             .iter()
-            .map(|&(q, lim, err)| json!({"quantile": q, "limit": lim, "limit_err": err}))
+            .map(|(q, lim, err)| json!({"quantile": q, "limit": lim, "limit_err": err}))
             .collect();
-        let (obs_json, obs_err_json) = match observed_opt {
-            Some((obs, obs_err)) => (json!(obs), json!(obs_err)),
-            None => (Value::Null, Value::Null),
-        };
-        let payload = json!({
-            "test_stat": eff_ts.as_str(),
+        json!({
+            "test_stat": test_stat.as_str(),
             "toy_mode": grid.toy_mode.as_str(),
             "rule": rule.as_str(),
             "cl": cl,
-            "observed": obs_json,
-            "observed_err": obs_err_json,
-            "expected": exp_json,
+            "observed": observed.map(|(limit, _)| limit),
+            "observed_err": observed.map(|(_, error)| error),
+            "expected": expected,
             "iterations": iterations,
             "converged": converged,
             "total_toys": total_toys,
             "n_grid_points": grid.points.len(),
-        });
-        write_json(Path::new(path), &payload)?;
-        println!("wrote {path}");
-    }
+        })
+    })?;
     Ok(0)
 }
 
-/// `hep-combine feldman-cousins <card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]`
 fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let opts = hep_combine::toys::FeldmanCousinsOptions {
+    let model = load_card_model(args)?;
+    let opts = toys::FeldmanCousinsOptions {
         cl: args.number("--cl", 0.90)?,
         toys_per_point: args.number("--toys", 500)?,
-        toy_mode: parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?,
+        toy_mode: args.toy_mode()?,
         seed: args.number("--seed", 123456)?,
         points: args.number("--points", 25)?,
         r_min: args.number("--r-min", 0.0)?,
         r_max: args.number("--r-max", 5.0)?,
     };
-    let res = hep_combine::toys::feldman_cousins_1d(&model, &opts, &hep_combine::print)?;
-    for w in &res.warnings {
-        eprintln!("warning: {w}");
-    }
-    let status_tag = if res.converged {
-        ""
-    } else if res.hit_lower_scan_edge && res.hit_upper_scan_edge {
-        " [TRUNCATED AT LOWER AND UPPER SCAN EDGES]"
-    } else if res.hit_lower_scan_edge {
-        " [TRUNCATED AT LOWER SCAN EDGE]"
-    } else {
-        " [TRUNCATED AT UPPER SCAN EDGE]"
+    let res = toys::feldman_cousins_1d(&model, &opts, &print)?;
+    print_warnings(&res.warnings);
+    let status_tag = match (
+        res.converged,
+        res.hit_lower_scan_edge,
+        res.hit_upper_scan_edge,
+    ) {
+        (true, _, _) => "",
+        (false, true, true) => " [TRUNCATED AT LOWER AND UPPER SCAN EDGES]",
+        (false, true, false) => " [TRUNCATED AT LOWER SCAN EDGE]",
+        (false, false, _) => " [TRUNCATED AT UPPER SCAN EDGE]",
     };
     println!(
         "Feldman-Cousins {:.1}% CL interval on {}: [{}, {}] (+/- {}, +/- {}){status_tag}",
         100.0 * res.cl,
         model.poi,
-        hep_combine::pyfmt::g(res.lower, 6),
-        hep_combine::pyfmt::g(res.upper, 6),
-        hep_combine::pyfmt::g(res.lower_err, 4),
-        hep_combine::pyfmt::g(res.upper_err, 4),
+        g(res.lower, 6),
+        g(res.upper, 6),
+        g(res.lower_err, 4),
+        g(res.upper_err, 4),
     );
     if res.at_lower_boundary && !res.hit_lower_scan_edge {
         println!("  note: lower endpoint is at physical boundary");
     }
-    if let Some(path) = args.get("--json") {
-        let scan_json: Vec<Value> = res
+    args.save_json(|| {
+        let scan: Vec<Value> = res
             .scan
             .iter()
             .map(|pt| {
                 json!({
-                    "r": pt.poi_vals.first().map(|(_, v)| *v).unwrap_or(f64::NAN),
+                    "r": pt.poi_vals.first().map_or(f64::NAN, |(_, v)| *v),
                     "q_obs": pt.q_obs,
                     "q_crit": pt.q_crit,
                     "p_value": pt.p_value,
@@ -3625,12 +3066,7 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
                 })
             })
             .collect();
-        let intervals_json: Vec<Value> = res
-            .intervals
-            .iter()
-            .map(|&(lo, hi)| json!([lo, hi]))
-            .collect();
-        let payload = json!({
+        json!({
             "poi": model.poi,
             "cl": res.cl,
             "lower": res.lower,
@@ -3643,17 +3079,15 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
             "hit_upper_scan_edge": res.hit_upper_scan_edge,
             "converged": res.converged,
             "warnings": res.warnings,
-            "intervals": intervals_json,
-            "scan": scan_json,
-        });
-        write_json(Path::new(path), &payload)?;
-        println!("wrote {path}");
-    }
+            "intervals": res.intervals,
+            "scan": scan,
+        })
+    })?;
     Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// Parse one [`hep_combine::toys::LeeInput`] from a JSON object supporting `(masses, q0|q0_values|z0|z_local|significance)` or `points`.
-fn parse_lee_scan_object(val: &Value, ctx: &str) -> Result<hep_combine::toys::LeeInput, String> {
+/// Parse one [`toys::LeeInput`] from a JSON object supporting `(masses, q0|q0_values|z0|z_local|significance)` or `points`.
+fn parse_lee_scan_object(val: &Value, ctx: &str) -> Result<toys::LeeInput, String> {
     let obj = val
         .as_object()
         .ok_or_else(|| format!("{ctx}: expected JSON object"))?;
@@ -3661,11 +3095,11 @@ fn parse_lee_scan_object(val: &Value, ctx: &str) -> Result<hep_combine::toys::Le
         let Some(v) = obj.get(key) else {
             return Ok(None);
         };
-        let arr = v
+        let items = v
             .as_array()
             .ok_or_else(|| format!("{ctx}: '{key}' must be a JSON array"))?;
-        let mut out = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
+        let mut out = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
             let x = item
                 .as_f64()
                 .ok_or_else(|| format!("{ctx}: '{key}[{i}]' must be a finite number"))?;
@@ -3676,127 +3110,106 @@ fn parse_lee_scan_object(val: &Value, ctx: &str) -> Result<hep_combine::toys::Le
 
     if let Some(masses) = read_vec("masses")? {
         if let Some(q0) = read_vec("q0")?.or(read_vec("q0_values")?) {
-            return hep_combine::toys::LeeInput::new(masses, q0);
+            return toys::LeeInput::new(masses, q0);
         }
         if let Some(z0) = read_vec("z0")?
             .or(read_vec("z_local")?)
             .or(read_vec("significance")?)
         {
-            return hep_combine::toys::LeeInput::from_z0(masses, z0);
+            return toys::LeeInput::from_z0(masses, z0);
         }
         return Err(format!(
             "{ctx}: missing 'q0'/'q0_values' or 'z0'/'significance' array alongside 'masses'"
         ));
     }
-    if let Some(pts) = obj.get("points").and_then(Value::as_array) {
-        let mut masses = Vec::with_capacity(pts.len());
-        let mut q0 = Vec::with_capacity(pts.len());
-        let mut z0 = Vec::with_capacity(pts.len());
-        let mut has_q0 = false;
-        let mut has_z0 = false;
-        for (i, p) in pts.iter().enumerate() {
-            let po = p
-                .as_object()
-                .ok_or_else(|| format!("{ctx}.points[{i}]: expected object"))?;
-            let m = po
-                .get("mass")
-                .or_else(|| po.get("m"))
+    let points = obj
+        .get("points")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ctx}: expected 'masses' + 'q0'/'z0' arrays or 'points' array"))?;
+    let (mut masses, mut q0, mut z0) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, point) in points.iter().enumerate() {
+        let point = point
+            .as_object()
+            .ok_or_else(|| format!("{ctx}.points[{i}]: expected object"))?;
+        // the first of these keys that is there has to hold a number
+        let number = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|key| point.get(*key))
                 .and_then(Value::as_f64)
-                .ok_or_else(|| format!("{ctx}.points[{i}]: missing numeric 'mass'"))?;
-            masses.push(m);
-            if let Some(q) = po.get("q0").and_then(Value::as_f64) {
-                has_q0 = true;
-                q0.push(q);
-            } else if let Some(z) = po
-                .get("z0")
-                .or_else(|| po.get("z_local"))
-                .or_else(|| po.get("significance"))
-                .and_then(Value::as_f64)
-            {
-                has_z0 = true;
-                z0.push(z);
-            } else {
-                return Err(format!(
-                    "{ctx}.points[{i}]: missing numeric 'q0' or 'z0'/'significance'"
-                ));
-            }
+        };
+        masses.push(
+            number(&["mass", "m"])
+                .ok_or_else(|| format!("{ctx}.points[{i}]: missing numeric 'mass'"))?,
+        );
+        if let Some(q) = number(&["q0"]) {
+            q0.push(q);
+        } else if let Some(z) = number(&["z0", "z_local", "significance"]) {
+            z0.push(z);
+        } else {
+            return Err(format!(
+                "{ctx}.points[{i}]: missing numeric 'q0' or 'z0'/'significance'"
+            ));
         }
-        if has_q0 && !has_z0 {
-            return hep_combine::toys::LeeInput::new(masses, q0);
-        }
-        if has_z0 && !has_q0 {
-            return hep_combine::toys::LeeInput::from_z0(masses, z0);
-        }
-        return Err(format!(
-            "{ctx}.points: cannot mix 'q0' and 'z0' across points"
-        ));
     }
-    Err(format!(
-        "{ctx}: expected 'masses' + 'q0'/'z0' arrays or 'points' array"
-    ))
+    match (q0.is_empty(), z0.is_empty()) {
+        (false, true) => toys::LeeInput::new(masses, q0),
+        (true, false) => toys::LeeInput::from_z0(masses, z0),
+        _ => Err(format!(
+            "{ctx}.points: cannot mix 'q0' and 'z0' across points"
+        )),
+    }
 }
 
-/// `hep-combine lee <scan.json> [--c0 1.0] [--z-max Z] [--json FILE]`
 fn lee_cmd(args: &Args) -> Result<u8, String> {
     let path = args.card();
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let val: Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let val = read_json(path)?;
     let c0: f64 = args.number("--c0", 1.0)?;
-    let cli_z_max = match args.get("--z-max") {
-        Some(_) => Some(args.number("--z-max", 0.0f64)?),
-        None => None,
-    };
-
-    let res = if let Some(toy_arr) = val.get("toy_scans").and_then(Value::as_array) {
-        let mut toy_scans = Vec::with_capacity(toy_arr.len());
-        for (i, item) in toy_arr.iter().enumerate() {
-            toy_scans.push(parse_lee_scan_object(
-                item,
-                &format!("{path}.toy_scans[{i}]"),
-            )?);
-        }
-        let z_max = cli_z_max
-            .or_else(|| val.get("z_max").and_then(Value::as_f64))
+    let z_max = args
+        .optional_number("--z-max")?
+        .or_else(|| val.get("z_max").and_then(Value::as_f64));
+    let res = if let Some(scans) = val.get("toy_scans").and_then(Value::as_array) {
+        let toy_scans = scans
+            .iter()
+            .enumerate()
+            .map(|(i, item)| parse_lee_scan_object(item, &format!("{path}.toy_scans[{i}]")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let z_max = z_max
             .ok_or_else(|| format!("{path}: toy_scans mode requires --z-max or JSON 'z_max'"))?;
-        hep_combine::toys::lee_from_toy_scans(z_max, &toy_scans, c0)?
+        toys::lee_from_toy_scans(z_max, &toy_scans, c0)?
     } else {
         let scan = parse_lee_scan_object(&val, path)?;
-        let z_override = cli_z_max.or_else(|| val.get("z_max").and_then(Value::as_f64));
-        match z_override {
-            Some(z_max) => hep_combine::toys::lee_from_toy_scans(z_max, &[scan], c0)?,
-            None => hep_combine::toys::lee_from_observed_scan(&scan, c0)?,
+        match z_max {
+            Some(z_max) => toys::lee_from_toy_scans(z_max, &[scan], c0)?,
+            None => toys::lee_from_observed_scan(&scan, c0)?,
         }
     };
 
     println!(
         "Look-Elsewhere Effect (Gross-Vitells, c0 = {}):",
-        hep_combine::pyfmt::g(res.c0, 5)
+        g(res.c0, 5)
     );
     println!(
         "  Z_local       = {}  (p_local  = {})",
-        hep_combine::pyfmt::g(res.z_local, 6),
-        hep_combine::pyfmt::g(res.p_local, 6)
+        g(res.z_local, 6),
+        g(res.p_local, 6)
     );
     println!(
         "  <N(c0)>       = {} +/- {}",
-        hep_combine::pyfmt::g(res.n_upcrossings, 5),
-        hep_combine::pyfmt::g(res.n_upcrossings_err, 4)
+        g(res.n_upcrossings, 5),
+        g(res.n_upcrossings_err, 4)
     );
     println!(
         "  Z_global      = {}  -{}/+{}  (p_global = {} +/- {})",
-        hep_combine::pyfmt::g(res.z_global, 6),
-        hep_combine::pyfmt::g(res.z_global_err_down, 4),
-        hep_combine::pyfmt::g(res.z_global_err_up, 4),
-        hep_combine::pyfmt::g(res.p_global, 6),
-        hep_combine::pyfmt::g(res.p_global_err, 4)
+        g(res.z_global, 6),
+        g(res.z_global_err_down, 4),
+        g(res.z_global_err_up, 4),
+        g(res.p_global, 6),
+        g(res.p_global_err, 4)
     );
-    println!(
-        "  trial_factor  = {}",
-        hep_combine::pyfmt::g(res.trial_factor, 5)
-    );
+    println!("  trial_factor  = {}", g(res.trial_factor, 5));
 
-    if let Some(out) = args.get("--json") {
-        let payload = json!({
+    args.save_json(|| {
+        json!({
             "z_local": res.z_local,
             "p_local": res.p_local,
             "c0": res.c0,
@@ -3808,228 +3221,175 @@ fn lee_cmd(args: &Args) -> Result<u8, String> {
             "z_global_err_down": res.z_global_err_down,
             "z_global_err_up": res.z_global_err_up,
             "trial_factor": res.trial_factor,
-        });
-        write_json(Path::new(out), &payload)?;
-        println!("wrote {out}");
-    }
+        })
+    })?;
     Ok(0)
 }
 
-/// `hep-combine contour <card> [--pois p1,p2] [--model SPEC] [--po OPT] [--model-file FILE] [--algo contour2d|grid|cross|fixed|random] [--points N] [--sm X,Y] [--float-other-pois] [--fast-scan] [--out FILE] [--mass M] [--json FILE]`
+/// Give the parameters at `targets` that have an open range a finite one, about the best fit.
+fn close_scan_ranges(model: &mut Model, targets: &[usize]) -> Result<(), String> {
+    let is_open =
+        |&idx: &usize| !model.bounds[idx].0.is_finite() || !model.bounds[idx].1.is_finite();
+    if !targets.iter().any(is_open) {
+        return Ok(());
+    }
+    let fit = hep_combine::fit(model, &[], None, &quiet)?;
+    for &idx in targets {
+        let (mut lo, mut hi) = model.bounds[idx];
+        let best = fit.point[idx];
+        let sigma = usable_error(&fit, &model.names[idx], 1e-3).unwrap_or(1.0);
+        if !lo.is_finite() {
+            lo = best - 4.0 * sigma;
+        }
+        if !hi.is_finite() {
+            hi = (best + 4.0 * sigma).max(lo + 1.0);
+        }
+        model.bounds[idx] = (lo, hi);
+        model.initial[idx] = model.initial[idx].clamp(lo, hi);
+    }
+    Ok(())
+}
+
 fn contour_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let pois = split_csv_options(&args.all("--pois"))?;
+    let mut model = load_card_model(args)?;
+    let pois = args.list("--pois")?;
     let algo_name = args.get("--algo").unwrap_or("contour2d");
-    let algo = match algo_name {
-        "contour2d" => hep_combine::multidim::MultiDimAlgo::Contour2D,
-        "grid" => hep_combine::multidim::MultiDimAlgo::Grid,
-        "cross" => hep_combine::multidim::MultiDimAlgo::Cross,
-        "fixed" => hep_combine::multidim::MultiDimAlgo::Fixed,
-        "random" => hep_combine::multidim::MultiDimAlgo::Random,
-        "none" => hep_combine::multidim::MultiDimAlgo::None,
-        "singles" => hep_combine::multidim::MultiDimAlgo::Singles,
-        "mus" => hep_combine::multidim::MultiDimAlgo::Mus,
-        other => {
-            return Err(format!(
-                "contour: unknown --algo '{other}' (expected contour2d, grid, cross, fixed, random, none, singles, or mus)"
-            ));
-        }
-    };
+    let algo = [
+        MultiDimAlgo::Contour2D,
+        MultiDimAlgo::Grid,
+        MultiDimAlgo::Cross,
+        MultiDimAlgo::Fixed,
+        MultiDimAlgo::Random,
+        MultiDimAlgo::None,
+        MultiDimAlgo::Singles,
+        MultiDimAlgo::Mus,
+    ]
+    .into_iter()
+    .find(|algo| algo.name() == algo_name)
+    .ok_or_else(|| {
+        format!(
+            "contour: unknown --algo '{algo_name}' (expected contour2d, grid, cross, fixed, random, none, singles, or mus)"
+        )
+    })?;
 
-    // Determine target POI indices and ensure finite scan windows when needed for grid/random/contour2d.
-    let target_indices: Vec<usize> = if pois.is_empty() {
-        model.pois.clone()
-    } else {
-        let mut idxs = Vec::with_capacity(pois.len());
-        for p in &pois {
-            let idx = model
-                .names
-                .iter()
-                .position(|n| n == p)
-                .ok_or_else(|| format!("contour: unknown POI '{p}'"))?;
-            if !idxs.contains(&idx) {
-                idxs.push(idx);
-            }
-        }
-        idxs
-    };
-
-    let req_min = match args.get("--r-min") {
-        Some(_) => Some(args.number("--r-min", 0.0f64)?),
-        None => None,
-    };
-    let req_max = match args.get("--r-max") {
-        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
-        None => None,
-    };
-    for &idx in &target_indices {
-        if let Some(lo) = req_min {
-            model.bounds[idx].0 = lo;
-        }
-        if let Some(hi) = req_max {
-            model.bounds[idx].1 = hi;
+    let mut targets: Vec<usize> = Vec::new();
+    for poi in &pois {
+        let idx = model
+            .index(poi)
+            .ok_or_else(|| format!("contour: unknown POI '{poi}'"))?;
+        if !targets.contains(&idx) {
+            targets.push(idx);
         }
     }
-    let needs_finite = matches!(
+    if pois.is_empty() {
+        targets.clone_from(&model.pois);
+    }
+
+    let r_min = args.optional_number("--r-min")?;
+    let r_max = args.optional_number("--r-max")?;
+    for &idx in &targets {
+        let bounds = &mut model.bounds[idx];
+        *bounds = (r_min.unwrap_or(bounds.0), r_max.unwrap_or(bounds.1));
+    }
+    if matches!(
         algo,
-        hep_combine::multidim::MultiDimAlgo::Grid
-            | hep_combine::multidim::MultiDimAlgo::Random
-            | hep_combine::multidim::MultiDimAlgo::Contour2D
-    );
-    if needs_finite
-        && target_indices
-            .iter()
-            .any(|&idx| !model.bounds[idx].0.is_finite() || !model.bounds[idx].1.is_finite())
-    {
-        let init_fit = hep_combine::fit(&model, &[], None, &hep_combine::quiet)?;
-        for &idx in &target_indices {
-            let (mut lo, mut hi) = model.bounds[idx];
-            let best = init_fit.point[idx];
-            let sigma = init_fit
-                .names
-                .iter()
-                .position(|n| n == &model.names[idx])
-                .map(|p| init_fit.errors[p])
-                .filter(|e| e.is_finite() && *e > 1e-3)
-                .unwrap_or(1.0);
-            if !lo.is_finite() {
-                lo = best - 4.0 * sigma;
-            }
-            if !hi.is_finite() {
-                hi = (best + 4.0 * sigma).max(lo + 1.0);
-            }
-            model.bounds[idx] = (lo, hi);
-            model.initial[idx] = model.initial[idx].clamp(lo, hi);
-        }
+        MultiDimAlgo::Grid | MultiDimAlgo::Random | MultiDimAlgo::Contour2D
+    ) {
+        close_scan_ranges(&mut model, &targets)?;
     }
 
-    let sm_point: Option<(f64, f64)> = match args.get("--sm") {
-        Some(raw) => {
-            let vals = parse_csv_f64("--sm", raw)?;
-            if vals.len() != 2 {
-                return Err(format!("--sm: expected X,Y (2 numbers), got '{raw}'"));
-            }
-            Some((vals[0], vals[1]))
-        }
+    let sm_point: Option<(f64, f64)> = match args.numbers("--sm")?.as_deref() {
         None => None,
+        Some(&[x, y]) => Some((x, y)),
+        Some(_) => {
+            return Err(format!(
+                "--sm: expected X,Y (2 numbers), got '{}'",
+                args.get("--sm").unwrap_or_default()
+            ))
+        }
     };
-    let fixed_point: Vec<(String, f64)> =
-        if matches!(algo, hep_combine::multidim::MultiDimAlgo::Fixed) {
-            if let Some((sx, sy)) = sm_point {
-                if target_indices.len() >= 2 {
-                    vec![
-                        (model.names[target_indices[0]].clone(), sx),
-                        (model.names[target_indices[1]].clone(), sy),
-                    ]
-                } else if target_indices.len() == 1 {
-                    vec![(model.names[target_indices[0]].clone(), sx)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                target_indices
-                    .iter()
-                    .map(|&idx| (model.names[idx].clone(), 1.0))
-                    .collect()
-            }
-        } else {
-            Vec::new()
-        };
+    let fixed_point: Vec<(String, f64)> = if algo != MultiDimAlgo::Fixed {
+        Vec::new()
+    } else if let Some((x, y)) = sm_point {
+        let at_sm = targets.iter().zip([x, y]);
+        at_sm.map(|(&i, v)| (model.names[i].clone(), v)).collect()
+    } else {
+        let names = targets.iter().map(|&i| model.names[i].clone());
+        names.map(|name| (name, 1.0)).collect()
+    };
 
-    let mut opts = hep_combine::multidim::MultiDimOptions::default()
+    let is_contour = algo == MultiDimAlgo::Contour2D;
+    let mut opts = multidim::MultiDimOptions::default()
         .with_algo(algo)
         .with_parameters(pois)
         .with_float_other_pois(args.flag("--float-other-pois"))
         .with_fast_scan(args.flag("--fast-scan"))
-        .with_points(args.number("--points", 50usize)?)
+        .with_points(args.number("--points", 50)?)
         .with_fixed_point(fixed_point)
-        .with_seed(args.number("--seed", 123456u64)?);
-    if args.get("--cl").is_some() {
-        let cl: f64 = args.number("--cl", hep_combine::multidim::CL_1SIGMA)?;
+        .with_seed(args.number("--seed", 123456)?);
+    if let Some(cl) = args.optional_number("--cl")? {
         opts.cl = cl;
-        if matches!(opts.algo, hep_combine::multidim::MultiDimAlgo::Contour2D) {
+        if is_contour {
             opts.contour_cls = vec![cl];
         }
     }
 
-    let res = hep_combine::multidim::multi_dim_fit(&model, &opts, &hep_combine::print)?;
+    let res = multidim::multi_dim_fit(&model, &opts, &print)?;
     print!("{}", res.table());
-
-    if let Some(path) = args.get("--json") {
-        write_json(Path::new(path), &res.to_json())?;
-        println!("wrote {path}");
-    }
+    args.save_json(|| res.to_json())?;
 
     if let Some(out) = args.get("--out") {
+        #[cfg(not(feature = "plots"))]
+        return no_plots("contour --out");
         #[cfg(feature = "plots")]
         {
-            let popts = hep_combine::plots::ContourPlotOptions {
+            let opts = plots::ContourPlotOptions {
                 title: args.get("--title").map(String::from),
                 sm_point,
                 ..Default::default()
             };
-            let plotted = hep_combine::plots::plot_contour_2d(&res, Path::new(out), &popts)?;
+            let plotted = plots::plot_contour_2d(&res, Path::new(out), &opts)?;
             println!(
                 "wrote {out} ({} vs {}, best fit = ({}, {}))",
                 plotted.x_name,
                 plotted.y_name,
-                hep_combine::pyfmt::g(plotted.best_fit.0, 5),
-                hep_combine::pyfmt::g(plotted.best_fit.1, 5)
+                g(plotted.best_fit.0, 5),
+                g(plotted.best_fit.1, 5)
             );
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            let _ = (out, sm_point);
-            return Err("contour --out: hep-combine was built without the plots feature".into());
         }
     }
     Ok(0)
 }
 
-/// `hep-combine toys <card> --toys N [--r 1.0] [--mode frequentist|prior|no-syst] [--seed S] [--mass M] --out FILE`
 fn toys_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
+    let model = load_card_model(args)?;
     let n_toys: usize = args.number("--toys", 0)?;
     if n_toys == 0 {
         return Err("toys: --toys must be >= 1".into());
     }
     let r: f64 = args.number("--r", 1.0)?;
-    let mode = parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?;
+    let mode = args.toy_mode()?;
     let seed: u64 = args.number("--seed", 123456)?;
-    let out = args.get("--out").expect("checked");
-    let generated = hep_combine::toys::generate_toys(&model, n_toys, r, mode, seed)?;
-    hep_combine::toys::save_toys(&generated, Path::new(out))?;
+    let out = args.out();
+    let generated = toys::generate_toys(&model, n_toys, r, mode, seed)?;
+    toys::save_toys(&generated, Path::new(out))?;
     println!(
-        "generated {} toys ({}, {} = {}, seed = {}) -> {out}",
+        "generated {} toys ({}, {} = {}, seed = {seed}) -> {out}",
         generated.len(),
         mode.as_str(),
         model.poi,
-        hep_combine::pyfmt::g(r, 6),
-        seed
+        g(r, 6),
     );
     Ok(0)
 }
 
-/// `hep-combine abcd <card> --spec FILE [--mass M] [--json FILE]`
 fn abcd_cmd(args: &Args) -> Result<u8, String> {
-    let (_, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    apply_native_poi_bounds(&mut model, args)?;
-    let spec_path = Path::new(args.get("--spec").expect("checked"));
-    let (mode_kind, summary) = apply_abcd_or_transfer_spec(&mut model, spec_path)?;
-    println!(
-        "{mode_kind} wiring applied: {} bins, {} floating CR bin params, {} linked target/SR cells",
-        summary.n_bins,
-        summary.bin_params.len(),
-        summary.linked_cells
-    );
-    let res = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
-    let fit_ok = res.converged
-        && res.nll.is_finite()
-        && res.values.iter().all(|v| v.is_finite())
-        && res.errors.iter().all(|e| e.is_finite());
+    let mut model = load_card_model(args)?;
+    apply_primary_poi_bounds(&mut model, args)?;
+    let spec_path = args.get("--spec").expect("checked in parse_args");
+    let (kind, summary) = apply_abcd_or_transfer_spec(&mut model, spec_path, &print)?;
+    let res = hep_combine::fit(&model, &[], None, &print)?;
+    let fit_ok = fit_is_sound(&res);
     if !fit_ok {
         eprintln!(
             "abcd: fit did not converge or parameters/errors are non-finite (converged={}, nll={}, message={})",
@@ -4037,26 +3397,21 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
         );
     }
     println!("\nparameters:\n{}", res.table(None));
-    let (postfit_bins, _) = model.expected(&res.point);
-    if let Some(path) = args.get("--json") {
-        let mut parameters = Map::new();
-        for (i, name) in res.names.iter().enumerate() {
-            parameters.insert(
-                name.clone(),
-                json!({"value": res.values[i], "error": res.errors[i]}),
-            );
-        }
-        let mut bin_yields = Map::new();
-        for (b, name) in model.bins.iter().enumerate() {
-            bin_yields.insert(
-                name.clone(),
-                json!({"observed": model.n_obs[b], "expected": postfit_bins[b]}),
-            );
-        }
-        let payload = json!({
-            "kind": mode_kind,
+    args.save_json(|| {
+        let (postfit_bins, _) = model.expected(&res.point);
+        let bin_yields: Map<String, Value> = model
+            .bins
+            .iter()
+            .enumerate()
+            .map(|(b, name)| {
+                let yields = json!({"observed": model.n_obs[b], "expected": postfit_bins[b]});
+                (name.clone(), yields)
+            })
+            .collect();
+        json!({
+            "kind": kind,
             "card": args.card(),
-            "spec": spec_path.display().to_string(),
+            "spec": spec_path,
             "n_bins": summary.n_bins,
             "bin_params": summary.bin_params,
             "extra_params": summary.extra_params,
@@ -4064,104 +3419,89 @@ fn abcd_cmd(args: &Args) -> Result<u8, String> {
             "converged": fit_ok,
             "nll": res.nll,
             "edm": res.edm,
-            "parameters": parameters,
+            "parameters": parameters_json(&res),
             "bin_yields": bin_yields,
-        });
-        write_json(Path::new(path), &payload)?;
-        println!("wrote {path}");
-    }
+        })
+    })?;
     Ok(if fit_ok { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine batch-script --backend condor|slurm --command CMD --grid-points r1,r2,... --out DIR [--name NAME]`
 fn batch_script_cmd(args: &Args) -> Result<u8, String> {
-    let backend = hep_combine::toys::BatchBackend::parse(args.get("--backend").expect("checked"))?;
-    let r_values = parse_csv_f64("--grid-points", args.get("--grid-points").expect("checked"))?;
-    let out_dir = args.get("--out").expect("checked");
+    let required = |name: &str| args.get(name).expect("checked in parse_args");
+    let backend = toys::BatchBackend::parse(required("--backend"))?;
+    let r_values = parse_csv_f64("--grid-points", required("--grid-points"))?;
+    let out_dir = args.out();
     let out_path = Path::new(out_dir);
     let custom_cmd = args.get("--command");
 
     // Use paths relative to `<out>` inside the generated submit/worker/manifest files so
     // `BatchBundle::write_to_dir(out_path)` creates ONLY `<out>/logs` (never `<out>/<out>/logs`)
     // and every relative path in the submit file resolves consistently from `<out>` (`REV-UX-01` / `EXT-43.5`).
-    let mut cfg = hep_combine::toys::BatchConfig {
+    let mut cfg = toys::BatchConfig {
         job_name: args.get("--name").unwrap_or("hybrid_grid").to_string(),
         output_dir: ".".to_string(),
         r_values,
         toys_per_job: args.number("--toys", 1000)?,
         jobs_per_point: args.number("--jobs-per-point", 5)?,
         base_seed: args.number("--seed", 100001)?,
-        test_stat: hep_combine::toys::TestStatKind::parse(
-            args.get("--test-stat").unwrap_or("LHC"),
-        )?,
-        toy_mode: parse_native_toy_mode(args.get("--mode").unwrap_or("frequentist"))?,
-        rule: hep_combine::toys::HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?,
+        test_stat: TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?,
+        toy_mode: args.toy_mode()?,
+        rule: HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?,
         cl: args.number("--cl", 0.95)?,
         threads_per_job: args.number("--threads", 4)?,
         walltime: args.get("--walltime").map(String::from),
         partition: args.get("--partition").map(String::from),
-        memory_mb: Some(args.number("--memory-mb", 2000usize)?),
-        ..hep_combine::toys::BatchConfig::default()
+        memory_mb: Some(args.number("--memory-mb", 2000)?),
+        ..toys::BatchConfig::default()
     };
     if let Some(card) = args.positional.first() {
-        let card_p = Path::new(card);
-        cfg.datacard = if card_p.is_absolute() {
+        let card_path = Path::new(card);
+        cfg.datacard = if card_path.is_absolute() {
             card.clone()
         } else {
-            relative_path_to(&normalize_rel_path(card_p), out_path)
-                .to_string_lossy()
-                .replace('\\', "/")
+            slashed(&relative_path_to(&normalize_rel_path(card_path), out_path))
         };
-    } else if let Some(cmd) = custom_cmd {
-        if let Some(tok) = cmd.split_whitespace().find(|t| t.ends_with(".txt")) {
-            cfg.datacard = tok.to_string();
-        }
+    } else if let Some(card) =
+        custom_cmd.and_then(|cmd| cmd.split_whitespace().find(|word| word.ends_with(".txt")))
+    {
+        cfg.datacard = card.to_string();
     }
 
-    let mut bundle = hep_combine::toys::generate_batch_script(backend, &cfg)?;
+    let mut bundle = toys::generate_batch_script(backend, &cfg)?;
     // Strip redundant `./` prefixes so submit/manifest paths cleanly reference `logs/...` and `<name>_r*.json`
     // relative to `<out>` (and keep `merge_command` pointing at `out_dir` for the caller's cwd).
     bundle.submit_script = bundle.submit_script.replace("./logs/", "logs/");
-    bundle.manifest = bundle
+    let manifest: Vec<String> = bundle
         .manifest
         .lines()
         .map(|line| line.replace(" ./", " "))
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
+        .collect();
+    bundle.manifest = manifest.join("\n") + "\n";
     let clean_out = out_dir.trim_end_matches('/');
     bundle.merge_command = bundle
         .merge_command
         .replace("\"./", &format!("\"{clean_out}/"));
-    if let Some(cmd) = custom_cmd {
-        let trimmed = cmd.trim();
-        if !trimmed.is_empty() {
-            bundle.worker_script = format!(
-                "#!/usr/bin/env bash\n\
-                 set -euo pipefail\n\
-                 R_VAL=\"$1\"\n\
-                 SEED=\"$2\"\n\
-                 GRID_OUT=\"$3\"\n\
-                 mkdir -p \"$(dirname \"$GRID_OUT\")\"\n\
-                 export RAYON_NUM_THREADS={threads}\n\
-                 {trimmed} --singlePoint \"$R_VAL\" -s \"$SEED\" --saveGrid \"$GRID_OUT\"\n",
-                threads = cfg.threads_per_job,
-            );
-        }
+    if let Some(cmd) = custom_cmd.map(str::trim).filter(|cmd| !cmd.is_empty()) {
+        bundle.worker_script = format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             R_VAL=\"$1\"\n\
+             SEED=\"$2\"\n\
+             GRID_OUT=\"$3\"\n\
+             mkdir -p \"$(dirname \"$GRID_OUT\")\"\n\
+             export RAYON_NUM_THREADS={threads}\n\
+             {cmd} --singlePoint \"$R_VAL\" -s \"$SEED\" --saveGrid \"$GRID_OUT\"\n",
+            threads = cfg.threads_per_job,
+        );
     }
     bundle.write_to_dir(out_path)?;
     // Ensure `<out>/logs/` exists upfront (`REV-UX-01`).
-    let logs_dir = out_path.join("logs");
-    std::fs::create_dir_all(&logs_dir).map_err(|e| format!("{}: {e}", logs_dir.display()))?;
+    create_dirs(&out_path.join("logs"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let worker_path = out_path.join(&bundle.worker_filename);
-        let mut perms = std::fs::metadata(&worker_path)
-            .map_err(|e| format!("{}: {e}", worker_path.display()))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&worker_path, perms)
+        std::fs::set_permissions(&worker_path, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("{}: {e}", worker_path.display()))?;
     }
     println!(
@@ -4170,381 +3510,360 @@ fn batch_script_cmd(args: &Args) -> Result<u8, String> {
         bundle.total_jobs,
         out_path.display()
     );
-    println!(
-        "  submit:   {}",
-        out_path.join(&bundle.submit_filename).display()
-    );
-    println!(
-        "  worker:   {}",
-        out_path.join(&bundle.worker_filename).display()
-    );
-    println!(
-        "  manifest: {}",
-        out_path.join(&bundle.manifest_filename).display()
-    );
+    for (what, file) in [
+        ("submit:  ", &bundle.submit_filename),
+        ("worker:  ", &bundle.worker_filename),
+        ("manifest:", &bundle.manifest_filename),
+    ] {
+        println!("  {what} {}", out_path.join(file).display());
+    }
     println!("  merge:    {}", bundle.merge_command);
     Ok(0)
 }
 
-/// Parse an envelope optimization strategy (`auto|exhaustive|coord|bnb`).
-fn parse_envelope_strategy(raw: &str) -> Result<hep_combine::discrete::EnvelopeStrategy, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok(hep_combine::discrete::EnvelopeStrategy::Auto),
-        "exhaustive" => Ok(hep_combine::discrete::EnvelopeStrategy::Exhaustive),
-        "coord" | "coord-descent" | "coord_descent" => {
-            Ok(hep_combine::discrete::EnvelopeStrategy::CoordDescent)
-        }
-        "bnb" | "branch-and-bound" | "branch_and_bound" => {
-            Ok(hep_combine::discrete::EnvelopeStrategy::BranchAndBound)
-        }
+/// The envelope optimization of `--strategy` (`auto|exhaustive|coord|bnb`).
+fn envelope_strategy(args: &Args) -> Result<EnvelopeStrategy, String> {
+    match args.word("--strategy", "auto").as_str() {
+        "auto" => Ok(EnvelopeStrategy::Auto),
+        "exhaustive" => Ok(EnvelopeStrategy::Exhaustive),
+        "coord" | "coord-descent" | "coord_descent" => Ok(EnvelopeStrategy::CoordDescent),
+        "bnb" | "branch-and-bound" | "branch_and_bound" => Ok(EnvelopeStrategy::BranchAndBound),
         other => Err(format!(
             "--strategy: expected auto, exhaustive, coord, or bnb, got '{other}'"
         )),
     }
 }
 
-/// Parse repeatable `--fix name=value` options onto a [`hep_combine::discrete::DiscreteModel`],
-/// locking discrete slots when `name` matches a `RooMultiPdf` category index and returning the
-/// remaining continuous fixed `(name, value)` pairs.
-fn parse_wave3_fixes(
-    dm: &mut hep_combine::discrete::DiscreteModel,
-    items: &[&str],
-) -> Result<Vec<(String, f64)>, String> {
-    let mut fixed = Vec::new();
-    for item in items {
-        let (name, raw_v) = item
-            .split_once('=')
-            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
-        let name = name.trim();
-        let raw_v = raw_v.trim();
-        let val: f64 = raw_v
-            .parse()
-            .map_err(|_| format!("--fix {name}: not a number: {raw_v}"))?;
-        if !val.is_finite() {
+/// Apply every `--fix name=value` to a [`DiscreteModel`]: a name that matches a `RooMultiPdf` category index
+/// locks that slot, and the other, continuous parameters are returned as `(name, value)` pairs.
+fn apply_discrete_fixes(dm: &mut DiscreteModel, args: &Args) -> Result<Vec<(String, f64)>, String> {
+    let mut fixed: Vec<(String, f64)> = Vec::new();
+    for item in args.all("--fix") {
+        let (name, raw) = split_fix(item)?;
+        let (name, raw) = (name.trim(), raw.trim());
+        let value = fix_value(name, raw)?;
+        if !value.is_finite() {
             return Err(format!("--fix {name}: value must be finite"));
         }
         if dm.slots.iter().any(|s| s.index_name == name) {
-            if val < -1e-9 || (val - val.round()).abs() > 1e-6 {
+            if value < -1e-9 || (value - value.round()).abs() > 1e-6 {
                 return Err(format!(
-                    "--fix {name}={raw_v}: discrete index must be a non-negative integer"
+                    "--fix {name}={raw}: discrete index must be a non-negative integer"
                 ));
             }
-            let idx = val.round() as usize;
-            dm.lock_index(name, idx)?;
-        } else if dm.base.index(name).is_some() {
-            if let Some(entry) = fixed.iter_mut().find(|(n, _)| n == name) {
-                entry.1 = val;
-            } else {
-                fixed.push((name.to_string(), val));
-            }
-        } else {
+            dm.lock_index(name, value.round() as usize)?;
+        } else if dm.base.index(name).is_none() {
             return Err(format!("--fix: unknown parameter '{name}'"));
+        } else if let Some(entry) = fixed.iter_mut().find(|(n, _)| n == name) {
+            entry.1 = value;
+        } else {
+            fixed.push((name.to_string(), value));
         }
     }
     Ok(fixed)
 }
 
-/// Human-readable PDF variant tag for `inspect-workspace --json`.
-fn pdf_kind_tag(pdf: &hep_combine::workspace::RooPdfDef) -> &str {
-    pdf.kind_tag()
-}
-
-/// `hep-combine inspect-workspace <FILE> [--ws NAME] [--export-hs3 OUT.json] [--json]`
 fn inspect_workspace_cmd(args: &Args) -> Result<u8, String> {
-    let path = Path::new(args.card());
-    let graph = hep_combine::workspace::load_workspace_any(path, args.get("--ws"))?;
-    let validation = hep_combine::workspace::validate_workspace(&graph);
-    let summary_text = hep_combine::workspace::summarize_workspace(&graph);
-    let compile_warnings: Vec<String> = if validation.is_ok() {
-        match hep_combine::workspace::compile_workspace(
-            &graph,
-            &hep_combine::workspace::CompileOptions::default(),
-        ) {
-            Ok(compiled) => {
-                let mut ws = compiled.warnings;
-                for w in compiled.model.warnings {
-                    if !ws.contains(&w) {
-                        ws.push(w);
-                    }
+    let graph = workspace::load_workspace_any(Path::new(args.card()), args.get("--ws"))?;
+    let validation = workspace::validate_workspace(&graph);
+    let summary_text = workspace::summarize_workspace(&graph);
+    let mut warnings: Vec<String> = Vec::new();
+    if validation.is_ok() {
+        if let Ok(compiled) = workspace::compile_workspace(&graph, &CompileOptions::default()) {
+            warnings = compiled.warnings;
+            for w in compiled.model.warnings {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
                 }
-                ws
             }
-            Err(_) => Vec::new(),
         }
-    } else {
-        Vec::new()
-    };
+    }
 
-    let exported_hs3 = if let Some(out) = args.get("--export-hs3") {
-        let hs3 = hep_combine::workspace::export_hs3_json(&graph)?;
-        let out_path = Path::new(out);
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        std::fs::write(out_path, hs3 + "\n").map_err(|e| format!("{out}: {e}"))?;
-        Some(out.to_string())
-    } else {
-        None
-    };
+    let exported_hs3 = args.get("--export-hs3");
+    if let Some(out) = exported_hs3 {
+        let hs3 = workspace::export_hs3_json(&graph)?;
+        create_parent_dirs(Path::new(out))?;
+        write_text(Path::new(out), hs3 + "\n")?;
+    }
 
-    if args.flag("--json") {
-        let vars: Vec<Value> = graph
-            .variables
-            .values()
-            .map(|v| {
-                json!({
-                    "name": v.name,
-                    "value": v.value,
-                    "min": v.min,
-                    "max": v.max,
-                    "error": v.error,
-                    "constant": v.constant,
-                })
-            })
-            .collect();
-        let cats: Vec<Value> = graph
-            .categories
-            .values()
-            .map(|c| {
-                json!({
-                    "name": c.name,
-                    "index": c.index,
-                    "states": c.states,
-                })
-            })
-            .collect();
-        let pdfs: Vec<Value> = graph
-            .pdfs
-            .iter()
-            .map(|(name, def)| json!({ "name": name, "kind": pdf_kind_tag(def) }))
-            .collect();
-        let datasets: Vec<Value> = graph
-            .datasets
-            .values()
-            .map(|ds| {
-                json!({
-                    "name": ds.name,
-                    "observables": ds.observables,
-                    "num_entries": ds.num_entries,
-                    "sum_weights": ds.sum_weights,
-                    "weighted": ds.weights.is_some(),
-                })
-            })
-            .collect();
-        let data_hists: Vec<Value> = graph
-            .data_hists
-            .values()
-            .map(|dh| {
-                json!({
-                    "name": dh.name,
-                    "observables": dh.observables,
-                    "sum_entries": dh.sum_entries,
-                })
-            })
-            .collect();
-        let model_configs: Vec<Value> = graph
-            .model_configs
-            .iter()
-            .map(|mc| {
-                json!({
-                    "name": mc.name,
-                    "pdf": mc.pdf,
-                    "observables": mc.observables,
-                    "pois": mc.pois,
-                    "nuisances": mc.nuisances,
-                    "global_observables": mc.global_observables,
-                })
-            })
-            .collect();
-        let snapshots: Vec<Value> = graph
-            .snapshots
-            .iter()
-            .map(|(name, items)| json!({ "name": name, "num_vars": items.len() }))
-            .collect();
-        let payload = json!({
-            "file": args.card(),
-            "name": graph.name,
-            "title": graph.title,
-            "valid": validation.is_ok(),
-            "validation_error": validation.err(),
-            "counts": {
-                "variables": graph.variables.len(),
-                "categories": graph.categories.len(),
-                "formulas": graph.formulas.len(),
-                "pdfs": graph.pdfs.len(),
-                "functions": graph.functions.len(),
-                "datasets": graph.datasets.len(),
-                "data_hists": graph.data_hists.len(),
-                "model_configs": graph.model_configs.len(),
-                "snapshots": graph.snapshots.len(),
-            },
-            "discrete_params": graph.discrete_params,
-            "model_configs": model_configs,
-            "variables": vars,
-            "categories": cats,
-            "pdfs": pdfs,
-            "functions": graph.functions.keys().collect::<Vec<_>>(),
-            "formulas": graph.formulas.keys().collect::<Vec<_>>(),
-            "datasets": datasets,
-            "data_hists": data_hists,
-            "snapshots": snapshots,
-            "exported_hs3": exported_hs3,
-            "warnings": compile_warnings,
-            "summary": summary_text,
-        });
-        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-        println!("{text}");
-    } else {
+    if !args.flag("--json") {
         print!("{summary_text}");
         if let Err(err) = validation {
             eprintln!("warning: workspace validation note: {err}");
         }
-        for w in &compile_warnings {
-            eprintln!("warning: {w}");
-        }
+        print_warnings(&warnings);
         if let Some(out) = exported_hs3 {
             println!("wrote HS3 v0.2 JSON to {out}");
         }
+        return Ok(0);
     }
+    let variables: Vec<Value> = graph
+        .variables
+        .values()
+        .map(|v| {
+            json!({
+                "name": v.name,
+                "value": v.value,
+                "min": v.min,
+                "max": v.max,
+                "error": v.error,
+                "constant": v.constant,
+            })
+        })
+        .collect();
+    let categories: Vec<Value> = graph
+        .categories
+        .values()
+        .map(|c| json!({"name": c.name, "index": c.index, "states": c.states}))
+        .collect();
+    let pdfs: Vec<Value> = graph
+        .pdfs
+        .iter()
+        .map(|(name, def)| json!({"name": name, "kind": def.kind_tag()}))
+        .collect();
+    let datasets: Vec<Value> = graph
+        .datasets
+        .values()
+        .map(|ds| {
+            json!({
+                "name": ds.name,
+                "observables": ds.observables,
+                "num_entries": ds.num_entries,
+                "sum_weights": ds.sum_weights,
+                "weighted": ds.weights.is_some(),
+            })
+        })
+        .collect();
+    let data_hists: Vec<Value> = graph
+        .data_hists
+        .values()
+        .map(|dh| {
+            json!({
+                "name": dh.name,
+                "observables": dh.observables,
+                "sum_entries": dh.sum_entries,
+            })
+        })
+        .collect();
+    let model_configs: Vec<Value> = graph
+        .model_configs
+        .iter()
+        .map(|mc| {
+            json!({
+                "name": mc.name,
+                "pdf": mc.pdf,
+                "observables": mc.observables,
+                "pois": mc.pois,
+                "nuisances": mc.nuisances,
+                "global_observables": mc.global_observables,
+            })
+        })
+        .collect();
+    let snapshots: Vec<Value> = graph
+        .snapshots
+        .iter()
+        .map(|(name, items)| json!({"name": name, "num_vars": items.len()}))
+        .collect();
+    print_json(&json!({
+        "file": args.card(),
+        "name": graph.name,
+        "title": graph.title,
+        "valid": validation.is_ok(),
+        "validation_error": validation.err(),
+        "counts": {
+            "variables": graph.variables.len(),
+            "categories": graph.categories.len(),
+            "formulas": graph.formulas.len(),
+            "pdfs": graph.pdfs.len(),
+            "functions": graph.functions.len(),
+            "datasets": graph.datasets.len(),
+            "data_hists": graph.data_hists.len(),
+            "model_configs": graph.model_configs.len(),
+            "snapshots": graph.snapshots.len(),
+        },
+        "discrete_params": graph.discrete_params,
+        "model_configs": model_configs,
+        "variables": variables,
+        "categories": categories,
+        "pdfs": pdfs,
+        "functions": graph.functions.keys().collect::<Vec<_>>(),
+        "formulas": graph.formulas.keys().collect::<Vec<_>>(),
+        "datasets": datasets,
+        "data_hists": data_hists,
+        "snapshots": snapshots,
+        "exported_hs3": exported_hs3,
+        "warnings": warnings,
+        "summary": summary_text,
+    }))?;
     Ok(0)
 }
 
-/// `hep-combine parametric-fit <FILE> [--ws NAME] [--data NAME] [--pois LIST] [--fix p=v] [--r-min X] [--r-max X] [--mass M] [--snapshot NAME] [--sumw2] [--asymptotic-error] [--strategy auto|exhaustive|coord|bnb] [--json OUT] [--plot OUT] [--channel CH] [--bins N] [--log-y]`
-fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
-    let path = Path::new(args.card());
-    let pois_opt = if !args.all("--pois").is_empty() {
-        Some(split_csv_options(&args.all("--pois"))?)
-    } else {
-        None
+/// The channel `parametric-fit --plot` draws: `--channel`, a name or an index, or else the first one that is
+/// no template channel.
+#[cfg(feature = "plots")]
+fn channel_to_plot(channels: &[ParametricChannel], asked: Option<&str>) -> Result<usize, String> {
+    let Some(asked) = asked else {
+        let first = channels
+            .iter()
+            .position(|c| !matches!(c, ParametricChannel::BinnedTemplate { .. }));
+        return Ok(first.unwrap_or(0));
     };
-    let mass_opt = match args.get("--mass") {
-        Some(_) => Some(args.number("--mass", 125.0f64)?),
+    if let Some(index) = channels.iter().position(|c| c.name() == asked) {
+        return Ok(index);
+    }
+    match asked.parse::<usize>() {
+        Ok(index) if index < channels.len() => Ok(index),
+        Ok(index) => Err(format!(
+            "--channel: index {index} out of range ({} channels)",
+            channels.len()
+        )),
+        Err(_) => {
+            let available: Vec<&str> = channels.iter().map(|c| c.name()).collect();
+            Err(format!(
+                "--channel: unknown channel '{asked}' (available: {})",
+                available.join(", ")
+            ))
+        }
+    }
+}
+
+/// `parametric-fit --plot`: one channel's data, its fit, and the background-only fit where r is free.
+#[cfg(feature = "plots")]
+fn plot_parametric_channel(
+    args: &Args,
+    out: &str,
+    model: &parametric::ParametricModel,
+    fit: &FitResult,
+    fixed: &[(String, f64)],
+) -> Result<(), String> {
+    let index = channel_to_plot(&model.channels, args.get("--channel"))?;
+    let channel = &model.channels[index];
+    let n_bins: usize = args.number("--bins", 40)?;
+    if n_bins == 0 {
+        return Err("--bins must be >= 1".into());
+    }
+    let x_label = match channel {
+        ParametricChannel::Unbinned { observables, .. } => {
+            observables.first().cloned().unwrap_or_else(|| "x".into())
+        }
+        ParametricChannel::BinnedParametric { observable, .. } => observable.clone(),
+        ParametricChannel::BinnedTemplate { .. } => {
+            return Err(format!(
+                "parametric-fit --plot: channel '{}' is a BinnedTemplate channel",
+                channel.name()
+            ));
+        }
+    };
+    // Optional B-only overlay when a POI is present and not already fixed.
+    let poi = model.primary_poi_name().ok();
+    let free_poi = poi.filter(|poi| !fixed.iter().any(|(n, _)| n == poi));
+    let bonly_point = free_poi.and_then(|poi| {
+        let mut b_fixed = fixed.to_vec();
+        b_fixed.push((poi.to_string(), 0.0));
+        let opts = ParametricFitOptions {
+            compute_covariance: false,
+            ..ParametricFitOptions::default()
+        };
+        parametric::fit_parametric_with(model, &b_fixed, Some(&fit.point), &opts, &quiet)
+            .ok()
+            .filter(|r| r.nll.is_finite())
+            .map(|r| r.point)
+    });
+    let opts = plots::ParametricPlotOptions {
+        title: Some(format!("Channel: {}", channel.name())),
+        x_label,
+        n_bins,
+        log_y: args.flag("--log-y"),
+        ..Default::default()
+    };
+    plots::plot_parametric_fit(
+        model,
+        index,
+        &fit.point,
+        bonly_point.as_deref(),
+        Path::new(out),
+        &opts,
+    )?;
+    println!("wrote {out}");
+    Ok(())
+}
+
+fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
+    let pois = match args.get("--pois") {
+        Some(_) => Some(args.list("--pois")?),
         None => None,
     };
-    let compile_opts = hep_combine::workspace::CompileOptions {
-        pdf_name: None,
-        data_name: args.get("--data").map(String::from),
-        pois: pois_opt,
-        mass: mass_opt,
-        apply_snapshot: args.get("--snapshot").map(String::from),
-    };
-    let mut compiled = hep_combine::workspace::load_and_compile(
-        path,
-        args.get("--ws"),
-        &compile_opts,
-        &hep_combine::print,
-    )?;
-    let mut all_warnings = collect_and_surface_compile_warnings(&compiled);
-    hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
-    let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
-
-    if args.get("--r-min").is_some() || args.get("--r-max").is_some() {
-        let poi_idx = dm.base.primary_poi()?;
-        let lo = match args.get("--r-min") {
-            Some(_) => args.number("--r-min", 0.0f64)?,
-            None => dm.base.bounds[poi_idx].0,
-        };
-        let hi = match args.get("--r-max") {
-            Some(_) => args.number("--r-max", f64::INFINITY)?,
-            None => dm.base.bounds[poi_idx].1,
-        };
-        if lo.is_nan() || hi.is_nan() || lo > hi {
-            return Err(format!("invalid POI bounds [{lo}, {hi}]"));
-        }
-        dm.base.bounds[poi_idx] = (lo, hi);
-        dm.base.initial[poi_idx] = dm.base.initial[poi_idx].clamp(lo, hi);
-    }
-
-    let fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
-    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
+    let (mut dm, mut warnings) = load_workspace(args.card(), args, pois)?;
+    apply_workspace_poi_bounds(&mut dm, args)?;
+    let fixed = apply_discrete_fixes(&mut dm, args)?;
+    let strategy = envelope_strategy(args)?;
     let sumw2 = args.flag("--sumw2");
     let asymptotic_error = args.flag("--asymptotic-error");
-    let fit_opts = hep_combine::parametric::ParametricFitOptions {
+    let opts = ParametricFitOptions {
         sumw2_error: sumw2,
         asymptotic_error,
-        ..hep_combine::parametric::ParametricFitOptions::default()
+        ..ParametricFitOptions::default()
     };
 
-    let floating_discrete = hep_combine::combine_cli::has_floating_discrete(&dm);
-    let (res, discrete_info, plot_model, discrete_warnings) = if floating_discrete {
-        let dres = hep_combine::discrete::fit_discrete_with(
-            &dm,
-            &fixed_cont,
-            None,
-            &fit_opts,
-            strategy,
-            &hep_combine::print,
-        )?;
-        let (mat, _, _) = dm.materialize(&dres.best_combo)?;
-        let combo_desc: Vec<String> = dm
+    let mut discrete_info = None;
+    let (res, model) = if combine_cli::has_floating_discrete(&dm) {
+        let found = discrete::fit_discrete_with(&dm, &fixed, None, &opts, strategy, &print)?;
+        let (model, _, _) = dm.materialize(&found.best_combo)?;
+        let combo: Vec<String> = dm
             .slots
             .iter()
-            .zip(&dres.best_combo)
-            .zip(&dres.best_labels)
-            .map(|((slot, &idx), lbl)| format!("{} = {idx} ({lbl})", slot.index_name))
+            .zip(found.best_combo.iter().zip(&found.best_labels))
+            .map(|(slot, (index, label))| format!("{} = {index} ({label})", slot.index_name))
             .collect();
         println!(
             "\ndiscrete winner: {}  (penalized NLL = {}, raw NLL = {}, penalty = {}, evaluated = {})",
-            combo_desc.join(", "),
-            hep_combine::pyfmt::g(dres.penalized_nll, 8),
-            hep_combine::pyfmt::g(dres.raw_nll, 8),
-            hep_combine::pyfmt::g(dres.penalty, 4),
-            dres.candidates_evaluated
+            combo.join(", "),
+            g(found.penalized_nll, 8),
+            g(found.raw_nll, 8),
+            g(found.penalty, 4),
+            found.candidates_evaluated
         );
-        let bma_json: Vec<Value> = dres
+        let bma_weights: Vec<Value> = found
             .bma_weights
             .iter()
-            .map(|(c, w)| json!({ "combo": c, "label": dm.combo_label(c), "weight": w }))
+            .map(|(c, w)| json!({"combo": c, "label": dm.combo_label(c), "weight": w}))
             .collect();
-        let info = json!({
-            "best_combo": dres.best_combo,
-            "best_labels": dres.best_labels,
-            "penalized_nll": dres.penalized_nll,
-            "raw_nll": dres.raw_nll,
-            "penalty": dres.penalty,
-            "candidates_evaluated": dres.candidates_evaluated,
-            "bma_weights": bma_json,
-        });
-        (dres.best_fit, Some(info), mat, dres.warnings)
+        discrete_info = Some(json!({
+            "best_combo": found.best_combo,
+            "best_labels": found.best_labels,
+            "penalized_nll": found.penalized_nll,
+            "raw_nll": found.raw_nll,
+            "penalty": found.penalty,
+            "candidates_evaluated": found.candidates_evaluated,
+            "bma_weights": bma_weights,
+        }));
+        print_new_warnings(&mut warnings, &found.warnings);
+        (found.best_fit, model)
     } else {
-        let mat = hep_combine::combine_cli::materialize_locked(&dm)?;
-        let fres = hep_combine::parametric::fit_parametric_with(
-            &mat,
-            &fixed_cont,
-            None,
-            &fit_opts,
-            &hep_combine::print,
-        )?;
-        let info = if !dm.slots.is_empty() {
+        let model = combine_cli::materialize_locked(&dm)?;
+        let res = parametric::fit_parametric_with(&model, &fixed, None, &opts, &print)?;
+        if !dm.slots.is_empty() {
             let combo = dm.default_combo();
             let labels = dm.combo_names(&combo);
             let penalty = dm.penalty(&combo).unwrap_or(0.0);
             println!(
                 "\nlocked discrete PDF: {}  (penalty = {})",
                 labels.join(" / "),
-                hep_combine::pyfmt::g(penalty, 4)
+                g(penalty, 4)
             );
-            Some(json!({
+            discrete_info = Some(json!({
                 "best_combo": combo,
                 "best_labels": labels,
-                "penalized_nll": fres.nll + penalty,
-                "raw_nll": fres.nll,
+                "penalized_nll": res.nll + penalty,
+                "raw_nll": res.nll,
                 "penalty": penalty,
                 "candidates_evaluated": 1,
                 "locked": true,
-            }))
-        } else {
-            None
-        };
-        (fres, info, mat, Vec::new())
-    };
-
-    for w in discrete_warnings.iter().chain(res.warnings.iter()) {
-        if !all_warnings.contains(w) {
-            eprintln!("warning: {w}");
-            all_warnings.push(w.clone());
+            }));
         }
-    }
+        (res, model)
+    };
+    print_new_warnings(&mut warnings, &res.warnings);
 
     println!("\nparameters:\n{}", res.table(None));
     if asymptotic_error {
@@ -4553,22 +3872,7 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
         println!("(covariance: RooFit SumW2Error sandwich)");
     }
 
-    if let Some(json_out) = args.get("--json") {
-        let mut parameters = Map::new();
-        for (i, name) in res.names.iter().enumerate() {
-            parameters.insert(
-                name.clone(),
-                json!({ "value": res.values[i], "error": res.errors[i] }),
-            );
-        }
-        let n = res.names.len();
-        let covariance: Vec<Vec<f64>> = (0..n)
-            .map(|r| (0..n).map(|c| res.covariance[(r, c)]).collect())
-            .collect();
-        let fixed_map: Map<String, Value> = fixed_cont
-            .iter()
-            .map(|(k, v)| (k.clone(), json!(v)))
-            .collect();
+    args.save_json(|| {
         let mut payload = json!({
             "file": args.card(),
             "converged": res.converged,
@@ -4577,154 +3881,38 @@ fn parametric_fit_cmd(args: &Args) -> Result<u8, String> {
             "edm": res.edm,
             "sumw2": sumw2,
             "asymptotic_error": asymptotic_error,
-            "warnings": all_warnings,
-            "fixed": fixed_map,
-            "parameters": parameters,
-            "covariance": covariance,
+            "warnings": warnings,
+            "fixed": fixed_json(&fixed),
+            "parameters": parameters_json(&res),
+            "covariance": covariance_json(&res),
         });
-        if let (Some(obj), Some(d_info)) = (payload.as_object_mut(), discrete_info) {
-            obj.insert("discrete".into(), d_info);
+        if let Some(info) = discrete_info {
+            payload["discrete"] = info;
         }
-        write_json(Path::new(json_out), &payload)?;
-        println!("wrote {json_out}");
-    }
+        payload
+    })?;
 
-    if let Some(plot_out) = args.get("--plot") {
-        #[cfg(feature = "plots")]
-        {
-            let ch_idx = if let Some(ch_spec) = args.get("--channel") {
-                if let Some(pos) = plot_model.channels.iter().position(|c| c.name() == ch_spec) {
-                    pos
-                } else if let Ok(idx) = ch_spec.parse::<usize>() {
-                    if idx < plot_model.channels.len() {
-                        idx
-                    } else {
-                        return Err(format!(
-                            "--channel: index {idx} out of range ({} channels)",
-                            plot_model.channels.len()
-                        ));
-                    }
-                } else {
-                    let avail: Vec<&str> = plot_model.channels.iter().map(|c| c.name()).collect();
-                    return Err(format!(
-                        "--channel: unknown channel '{ch_spec}' (available: {})",
-                        avail.join(", ")
-                    ));
-                }
-            } else {
-                plot_model
-                    .channels
-                    .iter()
-                    .position(|c| {
-                        !matches!(
-                            c,
-                            hep_combine::parametric::ParametricChannel::BinnedTemplate { .. }
-                        )
-                    })
-                    .unwrap_or(0)
-            };
-            let n_bins: usize = args.number("--bins", 40usize)?;
-            if n_bins == 0 {
-                return Err("--bins must be >= 1".into());
-            }
-            let x_label = match &plot_model.channels[ch_idx] {
-                hep_combine::parametric::ParametricChannel::Unbinned { observables, .. } => {
-                    observables.first().cloned().unwrap_or_else(|| "x".into())
-                }
-                hep_combine::parametric::ParametricChannel::BinnedParametric {
-                    observable, ..
-                } => observable.clone(),
-                hep_combine::parametric::ParametricChannel::BinnedTemplate { .. } => {
-                    return Err(format!(
-                        "parametric-fit --plot: channel '{}' is a BinnedTemplate channel",
-                        plot_model.channels[ch_idx].name()
-                    ));
-                }
-            };
-            // Optional B-only overlay when a POI is present and not already fixed.
-            let bonly_point = plot_model.primary_poi_name().ok().and_then(|poi_name| {
-                if fixed_cont.iter().any(|(n, _)| n == poi_name) {
-                    return None;
-                }
-                let mut b_fixed = fixed_cont.clone();
-                b_fixed.push((poi_name.to_string(), 0.0));
-                let fast = hep_combine::parametric::ParametricFitOptions {
-                    compute_covariance: false,
-                    ..hep_combine::parametric::ParametricFitOptions::default()
-                };
-                hep_combine::parametric::fit_parametric_with(
-                    &plot_model,
-                    &b_fixed,
-                    Some(&res.point),
-                    &fast,
-                    &hep_combine::quiet,
-                )
-                .ok()
-                .filter(|r| r.nll.is_finite())
-                .map(|r| r.point)
-            });
-            let plot_opts = hep_combine::plots::ParametricPlotOptions {
-                title: Some(format!("Channel: {}", plot_model.channels[ch_idx].name())),
-                x_label,
-                n_bins,
-                log_y: args.flag("--log-y"),
-                ..hep_combine::plots::ParametricPlotOptions::default()
-            };
-            hep_combine::plots::plot_parametric_fit(
-                &plot_model,
-                ch_idx,
-                &res.point,
-                bonly_point.as_deref(),
-                Path::new(plot_out),
-                &plot_opts,
-            )?;
-            println!("wrote {plot_out}");
-        }
+    if let Some(out) = args.get("--plot") {
         #[cfg(not(feature = "plots"))]
-        {
-            let _ = (&plot_model, plot_out);
-            return Err(
-                "parametric-fit --plot: hep-combine was built without the plots feature".into(),
-            );
-        }
+        return no_plots("parametric-fit --plot");
+        #[cfg(feature = "plots")]
+        plot_parametric_channel(args, out, &model, &res, &fixed)?;
     }
-
     Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine envelope-scan <FILE> [--ws NAME] [--data NAME] [--poi NAME] [--min LO] [--max HI] [--points N] [--strategy auto|exhaustive|coord|bnb] [--fix p=v] [--stat-only] [--mass M] [--json OUT] [--plot OUT]`
 fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
-    let path = Path::new(args.card());
-    let mass_opt = match args.get("--mass") {
-        Some(_) => Some(args.number("--mass", 125.0f64)?),
-        None => None,
-    };
-    let compile_opts = hep_combine::workspace::CompileOptions {
-        pdf_name: None,
-        data_name: args.get("--data").map(String::from),
-        pois: args.get("--poi").map(|p| vec![p.to_string()]),
-        mass: mass_opt,
-        apply_snapshot: None,
-    };
-    let mut compiled = hep_combine::workspace::load_and_compile(
-        path,
-        args.get("--ws"),
-        &compile_opts,
-        &hep_combine::print,
-    )?;
-    let compile_warnings = collect_and_surface_compile_warnings(&compiled);
-    hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
-    let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
-
-    let mut fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
+    let pois = args.get("--poi").map(|p| vec![p.to_string()]);
+    let (mut dm, warnings) = load_workspace(args.card(), args, pois)?;
+    let mut fixed = apply_discrete_fixes(&mut dm, args)?;
     if args.flag("--stat-only") {
-        for (name, val) in dm.freeze_constrained_nuisances_keeping_discrete() {
-            if !fixed_cont.iter().any(|(n, _)| n == &name) {
-                fixed_cont.push((name, val));
+        for (name, value) in dm.freeze_constrained_nuisances_keeping_discrete() {
+            if !fixed.iter().any(|(n, _)| n == &name) {
+                fixed.push((name, value));
             }
         }
     }
-    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
+    let strategy = envelope_strategy(args)?;
     let poi_name = match args.get("--poi") {
         Some(p) => p.to_string(),
         None => dm.base.primary_poi_name()?.to_string(),
@@ -4734,117 +3922,73 @@ fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
         .index(&poi_name)
         .ok_or_else(|| format!("envelope-scan: unknown POI '{poi_name}'"))?;
 
-    let points: usize = args.number("--points", 41usize)?;
+    let points: usize = args.number("--points", 41)?;
     if points < 2 {
         return Err(format!(
             "envelope-scan: --points must be at least 2, got {points}"
         ));
     }
 
-    let req_min = match args.get("--min") {
-        Some(_) => Some(args.number("--min", 0.0f64)?),
-        None => None,
-    };
-    let req_max = match args.get("--max") {
-        Some(_) => Some(args.number("--max", 1.0f64)?),
-        None => None,
-    };
-    if let Some(lo) = req_min {
-        if lo < dm.base.bounds[poi_idx].0 {
-            dm.base.bounds[poi_idx].0 = lo;
-        }
-    }
-    if let Some(hi) = req_max {
-        if hi > dm.base.bounds[poi_idx].1 {
-            dm.base.bounds[poi_idx].1 = hi;
-        }
-    }
-
-    let (lo, hi) = match (req_min, req_max) {
-        (Some(a), Some(b)) => (a, b),
-        (opt_a, opt_b) => {
-            let init = hep_combine::discrete::fit_discrete(
-                &dm,
-                &fixed_cont,
-                strategy,
-                &hep_combine::quiet,
-            )?;
-            let best_val = init.best_fit.point[poi_idx];
-            let sigma = init
-                .best_fit
-                .names
-                .iter()
-                .position(|n| n == &poi_name)
-                .map(|i| init.best_fit.errors[i])
-                .filter(|e| e.is_finite() && *e > 1e-4)
-                .unwrap_or_else(|| best_val.abs().max(1.0) * 0.5);
+    let min = args.optional_number("--min")?;
+    let max = args.optional_number("--max")?;
+    widen_bounds(&mut dm.base.bounds[poi_idx], min, max);
+    let (lo, hi) = match (min, max) {
+        (Some(lo), Some(hi)) => (lo, hi),
+        _ => {
+            let init = discrete::fit_discrete(&dm, &fixed, strategy, &quiet)?.best_fit;
+            let best = init.point[poi_idx];
+            let sigma =
+                usable_error(&init, &poi_name, 1e-4).unwrap_or_else(|| best.abs().max(1.0) * 0.5);
             let (b_lo, b_hi) = dm.base.bounds[poi_idx];
-            let a = opt_a.unwrap_or_else(|| {
-                let est = best_val - 3.0 * sigma;
+            let lo = min.unwrap_or_else(|| {
+                let from_fit = best - 3.0 * sigma;
                 if b_lo.is_finite() {
-                    est.max(b_lo)
+                    from_fit.max(b_lo)
                 } else {
-                    est
+                    from_fit
                 }
             });
-            let b = opt_b.unwrap_or_else(|| {
-                let est = (best_val + 3.0 * sigma).max(a + 1.0);
+            let hi = max.unwrap_or_else(|| {
+                let from_fit = (best + 3.0 * sigma).max(lo + 1.0);
                 if b_hi.is_finite() {
-                    est.min(b_hi)
+                    from_fit.min(b_hi)
                 } else {
-                    est
+                    from_fit
                 }
             });
-            (a, b)
+            (lo, hi)
         }
     };
     if !(lo.is_finite() && hi.is_finite() && hi > lo) {
         return Err(format!("envelope-scan: invalid range [{lo}, {hi}]"));
     }
 
-    let xs: Vec<f64> = (0..points)
-        .map(|i| lo + (hi - lo) * (i as f64) / ((points - 1) as f64))
-        .collect();
-    let scan = hep_combine::discrete::profile_envelope_1d(
-        &dm,
-        &poi_name,
-        &xs,
-        &fixed_cont,
-        strategy,
-        &hep_combine::print,
-    )?;
-
+    let xs = evenly_spaced(lo, hi, points);
+    let scan = discrete::profile_envelope_1d(&dm, &poi_name, &xs, &fixed, strategy, &print)?;
     let best_poi = scan.best_fit.best_fit.point[poi_idx];
     println!(
         "\nEnvelope scan on {poi_name} ({} points in [{}, {}]):",
         scan.points.len(),
-        hep_combine::pyfmt::g(lo, 5),
-        hep_combine::pyfmt::g(hi, 5)
+        g(lo, 5),
+        g(hi, 5)
     );
     println!(
         "  best fit {poi_name} = {}  (winner: [{}], pen_nll = {}, penalty = {})",
-        hep_combine::pyfmt::g(best_poi, 6),
+        g(best_poi, 6),
         scan.best_fit.best_labels.join(" / "),
-        hep_combine::pyfmt::g(scan.best_fit.penalized_nll, 8),
-        hep_combine::pyfmt::g(scan.best_fit.penalty, 4)
+        g(scan.best_fit.penalized_nll, 8),
+        g(scan.best_fit.penalty, 4)
     );
-    if let Some((a68, b68)) = scan.interval_68 {
-        println!(
-            "  68% CL interval : [{}, {}]  (-{}/+{})",
-            hep_combine::pyfmt::g(a68, 6),
-            hep_combine::pyfmt::g(b68, 6),
-            hep_combine::pyfmt::g((best_poi - a68).max(0.0), 5),
-            hep_combine::pyfmt::g((b68 - best_poi).max(0.0), 5),
-        );
-    }
-    if let Some((a95, b95)) = scan.interval_95 {
-        println!(
-            "  95% CL interval : [{}, {}]  (-{}/+{})",
-            hep_combine::pyfmt::g(a95, 6),
-            hep_combine::pyfmt::g(b95, 6),
-            hep_combine::pyfmt::g((best_poi - a95).max(0.0), 5),
-            hep_combine::pyfmt::g((b95 - best_poi).max(0.0), 5),
-        );
+    for (level, interval) in [(68, scan.interval_68), (95, scan.interval_95)] {
+        if let Some((a, b)) = interval {
+            println!(
+                "  {level}% CL interval : [{}, {}]  (-{}/+{})",
+                g(a, 6),
+                g(b, 6),
+                g((best_poi - a).max(0.0), 5),
+                g((b - best_poi).max(0.0), 5),
+            );
+        }
     }
     if scan.switching_points.is_empty() {
         println!("  switching points: none");
@@ -4853,36 +3997,21 @@ fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
         for (x_sw, left, right) in &scan.switching_points {
             println!(
                 "    {poi_name} = {}: [{}] -> [{}]",
-                hep_combine::pyfmt::g(*x_sw, 6),
+                g(*x_sw, 6),
                 dm.combo_label(left),
                 dm.combo_label(right)
             );
         }
     }
 
-    if let Some(json_out) = args.get("--json") {
-        let out_path = Path::new(json_out);
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let merged = merge_json_warnings(scan.to_json(), &compile_warnings)?;
-        std::fs::write(out_path, merged + "\n").map_err(|e| format!("{json_out}: {e}"))?;
-        println!("wrote {json_out}");
-    }
-
-    if let Some(plot_out) = args.get("--plot") {
+    save_workspace_json(args, scan.to_json(), &warnings)?;
+    if let Some(out) = args.get("--plot") {
+        #[cfg(not(feature = "plots"))]
+        return no_plots("envelope-scan --plot");
         #[cfg(feature = "plots")]
         {
-            let popts = hep_combine::plots::EnvelopePlotOptions::default();
-            hep_combine::plots::plot_envelope_scan(&scan, Path::new(plot_out), &popts)?;
-            println!("wrote {plot_out}");
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            let _ = plot_out;
-            return Err(
-                "envelope-scan --plot: hep-combine was built without the plots feature".into(),
-            );
+            plots::plot_envelope_scan(&scan, Path::new(out), &Default::default())?;
+            println!("wrote {out}");
         }
     }
     Ok(0)
@@ -4891,11 +4020,8 @@ fn envelope_scan_cmd(args: &Args) -> Result<u8, String> {
 /// Parse `--truth LIST` entries into discrete combinations (`Vec<Vec<usize>>`).
 /// Supports candidate indices (`0,1`), candidate names (`bkg_exp,bkg_pow`), and multi-slot
 /// colon/slash-separated tuples (`0:1,1:0` or `bkg_exp/bkg_pow`).
-fn parse_truth_combos(
-    dm: &hep_combine::discrete::DiscreteModel,
-    raw_items: &[&str],
-) -> Result<Vec<Vec<usize>>, String> {
-    let tokens = split_csv_options(raw_items)?;
+fn parse_truth_combos(dm: &DiscreteModel, args: &Args) -> Result<Vec<Vec<usize>>, String> {
+    let tokens = args.list("--truth")?;
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
@@ -4903,146 +4029,95 @@ fn parse_truth_combos(
     if n_slots == 0 {
         return Err("--truth: workspace contains no RooMultiPdf discrete slots".into());
     }
-    let resolve_slot = |s_idx: usize, tok: &str| -> Result<usize, String> {
-        let slot = &dm.slots[s_idx];
-        if let Ok(idx) = tok.parse::<usize>() {
-            if idx < slot.candidates.len() {
-                return Ok(idx);
-            }
-            return Err(format!(
-                "--truth: index {idx} out of range for '{}' (0..{})",
+    let resolve_slot = |slot: &discrete::DiscreteSlot, token: &str| -> Result<usize, String> {
+        let candidates = &slot.candidates;
+        match token.parse::<usize>() {
+            Ok(index) if index < candidates.len() => Ok(index),
+            Ok(index) => Err(format!(
+                "--truth: index {index} out of range for '{}' (0..{})",
                 slot.index_name,
-                slot.candidates.len()
+                candidates.len()
+            )),
+            Err(_) => candidates
+                .iter()
+                .position(|c| c.name == token)
+                .ok_or_else(|| {
+                    let numbered = candidates.iter().enumerate();
+                    let available: Vec<String> =
+                        numbered.map(|(i, c)| format!("{i}:{}", c.name)).collect();
+                    format!(
+                        "--truth: unknown candidate '{token}' for '{}' (available: {})",
+                        slot.index_name,
+                        available.join(", ")
+                    )
+                }),
+        }
+    };
+
+    let mut combos = Vec::with_capacity(tokens.len());
+    for token in &tokens {
+        let parts: Vec<&str> = if n_slots == 1 {
+            vec![token]
+        } else {
+            let separator = if token.contains(':') { ':' } else { '/' };
+            token.split(separator).map(str::trim).collect()
+        };
+        if parts.len() != n_slots {
+            return Err(format!(
+                "--truth '{token}': expected {n_slots} slot entries separated by ':' or '/'"
             ));
         }
-        slot.candidates
+        let combo = dm
+            .slots
             .iter()
-            .position(|c| c.name == tok)
-            .ok_or_else(|| {
-                let avail: Vec<String> = slot
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| format!("{i}:{}", c.name))
-                    .collect();
-                format!(
-                    "--truth: unknown candidate '{tok}' for '{}' (available: {})",
-                    slot.index_name,
-                    avail.join(", ")
-                )
-            })
-    };
-
-    let mut out = Vec::with_capacity(tokens.len());
-    for tok in tokens {
-        let combo = if n_slots == 1 {
-            vec![resolve_slot(0, &tok)?]
-        } else {
-            let sep = if tok.contains(':') { ':' } else { '/' };
-            let parts: Vec<&str> = tok.split(sep).map(str::trim).collect();
-            if parts.len() != n_slots {
-                return Err(format!(
-                    "--truth '{tok}': expected {n_slots} slot entries separated by ':' or '/'"
-                ));
-            }
-            parts
-                .iter()
-                .enumerate()
-                .map(|(s, p)| resolve_slot(s, p))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        if !out.contains(&combo) {
-            out.push(combo);
+            .zip(parts)
+            .map(|(slot, part)| resolve_slot(slot, part))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !combos.contains(&combo) {
+            combos.push(combo);
         }
     }
-    Ok(out)
+    Ok(combos)
 }
 
-/// `hep-combine bias-study <FILE> [--ws NAME] [--data NAME] [--poi NAME] [--toys N] [--inject 0,1] [--truth LIST] [--fit-fixed] [--fix p=v] [--strategy auto|exhaustive|coord|bnb] [--seed S] [--threshold 0.14] [--mass M] [--json OUT] [--plot OUT]`
 fn bias_study_cmd(args: &Args) -> Result<u8, String> {
-    let path = Path::new(args.card());
-    let mass_opt = match args.get("--mass") {
-        Some(_) => Some(args.number("--mass", 125.0f64)?),
-        None => None,
-    };
-    let compile_opts = hep_combine::workspace::CompileOptions {
-        pdf_name: None,
-        data_name: args.get("--data").map(String::from),
-        pois: args.get("--poi").map(|p| vec![p.to_string()]),
-        mass: mass_opt,
-        apply_snapshot: None,
-    };
-    let mut compiled = hep_combine::workspace::load_and_compile(
-        path,
-        args.get("--ws"),
-        &compile_opts,
-        &hep_combine::print,
-    )?;
-    let compile_warnings = collect_and_surface_compile_warnings(&compiled);
-    hep_combine::combine_cli::ensure_primary_poi(&mut compiled.model);
-    let mut dm = hep_combine::discrete::DiscreteModel::from_compiled(&compiled)?;
-
-    // Apply optional `--fix` (locking discrete indices or marking continuous params constant).
-    let fixed_cont = parse_wave3_fixes(&mut dm, &args.all("--fix"))?;
-    for (name, val) in fixed_cont {
+    let pois = args.get("--poi").map(|p| vec![p.to_string()]);
+    let (mut dm, warnings) = load_workspace(args.card(), args, pois)?;
+    for (name, value) in apply_discrete_fixes(&mut dm, args)? {
         if let Some(idx) = dm.base.index(&name) {
-            dm.base.initial[idx] = val;
+            dm.base.initial[idx] = value;
             if !dm.base.constant.contains(&idx) {
                 dm.base.constant.push(idx);
             }
         }
     }
 
-    let n_toys: usize = args.number("--toys", 200usize)?;
+    let n_toys: usize = args.number("--toys", 200)?;
     if n_toys == 0 {
         return Err("bias-study: --toys must be >= 1".into());
     }
-    let injected_signals = match args.get("--inject") {
-        Some(raw) => parse_csv_f64("--inject", raw)?,
-        None => vec![0.0, 1.0],
-    };
-    let truth_combos = parse_truth_combos(&dm, &args.all("--truth"))?;
-    let strategy = parse_envelope_strategy(args.get("--strategy").unwrap_or("auto"))?;
-    let seed: u64 = args.number("--seed", 42u64)?;
-    let pull_threshold: f64 = args.number("--threshold", 0.14f64)?;
-
-    let cfg = hep_combine::discrete::BiasStudyConfig::default()
-        .with_truth_combos(truth_combos)
+    let injected_signals = args.numbers("--inject")?.unwrap_or(vec![0.0, 1.0]);
+    let config = discrete::BiasStudyConfig::default()
+        .with_truth_combos(parse_truth_combos(&dm, args)?)
         .with_fit_fixed_combos(args.flag("--fit-fixed"))
         .with_injected_signals(injected_signals)
         .with_n_toys(n_toys)
-        .with_seed(seed)
-        .with_strategy(strategy)
-        .with_pull_threshold(pull_threshold);
-    let result = hep_combine::discrete::run_bias_study(&dm, &cfg, &hep_combine::print)?;
+        .with_strategy(envelope_strategy(args)?)
+        .with_seed(args.number("--seed", 42)?)
+        .with_pull_threshold(args.number("--threshold", 0.14)?);
+    let result = discrete::run_bias_study(&dm, &config, &print)?;
     println!("\n{}", result.summary_table());
 
-    if let Some(json_out) = args.get("--json") {
-        let out_path = Path::new(json_out);
-        if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-        }
-        let merged = merge_json_warnings(result.to_json(), &compile_warnings)?;
-        std::fs::write(out_path, merged + "\n").map_err(|e| format!("{json_out}: {e}"))?;
-        println!("wrote {json_out}");
-    }
-
-    if let Some(plot_out) = args.get("--plot") {
+    save_workspace_json(args, result.to_json(), &warnings)?;
+    if let Some(out) = args.get("--plot") {
+        #[cfg(not(feature = "plots"))]
+        return no_plots("bias-study --plot");
         #[cfg(feature = "plots")]
         {
-            let popts = hep_combine::plots::BiasPlotOptions::default();
-            hep_combine::plots::plot_bias_study(&result, Path::new(plot_out), &popts)?;
-            println!("wrote {plot_out}");
-        }
-        #[cfg(not(feature = "plots"))]
-        {
-            let _ = plot_out;
-            return Err(
-                "bias-study --plot: hep-combine was built without the plots feature".into(),
-            );
+            plots::plot_bias_study(&result, Path::new(out), &Default::default())?;
+            println!("wrote {out}");
         }
     }
-
     Ok(0)
 }
 
@@ -5050,25 +4125,9 @@ fn bias_study_cmd(args: &Args) -> Result<u8, String> {
 // Wave 4 Flagship Native Commands (G3.02-G3.07, G4.01-G4.05)
 // ============================================================================
 
-/// Ensure parent directories exist and write a pretty JSON payload.
-fn write_json_with_dirs(path: &Path, value: &Value) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    write_json(path, value)
-}
-
-/// Ensure parent directories exist and write raw UTF-8 text.
-fn write_text_with_dirs(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    }
-    std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
-}
-
 /// Lexically normalize a path (removing `.` and collapsing `a/..` segments without touching disk).
-fn normalize_rel_path(path: &Path) -> std::path::PathBuf {
-    use std::path::{Component, PathBuf};
+fn normalize_rel_path(path: &Path) -> PathBuf {
+    use std::path::Component;
     let mut stack: Vec<Component<'_>> = Vec::new();
     for comp in path.components() {
         match comp {
@@ -5091,222 +4150,108 @@ fn normalize_rel_path(path: &Path) -> std::path::PathBuf {
 }
 
 /// Compute a relative path from `base_dir` to `target` without requiring either path to exist on disk.
-fn relative_path_to(target: &Path, base_dir: &Path) -> std::path::PathBuf {
-    use std::path::{Component, PathBuf};
-    let (t_abs, b_abs) = match (target.is_absolute(), base_dir.is_absolute()) {
-        (true, true) | (false, false) => (normalize_rel_path(target), normalize_rel_path(base_dir)),
-        (true, false) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            (
-                normalize_rel_path(target),
-                normalize_rel_path(&cwd.join(base_dir)),
-            )
-        }
-        (false, true) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            (
-                normalize_rel_path(&cwd.join(target)),
-                normalize_rel_path(base_dir),
-            )
-        }
-    };
-    let t_comps: Vec<Component<'_>> = t_abs.components().collect();
-    let b_comps: Vec<Component<'_>> = b_abs.components().collect();
-    if t_comps.first() != b_comps.first()
-        && matches!(
-            t_comps.first(),
-            Some(Component::RootDir | Component::Prefix(_))
-        )
-    {
-        return t_abs;
-    }
-    let mut common = 0;
-    while common < t_comps.len() && common < b_comps.len() && t_comps[common] == b_comps[common] {
-        common += 1;
-    }
-    let mut rel = PathBuf::new();
-    for comp in &b_comps[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            rel.push("..");
-        } else if matches!(comp, Component::ParentDir) {
-            return t_abs;
-        }
-    }
-    for comp in &t_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
-    if rel.as_os_str().is_empty() {
-        PathBuf::from(".")
+fn relative_path_to(target: &Path, base_dir: &Path) -> PathBuf {
+    use std::path::Component;
+    let (target, base) = if target.is_absolute() == base_dir.is_absolute() {
+        (normalize_rel_path(target), normalize_rel_path(base_dir))
     } else {
-        rel
+        // (joining an absolute path gives that path)
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        (
+            normalize_rel_path(&cwd.join(target)),
+            normalize_rel_path(&cwd.join(base_dir)),
+        )
+    };
+    let target_parts: Vec<Component<'_>> = target.components().collect();
+    let base_parts: Vec<Component<'_>> = base.components().collect();
+    let shared = target_parts
+        .iter()
+        .zip(&base_parts)
+        .take_while(|(t, b)| t == b)
+        .count();
+    let other_root = matches!(
+        target_parts.first(),
+        Some(Component::RootDir | Component::Prefix(_))
+    );
+    if shared == 0 && other_root {
+        return target;
     }
+    let mut relative = PathBuf::new();
+    for part in &base_parts[shared..] {
+        match part {
+            Component::Normal(_) => relative.push(".."),
+            Component::ParentDir => return target,
+            _ => {}
+        }
+    }
+    relative.extend(&target_parts[shared..]);
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative
+}
+
+/// The path as text, with `/` between its parts.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// Rebase relative `shapes` file paths in `card` from `card.path`'s directory to `out_file`'s directory (`EXT-34`).
-fn rebase_datacard_shapes_for_out(card: &mut hep_combine::Datacard, out_file: &Path) {
-    let out_dir = out_file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let card_dir = Path::new(&card.path)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
+fn rebase_datacard_shapes_for_out(card: &mut Datacard, out_file: &str) {
+    let card_dir = Path::new(&card.path).parent().unwrap_or(Path::new(""));
     for s in &mut card.shapes {
-        if s.file == "FAKE" || Path::new(&s.file).is_absolute() {
-            continue;
+        if s.file != "FAKE" && !Path::new(&s.file).is_absolute() {
+            let from_cwd = normalize_rel_path(&card_dir.join(&s.file));
+            s.file = slashed(&relative_path_to(&from_cwd, directory_of(out_file)));
         }
-        let joined = if card_dir.as_os_str().is_empty() || card_dir == Path::new(".") {
-            normalize_rel_path(Path::new(&s.file))
-        } else {
-            normalize_rel_path(&card_dir.join(&s.file))
-        };
-        s.file = relative_path_to(&joined, out_dir)
-            .to_string_lossy()
-            .replace('\\', "/");
-    }
-}
-
-/// Detect binned JSON (`pyhf` or HS3 `v0.2`) and refuse invalid `.json`/`.hs3` files directly
-/// rather than letting them fall through to the text datacard parser (`EXT-37`).
-fn detect_or_error_binned_json(
-    p: &Path,
-) -> Result<Option<hep_combine::combine_cli::BinnedJsonKind>, String> {
-    if let Some(kind) = hep_combine::combine_cli::detect_binned_json(p) {
-        return Ok(Some(kind));
-    }
-    let s = p.to_string_lossy();
-    let is_json_ext = !s.ends_with(".snapshot.json")
-        && p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "hs3"));
-    if !is_json_ext {
-        return Ok(None);
-    }
-    let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let val: Value =
-        serde_json::from_str(&text).map_err(|e| format!("{}: invalid JSON: {e}", p.display()))?;
-    if !val.is_object() {
-        return Err(format!(
-            "{}: expected top-level JSON object for pyhf or HS3 v0.2 workspace",
-            p.display()
-        ));
-    }
-    Err(format!(
-        "{}: unrecognized JSON workspace (expected pyhf v1.0.0 with 'channels'+'observations' or binned HS3 v0.2 with 'distributions')",
-        p.display()
-    ))
-}
-
-/// Load a binned [`hep_combine::Model`] and any opened ROOT shape files from a datacard `.txt`,
-/// `pyhf` JSON (printing pyhf import warnings to stderr), or binned HS3 `v0.2` JSON (`CLI-15`, `PHYS-13`).
-fn load_binned_model_with_shape_files(
-    path: &str,
-    mass: &str,
-    log: &dyn Fn(&str),
-) -> Result<(hep_combine::Model, Vec<PathBuf>), String> {
-    let p = Path::new(path);
-    match detect_or_error_binned_json(p)? {
-        Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&text)?;
-            for w in &warns {
-                eprintln!("warning: {w}");
-            }
-            Ok((m, Vec::new()))
-        }
-        Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
-            let text = std::fs::read_to_string(p).map_err(|e| format!("{path}: {e}"))?;
-            Ok((
-                hep_combine::hs3::import_model_from_hs3_json(&text)?,
-                Vec::new(),
-            ))
-        }
-        None => {
-            let (_, m, shape_files) = load_datacard_with_shape_files(path, mass, log)?;
-            Ok((m, shape_files))
-        }
-    }
-}
-
-/// Load a binned [`hep_combine::Model`] from a datacard `.txt`, `pyhf` JSON, or binned HS3 `v0.2` JSON.
-fn load_binned_model(
-    path: &str,
-    mass: &str,
-    log: &dyn Fn(&str),
-) -> Result<hep_combine::Model, String> {
-    load_binned_model_with_shape_files(path, mass, log).map(|(m, _)| m)
-}
-
-/// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
-fn parse_native_gof_algo(raw: &str) -> Result<hep_combine::gof_extra::GofAlgorithm, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ks" | "kolmogorov" | "kolmogorovsmirnov" | "kolmogorov-smirnov" | "kolmogorov_smirnov" => {
-            Ok(hep_combine::gof_extra::GofAlgorithm::KolmogorovSmirnov)
-        }
-        "ad" | "anderson" | "andersondarling" | "anderson-darling" | "anderson_darling" => {
-            Ok(hep_combine::gof_extra::GofAlgorithm::AndersonDarling)
-        }
-        other => Err(format!(
-            "gof --algo '{other}': expected saturated, ks, or ad"
-        )),
     }
 }
 
 /// Parse nuisance group definitions from a TOML file (`[[group]]` array, `[groups]` table,
 /// or top-level `name = [patterns...]`), expanding glob patterns against `model.names` and
 /// Barlow–Beeston-lite `prop_bin*` parameter names, and merge into `model.groups`.
-fn load_nuisance_groups_toml(path: &str, model: &mut hep_combine::Model) -> Result<(), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let table: toml::Table = text.parse().map_err(|e| format!("{path}: {e}"))?;
+fn load_nuisance_groups_toml(path: &str, model: &mut Model) -> Result<(), String> {
+    let table: toml::Table = read_text(path)?
+        .parse()
+        .map_err(|e| format!("{path}: {e}"))?;
 
-    let mut all_candidates: Vec<String> = model.names.clone();
-    for b in 0..model.bins.len() {
-        if model.bb[b] {
-            if let Some(bb_name) = model.bb_names.get(b) {
-                if !bb_name.is_empty() && !all_candidates.contains(bb_name) {
-                    all_candidates.push(bb_name.clone());
-                }
-            }
-        }
-    }
-    for fc in &model.formula_constraints {
-        if !fc.name.is_empty() && !all_candidates.contains(&fc.name) {
-            all_candidates.push(fc.name.clone());
+    let mut candidates: Vec<String> = model.names.clone();
+    let bb_names = (0..model.bins.len())
+        .filter(|&b| model.bb[b])
+        .filter_map(|b| model.bb_names.get(b));
+    let formula_names = model.formula_constraints.iter().map(|fc| &fc.name);
+    for name in bb_names.chain(formula_names) {
+        if !name.is_empty() && !candidates.contains(name) {
+            candidates.push(name.clone());
         }
     }
 
-    let expand = |gname: &str,
-                  patterns: &[String],
-                  excludes: &[String]|
-     -> Result<Vec<String>, String> {
-        let mut out = Vec::new();
-        for p in patterns {
-            let is_glob = p.contains('*') || p.contains('?');
+    let expand = |group: &str, patterns: &[String], excludes: &[String]| {
+        let mut members: Vec<String> = Vec::new();
+        for pattern in patterns {
             let mut matched_any = false;
-            for cand in &all_candidates {
-                if hep_combine::datacard::matches(p, cand) {
-                    matched_any = true;
-                    let exc = excludes
-                        .iter()
-                        .any(|e| hep_combine::datacard::matches(e, cand));
-                    if !exc && !out.contains(cand) {
-                        out.push(cand.clone());
-                    }
+            for name in candidates.iter().filter(|c| datacard::matches(pattern, c)) {
+                matched_any = true;
+                let excluded = excludes.iter().any(|e| datacard::matches(e, name));
+                if !excluded && !members.contains(name) {
+                    members.push(name.clone());
                 }
             }
             if !matched_any {
-                if !is_glob {
+                if !pattern.contains(['*', '?']) {
                     return Err(format!(
-                        "{path}: group '{gname}' references unknown parameter '{p}'"
+                        "{path}: group '{group}' references unknown parameter '{pattern}'"
                     ));
                 }
-                eprintln!("warning: {path}: group '{gname}' pattern '{p}' matched 0 parameters");
+                eprintln!(
+                    "warning: {path}: group '{group}' pattern '{pattern}' matched 0 parameters"
+                );
             }
         }
-        if out.is_empty() {
-            return Err(format!("{path}: group '{gname}' matched 0 parameters"));
+        if members.is_empty() {
+            return Err(format!("{path}: group '{group}' matched 0 parameters"));
         }
-        Ok(out)
+        Ok((group.to_string(), members))
     };
 
     let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
@@ -5316,127 +4261,92 @@ fn load_nuisance_groups_toml(path: &str, model: &mut hep_combine::Model) -> Resu
                 .get("name")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| format!("{path}: [[group]] entry missing 'name'"))?;
-            let read_arr = |keys: &[&str]| -> Vec<String> {
-                keys.iter()
-                    .find_map(|k| entry.get(*k))
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let include = read_arr(&["members", "nuisances", "params", "include"]);
-            let exclude = read_arr(&["exclude"]);
-            parsed.push((name.to_string(), expand(name, &include, &exclude)?));
+            let members = ["members", "nuisances", "params", "include"]
+                .iter()
+                .find_map(|key| entry.get(*key));
+            let excluded = toml_strings(entry.get("exclude"));
+            parsed.push(expand(name, &toml_strings(members), &excluded)?);
         }
     } else if let Some(sub) = table.get("groups").and_then(|v| v.as_table()) {
-        for (gname, val) in sub {
-            let arr = val
-                .as_array()
-                .ok_or_else(|| format!("{path}: groups.{gname} must be an array of strings"))?;
-            let patterns: Vec<String> = arr
-                .iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect();
-            parsed.push((gname.clone(), expand(gname, &patterns, &[])?));
+        for (name, members) in sub {
+            if !members.is_array() {
+                return Err(format!("{path}: groups.{name} must be an array of strings"));
+            }
+            parsed.push(expand(name, &toml_strings(Some(members)), &[])?);
         }
     } else {
-        for (gname, val) in &table {
-            if let Some(arr) = val.as_array() {
-                let patterns: Vec<String> = arr
-                    .iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect();
-                parsed.push((gname.clone(), expand(gname, &patterns, &[])?));
-            }
+        for (name, members) in table.iter().filter(|(_, v)| v.is_array()) {
+            parsed.push(expand(name, &toml_strings(Some(members)), &[])?);
         }
     }
 
-    for (gname, members) in parsed {
-        let groups = &mut model.structure_mut().groups;
-        if let Some(existing) = groups.iter_mut().find(|(n, _)| *n == gname) {
-            existing.1 = members;
-        } else {
-            groups.push((gname, members));
+    let groups = &mut model.structure_mut().groups;
+    for (name, members) in parsed {
+        match groups.iter_mut().find(|(n, _)| *n == name) {
+            Some(existing) => existing.1 = members,
+            None => groups.push((name, members)),
         }
     }
     Ok(())
 }
 
-/// `hep-combine krylov-fit <card> [--fix p=v] [--tol T] [--max-iter N] [--r-min X] [--r-max X] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json OUT]`
 fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    apply_native_poi_bounds(&mut model, args)?;
+    let mut model = load_binned_model(args)?;
+    apply_primary_poi_bounds(&mut model, args)?;
     let mut fixed = Vec::new();
     for item in args.all("--fix") {
-        let (n, v) = item
-            .split_once('=')
-            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
-        let v: f64 = v
-            .parse()
-            .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
-        fixed.push((n.to_string(), v));
+        let (name, raw) = split_fix(item)?;
+        fixed.push((name.to_string(), fix_value(name, raw)?));
     }
-    let tol: f64 = args.number("--tol", 1e-6f64)?;
-    let max_outer_iter: usize = args.number("--max-iter", 100usize)?;
-    let opts = hep_combine::krylov::KrylovOptions {
-        tolerance: tol,
-        max_outer_iter,
-        ..hep_combine::krylov::KrylovOptions::default()
+    let opts = krylov::KrylovOptions {
+        tolerance: args.number("--tol", 1e-6)?,
+        max_outer_iter: args.number("--max-iter", 100)?,
+        ..krylov::KrylovOptions::default()
     };
-    let res = hep_combine::krylov::fit_krylov(&model, &fixed, None, &opts, &hep_combine::print)?;
+    let res = krylov::fit_krylov(&model, &fixed, None, &opts, &print)?;
     println!(
         "\nKrylov TRON Newton-CG fit: {} (NLL = {}, EDM = {}, |g_proj| = {}, iters = {}, HVPs = {}, {:.3}s)",
-        if res.converged { "converged" } else { "not converged" },
-        hep_combine::pyfmt::g(res.nll, 8),
-        hep_combine::pyfmt::g(res.edm, 4),
-        hep_combine::pyfmt::g(res.grad_norm, 4),
+        converged_text(res.converged),
+        g(res.nll, 8),
+        g(res.edm, 4),
+        g(res.grad_norm, 4),
         res.outer_iters,
         res.total_hvps,
         res.seconds,
     );
+    let value_of = |name: &str| {
+        res.value(name)
+            .unwrap_or_else(|| model.index(name).map_or(f64::NAN, |k| res.point[k]))
+    };
     if !res.poi_errors.is_empty() {
         println!("POIs (matrix-free PCG errors):");
-        for (pname, err) in &res.poi_errors {
-            let val = res.value(pname).unwrap_or_else(|| {
-                model
-                    .names
-                    .iter()
-                    .position(|n| n == pname)
-                    .map_or(f64::NAN, |k| res.point[k])
-            });
-            println!("  {:24} {:+12.6} +/- {:.6}", pname, val, err);
+        for (name, err) in &res.poi_errors {
+            println!("  {name:24} {:+12.6} +/- {err:.6}", value_of(name));
         }
     }
     let show = res.names.len().min(30);
     if show > 0 {
         println!("Free parameters (showing {show} of {}):", res.names.len());
-        for i in 0..show {
-            println!("  {:32} {:+12.6}", res.names[i], res.values[i]);
+        for (name, value) in res.names.iter().zip(&res.values).take(show) {
+            println!("  {name:32} {value:+12.6}");
         }
     }
-    if let Some(json_out) = args.get("--json") {
-        let mut params_map = Map::new();
-        for (name, &val) in res.names.iter().zip(&res.values) {
-            params_map.insert(name.clone(), json!(val));
-        }
-        let mut poi_errs = Map::new();
-        for (name, err) in &res.poi_errors {
-            let val = res.value(name).unwrap_or_else(|| {
-                model
-                    .names
-                    .iter()
-                    .position(|n| n == name)
-                    .map_or(f64::NAN, |k| res.point[k])
-            });
-            poi_errs.insert(name.clone(), json!({"value": val, "error": *err}));
-        }
-        let fixed_map: Map<String, Value> =
-            fixed.iter().map(|(n, v)| (n.clone(), json!(v))).collect();
-        let payload = json!({
+    args.save_json_with_dirs(|| {
+        let parameters: Map<String, Value> = res
+            .names
+            .iter()
+            .zip(&res.values)
+            .map(|(name, value)| (name.clone(), json!(value)))
+            .collect();
+        let pois: Map<String, Value> = res
+            .poi_errors
+            .iter()
+            .map(|(name, error)| {
+                let fitted = json!({"value": value_of(name), "error": error});
+                (name.clone(), fitted)
+            })
+            .collect();
+        json!({
             "card": args.card(),
             "converged": res.converged,
             "message": res.message,
@@ -5446,118 +4356,78 @@ fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
             "outer_iters": res.outer_iters,
             "total_hvps": res.total_hvps,
             "seconds": res.seconds,
-            "fixed": fixed_map,
+            "fixed": fixed_json(&fixed),
             "at_bound": res.at_bound,
-            "pois": poi_errs,
-            "parameters": params_map,
-        });
-        write_json_with_dirs(Path::new(json_out), &payload)?;
-        println!("wrote {json_out}");
-    }
+            "pois": pois,
+            "parameters": parameters,
+        })
+    })?;
     Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }
 
-/// `hep-combine global-impacts <card> [--poi NAME] [--groups groups.toml] [--r-min X] [--r-max X] [--abcd-spec FILE] [--unfold-pois LIST] [--mask SPEC] [--krylov] [--mass M] [--json OUT]`
+fn converged_text(converged: bool) -> &'static str {
+    if converged {
+        "converged"
+    } else {
+        "not converged"
+    }
+}
+
 fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
+    let mut model = load_binned_model(args)?;
     if let Some(groups_file) = args.get("--groups") {
         load_nuisance_groups_toml(groups_file, &mut model)?;
     }
-    let poi = args
-        .get("--poi")
-        .map(String::from)
-        .unwrap_or_else(|| model.poi.clone());
+    let poi = args.get("--poi").unwrap_or(&model.poi).to_string();
     // Apply optional `--r-min` / `--r-max` bounds onto the requested POI (`EXT-24`).
-    let r_min = match args.get("--r-min") {
-        Some(_) => Some(args.number("--r-min", 0.0f64)?),
-        None => None,
-    };
-    let r_max = match args.get("--r-max") {
-        Some(_) => Some(args.number("--r-max", f64::INFINITY)?),
-        None => None,
-    };
+    let r_min: Option<f64> = args.optional_number("--r-min")?;
+    let r_max: Option<f64> = args.optional_number("--r-max")?;
     if r_min.is_some() || r_max.is_some() {
-        let poi_idx = model
-            .names
-            .iter()
-            .position(|n| n == &poi)
+        let index = model
+            .index(&poi)
             .ok_or_else(|| format!("global-impacts: unknown POI '{poi}'"))?;
-        let lo = r_min.unwrap_or(model.bounds[poi_idx].0);
-        let hi = r_max.unwrap_or(model.bounds[poi_idx].1);
-        if lo.is_nan() || hi.is_nan() || lo > hi {
-            return Err(format!("global-impacts: invalid POI bounds [{lo}, {hi}]"));
-        }
-        model.bounds[poi_idx] = (lo, hi);
-        model.initial[poi_idx] = model.initial[poi_idx].clamp(lo, hi);
+        apply_poi_bounds(
+            args,
+            "global-impacts: ",
+            &mut model.bounds,
+            &mut model.initial,
+            index,
+        )?;
     }
     let has_masked = model.channel_mask.iter().any(|&m| m);
 
-    let (impacts, masked_prop, poi_at_bound) = if args.flag("--krylov") {
-        let kfit = hep_combine::krylov::fit_krylov(
-            &model,
-            &[],
-            None,
-            &hep_combine::krylov::KrylovOptions::default(),
-            &hep_combine::print,
-        )?;
-        if !kfit.converged || !kfit.nll.is_finite() {
-            return Err(format!(
-                "global-impacts: Krylov fit did not converge ({})",
-                kfit.message
-            ));
+    let failed = |fit: &str, message: &str| {
+        Err(format!(
+            "global-impacts: {fit} did not converge ({message})"
+        ))
+    };
+    let (impacts, free, at_bound, point, covariance) = if args.flag("--krylov") {
+        let opts = krylov::KrylovOptions::default();
+        let fit = krylov::fit_krylov(&model, &[], None, &opts, &print)?;
+        if !fit.converged || !fit.nll.is_finite() {
+            return failed("Krylov fit", &fit.message);
         }
-        let imp = hep_combine::global_impacts::global_observable_impacts_from_krylov(
-            &model, &kfit, &poi,
-        )?;
-        let mp = if has_masked {
-            let fixed: Vec<usize> = (0..model.names.len())
-                .filter(|&k| {
-                    !kfit.names.contains(&model.names[k]) || kfit.at_bound.contains(&model.names[k])
-                })
-                .collect();
-            hep_combine::global_impacts::propagate_all_masked_channels(
-                &model,
-                &kfit.point,
-                &fixed,
-                None,
-            )
-            .ok()
-        } else {
-            None
-        };
-        let at_b = kfit.at_bound.contains(&poi);
-        (imp, mp, at_b)
+        let impacts = global_impacts::global_observable_impacts_from_krylov(&model, &fit, &poi)?;
+        (impacts, fit.names, fit.at_bound, fit.point, None)
     } else {
-        let fres = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
-        if !fres.converged || !fres.nll.is_finite() {
-            return Err(format!(
-                "global-impacts: fit did not converge ({})",
-                fres.message
-            ));
+        let fit = hep_combine::fit(&model, &[], None, &print)?;
+        if !fit.converged || !fit.nll.is_finite() {
+            return failed("fit", &fit.message);
         }
-        let imp =
-            hep_combine::global_impacts::global_observable_impacts_from_fit(&model, &fres, &poi)?;
-        let mp = if has_masked {
-            let fixed: Vec<usize> = (0..model.names.len())
-                .filter(|&k| {
-                    !fres.names.contains(&model.names[k]) || fres.at_bound.contains(&model.names[k])
-                })
-                .collect();
-            let cov = hep_combine::diagnostics::full_covariance(&model, &fres);
-            let cov_opt = cov.iter().all(|v| v.is_finite()).then_some(&cov);
-            hep_combine::global_impacts::propagate_all_masked_channels(
-                &model,
-                &fres.point,
-                &fixed,
-                cov_opt,
-            )
+        let impacts = global_impacts::global_observable_impacts_from_fit(&model, &fit, &poi)?;
+        let covariance = has_masked
+            .then(|| diagnostics::full_covariance(&model, &fit))
+            .filter(|covariance| all_finite(covariance));
+        (impacts, fit.names, fit.at_bound, fit.point, covariance)
+    };
+    let masked = if has_masked {
+        let held: Vec<usize> = (0..model.names.len())
+            .filter(|&k| !free.contains(&model.names[k]) || at_bound.contains(&model.names[k]))
+            .collect();
+        global_impacts::propagate_all_masked_channels(&model, &point, &held, covariance.as_ref())
             .ok()
-        } else {
-            None
-        };
-        let at_b = fres.at_bound.contains(&poi);
-        (imp, mp, at_b)
+    } else {
+        None
     };
 
     if !impacts.poi_error.is_finite() || impacts.poi_error <= 0.0 {
@@ -5566,91 +4436,73 @@ fn global_impacts_cmd(args: &Args) -> Result<u8, String> {
             impacts.poi_value, impacts.poi_error
         ));
     }
-    if poi_at_bound {
+    if at_bound.contains(&poi) {
         eprintln!(
             "warning: global-impacts: POI '{poi}' best fit ({}) sits on an active bound; pass --r-min / --r-max for an unconstrained fit",
-            hep_combine::pyfmt::g(impacts.poi_value, 6)
+            g(impacts.poi_value, 6)
         );
     }
 
     println!("\n{}", impacts.summary_table(Some(30)));
-    if let Some(mp) = &masked_prop {
+    if let Some(masked) = &masked {
         println!(
             "Propagated {} masked-channel observables.",
-            mp.observables.len()
+            masked.observables.len()
         );
     }
-    if let Some(json_out) = args.get("--json") {
+    args.save_json_with_dirs(|| {
         let mut payload = impacts.to_json();
-        if let (Some(obj), Some(mp)) = (payload.as_object_mut(), &masked_prop) {
-            obj.insert("masked_channels".into(), mp.to_json());
+        if let Some(masked) = &masked {
+            payload["masked_channels"] = masked.to_json();
         }
-        write_json_with_dirs(Path::new(json_out), &payload)?;
-        println!("wrote {json_out}");
-    }
+        payload
+    })?;
     Ok(0)
 }
 
-/// `hep-combine hs3 <input> [--to-hs3 OUT] [--to-pyhf OUT] [--patch FILE] [--name NAME] [--fit] [--limits] [--mass M] [--json OUT]`
+/// A pyhf workspace with `--patch` applied: a JSON patch, or the patch `name` of a patch set.
+fn patched_pyhf(workspace: String, args: &Args, name: Option<&str>) -> Result<String, String> {
+    let Some(file) = args.get("--patch") else {
+        return Ok(workspace);
+    };
+    let patch = std::fs::read_to_string(file).map_err(|e| format!("--patch {file}: {e}"))?;
+    let value: Value =
+        serde_json::from_str(&patch).map_err(|e| format!("--patch {file}: invalid JSON: {e}"))?;
+    let is_patchset = value.get("patches").is_some_and(Value::is_array);
+    Ok(match name {
+        Some(name) if is_patchset => hs3::apply_pyhf_patchset(&workspace, &patch, name)?,
+        _ => hs3::apply_pyhf_patch(&workspace, &patch)?,
+    })
+}
+
 fn hs3_cmd(args: &Args) -> Result<u8, String> {
     let input = args.card();
-    let input_path = Path::new(input);
-    let detected = detect_or_error_binned_json(input_path)?;
-    let patch_file = args.get("--patch");
-    let explicit_name = args.get("--name");
-
-    let (source_kind, model, pyhf_import_warnings) = match detected {
-        Some(hep_combine::combine_cli::BinnedJsonKind::Pyhf) => {
-            let base_json =
-                std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
-            let effective_json = if let Some(pf) = patch_file {
-                let patch_text =
-                    std::fs::read_to_string(pf).map_err(|e| format!("--patch {pf}: {e}"))?;
-                let patch_val: Value = serde_json::from_str(&patch_text)
-                    .map_err(|e| format!("--patch {pf}: invalid JSON: {e}"))?;
-                let is_patchset = patch_val.get("patches").and_then(Value::as_array).is_some();
-                if is_patchset {
-                    if let Some(patch_name) = explicit_name {
-                        hep_combine::hs3::apply_pyhf_patchset(&base_json, &patch_text, patch_name)?
-                    } else {
-                        hep_combine::hs3::apply_pyhf_patch(&base_json, &patch_text)?
-                    }
-                } else {
-                    hep_combine::hs3::apply_pyhf_patch(&base_json, &patch_text)?
-                }
-            } else {
-                base_json
-            };
-            let (m, warns) = hep_combine::hs3::import_pyhf_json_with_warnings(&effective_json)?;
-            for w in &warns {
-                eprintln!("warning: {w}");
+    let name = args.get("--name");
+    let kind = detect_or_error_binned_json(input)?;
+    if kind != Some(BinnedJsonKind::Pyhf) && args.get("--patch").is_some() {
+        return Err("hs3: --patch requires a pyhf JSON workspace input".into());
+    }
+    let (source_kind, model, mut pyhf_warnings) = match kind {
+        Some(kind) => {
+            let mut text = read_text(input)?;
+            let mut source_kind = "hs3";
+            if kind == BinnedJsonKind::Pyhf {
+                source_kind = "pyhf";
+                text = patched_pyhf(text, args, name)?;
             }
-            ("pyhf", m, warns)
-        }
-        Some(hep_combine::combine_cli::BinnedJsonKind::BinnedHs3) => {
-            if patch_file.is_some() {
-                return Err("hs3: --patch requires a pyhf JSON workspace input".into());
-            }
-            let text = std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
-            (
-                "hs3",
-                hep_combine::hs3::import_model_from_hs3_json(&text)?,
-                Vec::new(),
-            )
+            let (model, warnings) = import_binned_json(kind, &text)?;
+            (source_kind, model, warnings)
         }
         None => {
-            if patch_file.is_some() {
-                return Err("hs3: --patch requires a pyhf JSON workspace input".into());
-            }
-            let (_, m) = hep_combine::load(input, args.mass(), &hep_combine::print)?;
-            ("datacard", m, Vec::new())
+            let (_, model) = hep_combine::load(input, args.mass(), &print)?;
+            ("datacard", model, Vec::new())
         }
     };
 
-    let mut channels: Vec<&str> = Vec::new();
+    let mut channels: Vec<&String> = Vec::new();
     for ch in &model.channel_of {
-        if !channels.contains(&ch.as_str()) {
-            channels.push(ch.as_str());
+        if !channels.contains(&ch) {
+            channels.push(ch);
         }
     }
     println!(
@@ -5662,380 +4514,264 @@ fn hs3_cmd(args: &Args) -> Result<u8, String> {
         model.poi
     );
 
-    if let Some(hs3_out) = args.get("--to-hs3") {
-        let model_name = explicit_name.map(String::from).unwrap_or_else(|| {
-            input_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "model".into())
-        });
-        let hs3_json = hep_combine::hs3::export_model_to_hs3_json(&model, &model_name)?;
-        write_text_with_dirs(Path::new(hs3_out), &(hs3_json + "\n"))?;
-        println!("wrote {hs3_out}");
+    if let Some(out) = args.get("--to-hs3") {
+        let model_name = name.map_or_else(|| file_stem(input), String::from);
+        let exported = hs3::export_model_to_hs3_json(&model, &model_name)?;
+        save_text_with_dirs(out, &(exported + "\n"))?;
     }
-    let mut pyhf_warnings: Vec<String> = pyhf_import_warnings;
-    if let Some(pyhf_out) = args.get("--to-pyhf") {
-        let exported = hep_combine::hs3::export_pyhf_json_with_warnings(&model)?;
-        for w in &exported.warnings {
-            eprintln!("warning: {w}");
-            if !pyhf_warnings.contains(w) {
-                pyhf_warnings.push(w.clone());
+    if let Some(out) = args.get("--to-pyhf") {
+        let exported = hs3::export_pyhf_json_with_warnings(&model)?;
+        print_warnings(&exported.warnings);
+        for w in exported.warnings {
+            if !pyhf_warnings.contains(&w) {
+                pyhf_warnings.push(w);
             }
         }
-        write_text_with_dirs(Path::new(pyhf_out), &(exported.json + "\n"))?;
-        println!("wrote {pyhf_out}");
+        save_text_with_dirs(out, &(exported.json + "\n"))?;
     }
 
+    let mut payload = json!({
+        "source_kind": source_kind,
+        "input": input,
+        "poi": model.poi,
+        "n_channels": channels.len(),
+        "n_bins": model.bins.len(),
+        "n_params": model.names.len(),
+    });
+    if !pyhf_warnings.is_empty() {
+        payload["pyhf_warnings"] = json!(pyhf_warnings);
+        payload["warnings"] = json!(pyhf_warnings);
+    }
     let mut exit_code: u8 = 0;
-    let mut fit_json = None;
     if args.flag("--fit") {
-        let res = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
+        let res = hep_combine::fit(&model, &[], None, &print)?;
         let fit_ok = res.converged && res.nll.is_finite();
         if !fit_ok {
             exit_code = EXIT_FIT_FAILED;
         }
-        let poi_idx = model.primary_poi();
-        let poi_val = res.point[poi_idx];
-        let poi_err = res
-            .names
-            .iter()
-            .position(|n| n == &model.poi)
-            .map(|i| res.errors[i])
-            .unwrap_or(0.0);
+        let value = res.point[model.primary_poi()];
+        let error = fitted_error(&res, &model.poi).unwrap_or(0.0);
         println!(
             "\nFit ({}): {} = {} +/- {}, NLL = {}",
-            if fit_ok { "converged" } else { "not converged" },
+            converged_text(fit_ok),
             model.poi,
-            hep_combine::pyfmt::g(poi_val, 6),
-            hep_combine::pyfmt::g(poi_err, 5),
-            hep_combine::pyfmt::g(res.nll, 8),
+            g(value, 6),
+            g(error, 5),
+            g(res.nll, 8),
         );
-        fit_json = Some(json!({
+        payload["fit"] = json!({
             "converged": fit_ok,
             "nll": res.nll,
             "edm": res.edm,
             "poi": model.poi,
-            "poi_value": poi_val,
-            "poi_error": poi_err,
-        }));
+            "poi_value": value,
+            "poi_error": error,
+        });
     }
-
-    let mut limits_json = None;
     if args.flag("--limits") {
-        let lim = hep_combine::stats::limits(&model, 0.95, false, true, &hep_combine::print)?;
+        let limits = stats::limits(&model, 0.95, false, true, &print)?;
         println!("\nAsymptotic CLs limits (95% CL) on {}:", model.poi);
-        if let Some(obs) = lim.observed {
-            println!("  Observed      : {} < {:.4}", model.poi, obs);
-        }
-        for ((label, _), val) in hep_combine::stats::QUANTILES.iter().zip(&lim.expected) {
-            println!("  Expected {label:>5}: {} < {:.4}", model.poi, val);
-        }
-        limits_json = Some(lim.to_json());
+        print_limits(&limits, &model.poi);
+        payload["limits"] = limits.to_json();
     }
-
-    if let Some(json_out) = args.get("--json") {
-        let mut payload = Map::new();
-        payload.insert("source_kind".into(), json!(source_kind));
-        payload.insert("input".into(), json!(input));
-        payload.insert("poi".into(), json!(model.poi));
-        payload.insert("n_channels".into(), json!(channels.len()));
-        payload.insert("n_bins".into(), json!(model.bins.len()));
-        payload.insert("n_params".into(), json!(model.names.len()));
-        if !pyhf_warnings.is_empty() {
-            payload.insert("pyhf_warnings".into(), json!(pyhf_warnings));
-            payload.insert("warnings".into(), json!(pyhf_warnings));
-        }
-        if let Some(fj) = fit_json {
-            payload.insert("fit".into(), fj);
-        }
-        if let Some(lj) = limits_json {
-            payload.insert("limits".into(), lj);
-        }
-        write_json_with_dirs(Path::new(json_out), &Value::Object(payload))?;
-        println!("wrote {json_out}");
-    }
+    args.save_json_with_dirs(|| payload)?;
     Ok(exit_code)
 }
 
-/// `hep-combine simplified <input> [--toys N] [--seed S] [--mask SPEC] [--allow-clamp] [--json OUT] [--mode sl1|sl2] [--fit] [--limits] [--significance] [--mass M]`
+/// The observed limit, if there is one, and the expected ones, a line each.
+fn print_limits(limits: &stats::Limits, poi: &str) {
+    if let Some(observed) = limits.observed {
+        println!("  Observed      : {poi} < {observed:.4}");
+    }
+    for ((label, _), limit) in stats::QUANTILES.iter().zip(&limits.expected) {
+        println!("  Expected {label:>5}: {poi} < {limit:.4}");
+    }
+}
+
+/// The simplified likelihood of a model, and where its moments are from: the control regions' fit if `--mask`
+/// takes the signal regions out, else the model before a fit.
+fn extract_simplified(args: &Args) -> Result<(simplified::SimplifiedLikelihood, String), String> {
+    let mut model = BinnedInput::load(args.card(), args.mass())?.model;
+    let toys: usize = args.number("--toys", 2000)?;
+    let seed: u64 = args.number("--seed", 12345)?;
+    if args.get("--mask").is_none() {
+        // Pre-fit moments by default (NEVER double-count observed data — `EXT-22`).
+        let sl = simplified::extract_simplified_likelihood_prefit(&model, toys, seed)?;
+        return Ok((sl, "pre-fit".to_string()));
+    }
+    apply_masks(&mut model, args)?;
+    let mut masked_channels: Vec<&str> = Vec::new();
+    for (channel, &masked) in model.channel_of.iter().zip(&model.channel_mask) {
+        if masked && !masked_channels.contains(&channel.as_str()) {
+            masked_channels.push(channel);
+        }
+    }
+    if masked_channels.is_empty() {
+        return Err(
+            "simplified --mask: no signal-region channel was masked (cannot run post-fit extraction without masking signal regions, as it would double-count observed data)"
+                .into(),
+        );
+    }
+    if model.channel_mask.iter().all(|&masked| masked) {
+        return Err(
+            "simplified --mask: all channels are masked (no control regions remain to fit); omit --mask for pre-fit moments"
+                .into(),
+        );
+    }
+    let source = format!(
+        "control-region fit (masked SRs: {})",
+        masked_channels.join(", ")
+    );
+    let b_fit = hep_combine::fit(&model, &[(model.poi.clone(), 0.0)], None, &print)?;
+    let sl = simplified::extract_simplified_likelihood(&model, &b_fit, toys, seed)?;
+    Ok((sl, source))
+}
+
+/// `simplified --fit`, `--limits` and `--significance` of one likelihood (`SLv1` or `SLv2`): the results asked
+/// for, as JSON, and the exit code. `nuisances` is the place of r among the parameters.
+fn simplified_results(
+    args: &Args,
+    version: &str,
+    nuisances: usize,
+    fit: impl Fn() -> Result<FitResult, String>,
+    limits: impl Fn() -> Result<stats::Limits, String>,
+    significance: impl Fn() -> Result<stats::Significance, String>,
+) -> Result<(Map<String, Value>, u8), String> {
+    let mut results = Map::new();
+    let mut exit_code = 0;
+    if args.flag("--fit") {
+        let res = fit()?;
+        if !res.converged || !res.nll.is_finite() {
+            exit_code = EXIT_FIT_FAILED;
+        }
+        let r = res.point[nuisances];
+        let r_err = fitted_error(&res, "r").unwrap_or(0.0);
+        println!(
+            "{version} fit ({}): r = {} +/- {}, NLL = {}",
+            converged_text(res.converged),
+            g(r, 6),
+            g(r_err, 5),
+            g(res.nll, 8),
+        );
+        let fit = json!({
+            "converged": res.converged,
+            "r": r,
+            "r_err": r_err,
+            "nll": res.nll,
+            "edm": res.edm,
+        });
+        results.insert("fit".into(), fit);
+    }
+    if args.flag("--limits") {
+        let limits = limits()?;
+        println!("{version} asymptotic CLs limits (95% CL):");
+        print_limits(&limits, "r");
+        results.insert("limits".into(), limits.to_json());
+    }
+    if args.flag("--significance") {
+        let s = significance()?;
+        println!(
+            "{version} discovery significance: Z = {}, q0 = {}, p0 = {}",
+            g(s.significance, 6),
+            g(s.q0, 6),
+            g(s.pvalue, 6),
+        );
+        let significance = json!({
+            "significance": s.significance,
+            "q0": s.q0,
+            "pvalue": s.pvalue,
+            "best_r": s.best_r,
+        });
+        results.insert("significance".into(), significance);
+    }
+    Ok((results, exit_code))
+}
+
 fn simplified_cmd(args: &Args) -> Result<u8, String> {
     let input = args.card();
-    let input_path = Path::new(input);
-    let is_existing_sl = input_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        && hep_combine::combine_cli::detect_binned_json(input_path).is_none();
-
-    let (sl, moments_source) = if is_existing_sl {
-        if !args.all("--mask").is_empty() {
+    let is_simplified_json = has_extension(Path::new(input), &["json"])
+        && combine_cli::detect_binned_json(Path::new(input)).is_none();
+    let (sl, moments_source) = if is_simplified_json {
+        if args.get("--mask").is_some() {
             return Err(
                 "simplified: --mask cannot be used when loading a pre-extracted SL JSON".into(),
             );
         }
-        let text = std::fs::read_to_string(input_path).map_err(|e| format!("{input}: {e}"))?;
-        let sl = hep_combine::simplified::SimplifiedLikelihood::from_json(&text)?;
+        let sl = simplified::SimplifiedLikelihood::from_json(&read_text(input)?)?;
         (sl, "loaded from JSON".to_string())
     } else {
-        let mut model = load_binned_model(input, args.mass(), &hep_combine::print)?;
-        let toys: usize = args.number("--toys", 2000usize)?;
-        let seed: u64 = args.number("--seed", 12345u64)?;
-        let mask_specs = args.all("--mask");
-        if mask_specs.is_empty() {
-            // Pre-fit moments by default (NEVER double-count observed data — `EXT-22`).
-            let sl =
-                hep_combine::simplified::extract_simplified_likelihood_prefit(&model, toys, seed)?;
-            (sl, "pre-fit".to_string())
-        } else {
-            for spec in mask_specs {
-                let pairs = hep_combine::transfer::parse_channel_masks(spec)?;
-                hep_combine::transfer::apply_channel_masks(&mut model, &pairs)?;
-            }
-            let mut masked_chs: Vec<String> = Vec::new();
-            let mut n_masked_bins = 0usize;
-            for (b, &is_m) in model.channel_mask.iter().enumerate() {
-                if is_m {
-                    n_masked_bins += 1;
-                    let ch = &model.channel_of[b];
-                    if !masked_chs.contains(ch) {
-                        masked_chs.push(ch.clone());
-                    }
-                }
-            }
-            if n_masked_bins == 0 {
-                return Err(
-                    "simplified --mask: no signal-region channel was masked (cannot run post-fit extraction without masking signal regions, as it would double-count observed data)"
-                        .into(),
-                );
-            }
-            if n_masked_bins == model.bins.len() {
-                return Err(
-                    "simplified --mask: all channels are masked (no control regions remain to fit); omit --mask for pre-fit moments"
-                        .into(),
-                );
-            }
-            let b_fit = hep_combine::fit(
-                &model,
-                &[(model.poi.clone(), 0.0)],
-                None,
-                &hep_combine::print,
-            )?;
-            let sl =
-                hep_combine::simplified::extract_simplified_likelihood(&model, &b_fit, toys, seed)?;
-            (
-                sl,
-                format!("control-region fit (masked SRs: {})", masked_chs.join(", ")),
-            )
-        }
+        extract_simplified(args)?
     };
 
-    let mode_raw = args.get("--mode").unwrap_or_else(|| {
-        if sl.third_moments.is_some() {
-            "sl2"
-        } else {
-            "sl1"
-        }
-    });
-    let use_sl2 = match mode_raw.trim().to_ascii_lowercase().as_str() {
-        "sl1" | "slv1" => false,
-        "sl2" | "slv2" => true,
+    let has_third_moments = sl.third_moments.is_some();
+    let default_mode = if has_third_moments { "sl2" } else { "sl1" };
+    let version = match args.word("--mode", default_mode).as_str() {
+        "sl1" | "slv1" => "SLv1",
+        "sl2" | "slv2" => "SLv2",
         other => {
             return Err(format!("simplified --mode '{other}': expected sl1 or sl2"));
         }
     };
-    let mode_str = if use_sl2 { "SLv2" } else { "SLv1" };
-    let obs_sum: f64 = sl.observed.iter().sum();
-    let bkg_sum: f64 = sl.background.iter().sum();
-    let sig_sum: f64 = sl.signal_nominal.iter().sum();
     println!(
-        "SimplifiedLikelihood ({mode_str}): {} bins, sum(obs) = {}, sum(bkg) = {}, sum(sig) = {}, M3 = {}",
+        "SimplifiedLikelihood ({version}): {} bins, sum(obs) = {}, sum(bkg) = {}, sum(sig) = {}, M3 = {}",
         sl.n_bins(),
-        hep_combine::pyfmt::g(obs_sum, 6),
-        hep_combine::pyfmt::g(bkg_sum, 6),
-        hep_combine::pyfmt::g(sig_sum, 6),
-        if sl.third_moments.is_some() { "present" } else { "none" },
+        g(sl.observed.iter().sum(), 6),
+        g(sl.background.iter().sum(), 6),
+        g(sl.signal_nominal.iter().sum(), 6),
+        if has_third_moments { "present" } else { "none" },
     );
     println!("  moments source: {moments_source}");
 
-    let mut fit_json = None;
-    let mut limits_json = None;
-    let mut sig_json = None;
-    let mut sl_warnings: Vec<String> = Vec::new();
-    let mut exit_code: u8 = 0;
-
-    if use_sl2 {
+    let mut warnings: Vec<String> = Vec::new();
+    let (results, exit_code) = if version == "SLv1" {
+        let lik = sl.to_slv1()?;
+        simplified_results(
+            args,
+            version,
+            lik.n_nuisances(),
+            || lik.fit(None),
+            || lik.limits(0.95, false, true),
+            || lik.significance(false, 1.0),
+        )?
+    } else {
         let lik = if args.flag("--allow-clamp") {
-            let (l, ws) = sl.to_slv2_clamped()?;
-            for w in &ws {
-                eprintln!("warning: {w}");
-            }
-            sl_warnings = ws;
-            l
+            let (lik, clamped) = sl.to_slv2_clamped()?;
+            print_warnings(&clamped);
+            warnings = clamped;
+            lik
         } else {
             sl.to_slv2()?
         };
-        if args.flag("--fit") {
-            let res = lik.fit(None)?;
-            if !res.converged || !res.nll.is_finite() {
-                exit_code = EXIT_FIT_FAILED;
-            }
-            let r_val = res.point[lik.n_nuisances()];
-            let r_err = res
-                .names
-                .iter()
-                .position(|n| n == "r")
-                .map(|i| res.errors[i])
-                .unwrap_or(0.0);
-            println!(
-                "SLv2 fit ({}): r = {} +/- {}, NLL = {}",
-                if res.converged {
-                    "converged"
-                } else {
-                    "not converged"
-                },
-                hep_combine::pyfmt::g(r_val, 6),
-                hep_combine::pyfmt::g(r_err, 5),
-                hep_combine::pyfmt::g(res.nll, 8),
-            );
-            fit_json = Some(json!({
-                "converged": res.converged,
-                "r": r_val,
-                "r_err": r_err,
-                "nll": res.nll,
-                "edm": res.edm,
-            }));
-        }
-        if args.flag("--limits") {
-            let lim = lik.limits(0.95, false, true)?;
-            println!("SLv2 asymptotic CLs limits (95% CL):");
-            if let Some(obs) = lim.observed {
-                println!("  Observed      : r < {obs:.4}");
-            }
-            for ((label, _), val) in hep_combine::stats::QUANTILES.iter().zip(&lim.expected) {
-                println!("  Expected {label:>5}: r < {val:.4}");
-            }
-            limits_json = Some(lim.to_json());
-        }
-        if args.flag("--significance") {
-            let s = lik.significance(false, 1.0)?;
-            println!(
-                "SLv2 discovery significance: Z = {}, q0 = {}, p0 = {}",
-                hep_combine::pyfmt::g(s.significance, 6),
-                hep_combine::pyfmt::g(s.q0, 6),
-                hep_combine::pyfmt::g(s.pvalue, 6),
-            );
-            sig_json = Some(json!({
-                "significance": s.significance,
-                "q0": s.q0,
-                "pvalue": s.pvalue,
-                "best_r": s.best_r,
-            }));
-        }
-    } else {
-        let lik = sl.to_slv1()?;
-        if args.flag("--fit") {
-            let res = lik.fit(None)?;
-            if !res.converged || !res.nll.is_finite() {
-                exit_code = EXIT_FIT_FAILED;
-            }
-            let r_val = res.point[lik.n_nuisances()];
-            let r_err = res
-                .names
-                .iter()
-                .position(|n| n == "r")
-                .map(|i| res.errors[i])
-                .unwrap_or(0.0);
-            println!(
-                "SLv1 fit ({}): r = {} +/- {}, NLL = {}",
-                if res.converged {
-                    "converged"
-                } else {
-                    "not converged"
-                },
-                hep_combine::pyfmt::g(r_val, 6),
-                hep_combine::pyfmt::g(r_err, 5),
-                hep_combine::pyfmt::g(res.nll, 8),
-            );
-            fit_json = Some(json!({
-                "converged": res.converged,
-                "r": r_val,
-                "r_err": r_err,
-                "nll": res.nll,
-                "edm": res.edm,
-            }));
-        }
-        if args.flag("--limits") {
-            let lim = lik.limits(0.95, false, true)?;
-            println!("SLv1 asymptotic CLs limits (95% CL):");
-            if let Some(obs) = lim.observed {
-                println!("  Observed      : r < {obs:.4}");
-            }
-            for ((label, _), val) in hep_combine::stats::QUANTILES.iter().zip(&lim.expected) {
-                println!("  Expected {label:>5}: r < {val:.4}");
-            }
-            limits_json = Some(lim.to_json());
-        }
-        if args.flag("--significance") {
-            let s = lik.significance(false, 1.0)?;
-            println!(
-                "SLv1 discovery significance: Z = {}, q0 = {}, p0 = {}",
-                hep_combine::pyfmt::g(s.significance, 6),
-                hep_combine::pyfmt::g(s.q0, 6),
-                hep_combine::pyfmt::g(s.pvalue, 6),
-            );
-            sig_json = Some(json!({
-                "significance": s.significance,
-                "q0": s.q0,
-                "pvalue": s.pvalue,
-                "best_r": s.best_r,
-            }));
-        }
-    }
+        simplified_results(
+            args,
+            version,
+            lik.n_nuisances(),
+            || lik.fit(None),
+            || lik.limits(0.95, false, true),
+            || lik.significance(false, 1.0),
+        )?
+    };
 
-    if let Some(json_out) = args.get("--json") {
+    args.save_json_with_dirs(|| {
         let mut payload = sl.to_json_value();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("mode".into(), json!(mode_str));
-            obj.insert("moments_source".into(), json!(moments_source));
-            if !sl_warnings.is_empty() {
-                obj.insert("warnings".into(), json!(sl_warnings));
-            }
-            if let Some(fj) = fit_json {
-                obj.insert("fit".into(), fj);
-            }
-            if let Some(lj) = limits_json {
-                obj.insert("limits".into(), lj);
-            }
-            if let Some(sj) = sig_json {
-                obj.insert("significance".into(), sj);
-            }
+        payload["mode"] = json!(version);
+        payload["moments_source"] = json!(moments_source);
+        if !warnings.is_empty() {
+            payload["warnings"] = json!(warnings);
         }
-        write_json_with_dirs(Path::new(json_out), &payload)?;
-        println!("wrote {json_out}");
-    }
+        for (key, value) in results {
+            payload[key] = value;
+        }
+        payload
+    })?;
     Ok(exit_code)
 }
 
-/// `hep-combine bayesian <card> [--method simple|toymc|mcmc|hmc] [--prior flat|jeffreys|log-uniform] [--interval upper|central|hpd] [--cl 0.95] [--chains N] [--samples N] [--burn-in N] [--toys N] [--seed S] [--r-min X] [--r-max X] [--mass M] [--json OUT] [--chains-json OUT]`
 fn bayesian_cmd(args: &Args) -> Result<u8, String> {
-    use hep_combine::bayesian::{
-        bayesian_simple, bayesian_toy_mc, markov_chain_mc, BayesianOptions, IntervalKind,
-        McmcOptions, PriorKind, ProposalKind,
-    };
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    let method = args
-        .get("--method")
-        .unwrap_or("hmc")
-        .trim()
-        .to_ascii_lowercase();
-    let prior = match args
-        .get("--prior")
-        .unwrap_or("flat")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    use bayesian::{BayesianOptions, IntervalKind, McmcOptions, PriorKind, ProposalKind};
+    let model = load_binned_model(args)?;
+    let method = args.word("--method", "hmc");
+    let prior = match args.word("--prior", "flat").as_str() {
         "flat" | "uniform" => PriorKind::Flat,
         "jeffreys" => PriorKind::Jeffreys,
         "log-uniform" | "log_uniform" | "loguniform" => PriorKind::LogUniform,
@@ -6045,13 +4781,7 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
             ));
         }
     };
-    let interval = match args
-        .get("--interval")
-        .unwrap_or("upper")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+    let interval = match args.word("--interval", "upper").as_str() {
         "upper" | "upper_limit" | "upper-limit" => IntervalKind::UpperLimit,
         "central" => IntervalKind::Central,
         "hpd" | "shortest_hpd" | "shortest-hpd" => IntervalKind::ShortestHpd,
@@ -6061,10 +4791,10 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
             ));
         }
     };
-    let cl: f64 = args.number("--cl", 0.95f64)?;
-    let r_min: f64 = args.number("--r-min", 0.0f64)?;
-    let r_max: f64 = args.number("--r-max", 20.0f64)?;
-    let seed: u64 = args.number("--seed", 12345u64)?;
+    let cl: f64 = args.number("--cl", 0.95)?;
+    let r_min: f64 = args.number("--r-min", 0.0)?;
+    let r_max: f64 = args.number("--r-max", 20.0)?;
+    let seed: u64 = args.number("--seed", 12345)?;
 
     match method.as_str() {
         "simple" | "toymc" => {
@@ -6073,49 +4803,45 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
                     "bayesian: --chains-json is only available with --method mcmc or hmc (got '{method}')"
                 ));
             }
-            let n_toys: usize = args.number("--toys", 4000usize)?;
             let opts = BayesianOptions {
                 cl,
                 r_min,
                 r_max,
                 prior,
                 interval,
-                n_toys,
+                n_toys: args.number("--toys", 4000)?,
                 seed,
                 ..BayesianOptions::default()
             };
             let res = if method == "simple" {
-                bayesian_simple(&model, &opts, &hep_combine::print)?
+                bayesian::bayesian_simple(&model, &opts, &print)?
             } else {
-                bayesian_toy_mc(&model, &opts, &hep_combine::print)?
+                bayesian::bayesian_toy_mc(&model, &opts, &print)?
+            };
+            let limit_err = if res.limit_err > 0.0 {
+                format!(" +/- {}", g(res.limit_err, 5))
+            } else {
+                String::new()
             };
             println!(
-                "{} ({}, {}, {:.1}% CL) on {}: [{}, {}]{}",
+                "{} ({}, {}, {:.1}% CL) on {}: [{}, {}]{limit_err}",
                 res.method,
                 res.prior.as_str(),
                 res.interval_kind.as_str(),
                 100.0 * res.cl,
                 res.poi,
-                hep_combine::pyfmt::g(res.lower, 6),
-                hep_combine::pyfmt::g(res.upper, 6),
-                if res.limit_err > 0.0 {
-                    format!(" +/- {}", hep_combine::pyfmt::g(res.limit_err, 5))
-                } else {
-                    String::new()
-                },
+                g(res.lower, 6),
+                g(res.upper, 6),
             );
             println!(
                 "  posterior mean = {}, median = {}, mode = {}, std = {}, log Z = {}",
-                hep_combine::pyfmt::g(res.posterior_mean, 6),
-                hep_combine::pyfmt::g(res.posterior_median, 6),
-                hep_combine::pyfmt::g(res.posterior_mode, 6),
-                hep_combine::pyfmt::g(res.posterior_std, 6),
-                hep_combine::pyfmt::g(res.log_evidence, 6),
+                g(res.posterior_mean, 6),
+                g(res.posterior_median, 6),
+                g(res.posterior_mode, 6),
+                g(res.posterior_std, 6),
+                g(res.log_evidence, 6),
             );
-            if let Some(json_out) = args.get("--json") {
-                write_json_with_dirs(Path::new(json_out), &res.to_json())?;
-                println!("wrote {json_out}");
-            }
+            args.save_json_with_dirs(|| res.to_json())?;
         }
         "mcmc" | "mh" | "hmc" => {
             let proposal = if method == "hmc" {
@@ -6123,9 +4849,6 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
             } else {
                 ProposalKind::MetropolisHastings
             };
-            let n_chains: usize = args.number("--chains", 4usize)?;
-            let n_samples: usize = args.number("--samples", 2000usize)?;
-            let burn_in: usize = args.number("--burn-in", 500usize)?;
             let opts = McmcOptions {
                 cl,
                 r_min,
@@ -6133,13 +4856,13 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
                 prior,
                 interval,
                 proposal,
-                n_chains,
-                n_samples,
-                burn_in,
+                n_chains: args.number("--chains", 4)?,
+                n_samples: args.number("--samples", 2000)?,
+                burn_in: args.number("--burn-in", 500)?,
                 seed,
                 ..McmcOptions::default()
             };
-            let res = markov_chain_mc(&model, &opts, &hep_combine::print)?;
+            let res = bayesian::markov_chain_mc(&model, &opts, &print)?;
             println!(
                 "MarkovChainMC ({}, {}, {}, {:.1}% CL) on {}: [{}, {}]",
                 res.proposal.as_str(),
@@ -6147,26 +4870,24 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
                 res.interval_kind.as_str(),
                 100.0 * res.cl,
                 res.poi,
-                hep_combine::pyfmt::g(res.lower, 6),
-                hep_combine::pyfmt::g(res.upper, 6),
+                g(res.lower, 6),
+                g(res.upper, 6),
             );
             println!(
                 "  posterior mean = {}, median = {}, std = {}, split-Rhat = {}, ESS = {}, accept = {:.3}, divergences = {}",
-                hep_combine::pyfmt::g(res.posterior_mean, 6),
-                hep_combine::pyfmt::g(res.posterior_median, 6),
-                hep_combine::pyfmt::g(res.posterior_std, 6),
-                hep_combine::pyfmt::g(res.split_rhat, 5),
-                hep_combine::pyfmt::g(res.ess, 5),
+                g(res.posterior_mean, 6),
+                g(res.posterior_median, 6),
+                g(res.posterior_std, 6),
+                g(res.split_rhat, 5),
+                g(res.ess, 5),
                 res.acceptance_rate,
                 res.n_divergences,
             );
-            if let Some(json_out) = args.get("--json") {
-                write_json_with_dirs(Path::new(json_out), &res.to_json())?;
-                println!("wrote {json_out}");
-            }
-            if let Some(chains_out) = args.get("--chains-json") {
-                write_json_with_dirs(Path::new(chains_out), &res.debug_chains_json())?;
-                println!("wrote {chains_out}");
+            args.save_json_with_dirs(|| res.to_json())?;
+            if let Some(out) = args.get("--chains-json") {
+                create_parent_dirs(Path::new(out))?;
+                write_json(Path::new(out), &res.debug_chains_json())?;
+                println!("wrote {out}");
             }
         }
         other => {
@@ -6178,81 +4899,118 @@ fn bayesian_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine ccc <card> [--group NAME=PAT] [--r-min X] [--r-max X] [--fixed-r X] [--abcd-spec FILE] [--unfold-pois LIST] [--mass M] [--json OUT]`
 fn ccc_cmd(args: &Args) -> Result<u8, String> {
-    let mut model = load_binned_model(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
+    let model = load_binned_model(args)?;
     let mut groups: Vec<(String, String)> = Vec::new();
     for raw in args.all("--group") {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
+        let spec = raw.trim();
+        if spec.is_empty() {
             return Err("ccc: --group must not be empty".into());
         }
-        if let Some((name, pat)) = trimmed.split_once('=') {
-            let name = name.trim();
-            let pat = pat.trim();
-            if name.is_empty() || pat.is_empty() {
-                return Err(format!(
-                    "ccc --group '{raw}': expected NAME=PATTERN or PATTERN"
-                ));
-            }
-            groups.push((name.to_string(), pat.to_string()));
-        } else {
-            groups.push((trimmed.to_string(), trimmed.to_string()));
+        let (name, pattern) = spec.split_once('=').unwrap_or((spec, spec));
+        let (name, pattern) = (name.trim(), pattern.trim());
+        if name.is_empty() || pattern.is_empty() {
+            return Err(format!(
+                "ccc --group '{raw}': expected NAME=PATTERN or PATTERN"
+            ));
         }
+        groups.push((name.to_string(), pattern.to_string()));
     }
-    let r_min: f64 = args.number("--r-min", -20.0f64)?;
-    let r_max: f64 = args.number("--r-max", 20.0f64)?;
-    let fixed_signal_strength = match args.get("--fixed-r") {
-        Some(_) => Some(args.number("--fixed-r", 1.0f64)?),
-        None => None,
-    };
-    let opts = hep_combine::ccc::CccOptions {
+    let opts = ccc::CccOptions {
         groups,
-        r_min,
-        r_max,
-        fixed_signal_strength,
-        ..hep_combine::ccc::CccOptions::default()
+        r_min: args.number("--r-min", -20.0)?,
+        r_max: args.number("--r-max", 20.0)?,
+        fixed_signal_strength: args.optional_number("--fixed-r")?,
+        ..ccc::CccOptions::default()
     };
-    let res = hep_combine::ccc::channel_compatibility_check(&model, &opts, &hep_combine::print)?;
+    let res = ccc::channel_compatibility_check(&model, &opts, &print)?;
     println!("\n{}", res.summary_table());
-    if let Some(json_out) = args.get("--json") {
-        write_json_with_dirs(Path::new(json_out), &res.to_json())?;
-        println!("wrote {json_out}");
-    }
+    args.save_json_with_dirs(|| res.to_json())?;
     Ok(0)
 }
 
-/// `hep-combine html-report <card> --out report.html [--mode report|datacard|covariance] [--blind] [--mask SPEC] [--title T] [--mass M]`
-fn html_report_cmd(args: &Args) -> Result<u8, String> {
-    let out = args.get("--out").expect("checked in parse_args");
-    let blind = args.flag("--blind");
-    let mode = args
-        .get("--mode")
-        .unwrap_or("report")
-        .trim()
-        .to_ascii_lowercase();
-    let (card, mut model) = hep_combine::load(args.card(), args.mass(), &hep_combine::print)?;
-    for mask_spec in args.all("--mask") {
-        let pairs = hep_combine::transfer::parse_channel_masks(mask_spec)?;
-        hep_combine::transfer::apply_channel_masks(&mut model, &pairs)?;
+/// The html report's 1D scan of the POI, if the fit gives it a range.
+fn report_scan(model: &Model, fit: &FitResult) -> Option<html_viewer::HtmlScanSeries> {
+    let poi_idx = model.primary_poi();
+    let best_r = fit.point[poi_idx];
+    let sigma = usable_error(fit, &model.poi, 1e-4).unwrap_or(1.0);
+    let (b_lo, b_hi) = model.bounds[poi_idx];
+    let lo = (best_r - 2.5 * sigma).max(if b_lo.is_finite() { b_lo } else { 0.0 });
+    let hi = (best_r + 2.5 * sigma)
+        .max(lo + 1.0)
+        .min(if b_hi.is_finite() {
+            b_hi
+        } else {
+            best_r + 10.0 * sigma
+        });
+    if !(hi > lo && lo.is_finite() && hi.is_finite()) {
+        return None;
     }
-    let default_title = format!(
-        "hep-combine: {}",
-        Path::new(args.card())
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| args.card().to_string())
+    let mut profile = stats::Profile::new(model).ok()?;
+    let xs = evenly_spaced(lo, hi, 25);
+    Some(html_viewer::HtmlScanSeries {
+        label: "Total".into(),
+        poi_name: model.poi.clone(),
+        points: xs.into_iter().map(|x| (x, profile.q(x))).collect(),
+        interval_68: None,
+        interval_95: None,
+    })
+}
+
+/// `html-report --mode report`: every result that the report holds.
+fn analysis_report(
+    args: &Args,
+    card: Datacard,
+    model: Model,
+    title: &str,
+    blind: bool,
+) -> html_viewer::HtmlAnalysisReport {
+    let mut report = html_viewer::HtmlAnalysisReport {
+        title: title.to_string(),
+        subtitle: Some(format!("{} · mH = {}", args.card(), args.mass())),
+        blind,
+        ..Default::default()
+    };
+    // Blinded report: omit observed fits/pulls/impacts/scans, run expected-only limits &
+    // expected significance, and redact all observed counts from embedded JSON (`EXT-43.4`).
+    if !blind {
+        report.fit = hep_combine::fit(&model, &[], None, &print).ok();
+        report.pulls = report.fit.as_ref().map(|fit| {
+            let pull_def = pulls::PullDef::RelDiffAsymErrs;
+            pulls::PullTable::from_fit(&model, fit, pull_def, Some(&model.poi))
+        });
+        if model.names.len() <= 100 {
+            report.impacts = impacts::impacts(&model, 0.0, &[], None, &quiet).ok();
+        }
+    }
+    report.limits = stats::limits(&model, 0.95, blind, true, &quiet).ok();
+    report.significance = Some(stats::significance(&model, blind, 1.0, &quiet));
+    if let Some(fit) = &report.fit {
+        report.scans.extend(report_scan(&model, fit));
+    }
+    report.card = Some(card);
+    report.model = Some(model);
+    report
+}
+
+fn html_report_cmd(args: &Args) -> Result<u8, String> {
+    let blind = args.flag("--blind");
+    let mode = args.word("--mode", "report");
+    let (card, mut model) = hep_combine::load(args.card(), args.mass(), &print)?;
+    apply_masks(&mut model, args)?;
+    let title = args.get("--title").map_or_else(
+        || {
+            let path = Path::new(args.card());
+            let file = path.file_name().unwrap_or(path.as_os_str());
+            format!("hep-combine: {}", file.to_string_lossy())
+        },
+        String::from,
     );
-    let title = args.get("--title").unwrap_or(&default_title);
 
     let html = match mode.as_str() {
-        "datacard" => hep_combine::html_viewer::render_datacard_viewer_html_with_blind(
-            &card,
-            Some(&model),
-            title,
-            blind,
-        ),
+        "datacard" => {
+            html_viewer::render_datacard_viewer_html_with_blind(&card, Some(&model), &title, blind)
+        }
         "covariance" => {
             if blind {
                 return Err(
@@ -6260,106 +5018,12 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
                         .into(),
                 );
             }
-            let fres = hep_combine::fit(&model, &[], None, &hep_combine::print)?;
-            hep_combine::html_viewer::render_covariance_viewer_html(
-                &fres.names,
-                &fres.covariance,
-                title,
-            )
+            let fit = hep_combine::fit(&model, &[], None, &print)?;
+            html_viewer::render_covariance_viewer_html(&fit.names, &fit.covariance, &title)
         }
-        "report" => {
-            let (fres, pulls, impacts, limits, significance, scans) = if blind {
-                // Blinded report: omit observed fits/pulls/impacts/scans, run expected-only limits &
-                // expected significance, and redact all observed counts from embedded JSON (`EXT-43.4`).
-                let lim =
-                    hep_combine::stats::limits(&model, 0.95, true, true, &hep_combine::quiet).ok();
-                let sig = Some(hep_combine::stats::significance(
-                    &model,
-                    true,
-                    1.0,
-                    &hep_combine::quiet,
-                ));
-                (None, None, None, lim, sig, Vec::new())
-            } else {
-                let fres = hep_combine::fit(&model, &[], None, &hep_combine::print).ok();
-                let pulls = fres.as_ref().map(|f| {
-                    hep_combine::pulls::PullTable::from_fit(
-                        &model,
-                        f,
-                        hep_combine::pulls::PullDef::RelDiffAsymErrs,
-                        Some(&model.poi),
-                    )
-                });
-                let impacts = if model.names.len() <= 100 {
-                    hep_combine::impacts::impacts(&model, 0.0, &[], None, &hep_combine::quiet).ok()
-                } else {
-                    None
-                };
-                let limits =
-                    hep_combine::stats::limits(&model, 0.95, false, true, &hep_combine::quiet).ok();
-                let significance = Some(hep_combine::stats::significance(
-                    &model,
-                    false,
-                    1.0,
-                    &hep_combine::quiet,
-                ));
-                let mut scans = Vec::new();
-                if let Some(f) = &fres {
-                    let poi_idx = model.primary_poi();
-                    let best_r = f.point[poi_idx];
-                    let sigma = f
-                        .names
-                        .iter()
-                        .position(|n| n == &model.poi)
-                        .map(|i| f.errors[i])
-                        .filter(|e| e.is_finite() && *e > 1e-4)
-                        .unwrap_or(1.0);
-                    let (b_lo, b_hi) = model.bounds[poi_idx];
-                    let lo = (best_r - 2.5 * sigma).max(if b_lo.is_finite() { b_lo } else { 0.0 });
-                    let hi = (best_r + 2.5 * sigma)
-                        .max(lo + 1.0)
-                        .min(if b_hi.is_finite() {
-                            b_hi
-                        } else {
-                            best_r + 10.0 * sigma
-                        });
-                    if hi > lo && lo.is_finite() && hi.is_finite() {
-                        if let Ok(mut prof) = hep_combine::stats::Profile::new(&model) {
-                            let n_pts = 25usize;
-                            let pts: Vec<(f64, f64)> = (0..n_pts)
-                                .map(|i| {
-                                    let x = lo + (hi - lo) * (i as f64) / ((n_pts - 1) as f64);
-                                    (x, prof.q(x))
-                                })
-                                .collect();
-                            scans.push(hep_combine::html_viewer::HtmlScanSeries {
-                                label: "Total".into(),
-                                poi_name: model.poi.clone(),
-                                points: pts,
-                                interval_68: None,
-                                interval_95: None,
-                            });
-                        }
-                    }
-                }
-                (fres, pulls, impacts, limits, significance, scans)
-            };
-            let report = hep_combine::html_viewer::HtmlAnalysisReport {
-                title: title.to_string(),
-                subtitle: Some(format!("{} · mH = {}", args.card(), args.mass())),
-                blind,
-                card: Some(card),
-                model: Some(model),
-                fit: fres,
-                pulls,
-                impacts,
-                limits,
-                significance,
-                scans,
-                ..hep_combine::html_viewer::HtmlAnalysisReport::default()
-            };
-            hep_combine::html_viewer::render_analysis_report_html(&report)
-        }
+        "report" => html_viewer::render_analysis_report_html(&analysis_report(
+            args, card, model, &title, blind,
+        )),
         other => {
             return Err(format!(
                 "html-report --mode '{other}': expected report, datacard, or covariance"
@@ -6367,7 +5031,9 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
         }
     };
 
-    write_text_with_dirs(Path::new(out), &html)?;
+    let out = args.out();
+    create_parent_dirs(Path::new(out))?;
+    write_text(Path::new(out), &html)?;
     println!(
         "wrote {out} ({} bytes, mode={mode}, blind={blind})",
         html.len()
@@ -6375,159 +5041,120 @@ fn html_report_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
-/// `hep-combine prune-card <card> [--out pruned.txt] [--min-lnn 0.005] [--drop-zero-bkg] [--csv OUT] [--json OUT]`
 fn prune_card_cmd(args: &Args) -> Result<u8, String> {
-    let card = hep_combine::read(args.card()).map_err(|e| e.to_string())?;
-    let min_lnn_effect: f64 = args.number("--min-lnn", 0.005f64)?;
+    let card = datacard::read_typed(args.card())?;
+    let min_lnn_effect: f64 = args.number("--min-lnn", 0.005)?;
     if !min_lnn_effect.is_finite() || min_lnn_effect < 0.0 {
         return Err(format!(
             "prune-card --min-lnn must be finite and >= 0, got {min_lnn_effect}"
         ));
     }
-    let opts = hep_combine::cards::tools::PruneOptions::default()
+    let opts = cards::tools::PruneOptions::default()
         .with_min_lnn_effect(min_lnn_effect)
         .with_drop_zero_rate_backgrounds(args.flag("--drop-zero-bkg"));
-    let (mut pruned, report) = hep_combine::cards::tools::prune_uncertainties(&card, &opts);
+    let (mut pruned, report) = cards::tools::prune_uncertainties(&card, &opts);
     print!("{}", report.summary());
     if let Some(out) = args.get("--out") {
-        let out_path = Path::new(out);
-        rebase_datacard_shapes_for_out(&mut pruned, out_path);
-        let formatted = hep_combine::cards::format_datacard(&pruned);
-        write_text_with_dirs(out_path, &formatted)?;
-        println!("wrote {out}");
+        rebase_datacard_shapes_for_out(&mut pruned, out);
+        save_text_with_dirs(out, &cards::format_datacard(&pruned))?;
     }
-    if let Some(csv_out) = args.get("--csv") {
-        let csv = hep_combine::cards::tools::card_to_csv(&pruned);
-        write_text_with_dirs(Path::new(csv_out), &csv)?;
-        println!("wrote {csv_out}");
+    if let Some(out) = args.get("--csv") {
+        save_text_with_dirs(out, &cards::tools::card_to_csv(&pruned))?;
     }
-    if let Some(json_out) = args.get("--json") {
-        let records_json = hep_combine::cards::tools::card_to_records_json(&pruned);
-        write_text_with_dirs(Path::new(json_out), &(records_json + "\n"))?;
-        println!("wrote {json_out}");
+    if let Some(out) = args.get("--json") {
+        let records = cards::tools::card_to_records_json(&pruned);
+        save_text_with_dirs(out, &(records + "\n"))?;
     }
     Ok(0)
 }
 
-/// `hep-combine signal-grid <base-card> --grid <grid.json> [--out <results.json>] [--blind] [--r-min X] [--r-max Y] [--no-limits] [--no-significance] [--mass M]`
 fn signal_grid_cmd(args: &Args) -> Result<u8, String> {
-    let grid_path = args
-        .get("--grid")
-        .ok_or_else(|| "signal-grid: missing required --grid <grid.json>".to_string())?;
     let base_model =
         hep_combine::api::load_binned(args.card(), args.mass()).map_err(|e| e.to_string())?;
-    let points =
-        hep_combine::signal_grid::load_signal_grid_json(grid_path).map_err(|e| e.to_string())?;
+    let grid_path = args.get("--grid").expect("checked in parse_args");
+    let points = signal_grid::load_signal_grid_json(grid_path).map_err(|e| e.to_string())?;
 
     let blind = args.flag("--blind");
-    let compute_limits = !args.flag("--no-limits");
-    let compute_significance = !args.flag("--no-significance");
-    let parallel = !args.flag("--serial");
-    let cl: f64 = args.number("--cl", 0.95_f64)?;
-    let qtilde_raw: i32 = args.number("--qtilde", 1_i32)?;
-    let qtilde = match qtilde_raw {
+    let cl: f64 = args.number("--cl", 0.95)?;
+    let qtilde = match args.number("--qtilde", 1)? {
         0 => false,
         1 => true,
         other => {
             return Err(format!("signal-grid --qtilde must be 0 or 1, got {other}"));
         }
     };
-    let rule = match args
-        .get("--rule")
-        .unwrap_or("CLs")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "cls" => hep_combine::stats::LimitRule::Cls,
-        "pmu" => hep_combine::stats::LimitRule::Pmu,
+    let rule = match args.word("--rule", "CLs").as_str() {
+        "cls" => LimitRule::Cls,
+        "pmu" => LimitRule::Pmu,
         other => {
             return Err(format!("signal-grid --rule '{other}': expected CLs or Pmu"));
         }
     };
-    let expect_signal: f64 = args.number("--expect-signal", 1.0_f64)?;
-    let uncapped = args.flag("--uncapped");
-    let r_min = match args.get("--r-min") {
-        Some(_) => Some(args.number("--r-min", 0.0_f64)?),
-        None => None,
-    };
-    let r_max = match args.get("--r-max") {
-        Some(_) => Some(args.number("--r-max", 20.0_f64)?),
-        None => None,
-    };
-
-    let opts = hep_combine::signal_grid::SignalGridOptions::default()
-        .with_compute_limits(compute_limits)
-        .with_compute_significance(compute_significance)
-        .with_r_min(r_min)
-        .with_r_max(r_max)
+    let expect_signal: f64 = args.number("--expect-signal", 1.0)?;
+    let opts = signal_grid::SignalGridOptions::default()
+        .with_compute_limits(!args.flag("--no-limits"))
+        .with_compute_significance(!args.flag("--no-significance"))
+        .with_r_min(args.optional_number("--r-min")?)
+        .with_r_max(args.optional_number("--r-max")?)
         .with_blind(blind)
-        .with_parallel(parallel)
+        .with_parallel(!args.flag("--serial"))
         .with_limits_options(
-            hep_combine::stats::LimitsOptions::default()
+            LimitsOptions::default()
                 .with_cl(cl)
                 .with_blind(blind)
                 .with_qtilde(qtilde)
                 .with_rule(rule),
         )
         .with_significance_options(
-            hep_combine::stats::SignificanceOptions::default()
+            SignificanceOptions::default()
                 .with_expect_signal(expect_signal)
-                .with_uncapped(uncapped),
+                .with_uncapped(args.flag("--uncapped")),
         );
 
     let res =
         hep_combine::api::signal_grid(&base_model, &points, &opts).map_err(|e| e.to_string())?;
-    let out_path = args.get("--out").or_else(|| args.get("--json"));
-    if let Some(path) = out_path {
-        if path == "-" {
-            let pretty = serde_json::to_string_pretty(&res.to_json())
-                .map_err(|e| format!("failed to serialize signal-grid JSON: {e}"))?;
-            println!("{pretty}");
-        } else {
-            write_json_with_dirs(Path::new(path), &res.to_json())?;
-            print!("{}", res.summary_table());
-            println!("wrote {path}");
-        }
-    } else {
-        print!("{}", res.summary_table());
+    let out = args.get("--out").or_else(|| args.get("--json"));
+    if out == Some("-") {
+        print_json(&res.to_json())?;
+        return Ok(0);
+    }
+    if let Some(out) = out {
+        create_parent_dirs(Path::new(out))?;
+        write_json(Path::new(out), &res.to_json())?;
+    }
+    print!("{}", res.summary_table());
+    if let Some(out) = out {
+        println!("wrote {out}");
     }
     Ok(0)
 }
 
-fn fit(args: &Args) -> Result<u8, String> {
-    let (mut model, shape_files) =
-        load_binned_model_with_shape_files(args.card(), args.mass(), &hep_combine::print)?;
-    apply_native_physics_and_masks(&mut model, args)?;
-    apply_native_poi_bounds(&mut model, args)?;
+fn fit_cmd(args: &Args) -> Result<u8, String> {
+    let BinnedInput {
+        mut model,
+        shape_files,
+        ..
+    } = BinnedInput::load(args.card(), args.mass())?;
+    apply_model_options(&mut model, args, &print)?;
+    apply_primary_poi_bounds(&mut model, args)?;
     apply_native_freezes(&mut model, args)?;
     let mut fixed = Vec::new();
     for item in args.all("--fix") {
-        let (n, v) = item
-            .split_once('=')
-            .ok_or_else(|| format!("--fix wants name=value, got {item}"))?;
-        let v: f64 = v
-            .parse()
-            .map_err(|_| format!("--fix {n}: not a number: {v}"))?;
-        if !v.is_finite() {
-            return Err(format!("--fix {n}: value must be finite, got {v}"));
+        let (name, raw) = split_fix(item)?;
+        let value = fix_value(name, raw)?;
+        if !value.is_finite() {
+            return Err(format!("--fix {name}: value must be finite, got {value}"));
         }
-        fixed.push((n.to_string(), v));
+        fixed.push((name.to_string(), value));
     }
-    let mut res = hep_combine::fit(&model, &fixed, None, &hep_combine::print)?;
+    let mut res = hep_combine::fit(&model, &fixed, None, &print)?;
     let starts: usize = args.number("--starts", 0)?;
     if starts > 0 {
-        let found = hep_combine::find_minima(&model, &fixed, starts, 1, 1.0, &hep_combine::print)?;
-        res = found
-            .into_iter()
-            .next()
-            .expect("at least the default start")
-            .result;
+        let found = hep_combine::find_minima(&model, &fixed, starts, 1, 1.0, &print)?;
+        let deepest = found.into_iter().next();
+        res = deepest.expect("at least the default start").result;
     }
-    let fit_ok = res.converged
-        && res.nll.is_finite()
-        && res.values.iter().all(|v| v.is_finite())
-        && res.errors.iter().all(|e| e.is_finite());
+    let fit_ok = fit_is_sound(&res);
     if !fit_ok {
         eprintln!(
             "fit: did not converge or infeasible starting point (converged={}, nll={}, message={})",
@@ -6539,76 +5166,46 @@ fn fit(args: &Args) -> Result<u8, String> {
         "\nleast-constrained directions:\n{}",
         res.weakest_directions(3, 4)
     );
-    let provenance = if args.flag("--provenance") {
-        let seed = (starts > 0).then_some(1u64);
-        let mut prov = build_cli_provenance("fit", args.card(), args.mass(), seed, &shape_files)?;
-        if starts > 0 {
-            prov = prov.with_extra("starts", starts.to_string());
-        }
-        if let Some(sha) = &prov.input_sha256 {
-            println!(
-                "provenance: {} {} sha256={sha}",
-                prov.crate_name, prov.crate_version
-            );
-        }
-        if let Some(sf) = prov.extra.get("shape_files") {
-            println!("provenance shape_files: {sf}");
-        }
-        Some(prov)
-    } else {
-        None
-    };
+    let stamp = provenance_stamp(args, args.card(), &shape_files, starts, "")?;
     if let Some(path) = args.get("--json") {
-        let mut parameters = Map::new();
-        for (i, name) in res.names.iter().enumerate() {
-            parameters.insert(
-                name.clone(),
-                json!({"value": res.values[i], "error": res.errors[i]}),
-            );
+        let mut payload = json!({
+            "card": args.card(),
+            "fixed": fixed_json(&fixed),
+            "converged": fit_ok,
+            "message": res.message,
+            "nll": res.nll,
+            "edm": res.edm,
+            "warnings": res.warnings,
+            "parameters": parameters_json(&res),
+            "covariance": covariance_json(&res),
+        });
+        if let Some(stamp) = stamp {
+            payload["provenance"] = stamp;
         }
-        let fixed: Map<String, Value> = fixed.iter().map(|(n, v)| (n.clone(), json!(v))).collect();
-        let n = res.names.len();
-        let covariance: Vec<Vec<f64>> = (0..n)
-            .map(|r| (0..n).map(|c| res.covariance[(r, c)]).collect())
-            .collect();
-        let mut out_map = Map::new();
-        out_map.insert("card".into(), json!(args.card()));
-        out_map.insert("fixed".into(), Value::Object(fixed));
-        out_map.insert("converged".into(), json!(fit_ok));
-        out_map.insert("message".into(), json!(res.message));
-        out_map.insert("nll".into(), json!(res.nll));
-        out_map.insert("edm".into(), json!(res.edm));
-        out_map.insert("warnings".into(), json!(res.warnings));
-        out_map.insert("parameters".into(), Value::Object(parameters));
-        out_map.insert("covariance".into(), json!(covariance));
-        if let Some(prov) = &provenance {
-            out_map.insert(
-                "provenance".into(),
-                serde_json::to_value(prov).map_err(|e| e.to_string())?,
-            );
-        }
-        write_json(Path::new(path), &Value::Object(out_map))?;
+        write_json(Path::new(path), &payload)?;
         println!("\nwrote {path}");
     }
     Ok(if fit_ok { 0 } else { EXIT_FIT_FAILED })
+}
+
+/// The exit code of a run, its error printed after the program's name.
+fn exit_code(program: &str, outcome: Result<u8, String>) -> ExitCode {
+    ExitCode::from(outcome.unwrap_or_else(|e| {
+        eprintln!("{program}: {e}");
+        1
+    }))
 }
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     // run through a link named `combine`, or as `hep-combine combine ...`: Combine's own command line
     let called = std::env::args().next().unwrap_or_default();
-    let as_combine = std::path::Path::new(&called)
+    let as_combine = Path::new(&called)
         .file_name()
         .is_some_and(|n| n == "combine");
     if as_combine || argv.first().is_some_and(|a| a == "combine") {
         let rest = if as_combine { &argv[..] } else { &argv[1..] };
-        return match hep_combine::combine_cli::main(rest) {
-            Ok(code) => ExitCode::from(code),
-            Err(e) => {
-                eprintln!("combine: {e}");
-                ExitCode::from(1)
-            }
-        };
+        return exit_code("combine", combine_cli::main(rest));
     }
     if argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-V") {
         println!("hep-combine {}", env!("CARGO_PKG_VERSION"));
@@ -6617,25 +5214,21 @@ fn main() -> ExitCode {
     if (argv.len() == 1 && argv[0].eq_ignore_ascii_case("--quirks=list"))
         || (argv.len() == 2 && argv[0] == "--quirks" && argv[1].eq_ignore_ascii_case("list"))
     {
-        print!("{}", hep_combine::quirks::format_registry_table());
+        print!("{}", quirks::format_registry_table());
         return ExitCode::from(0);
     }
     if argv.is_empty() || argv.iter().any(|a| a == "-h" || a == "--help") {
         println!("{}", render_usage());
         return ExitCode::from(if argv.is_empty() { 2 } else { 0 });
     }
-    let args = match parse_args(&argv) {
-        Ok(args) => args,
+    match parse_args(&argv) {
+        Ok(args) => {
+            let spec = find_command_spec(&args.command).expect("checked in parse_args");
+            exit_code("hep-combine", (spec.handler)(&args))
+        }
         Err(e) => {
             eprintln!("hep-combine: {e}\n\n{}", render_usage());
-            return ExitCode::from(2);
-        }
-    };
-    match run(&args) {
-        Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            eprintln!("hep-combine: {e}");
-            ExitCode::from(1)
+            ExitCode::from(2)
         }
     }
 }
@@ -6891,7 +5484,7 @@ mod tests {
                 spec.name
             );
             let mut seen_opts = std::collections::HashSet::new();
-            for &(opt, _) in spec.options {
+            for (opt, _) in spec.options() {
                 assert!(
                     seen_opts.insert(opt),
                     "command '{}' has duplicate option '{opt}'",
@@ -6900,14 +5493,14 @@ mod tests {
             }
             for &req in spec.required_options {
                 assert!(
-                    spec.options.iter().any(|&(opt, _)| opt == req),
+                    spec.options().any(|(opt, _)| opt == req),
                     "command '{}' requires undeclared option '{req}'",
                     spec.name
                 );
             }
             if let PositionalArity::OneOrZeroIfOption(opt) = spec.arity {
                 assert!(
-                    spec.options.iter().any(|&(o, _)| o == opt),
+                    spec.options().any(|(o, _)| o == opt),
                     "command '{}' arity references undeclared option '{opt}'",
                     spec.name
                 );
