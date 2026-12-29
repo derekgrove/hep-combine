@@ -1,7 +1,7 @@
 //! The density that the Markov chains sample: the posterior in coordinates without bounds.
 
 use super::prior::Prior;
-use crate::model::Model;
+use crate::model::{Model, NllScratch};
 
 /// How a parameter follows from a coordinate that can have any value.
 #[derive(Clone, Copy)]
@@ -90,7 +90,7 @@ pub(super) struct State {
 
 /// The posterior of the POI (the first coordinate) and the free nuisance parameters.
 pub(super) struct Target<'a> {
-    model: &'a Model,
+    pub model: &'a Model,
     prior: &'a Prior<'a>,
     /// The sampled parameters.
     pub parameters: Vec<usize>,
@@ -147,10 +147,10 @@ impl<'a> Target<'a> {
     }
 
     /// `-ln` of the density at `u`; infinite where it is not finite.
-    pub fn potential(&self, u: &[f64]) -> f64 {
+    pub fn potential(&self, u: &[f64], scratch: &mut NllScratch) -> f64 {
         let (point, _, others, _) = self.place(u);
         let potential = if others.is_finite() {
-            self.model.nll(&point) + others
+            self.model.nll_with_scratch(&point, scratch) + others
         } else {
             others
         };
@@ -162,10 +162,10 @@ impl<'a> Target<'a> {
     }
 
     /// [`Self::potential`] and its gradient; zeros where they are not finite.
-    pub fn potential_and_gradient(&self, u: &[f64]) -> (f64, Vec<f64>) {
+    pub fn potential_and_gradient(&self, u: &[f64], scratch: &mut NllScratch) -> (f64, Vec<f64>) {
         let (point, mapped, others, prior_slope) = self.place(u);
         let (nll, mut slopes) = if others.is_finite() {
-            self.model.nll_and_grad(&point)
+            self.model.nll_and_grad_with_scratch(&point, scratch)
         } else {
             (f64::INFINITY, vec![0.0; point.len()])
         };
@@ -187,8 +187,8 @@ impl<'a> Target<'a> {
     }
 
     /// The state at `u`, where the density is finite.
-    pub fn state(&self, u: Vec<f64>) -> Option<State> {
-        let (potential, gradient) = self.potential_and_gradient(&u);
+    pub fn state(&self, u: Vec<f64>, scratch: &mut NllScratch) -> Option<State> {
+        let (potential, gradient) = self.potential_and_gradient(&u, scratch);
         potential.is_finite().then_some(State {
             u,
             potential,

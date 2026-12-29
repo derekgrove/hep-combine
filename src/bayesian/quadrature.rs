@@ -73,7 +73,7 @@ struct Panel {
 }
 
 impl Panel {
-    fn new(f: &dyn Fn(f64) -> f64, a: f64, b: f64) -> Self {
+    fn new(f: &mut dyn FnMut(f64) -> f64, a: f64, b: f64) -> Self {
         let values: Vec<(f64, f64, f64)> = nodes(a, b)
             .map(|(x, kronrod, gauss)| (f(x), kronrod, gauss))
             .collect();
@@ -108,7 +108,7 @@ impl Panel {
 /// points of `splits`, are halved where the error is the largest until its sum is below `tolerance` relative to the
 /// integral, or there are `max_panels`.
 pub(super) fn ln_integral(
-    f: &dyn Fn(f64) -> f64,
+    f: &mut dyn FnMut(f64) -> f64,
     (a, b): (f64, f64),
     splits: &[f64],
     tolerance: f64,

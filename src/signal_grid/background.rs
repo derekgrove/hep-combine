@@ -8,7 +8,7 @@ use crate::equilibrated::{selected, Equilibrated, EquilibratedCholesky};
 use crate::error::{EngineError, EngineResult};
 use crate::fit::{fit, minimize_typed, Metric};
 use crate::likelihood::observables_moved_to;
-use crate::model::{DataOverlay, Model, YieldScale};
+use crate::model::{Constraint, DataOverlay, Model, YieldScale};
 use crate::pyfmt::g;
 
 /// The curvature of the NLL in the nuisance parameters, without a signal.
@@ -234,6 +234,29 @@ impl Backgrounds {
     }
 }
 
+/// The nuisance parameters that move the yields in the same direction on both sides of their nominal values, by more
+/// than a small part of the statistical uncertainties. The likelihood can have a minimum on either side.
+fn one_sided_nuisances(model: &Model) -> Vec<usize> {
+    let nominal = model.nominal(1.0);
+    let expected = model.bin_yields(&nominal, true);
+    let is_one_sided = |constraint: &&Constraint| {
+        let yields_after = |step: f64| {
+            let mut point = nominal.clone();
+            point[constraint.index] += step;
+            model.bin_yields(&point, true)
+        };
+        let down = yields_after(-constraint.sigma_down);
+        let up = yields_after(constraint.sigma_up);
+        let common_change = |b: usize| {
+            (down[b] - expected[b]) * (up[b] - expected[b]) / expected[b].max(f64::MIN_POSITIVE)
+        };
+        let bins = (0..expected.len()).filter(|&b| !model.channel_mask[b]);
+        !model.constant.contains(&constraint.index) && bins.map(common_change).sum::<f64>() > 0.01
+    };
+    let one_sided = model.constraints.iter().filter(is_one_sided);
+    one_sided.map(|constraint| constraint.index).collect()
+}
+
 /// Pre-computed background-only ($r = 0$) fit, Asimov datasets, and factored nuisance Hessians
 /// shared across every signal point in a grid scan.
 #[derive(Debug, Clone)]
@@ -246,6 +269,8 @@ pub struct SharedBackgroundCache {
     is_invariant: bool,
     /// Whether formulas of r scale any yields, so that the likelihood can have several minima along r.
     pub(super) has_formulas_of_r: bool,
+    /// See [`one_sided_nuisances`].
+    pub(super) one_sided: Vec<usize>,
     milliseconds: f64,
 }
 
@@ -268,6 +293,7 @@ impl SharedBackgroundCache {
         let poi = model.primary_poi();
         let has_formulas_of_r = model.formulas.iter().any(|f| f.args.contains(&poi))
             || model.yield_exprs.iter().any(|e| e.args.contains(&poi));
+        let one_sided = one_sided_nuisances(&model);
         let backgrounds = if is_invariant {
             Backgrounds::new(&model, opts)?
         } else {
@@ -279,6 +305,7 @@ impl SharedBackgroundCache {
             backgrounds,
             is_invariant,
             has_formulas_of_r,
+            one_sided,
             milliseconds: start.elapsed().as_secs_f64() * 1e3,
         })
     }

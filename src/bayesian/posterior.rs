@@ -7,7 +7,6 @@ use super::quadrature::{ln_integral, ln_sum_exp, nodes};
 use super::{BayesianOptions, IntervalKind, PriorKind};
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
-use crate::roots::brentq;
 
 /// Roughly where the likelihood is the largest for a POI in the range of its prior.
 pub(super) struct Peak {
@@ -136,22 +135,25 @@ impl Posterior<'_> {
         (coordinate, ln_density)
     }
 
-    /// `ln` of the integral of the density between two values of the POI.
-    fn ln_integral(&self, a: f64, b: f64) -> f64 {
-        let range = (self.to_coordinate(a), self.to_coordinate(b));
-        let Precision {
+    /// `ln` of the integral of the density between two values of the integration variable.
+    fn ln_integral(&self, from: f64, to: f64, tolerance: f64) -> f64 {
+        let max_panels = self.precision.max_panels;
+        ln_integral(
+            &mut |x| self.at(x).1,
+            (from, to),
+            &[],
             tolerance,
             max_panels,
-        } = self.precision;
-        ln_integral(&|x| self.at(x).1, range, &[], tolerance, max_panels)
+        )
     }
 
     /// Normalize the density: set the evidence and the cumulative probabilities.
     fn normalize(&mut self) -> Result<(), String> {
-        let cells = self.grid.par_windows(2);
-        let cells: Vec<f64> = cells
-            .map(|cell| self.ln_integral(cell[0], cell[1]))
-            .collect();
+        let of_cell = |cell: &[f64]| {
+            let (from, to) = (self.to_coordinate(cell[0]), self.to_coordinate(cell[1]));
+            self.ln_integral(from, to, self.precision.tolerance)
+        };
+        let cells: Vec<f64> = self.grid.par_windows(2).map(of_cell).collect();
         self.ln_evidence = ln_sum_exp(cells.iter().copied());
         if !self.ln_evidence.is_finite() {
             return Err("bayesian: the posterior is zero everywhere on [r_min, r_max]".into());
@@ -185,17 +187,41 @@ impl Posterior<'_> {
         if in_cell <= 1e-15 || b - a <= 1e-14 {
             return 0.5 * (a + b);
         }
-        let mut excess = |r: f64| {
-            if r <= a {
-                -missing
+
+        // Newton's method, with bisection where it leaves the bracket. Each step integrates only what it moves over, as
+        // precisely as the whole needs it.
+        let start = self.to_coordinate(a);
+        let (mut lo, mut hi) = (start, self.to_coordinate(b));
+        let mut x = lo + (hi - lo) * missing / in_cell;
+        let tolerance = self.precision.tolerance;
+        let mut excess = self.probability(start, x, tolerance) - missing;
+        for _ in 0..60 {
+            if excess > 0.0 {
+                hi = x;
             } else {
-                (self.ln_integral(a, r) - self.ln_evidence).exp() - missing
+                lo = x;
             }
+            let density = (self.at(x).1 - self.ln_evidence).exp();
+            let newton = Some(x - excess / density).filter(|x| lo <= *x && *x <= hi);
+            let next = newton.unwrap_or(0.5 * (lo + hi));
+            excess += self.probability(x, next, tolerance * in_cell / excess.abs());
+            let step = (next - x).abs();
+            x = next;
+            if step <= 1e-10 * x.abs().max(1.0) {
+                break;
+            }
+        }
+        self.at(x).0.clamp(a, b)
+    }
+
+    /// The probability between two values of the integration variable, negative for `from > to`.
+    fn probability(&self, from: f64, to: f64, tolerance: f64) -> f64 {
+        let (lo, hi, sign) = if from <= to {
+            (from, to, 1.0)
+        } else {
+            (to, from, -1.0)
         };
-        // (fails only for a zero at the end of the cell, but for rounding)
-        brentq(&mut excess, a, b, 1e-9, 1e-9, 50)
-            .unwrap_or(a + (b - a) * missing / in_cell)
-            .clamp(a, b)
+        sign * (self.ln_integral(lo, hi, tolerance) - self.ln_evidence).exp()
     }
 
     /// The mean and the standard deviation.

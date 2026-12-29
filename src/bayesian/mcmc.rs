@@ -118,7 +118,7 @@ pub fn markov_chain_mc(
     };
     let start = target.start();
     let unbounded = vec![(f64::NEG_INFINITY, f64::INFINITY); start.len()];
-    let density = |u: &[f64]| target.potential_and_gradient(u);
+    let density = |u: &[f64]| target.potential_and_gradient(u, &mut model.new_scratch());
     let maximum = lbfgs::minimize(&mut |u: &[f64]| density(u), &start, &unbounded, &options);
     let mode = if maximum.f.is_finite() {
         maximum.x

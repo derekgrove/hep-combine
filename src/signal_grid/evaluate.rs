@@ -51,6 +51,7 @@ pub(super) fn evaluate_point(
                     model: &model,
                     backgrounds,
                     has_formulas_of_r: cache.has_formulas_of_r,
+                    one_sided: &cache.one_sided,
                     notes: backgrounds.warning.iter().cloned().collect(),
                     result,
                 };
@@ -70,21 +71,38 @@ pub(super) fn evaluate_point(
     result
 }
 
-/// The fit with r fixed.
+/// The best fit with r fixed, from a point near it.
+///
+/// The likelihood can have more minima: with the nuisance parameters `one_sided` on the other side of their nominal
+/// values, and, of rateParams that can replace each other, with another one at its bound.
 fn fit_at(
     model: &Model,
     r: f64,
-    start: &[f64],
+    near: &[f64],
     metric: Option<&Metric>,
+    one_sided: &[usize],
 ) -> EngineResult<MinimizeResult> {
     let fixed = [(model.poi.clone(), r)];
-    let mut best = minimize_typed(model, &fixed, Some(start), metric)?;
-    // Of rateParams that can replace each other, another one can be at its bound in the best fit.
+    let mut best = minimize_typed(model, &fixed, Some(near), metric)?;
+    let mut mirrored = best.point.clone();
+    for &k in one_sided {
+        let (lo, hi) = model.bounds[k];
+        mirrored[k] = (2.0 * model.initial[k] - mirrored[k]).max(lo).min(hi);
+    }
+    let mut starts = Vec::new();
+    if !one_sided.is_empty() {
+        starts.push((Some(mirrored.as_slice()), metric));
+    }
     if !best.at_bound.is_empty() {
-        if let Ok(other) = minimize_typed(model, &fixed, None, None) {
+        starts.push((None, None));
+    }
+    for (start, metric) in starts {
+        if let Ok(other) = minimize_typed(model, &fixed, start, metric) {
+            let evaluations = best.evaluations + other.evaluations;
             if improves(other.nll, best.nll, 1e-7) {
                 best = other;
             }
+            best.evaluations = evaluations;
         }
     }
     if !best.nll.is_finite() {
@@ -102,6 +120,7 @@ struct Point<'a> {
     model: &'a Model,
     backgrounds: &'a Backgrounds,
     has_formulas_of_r: bool,
+    one_sided: &'a [usize],
     result: SignalGridPointResult,
     notes: Vec<String>,
 }
@@ -201,7 +220,14 @@ impl<'a> Point<'a> {
             background.clone()
         } else {
             let start = data.map_or(background.as_slice(), |data| data.solution_near(r));
-            fit_at(self.model, r, start, data.and_then(ProfileCache::metric))?.point
+            fit_at(
+                self.model,
+                r,
+                start,
+                data.and_then(ProfileCache::metric),
+                self.one_sided,
+            )?
+            .point
         };
         Ok((Asimov::fitted(self.model, &truth), truth))
     }
@@ -313,7 +339,13 @@ impl<'a> Point<'a> {
         let opts = &self.opts.significance_options;
         let null = opts.signal_for_significance;
         let start = profile.solution_near(null);
-        if let Ok(fitted) = fit_at(profile.backend(), null, start, profile.metric()) {
+        if let Ok(fitted) = fit_at(
+            profile.backend(),
+            null,
+            start,
+            profile.metric(),
+            self.one_sided,
+        ) {
             self.result.eval_count += fitted.evaluations;
             profile.remember(null, fitted.nll, &fitted.point);
         }

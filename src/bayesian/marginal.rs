@@ -7,7 +7,7 @@ use super::posterior::Peak;
 use super::quadrature::{ln_integral, ln_sum_exp, GAUSS_HERMITE};
 use crate::fit::hessian_fg;
 use crate::lbfgs;
-use crate::model::{Constraint, Model};
+use crate::model::{Constraint, Model, NllScratch};
 use crate::toys::bifur_gauss_cdf;
 
 /// The most nuisance parameters that are integrated over by the Gauss–Hermite rule.
@@ -69,19 +69,20 @@ impl<'a> Marginal<'a> {
     pub fn ln_likelihood(&self, mu: f64) -> f64 {
         let mut point = self.peak.point.clone();
         point[self.model.primary_poi()] = mu;
+        let mut scratch = self.model.new_scratch();
         let integral = if self.nuisances.is_empty() {
-            self.at(&point)
+            self.at(&point, &mut scratch)
         } else {
             let curvature = self.go_to_conditional_maximum(&mut point);
-            self.gauss_hermite(&point, &curvature)
-                .unwrap_or_else(|| self.gauss_kronrod(&point, &curvature))
+            self.gauss_hermite(&point, &curvature, &mut scratch)
+                .unwrap_or_else(|| self.gauss_kronrod(&point, &curvature, &mut scratch))
         };
         integral - self.ln_norm
     }
 
     /// `ln` of the likelihood at a point.
-    fn at(&self, point: &[f64]) -> f64 {
-        let nll = self.model.nll(point);
+    fn at(&self, point: &[f64], scratch: &mut NllScratch) -> f64 {
+        let nll = self.model.nll_with_scratch(point, scratch);
         if nll.is_finite() {
             -nll
         } else {
@@ -145,7 +146,12 @@ impl<'a> Marginal<'a> {
     }
 
     /// The Gauss–Hermite sum around `mode`, if the curvature is that of a maximum and all points are within bounds.
-    fn gauss_hermite(&self, mode: &[f64], curvature: &DMatrix<f64>) -> Option<f64> {
+    fn gauss_hermite(
+        &self,
+        mode: &[f64],
+        curvature: &DMatrix<f64>,
+        scratch: &mut NllScratch,
+    ) -> Option<f64> {
         let n = self.nuisances.len();
         if n > MAX_HERMITE || !self.nuisances.iter().all(|&k| self.is_smooth(k)) {
             return None;
@@ -178,7 +184,7 @@ impl<'a> Marginal<'a> {
                 let shift: f64 = (0..=row).map(|axis| axes[(row, axis)] * node(axis).0).sum();
                 point[k] = mode[k] + shift;
             }
-            let nll = self.model.nll(&point);
+            let nll = self.model.nll_with_scratch(&point, scratch);
             if !nll.is_finite() {
                 return None;
             }
@@ -190,7 +196,12 @@ impl<'a> Marginal<'a> {
     }
 
     /// The nested Gauss–Kronrod integral around `mode`.
-    fn gauss_kronrod(&self, mode: &[f64], curvature: &DMatrix<f64>) -> f64 {
+    fn gauss_kronrod(
+        &self,
+        mode: &[f64],
+        curvature: &DMatrix<f64>,
+        scratch: &mut NllScratch,
+    ) -> f64 {
         let covariance = curvature.clone().try_inverse();
         let window_of = |(i, &k): (usize, &usize)| {
             let variance = covariance.as_ref().map(|covariance| covariance[(i, i)]);
@@ -203,7 +214,7 @@ impl<'a> Marginal<'a> {
             self.window(k, mode[k], sigma)
         };
         let windows: Vec<Window> = self.nuisances.iter().enumerate().map(window_of).collect();
-        self.nested(&windows, mode)
+        self.nested(&windows, &mut mode.to_vec(), scratch)
     }
 
     /// The range of a nuisance parameter with practically all of the integral: ten widths around its conditional
@@ -247,9 +258,9 @@ impl<'a> Marginal<'a> {
     }
 
     /// The integral over the nuisance parameters of `windows`, which are the last ones, with all others at `point`.
-    fn nested(&self, windows: &[Window], point: &[f64]) -> f64 {
+    fn nested(&self, windows: &[Window], point: &mut [f64], scratch: &mut NllScratch) -> f64 {
         let Some((window, inner)) = windows.split_first() else {
-            return self.at(point);
+            return self.at(point, scratch);
         };
         let k = self.nuisances[self.nuisances.len() - windows.len()];
         let (tolerance, max_panels) = match self.nuisances.len() {
@@ -257,14 +268,13 @@ impl<'a> Marginal<'a> {
             2 => (1e-5, 6),
             _ => (1e-4, 4),
         };
-        let at_value = |value: f64| {
-            let mut point = point.to_vec();
+        let mut at_value = |value: f64| {
             point[k] = value;
-            self.nested(inner, &point)
+            self.nested(inner, point, scratch)
         };
         let tolerance = self.tolerance.max(tolerance);
         ln_integral(
-            &at_value,
+            &mut at_value,
             window.range,
             &window.splits,
             tolerance,
