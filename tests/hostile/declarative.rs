@@ -380,6 +380,57 @@ fn hs3_shapesys_of_wrong_length() {
     assert!(hs3_error(&doc).contains("'mc'"), "{}", hs3_error(&doc));
 }
 
+/// The hash of a snapshot covers the rest of the document only, so an edited snapshot must not be
+/// trusted to be consistent.
+#[test]
+fn hs3_snapshot_with_missing_items() {
+    let doc = card_hs3();
+    import_model_from_hs3_json(&doc.to_string()).unwrap();
+    let snapshot = doc["misc"]["hep_combine"].as_object().unwrap();
+    let mut n_lists = 0;
+    for (key, value) in snapshot {
+        let is_free = ["groups", "ignored_constraints", "param_attributes"].contains(&key.as_str());
+        let is_empty = value.as_array().is_none_or(Vec::is_empty);
+        if is_free || is_empty {
+            continue;
+        }
+        let mut edited = doc.clone();
+        edited["misc"]["hep_combine"][key]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        // Fewer constraints, POIs or constants are still a model.
+        if ["constraints", "poisson", "pois", "constant"].contains(&key.as_str()) {
+            let _ = import_model_from_hs3_json(&edited.to_string());
+            continue;
+        }
+        n_lists += 1;
+        let error = hs3_error(&edited);
+        assert!(error.contains("misc.hep_combine"), "{key}: {error}");
+    }
+    assert!(n_lists >= 10, "{n_lists}");
+}
+
+#[test]
+fn hs3_snapshot_with_indices_out_of_range() {
+    let doc = card_hs3();
+    for (pointer, value) in [
+        ("/pois/0", json!(1000)),
+        ("/cell_bin/0", json!(1000)),
+        ("/constraints/0/index", json!(1000)),
+        ("/poisson/0", json!(1000)),
+        ("/lnn/0/cells/0", json!(1000)),
+        ("/lnn/0/cells/0", json!(4294967296u64)),
+        ("/n_lnn", json!(1000)),
+        ("/n_rp", json!(1u64 << 60)),
+    ] {
+        let mut edited = doc.clone();
+        *edited["misc"]["hep_combine"].pointer_mut(pointer).unwrap() = value;
+        let error = hs3_error(&edited);
+        assert!(error.contains("misc.hep_combine"), "{pointer}: {error}");
+    }
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {
