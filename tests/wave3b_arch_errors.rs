@@ -1262,10 +1262,15 @@ fn arch05_static_hygiene_audit_enforced_across_src() {
             || rel == "src/fit.rs"
             || rel == "src/likelihood.rs"
             || rel == "src/diagnostics.rs"
-            || rel.starts_with("src/diagnostics/")
-            || rel == "src/profile_scan.rs"
             || rel == "src/parametric.rs"
             || rel == "src/discrete.rs"
+            || rel == "src/profile_scan.rs"
+            || rel.starts_with("src/api/")
+            || rel.starts_with("src/fit/")
+            || rel.starts_with("src/likelihood/")
+            || rel.starts_with("src/diagnostics/")
+            || rel.starts_with("src/parametric/")
+            || rel.starts_with("src/discrete/")
             || rel.starts_with("src/toys/")
         {
             for hit in find_nan_to_zero_sanitizers(&code) {

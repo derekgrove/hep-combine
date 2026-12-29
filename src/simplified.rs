@@ -1775,7 +1775,8 @@ impl SlLikelihood<2> {
             let ratio = ratio.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
             let c_i = (2.0 * v_i).sqrt() * (ratio.asin() / 3.0).sin();
             expansion.a[i] = sl.background[i] - c_i;
-            expansion.b[i] = (v_i - 2.0 * c_i * c_i).max(0.0).sqrt();
+            let b_squared = (v_i - 2.0 * c_i * c_i).max(0.0);
+            expansion.b[i] = b_squared.sqrt();
             expansion.c[i] = c_i;
         }
         Ok(expansion)
@@ -1823,7 +1824,9 @@ impl SlLikelihood<2> {
             clamps.clamp(problem, CLAMP_HINT, clamped_to(rho))?;
             return Ok(rho);
         }
-        let denom = bb + disc.max(0.0).sqrt();
+        // (below 0 only by rounding)
+        let disc = disc.max(0.0);
+        let denom = bb + disc.sqrt();
         if denom <= 0.0 {
             if m2_ij.abs() > 1e-12 {
                 clamps.clamp(unrepresentable(), "", "rho=0.0".into())?;

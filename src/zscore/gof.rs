@@ -130,7 +130,7 @@ impl GofSummary {
             let tail = self.toys.iter().filter(|&&t| t >= self.obs).count() as f64;
             let p = tail / n;
             self.p_value = Some(p);
-            self.p_value_err = Some((p * (1.0 - p) / n).max(0.0).sqrt());
+            self.p_value_err = Some((p * (1.0 - p) / n).sqrt());
         }
         self.quantiles = GofQuantiles::from_samples(&self.toys);
     }

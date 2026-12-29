@@ -88,10 +88,12 @@ pub fn pmu_at_r<D: ProfileableLikelihood, A: ProfileableLikelihood>(
         Some(asimov) if qtilde => cls_at_r(data, asimov, r, true).1,
         _ => {
             let qmu = data.q_tilde(r);
-            if is_test_statistic(qmu) {
-                norm_sf(qmu.max(0.0).sqrt())
-            } else {
+            if !is_test_statistic(qmu) {
                 f64::NAN
+            } else if qmu > 0.0 {
+                norm_sf(qmu.sqrt())
+            } else {
+                0.5 // below 0 only by rounding
             }
         }
     }
