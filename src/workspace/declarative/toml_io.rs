@@ -1674,9 +1674,14 @@ pub(super) fn load_root_tree_dataset(
             .map(Some)
             .map_err(|e| format!("{entry}: reading {what} '{name}': {e}"))
     };
-    let read_f64 = |what: &str, name: &str| match read_branch(what, name)? {
-        Some(values) => values_to_f64(&values),
-        None => Ok(Vec::new()),
+    let read_f64 = |what: &str, name: &str| {
+        let values = read_branch(what, name)?;
+        let numbers = values.map(|values| values.to_f64_lossy());
+        let numbers = numbers.unwrap_or_default();
+        match numbers.iter().find(|v| !v.is_finite()) {
+            Some(v) => Err(format!("{entry}: non-finite value {v} in {what} '{name}'")),
+            None => Ok(numbers),
+        }
     };
 
     let mut observables = Vec::with_capacity(obs_sources.len());
@@ -1688,7 +1693,9 @@ pub(super) fn load_root_tree_dataset(
     let mut cat_columns = Vec::with_capacity(cat_sources.len());
     for (cat, branch) in cat_sources {
         let states = match read_branch("category branch", &branch)? {
-            Some(values) => values_to_i32(&values)?,
+            Some(values) => {
+                category_states(&values, format_args!("{entry}: category branch '{branch}'"))?
+            }
             None => Vec::new(),
         };
         cat_columns.push((cat, states));
@@ -1705,6 +1712,24 @@ pub(super) fn load_root_tree_dataset(
         cat_columns,
         weights,
     )
+}
+
+/// The state indices in a category branch.
+fn category_states(values: &Values, ctx: fmt::Arguments<'_>) -> Result<Vec<i32>, String> {
+    if matches!(values.kind, Kind::F32 | Kind::F64) {
+        return Err(format!(
+            "unsupported TTree branch numeric kind {:?} for category observable",
+            values.kind
+        ));
+    }
+    let state = |&value: &f64| {
+        let state = value as i32;
+        let is_exact = f64::from(state) == value;
+        is_exact
+            .then_some(state)
+            .ok_or_else(|| format!("{ctx}: state index {value} is out of range"))
+    };
+    values.to_f64_lossy().iter().map(state).collect()
 }
 
 fn parse_decl_data_hist(
@@ -2071,139 +2096,4 @@ fn parse_decl_model(
         nuisances,
         global_observables,
     })
-}
-
-// =============================================================================
-// Bulk TTree Value Converters
-// =============================================================================
-
-fn values_to_f64(vals: &Values) -> Result<Vec<f64>, String> {
-    let w = vals.kind.size();
-    if w == 0 || !vals.bytes.len().is_multiple_of(w) {
-        return Err("malformed bulk TTree column byte length".to_string());
-    }
-    let n = vals.bytes.len() / w;
-    let mut out = Vec::with_capacity(n);
-    match vals.kind {
-        Kind::F64 => {
-            for chunk in vals.bytes.chunks_exact(8) {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(chunk);
-                out.push(f64::from_le_bytes(arr));
-            }
-        }
-        Kind::F32 => {
-            for chunk in vals.bytes.chunks_exact(4) {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(chunk);
-                out.push(f32::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::I32 => {
-            for chunk in vals.bytes.chunks_exact(4) {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(chunk);
-                out.push(i32::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::I64 => {
-            for chunk in vals.bytes.chunks_exact(8) {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(chunk);
-                out.push(i64::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::I16 => {
-            for chunk in vals.bytes.chunks_exact(2) {
-                let mut arr = [0u8; 2];
-                arr.copy_from_slice(chunk);
-                out.push(i16::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::U32 => {
-            for chunk in vals.bytes.chunks_exact(4) {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(chunk);
-                out.push(u32::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::U64 => {
-            for chunk in vals.bytes.chunks_exact(8) {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(chunk);
-                out.push(u64::from_le_bytes(arr) as f64);
-            }
-        }
-        Kind::I8 => {
-            for &b in &vals.bytes {
-                out.push((b as i8) as f64);
-            }
-        }
-        Kind::U8 | Kind::Bool => {
-            for &b in &vals.bytes {
-                out.push(b as f64);
-            }
-        }
-        other => {
-            return Err(format!(
-                "unsupported TTree branch numeric kind {other:?} for real observable"
-            ));
-        }
-    }
-    Ok(out)
-}
-
-fn values_to_i32(vals: &Values) -> Result<Vec<i32>, String> {
-    let w = vals.kind.size();
-    if w == 0 || !vals.bytes.len().is_multiple_of(w) {
-        return Err("malformed bulk TTree category column byte length".to_string());
-    }
-    let n = vals.bytes.len() / w;
-    let mut out = Vec::with_capacity(n);
-    match vals.kind {
-        Kind::I32 => {
-            for chunk in vals.bytes.chunks_exact(4) {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(chunk);
-                out.push(i32::from_le_bytes(arr));
-            }
-        }
-        Kind::I16 => {
-            for chunk in vals.bytes.chunks_exact(2) {
-                let mut arr = [0u8; 2];
-                arr.copy_from_slice(chunk);
-                out.push(i16::from_le_bytes(arr) as i32);
-            }
-        }
-        Kind::I64 => {
-            for chunk in vals.bytes.chunks_exact(8) {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(chunk);
-                out.push(i64::from_le_bytes(arr) as i32);
-            }
-        }
-        Kind::U32 => {
-            for chunk in vals.bytes.chunks_exact(4) {
-                let mut arr = [0u8; 4];
-                arr.copy_from_slice(chunk);
-                out.push(u32::from_le_bytes(arr) as i32);
-            }
-        }
-        Kind::I8 => {
-            for &b in &vals.bytes {
-                out.push((b as i8) as i32);
-            }
-        }
-        Kind::U8 | Kind::Bool => {
-            for &b in &vals.bytes {
-                out.push(b as i32);
-            }
-        }
-        other => {
-            return Err(format!(
-                "unsupported TTree branch numeric kind {other:?} for category observable"
-            ));
-        }
-    }
-    Ok(out)
 }

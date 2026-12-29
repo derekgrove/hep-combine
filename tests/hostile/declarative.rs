@@ -5,6 +5,7 @@ use hep_combine::hs3::{import_model_from_hs3_json, import_pyhf_json, model_to_hs
 use hep_combine::model::Model;
 use hep_combine::workspace::declarative::export_declarative_toml;
 use hep_combine::workspace::{export_hs3_json, parse_declarative_toml, parse_hs3_json};
+use hep_root::write::{Column, Directory, Options, Tree};
 use serde_json::{json, Value};
 
 /// A Gaussian signal on an exponential background.
@@ -274,6 +275,53 @@ fn order_of_default_observables() {
     let graph = parse_declarative_toml(&text, None).unwrap();
     let expected = "mass cat0 cat1 cat2 cat3 cat4 cat5 cat6 cat7";
     assert_eq!(graph.model_configs[0].observables.join(" "), expected);
+}
+
+/// Columns of a TTree keep their values or are refused.
+#[test]
+fn root_tree_columns() {
+    let dir = std::env::temp_dir().join(format!("hc_declarative_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let columns = [
+        ("mass", Column::F64(vec![110.0, 120.0])),
+        ("nan", Column::F64(vec![110.0, f64::NAN])),
+        ("u16", Column::U16(vec![1, 0])),
+        ("wrapping", Column::I64(vec![1, 1 << 32])),
+        ("undeclared", Column::I32(vec![0, 7])),
+        ("float", Column::F64(vec![0.0, 1.0])),
+    ];
+    let columns = columns.map(|(name, column)| (name.to_string(), column));
+    let mut file = Directory::default();
+    file.add_tree(Tree::new("events", columns.into())).unwrap();
+    let options = Options::default();
+    file.write_file(dir.join("events.root"), &options).unwrap();
+    let load = |mass: &str, region: &str| {
+        let text = format!(
+            r#"{SIGNAL_ON_BACKGROUND}
+            [[dataset]]
+            name = "data"
+            root_file = "events.root"
+            tree = "events"
+            branches = {{ mass = "{mass}" }}
+            category_branches = {{ region = "{region}" }}
+            "#
+        );
+        parse_declarative_toml(&text, Some(&dir))
+    };
+    let graph = load("mass", "u16").unwrap();
+    let data = &graph.datasets["data"];
+    assert_eq!(data.columns, [[110.0, 120.0]]);
+    assert_eq!(data.cat_columns, [("region".to_string(), vec![1, 0])]);
+    for (mass, region, expected) in [
+        ("nan", "u16", "non-finite"),
+        ("mass", "wrapping", "4294967296"),
+        ("mass", "undeclared", "index 7"),
+        ("mass", "float", "unsupported"),
+    ] {
+        let error = load(mass, region).unwrap_err();
+        assert!(error.contains(expected), "{mass}, {region}: {error}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Functions that use each other twice double in size with each level.
