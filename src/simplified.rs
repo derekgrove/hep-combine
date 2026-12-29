@@ -22,17 +22,17 @@
 //!   external constraint blocks sharing named POIs (e.g. SMEFT Wilson coefficients), optimized with
 //!   joint L-BFGS-B + Newton refinement and exact analytic gradients.
 
-use std::collections::HashSet;
 use std::time::Instant;
 
-use nalgebra::{DMatrix, DVector};
+use nalgebra::{DMatrix, DVector, Dyn, SymmetricEigen};
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{full_covariance, jacobian, prior_covariance};
 use crate::fit::{hessian_fg, FitResult, Rng};
 use crate::lbfgs;
-use crate::model::Model;
+use crate::model::{Constraint, Model};
+use crate::physics_model::spec_file::first_of;
 use crate::pyfmt::g;
 use crate::roots::brentq;
 use crate::stats::{norm_cdf, norm_isf, norm_ppf, norm_sf, Limits, Significance, QUANTILES};
@@ -71,37 +71,25 @@ impl SimplifiedLikelihood {
         if p == 0 {
             return Err("SimplifiedLikelihood: must have at least 1 bin".into());
         }
-        if self.bin_names.len() != p {
-            return Err(format!(
-                "SimplifiedLikelihood: bin_names len {} != observed len {p}",
-                self.bin_names.len()
-            ));
-        }
-        if self.background.len() != p {
-            return Err(format!(
-                "SimplifiedLikelihood: background len {} != observed len {p}",
-                self.background.len()
-            ));
-        }
-        if self.signal_nominal.len() != p {
-            return Err(format!(
-                "SimplifiedLikelihood: signal_nominal len {} != observed len {p}",
-                self.signal_nominal.len()
-            ));
-        }
-        if self.covariance.nrows() != p || self.covariance.ncols() != p {
+        let check_len = |field: &str, len: usize| {
+            if len == p {
+                return Ok(());
+            }
+            Err(format!(
+                "SimplifiedLikelihood: {field} len {len} != observed len {p}"
+            ))
+        };
+        check_len("bin_names", self.bin_names.len())?;
+        check_len("background", self.background.len())?;
+        check_len("signal_nominal", self.signal_nominal.len())?;
+        if self.covariance.shape() != (p, p) {
             return Err(format!(
                 "SimplifiedLikelihood: covariance shape {:?} != ({p}, {p})",
                 self.covariance.shape()
             ));
         }
         if let Some(m3) = &self.third_moments {
-            if m3.len() != p {
-                return Err(format!(
-                    "SimplifiedLikelihood: third_moments len {} != observed len {p}",
-                    m3.len()
-                ));
-            }
+            check_len("third_moments", m3.len())?;
             if m3.iter().any(|v| !v.is_finite()) {
                 return Err("SimplifiedLikelihood: third_moments contains non-finite value".into());
             }
@@ -156,10 +144,8 @@ impl SimplifiedLikelihood {
 
     /// Serialize to a JSON [`Value`] matching CMS HEPData / `Spey` conventions.
     pub fn to_json_value(&self) -> Value {
-        let p = self.observed.len();
-        let cov_rows: Vec<Vec<f64>> = (0..p)
-            .map(|r| (0..p).map(|c| self.covariance[(r, c)]).collect())
-            .collect();
+        let rows = self.covariance.row_iter();
+        let cov_rows: Vec<Vec<f64>> = rows.map(|row| row.iter().copied().collect()).collect();
         let version = if self.third_moments.is_some() {
             "SLv2"
         } else {
@@ -190,66 +176,43 @@ impl SimplifiedLikelihood {
     /// `data`, `backgrounds`, `overall_total_M1`, `overall_total_covar`, `overall_total_M3`,
     /// `third_moment`, `signal`).
     pub fn from_json_value(v: &Value) -> Result<Self, String> {
-        let obj = v.as_object().ok_or_else(|| {
-            "SimplifiedLikelihood::from_json: expected top-level JSON object".to_string()
-        })?;
-        let obs_val = obj
-            .get("observed")
-            .or_else(|| obj.get("data"))
-            .ok_or_else(|| {
-                "SimplifiedLikelihood::from_json: missing 'observed' / 'data'".to_string()
-            })?;
-        let observed = json_f64_vec(obs_val, "observed")?;
+        let missing = |what: &str| format!("SimplifiedLikelihood::from_json: missing {what}");
+        let obj = v
+            .as_object()
+            .ok_or("SimplifiedLikelihood::from_json: expected top-level JSON object")?;
+        let observed =
+            first_of(obj, &["observed", "data"]).ok_or_else(|| missing("'observed' / 'data'"))?;
+        let observed = json_f64_vec(observed, "observed")?;
         let p = observed.len();
 
-        let bkg_val = obj
-            .get("background")
-            .or_else(|| obj.get("backgrounds"))
-            .or_else(|| obj.get("overall_total_M1"))
-            .ok_or_else(|| {
-                "SimplifiedLikelihood::from_json: missing 'background' / 'backgrounds'".to_string()
-            })?;
-        let background = json_f64_vec(bkg_val, "background")?;
+        let background = first_of(obj, &["background", "backgrounds", "overall_total_M1"])
+            .ok_or_else(|| missing("'background' / 'backgrounds'"))?;
+        let background = json_f64_vec(background, "background")?;
 
-        let cov_val = obj
-            .get("covariance")
-            .or_else(|| obj.get("overall_total_covar"))
-            .or_else(|| obj.get("cov"))
-            .ok_or_else(|| {
-                "SimplifiedLikelihood::from_json: missing 'covariance' / 'overall_total_covar'"
-                    .to_string()
-            })?;
-        let covariance = json_f64_matrix(cov_val, p, "covariance")?;
+        let covariance = first_of(obj, &["covariance", "overall_total_covar", "cov"])
+            .ok_or_else(|| missing("'covariance' / 'overall_total_covar'"))?;
+        let covariance = json_f64_matrix(covariance, p, "covariance")?;
 
-        let third_moments = match obj
-            .get("third_moments")
-            .or_else(|| obj.get("overall_total_M3"))
-            .or_else(|| obj.get("third_moment"))
-        {
-            Some(Value::Null) | None => None,
-            Some(m3v) => Some(json_f64_vec(m3v, "third_moments")?),
-        };
+        let m3_keys = ["third_moments", "overall_total_M3", "third_moment"];
+        let third_moments = first_of(obj, &m3_keys)
+            .filter(|m3| !m3.is_null())
+            .map(|m3| json_f64_vec(m3, "third_moments"))
+            .transpose()?;
 
-        let signal_nominal = match obj
-            .get("signal_nominal")
-            .or_else(|| obj.get("signal"))
-            .or_else(|| obj.get("signal_yields"))
-        {
-            Some(sv) => json_f64_vec(sv, "signal_nominal")?,
+        let signal_nominal = match first_of(obj, &["signal_nominal", "signal", "signal_yields"]) {
+            Some(signal) => json_f64_vec(signal, "signal_nominal")?,
             None => vec![0.0; p],
         };
 
+        let bin_name = |i: usize, name: Option<&Value>| {
+            let name = name.and_then(Value::as_str).map(str::to_string);
+            name.unwrap_or_else(|| format!("bin_{i}"))
+        };
         let bin_names = match obj.get("bin_names").and_then(Value::as_array) {
-            Some(arr) => arr
-                .iter()
-                .enumerate()
-                .map(|(i, x)| {
-                    x.as_str()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| format!("bin_{i}"))
-                })
+            Some(names) => (0..names.len())
+                .map(|i| bin_name(i, names.get(i)))
                 .collect(),
-            None => (0..p).map(|i| format!("bin_{i}")).collect(),
+            None => (0..p).map(|i| bin_name(i, None)).collect(),
         };
 
         let sl = SimplifiedLikelihood {
@@ -273,17 +236,16 @@ impl SimplifiedLikelihood {
 }
 
 fn json_f64_vec(val: &Value, ctx: &str) -> Result<Vec<f64>, String> {
-    let arr = val
+    let items = val
         .as_array()
         .ok_or_else(|| format!("{ctx}: expected JSON array"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        let v = item
-            .as_f64()
-            .ok_or_else(|| format!("{ctx}[{i}]: expected finite number"))?;
-        out.push(v);
-    }
-    Ok(out)
+    let items = items.iter().enumerate();
+    items
+        .map(|(i, item)| {
+            item.as_f64()
+                .ok_or_else(|| format!("{ctx}[{i}]: expected finite number"))
+        })
+        .collect()
 }
 
 fn json_f64_matrix(val: &Value, p: usize, ctx: &str) -> Result<DMatrix<f64>, String> {
@@ -369,19 +331,6 @@ impl MomentBatch {
     }
 
     fn merge(&mut self, other: &MomentBatch) {
-        if other.n == 0 {
-            return;
-        }
-        if self.n == 0 {
-            self.n = other.n;
-            self.mean = other.mean.clone();
-            self.s2 = other.s2.clone();
-            self.s3 = other.s3.clone();
-            self.truncated_toys = other.truncated_toys;
-            self.rejected_draws = other.rejected_draws;
-            self.capped_clamps = other.capped_clamps;
-            return;
-        }
         let p = self.mean.len();
         let na = self.n as f64;
         let nb = other.n as f64;
@@ -407,7 +356,37 @@ impl MomentBatch {
         self.rejected_draws += other.rejected_draws;
         self.capped_clamps += other.capped_clamps;
     }
+
+    /// Repeat `draw`, which says whether its values are within their bounds, until they are (`PHYS-21`). False
+    /// after [`MAX_REJECT_ATTEMPTS`]: the last values are to be clamped.
+    fn draw_until_accepted(&mut self, mut draw: impl FnMut() -> bool) -> bool {
+        for attempt in 0..MAX_REJECT_ATTEMPTS {
+            if draw() {
+                self.rejected_draws += attempt;
+                return true;
+            }
+        }
+        self.rejected_draws += MAX_REJECT_ATTEMPTS;
+        self.capped_clamps += 1;
+        false
+    }
+
+    /// One value of `draw` within `[lo, hi]`.
+    fn draw_within(&mut self, (lo, hi): (f64, f64), mut draw: impl FnMut() -> f64) -> f64 {
+        if lo >= hi {
+            return lo;
+        }
+        let mut value = lo;
+        self.draw_until_accepted(|| {
+            value = draw();
+            value >= lo && value <= hi
+        });
+        value.clamp(lo, hi)
+    }
 }
+
+/// Maximum rejection-sampling attempts before falling back to clamping (`PHYS-21`).
+const MAX_REJECT_ATTEMPTS: usize = 256;
 
 /// Extract a CMS Simplified Likelihood (`SLv1` + `SLv2` `overall_total_M3`) from a [`Model`]'s
 /// **pre-fit** background priors (NEVER fitting the same observed data — `EXT-22`).
@@ -501,6 +480,55 @@ pub fn extract_simplified_likelihood(
     extract_simplified_internal(model, &fit.point, &cov, &masked_bins, false, n_toys, seed)
 }
 
+/// The bins of a model that go into its simplified likelihood.
+struct ExtractedBins<'a> {
+    model: &'a Model,
+    /// The place of every bin of the model in the simplified likelihood.
+    position: Vec<Option<usize>>,
+    len: usize,
+}
+
+impl<'a> ExtractedBins<'a> {
+    fn new(model: &'a Model, bins: &[usize]) -> Self {
+        let mut position = vec![None; model.bins.len()];
+        for (i, &b) in bins.iter().enumerate() {
+            position[b] = Some(i);
+        }
+        Self {
+            model,
+            position,
+            len: bins.len(),
+        }
+    }
+
+    /// Add `value` of every signal cell, or of every background cell, to its bin's sum.
+    fn add_cells(&self, signal: bool, value: impl Fn(usize) -> f64, sums: &mut [f64]) {
+        for (c, &b) in self.model.cell_bin.iter().enumerate() {
+            if self.model.is_signal[c] == signal {
+                if let Some(i) = self.position[b] {
+                    sums[i] += value(c);
+                }
+            }
+        }
+    }
+
+    /// The background's share of the MC-statistics (BB-lite) variance of every bin.
+    fn background_mc_share(&self, coeffs: &[f64], mc_error: &[f64]) -> Vec<f64> {
+        let model = self.model;
+        let mut share = vec![0.0; self.len];
+        let share_of_cell = |c: usize| {
+            let b = model.cell_bin[c];
+            if model.bb[b] && mc_error[b] > 0.0 {
+                (model.rel_err[c] * coeffs[c] / mc_error[b]).powi(2)
+            } else {
+                0.0
+            }
+        };
+        self.add_cells(false, share_of_cell, &mut share);
+        share
+    }
+}
+
 fn extract_simplified_internal(
     model: &Model,
     params: &[f64],
@@ -510,111 +538,62 @@ fn extract_simplified_internal(
     n_toys: usize,
     seed: u64,
 ) -> Result<SimplifiedLikelihood, String> {
-    let nb_all = model.bins.len();
     let nb = target_bins.len();
-    let mut bin_to_out = vec![None; nb_all];
-    for (out_i, &b) in target_bins.iter().enumerate() {
-        bin_to_out[b] = Some(out_i);
-    }
+    let bins = ExtractedBins::new(model, target_bins);
 
     // Nominal signal at r = 1 with central nuisances
-    let poi_idx = model.primary_poi();
     let mut point_r1 = params.to_vec();
-    point_r1[poi_idx] = 1.0;
+    point_r1[model.primary_poi()] = 1.0;
     let yields_r1 = model.cell_yields(&point_r1);
     let mut signal_nominal = vec![0.0; nb];
-    for (c, &y) in yields_r1.iter().enumerate() {
-        if model.is_signal[c] {
-            if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
-                signal_nominal[out_i] += y;
-            }
-        }
-    }
+    bins.add_cells(true, |c| yields_r1[c], &mut signal_nominal);
 
-    // Central background yields + pre-fit/masked BB-lite shift (never touching target bin n_obs!)
-    let nu_all = model.cell_yields(params);
-    let coeffs = model.cell_coeffs(params);
-    let t_bb = model.mc_error(&coeffs);
-    let x_bb: Vec<f64> = (0..nb_all)
-        .map(|b| {
-            if !model.bb[b] {
-                0.0
-            } else if let Some(val) = model.bb_frozen[b] {
-                val
-            } else {
-                model.bb_gobs[b]
-            }
-        })
-        .collect();
-    let shift: Vec<f64> = (0..nb_all).map(|b| t_bb[b] * x_bb[b]).collect();
-
-    let bkg_share: Vec<f64> = {
-        let mut s = vec![0.0; nb_all];
-        for (c, &coeff_c) in coeffs.iter().enumerate() {
-            if !model.is_signal[c] {
-                let b = model.cell_bin[c];
-                if model.bb[b] && t_bb[b] > 0.0 {
-                    s[b] += (model.rel_err[c] * coeff_c / t_bb[b]).powi(2);
-                }
-            }
-        }
-        s
-    };
-
-    let mut bkg_central = vec![0.0; nb];
-    for (c, &y) in nu_all.iter().enumerate() {
-        if !model.is_signal[c] {
-            if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
-                bkg_central[out_i] += y;
-            }
-        }
-    }
-    for (out_i, &b) in target_bins.iter().enumerate() {
-        bkg_central[out_i] += bkg_share[b] * shift[b];
-    }
-
-    // For both pre-fit bins and masked SR bins, the BB-lite parameter is NOT constrained by target n_obs:
-    // its prior width is 1.0 (0.0 if frozen or no autoMCStats).
-    let s_x: Vec<f64> = target_bins
+    // Centre and prior width of the BB-lite parameters. For both pre-fit bins and masked SR bins they are NOT
+    // constrained by the target n_obs, which is never touched here.
+    let bb_prior: Vec<(f64, f64)> = target_bins
         .iter()
-        .map(|&b| {
-            if !model.bb[b] || model.bb_frozen[b].is_some() {
-                0.0
-            } else {
-                1.0
-            }
+        .map(|&b| match model.bb_frozen[b] {
+            _ if !model.bb[b] => (0.0, 0.0),
+            Some(frozen) => (frozen, 0.0),
+            None => (model.bb_gobs[b], 1.0),
         })
         .collect();
 
-    let out_bin_names: Vec<String> = target_bins.iter().map(|&b| model.bins[b].clone()).collect();
-    let out_observed: Vec<f64> = target_bins.iter().map(|&b| model.n_obs[b]).collect();
+    // Central background yields + pre-fit/masked BB-lite shift
+    let yields = model.cell_yields(params);
+    let coeffs = model.cell_coeffs(params);
+    let mc_error = model.mc_error(&coeffs);
+    let mc_share = bins.background_mc_share(&coeffs, &mc_error);
+    let mut background = vec![0.0; nb];
+    bins.add_cells(false, |c| yields[c], &mut background);
+    for (out_i, &b) in target_bins.iter().enumerate() {
+        background[out_i] += mc_share[out_i] * (mc_error[b] * bb_prior[out_i].0);
+    }
+
+    let simplified = |background, covariance: DMatrix<f64>, third_moments| SimplifiedLikelihood {
+        bin_names: target_bins.iter().map(|&b| model.bins[b].clone()).collect(),
+        observed: target_bins.iter().map(|&b| model.n_obs[b]).collect(),
+        background,
+        covariance: symmetrised(&covariance),
+        third_moments,
+        signal_nominal: signal_nominal.clone(),
+    };
 
     // Linear propagation path when n_toys == 0
     if n_toys == 0 {
         let j = jacobian(model, params);
         let mut jb = DMatrix::zeros(nb, model.names.len());
-        for c in 0..model.cells.len() {
-            if !model.is_signal[c] {
-                if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
-                    let mut row = jb.row_mut(out_i);
-                    row += j.row(c);
-                }
+        for c in (0..model.cells.len()).filter(|&c| !model.is_signal[c]) {
+            if let Some(out_i) = bins.position[model.cell_bin[c]] {
+                let mut row = jb.row_mut(out_i);
+                row += j.row(c);
             }
         }
         let mut bkg_cov = &jb * cov * jb.transpose();
         for (out_i, &b) in target_bins.iter().enumerate() {
-            let mc_var = (bkg_share[b] * t_bb[b] * s_x[out_i]).powi(2);
-            bkg_cov[(out_i, out_i)] += mc_var;
+            bkg_cov[(out_i, out_i)] += (mc_share[out_i] * mc_error[b] * bb_prior[out_i].1).powi(2);
         }
-        bkg_cov = (&bkg_cov + bkg_cov.transpose()) * 0.5;
-        return Ok(SimplifiedLikelihood {
-            bin_names: out_bin_names,
-            observed: out_observed,
-            background: bkg_central,
-            covariance: bkg_cov,
-            third_moments: None,
-            signal_nominal,
-        });
+        return Ok(simplified(background, bkg_cov, None));
     }
 
     // Warn when toy count is at or below bin count (`PHYS-16`): sample covariance is rank-deficient
@@ -629,93 +608,34 @@ fn extract_simplified_internal(
         );
     }
 
-    // Build Cholesky / PSD square-root factor of free parameter covariance
     let free: Vec<usize> = (0..cov.nrows())
         .filter(|&k| cov[(k, k)].is_finite() && cov[(k, k)] > 0.0)
         .collect();
-    let (factor, is_lower) = if free.is_empty() {
-        (DMatrix::zeros(0, 0), true)
-    } else {
-        let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
-            0.5 * (cov[(free[r], free[c])] + cov[(free[c], free[r])])
-                + if r == c { 1e-14 } else { 0.0 }
-        });
-        if let Some(chol) = sub.clone().cholesky() {
-            (chol.l(), true)
-        } else {
-            let eig = sub.symmetric_eigen();
-            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig
-                .eigenvalues
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            if min_ev < -1e-6 * max_ev.max(1.0) {
-                return Err(
-                    "extract_simplified_likelihood: parameter covariance is not positive semi-definite"
-                        .into(),
-                );
-            }
-            let m = free.len();
-            let mut fmat = DMatrix::zeros(m, m);
-            for c in 0..m {
-                let s = eig.eigenvalues[c].max(0.0).sqrt();
-                for r in 0..m {
-                    fmat[(r, c)] = eig.eigenvectors[(r, c)] * s;
-                }
-            }
-            (fmat, false)
-        }
-    };
+    let (factor, is_lower) = covariance_factor(cov, &free)?;
 
     // Pre-fit non-Gaussian priors: Gamma(gobs + 1) for Poisson/gmN, Uniform(lo, hi) for flat lnU,
-    // and bifurcated Gaussian for asymmetric `param` constraints.
-    let gamma_drawn: Vec<usize> = if prefit {
-        free.iter()
-            .copied()
-            .filter(|k| model.poisson.contains(k))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let flat_drawn: Vec<usize> = if prefit {
-        free.iter().copied().filter(|&k| model.is_flat(k)).collect()
-    } else {
-        Vec::new()
-    };
-    let asym_drawn: Vec<(usize, f64, f64, f64)> = if prefit {
-        model
-            .constraints
-            .iter()
-            .filter(|c| c.is_asymmetric() && free.contains(&c.index))
-            .map(|c| (c.index, model.gobs[c.index], c.sigma_down, c.sigma_up))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let any_bb = target_bins.iter().any(|&b| model.bb[b]);
-
-    // Partition purely multivariate-Gaussian rows vs parameters drawn from Gamma / flat / bifurcated priors
-    let non_gauss_set: HashSet<usize> = gamma_drawn
+    // and bifurcated Gaussian for asymmetric `param` constraints. All others are rows of the multivariate Gaussian.
+    let is_gamma = |k: &usize| prefit && model.poisson.contains(k);
+    let is_flat = |k: &usize| prefit && model.is_flat(*k);
+    let gamma_drawn: Vec<usize> = free.iter().copied().filter(is_gamma).collect();
+    let flat_drawn: Vec<usize> = free.iter().copied().filter(is_flat).collect();
+    let bifurcated: Vec<&Constraint> = model
+        .constraints
         .iter()
-        .copied()
-        .chain(flat_drawn.iter().copied())
-        .chain(asym_drawn.iter().map(|&(k, _, _, _)| k))
+        .filter(|c| prefit && c.is_asymmetric() && free.contains(&c.index))
         .collect();
     let gauss_rows: Vec<(usize, usize)> = free
         .iter()
+        .copied()
         .enumerate()
-        .filter(|&(_, k)| !non_gauss_set.contains(k))
-        .map(|(r, &k)| (r, k))
+        .filter(|(_, k)| {
+            !is_gamma(k)
+                && !is_flat(k)
+                && !bifurcated.iter().any(|constraint| constraint.index == *k)
+        })
         .collect();
-    let any_bounded_gauss = gauss_rows.iter().any(|&(_, k)| {
-        let (lo, hi) = model.bounds[k];
-        (lo.is_finite() || hi.is_finite()) && lo < hi
-    });
 
-    // Maximum rejection-sampling attempts before falling back to clamping (`PHYS-21`).
-    const MAX_REJECT_ATTEMPTS: usize = 256;
+    let any_bb = target_bins.iter().any(|&b| model.bb[b]);
 
     // Deterministic parallel chunked toys (order-preserving merge via Pébay)
     const CHUNK: usize = 64;
@@ -732,184 +652,78 @@ fn extract_simplified_internal(
                 let stream = seed.wrapping_mul(1_000_003).wrapping_add(toy as u64 + 1);
                 let mut rng = Rng::new(stream);
                 let mut p = params.to_vec();
-                let mut toy_had_rejection = false;
+                let rejected_before = batch.rejected_draws;
 
                 // 1. Correlated multivariate Gaussian nuisance draws (rejection-sampled to bounds, `PHYS-21`)
                 if !gauss_rows.is_empty() {
-                    if !any_bounded_gauss {
-                        for zi in &mut z {
-                            *zi = rng.normal(0.0, 1.0);
-                        }
+                    let accepted = batch.draw_until_accepted(|| {
+                        z.fill_with(|| rng.normal(0.0, 1.0));
+                        let mut in_bounds = true;
                         for &(r, k) in &gauss_rows {
-                            let dev = if is_lower {
-                                (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
-                            } else {
-                                (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
-                            };
+                            let n_terms = if is_lower { r + 1 } else { free.len() };
+                            let shift: f64 = (0..n_terms).map(|c| factor[(r, c)] * z[c]).sum();
                             let (lo, hi) = model.bounds[k];
-                            p[k] = if lo >= hi { lo } else { params[k] + dev };
+                            p[k] = if lo >= hi { lo } else { params[k] + shift };
+                            in_bounds &= !(lo < hi && (p[k] < lo || p[k] > hi));
                         }
-                    } else {
-                        let mut accepted = false;
-                        for attempt in 0..MAX_REJECT_ATTEMPTS {
-                            for zi in &mut z {
-                                *zi = rng.normal(0.0, 1.0);
-                            }
-                            let mut in_bounds = true;
-                            for &(r, k) in &gauss_rows {
-                                let dev = if is_lower {
-                                    (0..=r).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
-                                } else {
-                                    (0..free.len()).map(|c| factor[(r, c)] * z[c]).sum::<f64>()
-                                };
-                                let (lo, hi) = model.bounds[k];
-                                if lo >= hi {
-                                    p[k] = lo;
-                                } else {
-                                    let cand = params[k] + dev;
-                                    if cand < lo || cand > hi {
-                                        in_bounds = false;
-                                    }
-                                    p[k] = cand;
-                                }
-                            }
-                            if in_bounds {
-                                if attempt > 0 {
-                                    toy_had_rejection = true;
-                                    batch.rejected_draws += attempt;
-                                }
-                                accepted = true;
-                                break;
-                            }
-                        }
-                        if !accepted {
-                            toy_had_rejection = true;
-                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
-                            batch.capped_clamps += 1;
-                            for &(_, k) in &gauss_rows {
-                                let (lo, hi) = model.bounds[k];
-                                p[k] = p[k].clamp(lo, hi);
-                            }
+                        in_bounds
+                    });
+                    if !accepted {
+                        for &(_, k) in &gauss_rows {
+                            let (lo, hi) = model.bounds[k];
+                            p[k] = p[k].clamp(lo, hi);
                         }
                     }
                 }
 
-                // 2. Gamma (gmN / Poisson) nuisance draws (rejection-sampled to bounds, `PHYS-21`)
-                if !gamma_drawn.is_empty() {
-                    let mut grng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
-                    for &k in &gamma_drawn {
-                        let (lo, hi) = model.bounds[k];
-                        if lo >= hi {
-                            p[k] = lo;
-                            continue;
-                        }
-                        let mut accepted = false;
-                        let mut last = params[k];
-                        for attempt in 0..MAX_REJECT_ATTEMPTS {
-                            let draw = grng.gamma(model.gobs[k] + 1.0);
-                            last = draw;
-                            if draw >= lo && draw <= hi {
-                                if attempt > 0 {
-                                    toy_had_rejection = true;
-                                    batch.rejected_draws += attempt;
-                                }
-                                p[k] = draw;
-                                accepted = true;
-                                break;
-                            }
-                        }
-                        if !accepted {
-                            toy_had_rejection = true;
-                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
-                            batch.capped_clamps += 1;
-                            p[k] = last.clamp(lo, hi);
-                        }
-                    }
+                // 2. Gamma (gmN / Poisson) nuisance draws
+                let mut gamma_rng = Rng::new(stream ^ 0x5851_F42D_4C95_7F2D);
+                for &k in &gamma_drawn {
+                    let draw = || gamma_rng.gamma(model.gobs[k] + 1.0);
+                    p[k] = batch.draw_within(model.bounds[k], draw);
                 }
 
                 // 3. Uniform flat lnU draws (inherently inside [lo, hi])
-                if !flat_drawn.is_empty() {
-                    let mut frng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
-                    for &k in &flat_drawn {
-                        let (lo, hi) = model.bounds[k];
-                        if lo.is_finite() && hi.is_finite() {
-                            p[k] = lo + (hi - lo) * frng.uniform();
-                        }
+                let mut flat_rng = Rng::new(stream ^ 0x2545_F491_4F6C_DD1D);
+                for &k in &flat_drawn {
+                    let (lo, hi) = model.bounds[k];
+                    if lo.is_finite() && hi.is_finite() {
+                        p[k] = lo + (hi - lo) * flat_rng.uniform();
                     }
                 }
 
-                // 4. Bifurcated Gaussian asymmetric param draws (rejection-sampled to bounds, `PHYS-21`)
-                if !asym_drawn.is_empty() {
-                    let mut arng = Rng::new(stream ^ 0x9E37_79B9_7F4A_7C15);
-                    for &(k, mean, sd, su) in &asym_drawn {
-                        let (lo, hi) = model.bounds[k];
-                        if lo >= hi {
-                            p[k] = lo;
-                            continue;
+                // 4. Bifurcated Gaussian asymmetric param draws
+                let mut bifurcated_rng = Rng::new(stream ^ 0x9E37_79B9_7F4A_7C15);
+                for constraint in &bifurcated {
+                    let (k, mean) = (constraint.index, model.gobs[constraint.index]);
+                    let (down, up) = (constraint.sigma_down, constraint.sigma_up);
+                    p[k] = batch.draw_within(model.bounds[k], || {
+                        let size = bifurcated_rng.normal(0.0, 1.0).abs();
+                        if bifurcated_rng.uniform() < down / (down + up) {
+                            mean - down * size
+                        } else {
+                            mean + up * size
                         }
-                        let p_left = sd / (sd + su);
-                        let mut accepted = false;
-                        let mut last = mean;
-                        for attempt in 0..MAX_REJECT_ATTEMPTS {
-                            let mag = arng.normal(0.0, 1.0).abs();
-                            let draw = if arng.uniform() < p_left {
-                                mean - sd * mag
-                            } else {
-                                mean + su * mag
-                            };
-                            last = draw;
-                            if draw >= lo && draw <= hi {
-                                if attempt > 0 {
-                                    toy_had_rejection = true;
-                                    batch.rejected_draws += attempt;
-                                }
-                                p[k] = draw;
-                                accepted = true;
-                                break;
-                            }
-                        }
-                        if !accepted {
-                            toy_had_rejection = true;
-                            batch.rejected_draws += MAX_REJECT_ATTEMPTS;
-                            batch.capped_clamps += 1;
-                            p[k] = last.clamp(lo, hi);
-                        }
-                    }
+                    });
                 }
 
-                if toy_had_rejection {
+                if batch.rejected_draws > rejected_before {
                     batch.truncated_toys += 1;
                 }
 
-                let nt = model.cell_yields(&p);
+                let yields = model.cell_yields(&p);
                 bkg_toy.fill(0.0);
-                for (c, &y) in nt.iter().enumerate() {
-                    if !model.is_signal[c] {
-                        if let Some(out_i) = bin_to_out[model.cell_bin[c]] {
-                            bkg_toy[out_i] += y;
-                        }
-                    }
-                }
+                bins.add_cells(false, |c| yields[c], &mut bkg_toy);
 
                 if any_bb {
-                    let ct = model.cell_coeffs(&p);
-                    let tt = model.mc_error(&ct);
-                    let mut bkg_share_t = vec![0.0; nb];
-                    for (c, &ct_c) in ct.iter().enumerate() {
-                        if !model.is_signal[c] {
-                            let b = model.cell_bin[c];
-                            if let Some(out_i) = bin_to_out[b] {
-                                if model.bb[b] && tt[b] > 0.0 {
-                                    bkg_share_t[out_i] += (model.rel_err[c] * ct_c / tt[b]).powi(2);
-                                }
-                            }
-                        }
-                    }
+                    let coeffs = model.cell_coeffs(&p);
+                    let mc_error = model.mc_error(&coeffs);
+                    let mc_share = bins.background_mc_share(&coeffs, &mc_error);
                     for (out_i, &b) in target_bins.iter().enumerate() {
-                        if model.bb[b] && tt[b] > 0.0 {
-                            let zb = rng.normal(0.0, 1.0) * s_x[out_i];
-                            let shift_b = tt[b] * (x_bb[b] + zb);
-                            bkg_toy[out_i] += bkg_share_t[out_i] * shift_b;
+                        if model.bb[b] && mc_error[b] > 0.0 {
+                            let (centre, width) = bb_prior[out_i];
+                            let x = centre + rng.normal(0.0, 1.0) * width;
+                            bkg_toy[out_i] += mc_share[out_i] * (mc_error[b] * x);
                         }
                     }
                 }
@@ -940,18 +754,49 @@ fn extract_simplified_internal(
     }
 
     let inv_n = 1.0 / (total.n as f64);
-    let mut bkg_cov = &total.s2 * inv_n;
-    bkg_cov = (&bkg_cov + bkg_cov.transpose()) * 0.5;
     let m3: Vec<f64> = total.s3.iter().map(|&v| v * inv_n).collect();
+    Ok(simplified(total.mean, &total.s2 * inv_n, Some(m3)))
+}
 
-    Ok(SimplifiedLikelihood {
-        bin_names: out_bin_names,
-        observed: out_observed,
-        background: total.mean,
-        covariance: bkg_cov,
-        third_moments: Some(m3),
-        signal_nominal,
-    })
+/// A matrix `F` with `F F^T` the covariance of the `free` parameters, and whether it is lower triangular: the
+/// Cholesky factor, or the scaled eigenvectors of a singular matrix.
+fn covariance_factor(cov: &DMatrix<f64>, free: &[usize]) -> Result<(DMatrix<f64>, bool), String> {
+    let sub = DMatrix::from_fn(free.len(), free.len(), |r, c| {
+        0.5 * (cov[(free[r], free[c])] + cov[(free[c], free[r])]) + if r == c { 1e-14 } else { 0.0 }
+    });
+    if let Some(chol) = sub.clone().cholesky() {
+        return Ok((chol.l(), true));
+    }
+    let eig = sub.symmetric_eigen();
+    let (min_ev, max_ev) = eigen_range(&eig);
+    if min_ev < -1e-6 * max_ev.max(1.0) {
+        return Err(
+            "extract_simplified_likelihood: parameter covariance is not positive semi-definite"
+                .into(),
+        );
+    }
+    let mut factor = eig.eigenvectors;
+    for (mut column, eigenvalue) in factor.column_iter_mut().zip(eig.eigenvalues.iter()) {
+        column *= eigenvalue.max(0.0).sqrt();
+    }
+    Ok((factor, false))
+}
+
+// ============================================================================
+// Symmetric matrices
+// ============================================================================
+
+fn symmetrised(m: &DMatrix<f64>) -> DMatrix<f64> {
+    (m + m.transpose()) * 0.5
+}
+
+/// The smallest eigenvalue, and the largest (at least 0).
+fn eigen_range(eig: &SymmetricEigen<f64, Dyn>) -> (f64, f64) {
+    let eigenvalues = eig.eigenvalues.iter().copied();
+    (
+        eigenvalues.clone().fold(f64::INFINITY, f64::min),
+        eigenvalues.fold(0.0_f64, f64::max),
+    )
 }
 
 // ============================================================================
@@ -977,7 +822,7 @@ fn solve_damped_spd_step(h_move: &DMatrix<f64>, g_move: &DVector<f64>) -> Option
     if m == 0 {
         return Some(DVector::zeros(0));
     }
-    let h_sym = (h_move + h_move.transpose()) * 0.5;
+    let h_sym = symmetrised(h_move);
     let scale = (0..m).map(|i| h_sym[(i, i)].abs()).fold(1.0_f64, f64::max);
     let mut lambda = 1e-6 * scale;
     for _ in 0..16 {
