@@ -22,7 +22,8 @@
 //! - natively aggregates multiple background-only toy scans via [`lee_from_toy_scans`] (eliminating
 //!   the single-observed-scan variance and signal-bias trap).
 
-use crate::stats::{norm_isf, norm_sf};
+use super::distributions::p_to_z;
+use crate::stats::norm_sf;
 
 /// Mass-scan discovery curve $(m_i, q_0(m_i))$ sorted ascending by mass.
 #[derive(Debug, Clone, PartialEq)]
@@ -119,28 +120,12 @@ pub fn chi2_to_one_sided_upcrossings(n_chi2: f64) -> f64 {
 /// curve transitions from $\le c_0$ to strictly $> c_0$ (flat touches at $c_0$ without exceeding it
 /// are not counted).
 pub fn count_upcrossings(masses: &[f64], q0: &[f64], c0: f64) -> usize {
-    count_upcrossings_in_range(masses, q0, c0, None)
-}
-
-/// Count upward crossings of threshold `c0`, optionally restricted to an explicit mass window
-/// `[m_min, m_max]` (`None` = full mass range, no upper cutoff).
-pub fn count_upcrossings_in_range(
-    masses: &[f64],
-    q0: &[f64],
-    c0: f64,
-    mass_range: Option<(f64, f64)>,
-) -> usize {
-    let n = masses.len().min(q0.len());
-    if n < 2 || !c0.is_finite() {
+    if !c0.is_finite() {
         return 0;
     }
-    let mut pairs: Vec<(f64, f64)> = masses
-        .iter()
-        .zip(q0.iter())
-        .filter(|&(m, q)| {
-            m.is_finite() && q.is_finite() && mass_range.is_none_or(|(lo, hi)| *m >= lo && *m <= hi)
-        })
-        .map(|(&m, &q)| (m, q))
+    let mut pairs: Vec<(f64, f64)> = (masses.iter().copied())
+        .zip(q0.iter().copied())
+        .filter(|(m, q)| m.is_finite() && q.is_finite())
         .collect();
     if pairs.len() < 2 {
         return 0;
@@ -182,16 +167,6 @@ pub fn global_significance(
     let p_global_raw = p_local + n_u * exp_factor;
     let p_global = p_global_raw.clamp(0.0, 1.0);
     let p_global_err = n_u_err * exp_factor;
-
-    let p_to_z = |p: f64| -> f64 {
-        if p <= 0.0 {
-            f64::INFINITY
-        } else if p >= 0.5 {
-            0.0
-        } else {
-            norm_isf(p)
-        }
-    };
 
     let z_global = p_to_z(p_global);
     let p_lo = (p_global_raw - p_global_err).max(p_local).clamp(0.0, 1.0);
