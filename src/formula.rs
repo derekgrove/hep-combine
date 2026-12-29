@@ -458,22 +458,29 @@ impl Expr {
                 let branch = if is_true(cond) { then_e } else { else_e };
                 branch.eval_value(args)
             }
-            Expr::Call(name, list) => match (name.as_str(), list.as_slice()) {
-                ("pi", []) => PI,
-                (f, [x]) => unary_math(f, x.eval_value(args)).map_or(f64::NAN, |(v, _)| v),
-                (f, [x, y]) => {
-                    let (x, y) = (x.eval_value(args), y.eval_value(args));
-                    match f {
-                        "pow" | "power" => x.powf(y),
-                        "atan2" => x.atan2(y),
-                        "min" if x < y => x,
-                        "max" if x > y => x,
-                        "min" | "max" => y,
-                        _ => f64::NAN,
-                    }
+            Expr::Call(name, list) => Self::eval_call(name, list, args),
+        }
+    }
+
+    /// Value of a function call. Out of line to keep the recursion through the arithmetic
+    /// operators light.
+    #[inline(never)]
+    fn eval_call(name: &str, list: &[Expr], args: &[f64]) -> f64 {
+        match (name, list) {
+            ("pi", []) => PI,
+            (f, [x]) => unary_math(f, x.eval_value(args)).map_or(f64::NAN, |(v, _)| v),
+            (f, [x, y]) => {
+                let (x, y) = (x.eval_value(args), y.eval_value(args));
+                match f {
+                    "pow" | "power" => x.powf(y),
+                    "atan2" => x.atan2(y),
+                    "min" if x < y => x,
+                    "max" if x > y => x,
+                    "min" | "max" => y,
+                    _ => f64::NAN,
                 }
-                _ => f64::NAN,
-            },
+            }
+            _ => f64::NAN,
         }
     }
 
