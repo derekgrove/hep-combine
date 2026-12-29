@@ -22,6 +22,7 @@
 //!   external constraint blocks sharing named POIs (e.g. SMEFT Wilson coefficients), optimized with
 //!   joint L-BFGS-B + Newton refinement and exact analytic gradients.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use nalgebra::{DMatrix, DVector, Dyn, SymmetricEigen};
@@ -29,7 +30,7 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::diagnostics::{full_covariance, jacobian, prior_covariance};
-use crate::fit::{hessian_fg, FitResult, Rng};
+use crate::fit::{hessian_fg, FitResult, HessianMethod, Rng};
 use crate::lbfgs;
 use crate::model::{Constraint, Model};
 use crate::physics_model::spec_file::first_of;
@@ -799,6 +800,41 @@ fn eigen_range(eig: &SymmetricEigen<f64, Dyn>) -> (f64, f64) {
     )
 }
 
+/// The matrix with the eigenvectors of `eig` and `weight` of its eigenvalues, without those of weight 0.
+fn from_eigenmodes(eig: &SymmetricEigen<f64, Dyn>, weight: impl Fn(f64) -> f64) -> DMatrix<f64> {
+    let n = eig.eigenvalues.len();
+    let mut sum = DMatrix::zeros(n, n);
+    for (v, &eigenvalue) in eig.eigenvectors.column_iter().zip(eig.eigenvalues.iter()) {
+        let w = weight(eigenvalue);
+        if w > 0.0 {
+            sum += (v * v.transpose()) * w;
+        }
+    }
+    symmetrised(&sum)
+}
+
+/// Row `i` of a symmetric matrix times a vector. It reads the equal column, which is contiguous.
+fn row_dot(symmetric: &DMatrix<f64>, i: usize, vector: impl Iterator<Item = f64>) -> f64 {
+    let n = symmetric.nrows();
+    let row = &symmetric.as_slice()[i * n..(i + 1) * n];
+    row.iter()
+        .zip(vector)
+        .fold(0.0, |sum, (element, x)| sum + element * x)
+}
+
+/// The errors of a covariance: the square roots of its diagonal, NaN where that is negative.
+fn diagonal_errors(covariance: &DMatrix<f64>) -> Vec<f64> {
+    let error = |i: usize| {
+        let variance = covariance[(i, i)];
+        if variance.is_finite() && variance >= 0.0 {
+            variance.sqrt()
+        } else {
+            f64::NAN
+        }
+    };
+    (0..covariance.nrows()).map(error).collect()
+}
+
 // ============================================================================
 // Shared L-BFGS-B + Newton optimizer & asymptotic CLs / significance helpers
 // ============================================================================
@@ -812,529 +848,378 @@ fn held_at_bound(x: &[f64], gradient: &[f64], bounds: &[(f64, f64)]) -> Vec<bool
         .collect()
 }
 
-fn submatrix(h: &DMatrix<f64>, keep: &[bool]) -> DMatrix<f64> {
-    let idx: Vec<usize> = (0..keep.len()).filter(|&i| keep[i]).collect();
-    DMatrix::from_fn(idx.len(), idx.len(), |r, c| h[(idx[r], idx[c])])
+/// The Newton equations of the parameters that no bound holds.
+struct NewtonSystem {
+    moving: Vec<usize>,
+    hessian: DMatrix<f64>,
+    gradient: DVector<f64>,
 }
 
-fn solve_damped_spd_step(h_move: &DMatrix<f64>, g_move: &DVector<f64>) -> Option<DVector<f64>> {
-    let m = h_move.nrows();
-    if m == 0 {
-        return Some(DVector::zeros(0));
-    }
-    let h_sym = symmetrised(h_move);
-    let scale = (0..m).map(|i| h_sym[(i, i)].abs()).fold(1.0_f64, f64::max);
-    let mut lambda = 1e-6 * scale;
-    for _ in 0..16 {
-        let mut h_reg = h_sym.clone();
-        for i in 0..m {
-            h_reg[(i, i)] += lambda;
+impl NewtonSystem {
+    fn new(hessian: &DMatrix<f64>, gradient: &[f64], is_held: &[bool]) -> Self {
+        let moving: Vec<usize> = (0..is_held.len()).filter(|&i| !is_held[i]).collect();
+        let n = moving.len();
+        Self {
+            hessian: DMatrix::from_fn(n, n, |r, c| hessian[(moving[r], moving[c])]),
+            gradient: DVector::from_fn(n, |r, _| gradient[moving[r]]),
+            moving,
         }
-        if let Some(chol) = h_reg.cholesky() {
-            let step = chol.solve(g_move);
-            if step.iter().all(|v| v.is_finite()) && g_move.dot(&step) > 0.0 {
+    }
+
+    /// The Newton step, if the Hessian is positive definite.
+    fn solve_spd(&self) -> Option<DVector<f64>> {
+        let step = self.hessian.clone().cholesky()?.solve(&self.gradient);
+        step.iter().all(|v| v.is_finite()).then_some(step)
+    }
+
+    /// A descent step for a Hessian that is not: with a growing term on its diagonal, or else with a floor
+    /// under its eigenvalues.
+    fn solve_damped(&self) -> Option<DVector<f64>> {
+        let m = self.moving.len();
+        let is_descent = |step: &DVector<f64>| {
+            step.iter().all(|v| v.is_finite()) && self.gradient.dot(step) > 0.0
+        };
+        let h_sym = symmetrised(&self.hessian);
+        let scale = (0..m).map(|i| h_sym[(i, i)].abs()).fold(1.0_f64, f64::max);
+        let mut lambda = 1e-6 * scale;
+        for _ in 0..16 {
+            let mut h_reg = h_sym.clone();
+            for i in 0..m {
+                h_reg[(i, i)] += lambda;
+            }
+            let step = h_reg.cholesky().map(|chol| chol.solve(&self.gradient));
+            if let Some(step) = step.filter(is_descent) {
                 return Some(step);
             }
+            lambda *= 10.0;
         }
-        lambda *= 10.0;
-    }
-    // Eigenvalue floor fallback for strongly indefinite Hessians.
-    let eig = h_sym.symmetric_eigen();
-    let floor = 1e-4 * scale;
-    let mut step = DVector::zeros(m);
-    for k in 0..m {
-        let lam = eig.eigenvalues[k];
-        if !lam.is_finite() {
+        let eig = h_sym.symmetric_eigen();
+        if eig.eigenvalues.iter().any(|lam| !lam.is_finite()) {
             return None;
         }
-        let v = eig.eigenvectors.column(k);
-        let coeff = v.dot(g_move) / lam.max(floor);
-        step += v * coeff;
-    }
-    if step.iter().all(|v| v.is_finite()) && g_move.dot(&step) > 0.0 {
-        Some(step)
-    } else {
-        None
+        let floor = 1e-4 * scale;
+        let mut step = DVector::zeros(m);
+        for (v, lam) in eig.eigenvectors.column_iter().zip(eig.eigenvalues.iter()) {
+            step += v * (v.dot(&self.gradient) / lam.max(floor));
+        }
+        Some(step).filter(is_descent)
     }
 }
 
 /// Thread-safe analytic Hessian callback for simplified-likelihood Newton refinement (`PHYS-25`).
 type HessianFn<'a> = dyn Fn(&[f64]) -> DMatrix<f64> + Sync + 'a;
 
-/// Minimize a smooth bounded objective `(nll, grad)` with L-BFGS-B + Newton refinement and
-/// optional exact analytic Hessian / covariance computation, producing a standard [`FitResult`].
-#[allow(clippy::too_many_arguments)]
-fn minimize_objective<F>(
-    all_names: &[String],
-    initial: &[f64],
-    all_bounds: &[(f64, f64)],
-    constant: &[usize],
-    fixed: &[(String, f64)],
-    start: Option<&[f64]>,
+/// A smooth bounded function `(nll, grad)` of named parameters, and how to minimize it.
+struct Objective<'a, F> {
+    names: &'a [String],
+    bounds: &'a [(f64, f64)],
+    start: Vec<f64>,
+    /// Parameters that stay at a value of their own.
+    held: Vec<(usize, f64)>,
+    eval: &'a F,
+    hessian: Option<&'a HessianFn<'a>>,
+    /// Without it the result has no covariance, errors or eigenvalues.
     compute_covariance: bool,
-    eval_fg: &F,
-    eval_h: Option<&HessianFn<'_>>,
-) -> Result<FitResult, String>
+}
+
+/// Minimize with L-BFGS-B + Newton refinement and optional exact analytic Hessian / covariance
+/// computation, producing a standard [`FitResult`].
+fn minimize_objective<F>(objective: Objective<'_, F>) -> FitResult
 where
     F: Fn(&[f64]) -> (f64, Vec<f64>) + Sync,
 {
     let t0 = Instant::now();
-    let mut held: Vec<(usize, f64)> = Vec::with_capacity(fixed.len() + constant.len());
-    for (name, val) in fixed {
-        let idx = all_names
-            .iter()
-            .position(|n| n == name)
-            .ok_or_else(|| format!("cannot fix '{name}': no such parameter"))?;
-        held.push((idx, *val));
-    }
-    for &k in constant {
-        if !held.iter().any(|&(idx, _)| idx == k) {
-            held.push((k, initial[k]));
-        }
-    }
-
-    let mut full = match start {
-        Some(s) => {
-            if s.len() != all_names.len() {
-                return Err(format!(
-                    "start vector len {} != parameter count {}",
-                    s.len(),
-                    all_names.len()
-                ));
-            }
-            s.to_vec()
-        }
-        None => initial.to_vec(),
-    };
-    for &(idx, val) in &held {
+    let mut full = objective.start;
+    for &(idx, val) in &objective.held {
         full[idx] = val;
     }
-
-    let free: Vec<usize> = (0..all_names.len())
-        .filter(|i| !held.iter().any(|&(idx, _)| idx == *i))
+    let free: Vec<usize> = (0..full.len())
+        .filter(|i| !objective.held.iter().any(|&(idx, _)| idx == *i))
         .collect();
-    let names: Vec<String> = free.iter().map(|&i| all_names[i].clone()).collect();
-    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| all_bounds[i]).collect();
-    let free_is_identity =
-        free.len() == all_names.len() && free.iter().enumerate().all(|(k, &i)| k == i);
+    let n = free.len();
+    let all_free = n == full.len();
+    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| objective.bounds[i]).collect();
 
     let expand = |x: &[f64]| {
-        if free_is_identity {
-            return x.to_vec();
-        }
         let mut p = full.clone();
-        for (k, &i) in free.iter().enumerate() {
-            p[i] = x[k];
+        for (&i, &value) in free.iter().zip(x) {
+            p[i] = value;
         }
         p
     };
     let fg = |x: &[f64]| {
-        let (v, gr) = if free_is_identity {
-            eval_fg(x)
-        } else {
-            eval_fg(&expand(x))
-        };
-        if free_is_identity {
-            (v, gr)
-        } else {
-            (v, free.iter().map(|&i| gr[i]).collect::<Vec<f64>>())
+        if all_free {
+            return (objective.eval)(x);
         }
+        let (nll, gradient) = (objective.eval)(&expand(x));
+        (nll, free.iter().map(|&i| gradient[i]).collect())
     };
-    let eval_free_hessian = |x: &[f64]| -> DMatrix<f64> {
-        if let Some(eh) = eval_h {
-            let h_full = if free_is_identity {
-                eh(x)
-            } else {
-                eh(&expand(x))
-            };
-            if free_is_identity {
-                h_full
-            } else {
-                let m = free.len();
-                DMatrix::from_fn(m, m, |r, c| h_full[(free[r], free[c])])
-            }
-        } else {
-            hessian_fg(&fg, x, 1e-5, Some(&bounds))
+    let hessian_at = |x: &[f64]| match objective.hessian {
+        Some(hessian) if all_free => hessian(x),
+        Some(hessian) => {
+            let h = hessian(&expand(x));
+            DMatrix::from_fn(n, n, |r, c| h[(free[r], free[c])])
         }
+        None => hessian_fg(&fg, x, 1e-5, Some(&bounds)),
     };
 
+    let mut result = FitResult::empty();
+    result.names = free.iter().map(|&i| objective.names[i].clone()).collect();
     let x0: Vec<f64> = free.iter().map(|&i| full[i]).collect();
-    if x0.is_empty() {
-        let nll = fg(&x0).0;
-        return Ok(FitResult {
-            names,
-            values: Vec::new(),
-            errors: Vec::new(),
-            covariance: DMatrix::zeros(0, 0),
-            nll,
-            edm: 0.0,
-            converged: nll.is_finite(),
-            message: if nll.is_finite() {
-                "converged (no free parameters)".into()
-            } else {
-                "NLL is not finite".into()
-            },
-            seconds: t0.elapsed().as_secs_f64(),
-            eigenvalues: Vec::new(),
-            eigenvectors: DMatrix::zeros(0, 0),
-            warnings: Vec::new(),
-            point: full,
-            at_bound: Vec::new(),
-            hessian_method: crate::fit::HessianMethod::FdStraddle,
-            kink_sites: Vec::new(),
-        });
+    if n == 0 {
+        result.nll = fg(&x0).0;
+        result.converged = result.nll.is_finite();
+        result.message = if result.converged {
+            "converged (no free parameters)".into()
+        } else {
+            "NLL is not finite".into()
+        };
+        result.point = full;
+        result.seconds = t0.elapsed().as_secs_f64();
+        return result;
+    }
+    if objective.hessian.is_some() {
+        result.hessian_method = HessianMethod::Exact;
     }
 
-    let res = lbfgs::minimize(
-        &mut |x: &[f64]| fg(x),
-        &x0,
-        &bounds,
-        &lbfgs::Options::default(),
-    );
-    let mut x = res.x;
-    let n = x.len();
-    let clip = |v: Vec<f64>| -> Vec<f64> {
-        v.iter()
-            .zip(&bounds)
-            .map(|(&val, &(lo, hi))| {
-                if val < lo {
-                    lo
-                } else if val > hi {
-                    hi
-                } else {
-                    val
-                }
-            })
-            .collect()
-    };
+    let mut x = lbfgs::minimize(&mut |x| fg(x), &x0, &bounds, &lbfgs::Options::default()).x;
 
     let tolerance = 1e-18;
     let g_tol = 1e-11;
     let max_newton = 40;
-    let mut edm = f64::INFINITY;
-    let mut h = DMatrix::zeros(n, n);
-    let mut h_valid_at_x = false;
-    let mut free_is_spd_at_x = false;
-    let free_grad_norm = |xv: &[f64], gv: &[f64]| -> f64 {
-        let held = held_at_bound(xv, gv, &bounds);
+    let free_grad_norm = |x: &[f64], gradient: &[f64]| -> f64 {
+        let held = held_at_bound(x, gradient, &bounds);
         (0..n)
             .filter(|&i| !held[i])
-            .map(|i| gv[i].abs())
+            .map(|i| gradient[i].abs())
             .fold(0.0_f64, f64::max)
     };
-    let (mut f_cur, mut g_cur) = fg(&x);
-    if f_cur.is_finite() {
-        for _ in 0..max_newton {
-            if !f_cur.is_finite() || g_cur.iter().any(|c| !c.is_finite()) {
-                break;
-            }
-            let f_old = f_cur;
-            let g_old_norm = free_grad_norm(&x, &g_cur);
-            h = eval_free_hessian(&x);
-            h_valid_at_x = true;
-            if !h.iter().all(|v| v.is_finite()) {
-                free_is_spd_at_x = false;
-                break;
-            }
-            let is_held = held_at_bound(&x, &g_cur, &bounds);
-            let moving: Vec<usize> = (0..n).filter(|&i| !is_held[i]).collect();
-            if moving.is_empty() {
-                edm = 0.0;
-                free_is_spd_at_x = true;
-                break;
-            }
-            let g_move = DVector::from_fn(moving.len(), |r, _| g_cur[moving[r]]);
-            let h_move = if moving.len() == n {
-                h.clone()
+    // `x` moved by `-scale * step`, within the bounds
+    let step_from = |x: &[f64], step: &[f64], scale: f64| -> Vec<f64> {
+        let moved = |i: usize| {
+            let (lo, hi) = bounds[i];
+            let value = x[i] - scale * step[i];
+            if value < lo {
+                lo
+            } else if value > hi {
+                hi
             } else {
-                let keep: Vec<bool> = is_held.iter().map(|b| !b).collect();
-                submatrix(&h, &keep)
-            };
-            let (step_move, is_spd) = if let Some(chol) = h_move.clone().cholesky() {
-                let step = chol.solve(&g_move);
-                if step.iter().all(|v| v.is_finite()) {
-                    (step, true)
-                } else {
-                    let Some(s) = solve_damped_spd_step(&h_move, &g_move) else {
-                        free_is_spd_at_x = false;
-                        break;
-                    };
-                    (s, false)
-                }
-            } else {
-                let Some(s) = solve_damped_spd_step(&h_move, &g_move) else {
-                    free_is_spd_at_x = false;
-                    break;
-                };
-                (s, false)
-            };
-            free_is_spd_at_x = is_spd;
-            if is_spd {
-                edm = 0.5 * g_move.dot(&step_move);
-                if edm.is_finite() && edm >= 0.0 && edm < tolerance && g_old_norm < g_tol {
-                    break;
-                }
-            } else {
-                edm = f64::INFINITY;
-                if g_old_norm < g_tol {
-                    break;
-                }
+                value
             }
-            let mut step = vec![0.0; n];
-            for (r, &i) in moving.iter().enumerate() {
-                step[i] = step_move[r];
-            }
-            let f_slack = 1e-12 * f_old.abs().max(1.0);
-            let mut scale = 1.0;
-            let mut cand = clip((0..n).map(|i| x[i] - step[i]).collect());
-            let (mut f_new, mut g_new) = fg(&cand);
-            let mut accepted = f_new.is_finite()
-                && (f_new <= f_old
-                    || (f_new <= f_old + f_slack && free_grad_norm(&cand, &g_new) < g_old_norm));
-            while !accepted && scale > 1e-4 {
-                scale *= 0.5;
-                cand = clip((0..n).map(|i| x[i] - scale * step[i]).collect());
-                (f_new, g_new) = fg(&cand);
-                accepted = f_new.is_finite()
-                    && (f_new <= f_old
-                        || (f_new <= f_old + f_slack
-                            && free_grad_norm(&cand, &g_new) < g_old_norm));
-            }
-            if accepted {
-                x = cand;
-                f_cur = f_new;
-                g_cur = g_new;
-                h_valid_at_x = false;
-                free_is_spd_at_x = false;
-            } else {
-                break;
-            }
+        };
+        (0..n).map(moved).collect()
+    };
+    let (mut nll, mut gradient) = fg(&x);
+    let mut edm = f64::INFINITY;
+    let mut h = DMatrix::zeros(n, n);
+    let mut h_is_at_x = false;
+    let mut is_spd = false;
+    for _ in 0..max_newton {
+        if !nll.is_finite() || gradient.iter().any(|c| !c.is_finite()) {
+            break;
         }
+        let grad_norm = free_grad_norm(&x, &gradient);
+        h = hessian_at(&x);
+        h_is_at_x = true;
+        is_spd = false;
+        if !h.iter().all(|v| v.is_finite()) {
+            break;
+        }
+        let system = NewtonSystem::new(&h, &gradient, &held_at_bound(&x, &gradient, &bounds));
+        if system.moving.is_empty() {
+            edm = 0.0;
+            is_spd = true;
+            break;
+        }
+        let step_moving = if let Some(step) = system.solve_spd() {
+            is_spd = true;
+            edm = 0.5 * system.gradient.dot(&step);
+            if edm.is_finite() && edm >= 0.0 && edm < tolerance && grad_norm < g_tol {
+                break;
+            }
+            step
+        } else {
+            let Some(step) = system.solve_damped() else {
+                break;
+            };
+            edm = f64::INFINITY;
+            if grad_norm < g_tol {
+                break;
+            }
+            step
+        };
+        let mut step = vec![0.0; n];
+        for (&i, &value) in system.moving.iter().zip(step_moving.iter()) {
+            step[i] = value;
+        }
+        let slack = 1e-12 * nll.abs().max(1.0);
+        let mut scale = 1.0;
+        let accepted = loop {
+            let candidate = step_from(&x, &step, scale);
+            let (f_new, g_new) = fg(&candidate);
+            let is_better = f_new.is_finite()
+                && (f_new <= nll
+                    || (f_new <= nll + slack && free_grad_norm(&candidate, &g_new) < grad_norm));
+            if is_better {
+                break Some((candidate, f_new, g_new));
+            }
+            if scale <= 1e-4 {
+                break None;
+            }
+            scale *= 0.5;
+        };
+        let Some(accepted) = accepted else {
+            break;
+        };
+        (x, nll, gradient) = accepted;
+        h_is_at_x = false;
+        is_spd = false;
     }
 
-    let nll = f_cur;
-    let final_grad = g_cur;
-    if nll.is_finite() && !h_valid_at_x {
-        h = eval_free_hessian(&x);
+    let is_held = held_at_bound(&x, &gradient, &bounds);
+    if nll.is_finite() && !h_is_at_x {
+        h = hessian_at(&x);
         if h.iter().all(|v| v.is_finite()) {
-            let is_held = held_at_bound(&x, &final_grad, &bounds);
-            let moving: Vec<usize> = (0..n).filter(|&i| !is_held[i]).collect();
-            if moving.is_empty() {
+            let system = NewtonSystem::new(&h, &gradient, &is_held);
+            if system.moving.is_empty() {
                 edm = 0.0;
-                free_is_spd_at_x = true;
-            } else {
-                let g_move = DVector::from_fn(moving.len(), |r, _| final_grad[moving[r]]);
-                let h_move = if moving.len() == n {
-                    h.clone()
-                } else {
-                    let keep: Vec<bool> = is_held.iter().map(|b| !b).collect();
-                    submatrix(&h, &keep)
-                };
-                if let Some(chol) = h_move.cholesky() {
-                    let step_move = chol.solve(&g_move);
-                    if step_move.iter().all(|v| v.is_finite()) {
-                        edm = 0.5 * g_move.dot(&step_move);
-                        free_is_spd_at_x = true;
-                    } else {
-                        free_is_spd_at_x = false;
-                    }
-                } else {
-                    free_is_spd_at_x = false;
-                }
+                is_spd = true;
+            } else if let Some(step) = system.solve_spd() {
+                edm = 0.5 * system.gradient.dot(&step);
+                is_spd = true;
             }
-        } else {
-            free_is_spd_at_x = false;
         }
     }
 
     let h_finite = nll.is_finite() && h.iter().all(|v| v.is_finite());
-    let is_held = held_at_bound(&x, &final_grad, &bounds);
-    let at_bound: Vec<String> = if h_finite {
-        (0..n)
-            .filter(|&i| is_held[i])
-            .map(|i| names[i].clone())
-            .collect()
+    if h_finite {
+        let held = (0..n).filter(|&i| is_held[i]);
+        result.at_bound = held.map(|i| result.names[i].clone()).collect();
+    }
+    // The smallest eigenvalue of the Hessian of the parameters that no bound holds
+    let mut free_smallest = f64::NAN;
+    let positive;
+    if !objective.compute_covariance {
+        // Fast covariance-free profile mode (`PHYS-25`): skip O(n^3) eigendecomposition and
+        // matrix inversion; the Cholesky decomposition decides about positive definiteness.
+        positive = h_finite && is_spd;
+        result.errors = vec![f64::NAN; n];
     } else {
-        Vec::new()
-    };
-
-    let (eigenvalues, eigenvectors, covariance, errors, positive, free_smallest) =
-        if !compute_covariance {
-            // Fast covariance-free profile mode (`PHYS-25`): skip O(n^3) eigendecomposition and
-            // matrix inversion; Cholesky SPD check `free_is_spd_at_x` is exact for positive
-            // definiteness of symmetric `h_move`.
-            let pos = h_finite && free_is_spd_at_x;
-            (
-                Vec::new(),
-                DMatrix::zeros(0, 0),
-                DMatrix::zeros(0, 0),
-                vec![f64::NAN; n],
-                pos,
-                if pos { 1.0 } else { f64::NAN },
-            )
-        } else if h_finite {
+        result.covariance = DMatrix::from_element(n, n, f64::NAN);
+        if h_finite {
             let eigen = h.clone().symmetric_eigen();
             let mut order: Vec<usize> = (0..n).collect();
             order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
-            let eigenvalues: Vec<f64> = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
-            let eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
-            let smallest = eigenvalues.first().copied().unwrap_or(f64::NAN);
-            let free_smallest = if is_held.iter().all(|&b| b) {
+            result.eigenvalues = order.iter().map(|&i| eigen.eigenvalues[i]).collect();
+            result.eigenvectors = DMatrix::from_fn(n, n, |r, c| eigen.eigenvectors[(r, order[c])]);
+            let smallest = result.eigenvalues[0];
+            let moving = NewtonSystem::new(&h, &gradient, &is_held);
+            free_smallest = if moving.moving.is_empty() {
                 1.0
-            } else if is_held.iter().all(|&b| !b) {
+            } else if moving.moving.len() == n {
                 smallest
             } else {
-                submatrix(&h, &is_held.iter().map(|b| !b).collect::<Vec<_>>())
-                    .symmetric_eigen()
-                    .eigenvalues
-                    .iter()
-                    .fold(f64::INFINITY, |a, &b| {
-                        if a.is_nan() || b.is_nan() {
-                            f64::NAN
-                        } else {
-                            a.min(b)
-                        }
-                    })
+                let eigenvalues = moving.hessian.symmetric_eigen().eigenvalues;
+                // `f64::min` would hide a NaN
+                let is_nan = eigenvalues.iter().any(|v| v.is_nan());
+                let least = eigenvalues.iter().copied().fold(f64::INFINITY, f64::min);
+                if is_nan {
+                    f64::NAN
+                } else {
+                    least
+                }
             };
-            let covariance = if smallest > 0.0 {
-                let inv_opt = h
-                    .clone()
-                    .cholesky()
-                    .map(|c| c.inverse())
-                    .or_else(|| h.try_inverse());
-                inv_opt.unwrap_or_else(|| DMatrix::from_element(n, n, f64::NAN))
-            } else {
-                DMatrix::from_element(n, n, f64::NAN)
-            };
-            let errors: Vec<f64> = (0..n)
-                .map(|i| {
-                    let v = covariance[(i, i)];
-                    if v.is_finite() && v >= 0.0 {
-                        v.sqrt()
-                    } else {
-                        f64::NAN
-                    }
-                })
-                .collect();
-            (
-                eigenvalues,
-                eigenvectors,
-                covariance,
-                errors,
-                free_smallest > 0.0,
-                free_smallest,
-            )
+            if smallest > 0.0 {
+                let inverse = h.clone().cholesky().map(|c| c.inverse());
+                if let Some(inverse) = inverse.or_else(|| h.try_inverse()) {
+                    result.covariance = inverse;
+                }
+            }
         } else {
-            (
-                vec![f64::NAN; n],
-                DMatrix::from_element(n, n, f64::NAN),
-                DMatrix::from_element(n, n, f64::NAN),
-                vec![f64::NAN; n],
-                false,
-                f64::NAN,
-            )
-        };
-
-    let converged = nll.is_finite() && edm.is_finite() && edm < 1e-4 && positive;
-    let message = if converged {
-        if at_bound.is_empty() {
-            "converged".into()
-        } else {
-            format!("converged (at bound: {})", at_bound.join(", "))
+            result.eigenvalues = vec![f64::NAN; n];
+            result.eigenvectors = DMatrix::from_element(n, n, f64::NAN);
         }
+        positive = free_smallest > 0.0;
+        result.errors = diagonal_errors(&result.covariance);
+    }
+
+    result.converged = nll.is_finite() && edm.is_finite() && edm < 1e-4 && positive;
+    result.message = if result.converged && result.at_bound.is_empty() {
+        "converged".into()
+    } else if result.converged {
+        format!("converged (at bound: {})", result.at_bound.join(", "))
     } else if !nll.is_finite() {
         "NLL is not finite".into()
-    } else if !positive {
-        if free_smallest.is_finite() {
-            format!(
-                "Hessian not positive definite (smallest eigenvalue {})",
-                g(free_smallest, 3)
-            )
-        } else {
-            "Hessian not positive definite".into()
-        }
-    } else {
+    } else if positive {
         format!("EDM {} above tolerance", g(edm, 3))
+    } else if free_smallest.is_finite() {
+        format!(
+            "Hessian not positive definite (smallest eigenvalue {})",
+            g(free_smallest, 3)
+        )
+    } else {
+        "Hessian not positive definite".into()
     };
-
-    let point = expand(&x);
-    Ok(FitResult {
-        names,
-        values: x,
-        errors,
-        covariance,
-        nll,
-        edm,
-        converged,
-        message,
-        seconds: t0.elapsed().as_secs_f64(),
-        eigenvalues,
-        eigenvectors,
-        warnings: Vec::new(),
-        point,
-        at_bound,
-        hessian_method: if eval_h.is_some() {
-            crate::fit::HessianMethod::Exact
-        } else {
-            crate::fit::HessianMethod::FdStraddle
-        },
-        kink_sites: Vec::new(),
-    })
+    result.nll = nll;
+    result.edm = edm;
+    result.point = expand(&x);
+    result.values = x;
+    result.seconds = t0.elapsed().as_secs_f64();
+    result
 }
 
-/// Generic 1D POI profile cache for asymptotic CLs limits and significance on SLv1/SLv2.
-struct SlProfile<'a, F>
-where
-    F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String> + 'a,
-{
-    fit_fn: &'a F,
+fn is_minimum(fit: &FitResult) -> bool {
+    fit.converged && fit.nll.is_finite()
+}
+
+/// The better minimum: a converged fit before one that is not, then the lower NLL. `current` wins a tie.
+fn better_fit(current: FitResult, other: FitResult) -> FitResult {
+    let is_better = (other.converged && !current.converged)
+        || (other.converged == current.converged
+            && other.nll.is_finite()
+            && (!current.nll.is_finite() || other.nll < current.nll));
+    if is_better {
+        other
+    } else {
+        current
+    }
+}
+
+/// The likelihood of a simplified likelihood profiled in `r`, for asymptotic CLs limits and significance.
+struct SlProfile<'a, const V: u8> {
+    likelihood: &'a SlLikelihood<V>,
     is_convex: bool,
     best_r: f64,
     min_nll: f64,
-    best_point: Vec<f64>,
-    /// Cached converged solutions `(r, nll, point)`.
+    /// Cached converged solutions `(r, nll, point)`, the global minimum first.
     solutions: Vec<(f64, f64, Vec<f64>)>,
     last_error: Option<String>,
 }
 
-impl<'a, F> SlProfile<'a, F>
-where
-    F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String> + 'a,
-{
-    fn new(
-        fit_fn: &'a F,
-        poi_idx: usize,
-        init_r0: &[f64],
-        is_convex: bool,
-    ) -> Result<Self, String> {
-        let mut best = fit_fn(None, None)?;
-        if !is_convex || !best.converged || !best.nll.is_finite() {
-            let alt = fit_fn(None, Some(init_r0))?;
-            let alt_better = (alt.converged && !best.converged)
-                || (alt.converged == best.converged
-                    && alt.nll.is_finite()
-                    && (!best.nll.is_finite() || alt.nll < best.nll));
-            if alt_better {
-                best = alt;
-            }
+impl<'a, const V: u8> SlProfile<'a, V> {
+    /// Find the global minimum: from the default start, and where that may miss it also from `r = 0` with the
+    /// nuisance parameters at `background_start`.
+    fn new(likelihood: &'a SlLikelihood<V>, background_start: &[f64]) -> Result<Self, String> {
+        let is_convex = likelihood.is_convex();
+        let mut best = likelihood.fit_from(None, None, false);
+        if !is_convex || !is_minimum(&best) {
+            let start = [background_start, &[0.0]].concat();
+            best = better_fit(best, likelihood.fit_from(None, Some(&start), false));
         }
         // `PHYS-17`: Refuse to construct a profile / emit limits from a non-converged fit.
-        if !best.converged || !best.nll.is_finite() {
+        if !is_minimum(&best) {
             return Err(format!(
                 "simplified likelihood profile: unconstrained fit did not converge ({})",
                 best.message
             ));
         }
-        let best_r = best.point[poi_idx];
-        let min_nll = best.nll;
-        let best_point = best.point.clone();
+        let best_r = best.point[likelihood.n_nuisances()];
         Ok(Self {
-            fit_fn,
+            likelihood,
             is_convex,
             best_r,
-            min_nll,
-            best_point: best_point.clone(),
-            solutions: vec![(best_r, min_nll, best_point)],
+            min_nll: best.nll,
+            solutions: vec![(best_r, best.nll, best.point)],
             last_error: None,
         })
     }
@@ -1349,59 +1234,32 @@ where
                 near = i;
             }
         }
-        let mut res = (self.fit_fn)(Some(r), Some(&self.solutions[near].2))?;
-        let prefer = |cand: &FitResult, cur: &FitResult| -> bool {
-            (cand.converged && !cur.converged)
-                || (cand.converged == cur.converged
-                    && cand.nll.is_finite()
-                    && (!cur.nll.is_finite() || cand.nll < cur.nll))
-        };
-        if (!self.is_convex || !res.converged || !res.nll.is_finite())
-            && self.solutions[near].0 != self.best_r
-        {
-            if let Ok(alt) = (self.fit_fn)(Some(r), Some(&self.best_point)) {
-                if prefer(&alt, &res) {
-                    res = alt;
-                }
-            }
+        let fit_from = |start: Option<&[f64]>| self.likelihood.fit_from(Some(r), start, false);
+        let mut fit = fit_from(Some(&self.solutions[near].2));
+        if (!self.is_convex || !is_minimum(&fit)) && self.solutions[near].0 != self.best_r {
+            fit = better_fit(fit, fit_from(Some(&self.solutions[0].2)));
         }
-        if !res.converged || !res.nll.is_finite() {
-            if let Ok(fresh) = (self.fit_fn)(Some(r), None) {
-                if prefer(&fresh, &res) {
-                    res = fresh;
-                }
-            }
+        if !is_minimum(&fit) {
+            fit = better_fit(fit, fit_from(None));
         }
-        if !res.converged || !res.nll.is_finite() {
+        if !is_minimum(&fit) {
             let msg = format!(
                 "simplified likelihood profile: conditional fit at r = {} did not converge ({})",
                 g(r, 6),
-                res.message
+                fit.message
             );
             self.last_error = Some(msg.clone());
             return Err(msg);
         }
-        let nll = res.nll;
-        match self.solutions.iter_mut().find(|(x, _, _)| *x == r) {
-            Some(entry) => {
-                entry.1 = nll;
-                entry.2 = res.point;
-            }
-            None => self.solutions.push((r, nll, res.point)),
-        }
-        Ok(nll)
+        self.solutions.push((r, fit.nll, fit.point));
+        Ok(fit.nll)
     }
 
-    fn nll(&mut self, r: f64) -> f64 {
-        self.nll_checked(r).unwrap_or(f64::NAN)
-    }
-
+    /// The test statistic `2 (NLL(r) - NLL_min)`, NaN where the fit fails.
     fn q(&mut self, r: f64) -> f64 {
-        let q = 2.0 * (self.nll(r) - self.min_nll);
-        if q.is_nan() {
-            q
-        } else {
-            q.max(0.0)
+        match self.nll_checked(r) {
+            Ok(nll) => (2.0 * (nll - self.min_nll)).max(0.0),
+            Err(_) => f64::NAN,
         }
     }
 }
@@ -1428,139 +1286,92 @@ fn bracket_above(f: &mut dyn FnMut(f64) -> f64, origin: f64, step: f64) -> Resul
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sl_asymptotic_limits<FD, FA>(
+/// The asymptotic CLs value from the test statistics of the data and of the background-only Asimov dataset.
+fn asymptotic_cls(q_data: f64, q_asimov: f64) -> f64 {
+    let (p_mu, one_minus_p_b) = if q_data > q_asimov && q_asimov > 0.0 {
+        let mos = q_asimov.sqrt();
+        (
+            norm_sf((q_data + q_asimov) / (2.0 * mos)),
+            norm_sf((q_data - q_asimov) / (2.0 * mos)),
+        )
+    } else {
+        (
+            norm_sf(q_data.sqrt()),
+            norm_cdf(q_asimov.sqrt() - q_data.sqrt()),
+        )
+    };
+    if one_minus_p_b > 0.0 {
+        p_mu / one_minus_p_b
+    } else {
+        0.0
+    }
+}
+
+/// Upper limits on `r` at confidence level `cl`: expected for `asimov`, and observed for `data` if given.
+fn sl_asymptotic_limits<const V: u8>(
+    data: Option<&SlLikelihood<V>>,
+    asimov: &SlLikelihood<V>,
     cl: f64,
-    observed: bool,
-    is_convex: bool,
-    poi_idx: usize,
-    init_r0_data: &[f64],
-    init_r0_asimov: &[f64],
-    fit_data: &FD,
-    fit_asimov: &FA,
-) -> Result<Limits, String>
-where
-    FD: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String>,
-    FA: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String>,
-{
+) -> Result<Limits, String> {
     if !(cl > 0.0 && cl < 1.0) {
         return Err(format!("limits: confidence level {cl} must lie in (0, 1)"));
     }
     let alpha = 1.0 - cl;
-    let mut pa = SlProfile::new(fit_asimov, poi_idx, init_r0_asimov, is_convex)?;
+    let mut pa = SlProfile::new(asimov, &asimov.gobs)?;
     let pa_best_r = pa.best_r;
     let mut expected = [f64::NAN; 5];
     for (i, &(_, p)) in QUANTILES.iter().enumerate() {
         let s_q = norm_ppf(p) + norm_isf(alpha * p);
         let target = s_q * s_q;
-        let start = if i > 2 && expected[2].is_finite() {
-            expected[2]
-        } else {
-            1.0
-        };
-        let lim = {
-            let mut f = |r: f64| target - pa.q(r);
-            match bracket_above(&mut f, 0.0, start.max(1e-3)) {
-                Ok(hi) => match brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100) {
-                    Ok(v) => Ok(v),
-                    Err(_) if pa_best_r > 0.0 => {
-                        let hi2 = if hi > pa_best_r {
-                            Ok(hi)
-                        } else {
-                            bracket_above(&mut f, pa_best_r, pa_best_r.max(1e-3))
-                        };
-                        hi2.and_then(|h| brentq(&mut f, pa_best_r, h, 1e-9, 1e-7, 100))
-                    }
-                    Err(e) => Err(e),
-                },
-                Err(e) => Err(e),
-            }
-        }
-        .map_err(|e| pa.last_error.clone().unwrap_or(e))?;
-        pa.nll_checked(lim)?;
-        expected[i] = lim;
+        let start = if i > 2 { expected[2] } else { 1.0 };
+        let mut f = |r: f64| target - pa.q(r);
+        let crossing = bracket_above(&mut f, 0.0, start.max(1e-3)).and_then(|hi| {
+            brentq(&mut f, 0.0, hi, 1e-9, 1e-7, 100).or_else(|e| {
+                if pa_best_r <= 0.0 {
+                    return Err(e);
+                }
+                let hi = if hi > pa_best_r {
+                    hi
+                } else {
+                    bracket_above(&mut f, pa_best_r, pa_best_r.max(1e-3))?
+                };
+                brentq(&mut f, pa_best_r, hi, 1e-9, 1e-7, 100)
+            })
+        });
+        let limit = crossing.map_err(|e| pa.last_error.clone().unwrap_or(e))?;
+        pa.nll_checked(limit)?;
+        expected[i] = limit;
     }
 
-    let obs = if observed {
-        let mut pd = SlProfile::new(fit_data, poi_idx, init_r0_data, is_convex)?;
-        let scale = if expected[2].is_finite() && expected[2] > 0.0 {
-            expected[2]
-        } else {
-            1.0
-        };
-        let lo = pd.best_r.max(0.0) + 1e-4 * scale;
-        let obs_lim = {
-            let mut f = |r: f64| -> f64 {
-                let qmu = if r < pd.best_r { 0.0 } else { pd.q(r) };
-                let qa = pa.q(r);
-                if !qmu.is_finite() || !qa.is_finite() {
-                    return f64::NAN;
-                }
-                let (pmu, one_minus_pb) = if qmu > qa && qa > 0.0 {
-                    let mos = qa.sqrt();
-                    (
-                        norm_sf((qmu + qa) / (2.0 * mos)),
-                        norm_sf((qmu - qa) / (2.0 * mos)),
-                    )
-                } else {
-                    (norm_sf(qmu.sqrt()), norm_cdf(qa.sqrt() - qmu.sqrt()))
-                };
-                let cls = if one_minus_pb > 0.0 {
-                    pmu / one_minus_pb
-                } else {
-                    0.0
-                };
-                cls - alpha
-            };
-            bracket_above(&mut f, lo, scale.max(lo.abs()).max(1e-3))
-                .and_then(|hi| brentq(&mut f, lo, hi, 1e-9, 1e-7, 100))
-        }
-        .map_err(|e| {
-            pd.last_error
-                .clone()
-                .or_else(|| pa.last_error.clone())
-                .unwrap_or(e)
-        })?;
-        pd.nll_checked(obs_lim)?;
-        pa.nll_checked(obs_lim)?;
-        Some(obs_lim)
-    } else {
-        None
+    let Some(data) = data else {
+        return Ok(Limits {
+            expected,
+            observed: None,
+        });
     };
-
+    let mut pd = SlProfile::new(data, &vec![0.0; data.n_nuisances()])?;
+    let scale = if expected[2] > 0.0 { expected[2] } else { 1.0 };
+    let lo = pd.best_r.max(0.0) + 1e-4 * scale;
+    let mut f = |r: f64| {
+        let q_data = if r < pd.best_r { 0.0 } else { pd.q(r) };
+        let q_asimov = pa.q(r);
+        if q_data.is_finite() && q_asimov.is_finite() {
+            asymptotic_cls(q_data, q_asimov) - alpha
+        } else {
+            f64::NAN
+        }
+    };
+    let crossing = bracket_above(&mut f, lo, scale.max(lo.abs()).max(1e-3))
+        .and_then(|hi| brentq(&mut f, lo, hi, 1e-9, 1e-7, 100));
+    let observed = crossing.map_err(|e| {
+        let failed_fit = pd.last_error.clone().or_else(|| pa.last_error.clone());
+        failed_fit.unwrap_or(e)
+    })?;
+    pd.nll_checked(observed)?;
+    pa.nll_checked(observed)?;
     Ok(Limits {
         expected,
-        observed: obs,
-    })
-}
-
-fn sl_significance<F>(
-    poi_idx: usize,
-    init_r0: &[f64],
-    is_convex: bool,
-    fit_fn: &F,
-) -> Result<Significance, String>
-where
-    F: Fn(Option<f64>, Option<&[f64]>) -> Result<FitResult, String>,
-{
-    let mut prof = SlProfile::new(fit_fn, poi_idx, init_r0, is_convex)?;
-    let null = prof.nll_checked(0.0)?;
-    if !null.is_finite() || !prof.min_nll.is_finite() {
-        return Err("significance: non-finite NLL".into());
-    }
-    let raw_q = (2.0 * (null - prof.min_nll)).max(0.0);
-    let (q0, z) = if raw_q > 0.0 && prof.best_r > 0.0 {
-        (raw_q, raw_q.sqrt())
-    } else {
-        (0.0, 0.0)
-    };
-    Ok(Significance {
-        significance: z,
-        q0,
-        best_r: prof.best_r,
-        pvalue: norm_sf(z),
-        uncapped: false,
-        null_signal: 0.0,
+        observed: Some(observed),
     })
 }
 
@@ -1581,105 +1392,26 @@ enum GaussianPrior {
     Whitened { factor: DMatrix<f64> },
 }
 
-/// Project a symmetric matrix with unit diagonal onto the nearest positive semi-definite
-/// correlation matrix via Higham's alternating Dykstra projection followed by exact $D^{-1/2} X D^{-1/2}$
-/// normalization (`PHYS-16`).
-fn project_nearest_psd_correlation(rho: &DMatrix<f64>) -> DMatrix<f64> {
-    let n = rho.nrows();
-    if n == 0 {
-        return DMatrix::zeros(0, 0);
-    }
-    let mut y = (rho + rho.transpose()) * 0.5;
-    let mut ds = DMatrix::zeros(n, n);
-    for _ in 0..50 {
-        let r = &y - &ds;
-        let r_sym = (&r + r.transpose()) * 0.5;
-        let eig = r_sym.symmetric_eigen();
-        let mut x = DMatrix::zeros(n, n);
-        for k in 0..n {
-            let lam = eig.eigenvalues[k].max(0.0);
-            if lam > 0.0 {
-                let v = eig.eigenvectors.column(k);
-                x += (v * v.transpose()) * lam;
-            }
-        }
-        x = (&x + x.transpose()) * 0.5;
-        ds = &x - &r;
-        y = x.clone();
-        for i in 0..n {
-            y[(i, i)] = 1.0;
-        }
-        let max_diag_err = (0..n)
-            .map(|i| (x[(i, i)] - 1.0).abs())
-            .fold(0.0_f64, f64::max);
-        if max_diag_err < 1e-12 {
-            break;
-        }
-    }
-    // Final exact PSD clip + congruent D^{-1/2} X D^{-1/2} normalization guarantees symmetry,
-    // exact unit diagonal, off-diagonals in [-1, 1], and exact positive semi-definiteness.
-    let y_sym = (&y + y.transpose()) * 0.5;
-    let eig = y_sym.symmetric_eigen();
-    let mut x = DMatrix::zeros(n, n);
-    for k in 0..n {
-        let lam = eig.eigenvalues[k].max(0.0);
-        if lam > 0.0 {
-            let v = eig.eigenvectors.column(k);
-            x += (v * v.transpose()) * lam;
-        }
-    }
-    x = (&x + x.transpose()) * 0.5;
-    let inv_sqrt: Vec<f64> = (0..n)
-        .map(|i| {
-            let d = x[(i, i)];
-            if d > 0.0 {
-                1.0 / d.sqrt()
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    let mut corr = DMatrix::from_fn(n, n, |i, j| {
-        if i == j {
-            1.0
-        } else {
-            (x[(i, j)] * inv_sqrt[i] * inv_sqrt[j]).clamp(-1.0, 1.0)
-        }
-    });
-    corr = (&corr + corr.transpose()) * 0.5;
-    corr
-}
-
 impl GaussianPrior {
-    fn from_covariance(cov: &DMatrix<f64>, label: &str) -> Result<Self, String> {
-        Self::from_matrix(cov, label, "covariance")
-    }
-
-    fn from_matrix(mat: &DMatrix<f64>, label: &str, matrix_kind: &str) -> Result<Self, String> {
-        let p = mat.nrows();
+    /// `label` and `matrix_kind` name the likelihood and the matrix in the error texts.
+    fn new(matrix: &DMatrix<f64>, label: &str, matrix_kind: &str) -> Result<Self, String> {
+        let p = matrix.nrows();
+        let without_modes = GaussianPrior::Whitened {
+            factor: DMatrix::zeros(p, 0),
+        };
         if p == 0 {
             // No bin varies: there is nothing to decompose (nalgebra refuses an empty matrix)
-            return Ok(GaussianPrior::Whitened {
-                factor: DMatrix::zeros(0, 0),
-            });
+            return Ok(without_modes);
         }
-        let sym = (mat + mat.transpose()) * 0.5;
-        let eig = sym.symmetric_eigen();
-        let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let min_ev = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        let eig = symmetrised(matrix).symmetric_eigen();
+        let (min_ev, max_ev) = eigen_range(&eig);
         if max_ev <= 0.0 {
             if min_ev < -1e-10 {
                 return Err(format!(
                     "{label}: {matrix_kind} has negative eigenvalue {min_ev}"
                 ));
             }
-            return Ok(GaussianPrior::Whitened {
-                factor: DMatrix::zeros(p, 0),
-            });
+            return Ok(without_modes);
         }
         if min_ev < -1e-10 * max_ev.max(1.0) {
             return Err(format!(
@@ -1689,27 +1421,16 @@ impl GaussianPrior {
         let tol = 1e-11 * max_ev;
         if min_ev > tol {
             // Strictly PD: exact inverse via eigendecomposition (guaranteed symmetric & accurate)
-            let mut inv = DMatrix::zeros(p, p);
-            for k in 0..p {
-                let inv_lam = 1.0 / eig.eigenvalues[k];
-                let v = eig.eigenvectors.column(k);
-                inv += (v * v.transpose()) * inv_lam;
-            }
-            inv = (&inv + inv.transpose()) * 0.5;
-            Ok(GaussianPrior::FullRank { precision: inv })
-        } else {
-            // Rank-deficient PSD: keep positive eigenmodes L = U_pos * diag(sqrt(lambda_pos))
-            let keep: Vec<usize> = (0..p).filter(|&k| eig.eigenvalues[k] > tol).collect();
-            let k_rank = keep.len();
-            let mut factor = DMatrix::zeros(p, k_rank);
-            for (col, &idx) in keep.iter().enumerate() {
-                let s = eig.eigenvalues[idx].sqrt();
-                for r in 0..p {
-                    factor[(r, col)] = eig.eigenvectors[(r, idx)] * s;
-                }
-            }
-            Ok(GaussianPrior::Whitened { factor })
+            return Ok(GaussianPrior::FullRank {
+                precision: from_eigenmodes(&eig, |eigenvalue| 1.0 / eigenvalue),
+            });
         }
+        // Rank-deficient PSD: keep positive eigenmodes L = U_pos * diag(sqrt(lambda_pos))
+        let keep: Vec<usize> = (0..p).filter(|&k| eig.eigenvalues[k] > tol).collect();
+        let factor = DMatrix::from_fn(p, keep.len(), |r, c| {
+            eig.eigenvectors[(r, keep[c])] * eig.eigenvalues[keep[c]].sqrt()
+        });
+        Ok(GaussianPrior::Whitened { factor })
     }
 
     fn n_nuisances(&self) -> usize {
@@ -1720,80 +1441,130 @@ impl GaussianPrior {
     }
 
     /// Map nuisance parameter vector `nuis` to physical $P$-vector $\theta$.
-    fn map_to_theta(&self, nuis: &[f64]) -> Vec<f64> {
+    fn theta<'a>(&self, nuis: &'a [f64]) -> Cow<'a, [f64]> {
         match self {
-            GaussianPrior::FullRank { .. } => nuis.to_vec(),
+            GaussianPrior::FullRank { .. } => Cow::Borrowed(nuis),
             GaussianPrior::Whitened { factor } => {
-                let p = factor.nrows();
-                let k = factor.ncols();
-                let mut out = vec![0.0; p];
-                for r in 0..p {
-                    let mut sum = 0.0;
-                    for c in 0..k {
-                        sum += factor[(r, c)] * nuis[c];
+                let mut theta = vec![0.0; factor.nrows()];
+                for (column, z) in factor.column_iter().zip(nuis) {
+                    for (sum, element) in theta.iter_mut().zip(column.iter()) {
+                        *sum += element * z;
                     }
-                    out[r] = sum;
                 }
-                out
+                Cow::Owned(theta)
             }
         }
     }
 
-    /// Evaluate prior NLL and add prior gradient + chain-rule backprop of `d_theta` into `grad_nuis`.
-    fn prior_and_backprop(&self, nuis: &[f64], gobs: &[f64], d_theta: &[f64]) -> (f64, Vec<f64>) {
+    /// Add the prior's NLL to `nll`, and its gradient to the one that the gradient `d_theta` in $\theta$ gives for
+    /// the nuisance parameters.
+    fn add_to(
+        &self,
+        mut nll: f64,
+        nuis: &[f64],
+        gobs: &[f64],
+        mut d_theta: Vec<f64>,
+    ) -> (f64, Vec<f64>) {
         match self {
             GaussianPrior::FullRank { precision } => {
-                let p = precision.nrows();
-                let mut g = vec![0.0; p];
-                let mut prior_nll = 0.0;
-                for i in 0..p {
-                    let mut q_i = 0.0;
-                    for j in 0..p {
-                        q_i += precision[(i, j)] * (nuis[j] - gobs[j]);
-                    }
-                    prior_nll += 0.5 * (nuis[i] - gobs[i]) * q_i;
-                    g[i] = d_theta[i] + q_i;
+                for (i, slope) in d_theta.iter_mut().enumerate() {
+                    let shifts = nuis.iter().zip(gobs).map(|(value, center)| value - center);
+                    let q_i = row_dot(precision, i, shifts);
+                    nll += 0.5 * (nuis[i] - gobs[i]) * q_i;
+                    *slope += q_i;
                 }
-                (prior_nll, g)
+                (nll, d_theta)
             }
             GaussianPrior::Whitened { factor } => {
-                let p = factor.nrows();
-                let k = factor.ncols();
-                let mut g = vec![0.0; k];
-                let mut prior_nll = 0.0;
-                for c in 0..k {
+                let mut grad = Vec::with_capacity(nuis.len() + 1);
+                for (c, column) in factor.column_iter().enumerate() {
                     let diff = nuis[c] - gobs[c];
-                    prior_nll += 0.5 * diff * diff;
+                    nll += 0.5 * diff * diff;
                     let mut back = 0.0;
-                    for r in 0..p {
-                        back += factor[(r, c)] * d_theta[r];
+                    for (element, slope) in column.iter().zip(&d_theta) {
+                        back += element * slope;
                     }
-                    g[c] = back + diff;
+                    grad.push(back + diff);
                 }
-                (prior_nll, g)
+                (nll, grad)
             }
         }
     }
 }
 
+/// Project a symmetric matrix with unit diagonal onto the nearest positive semi-definite
+/// correlation matrix via Higham's alternating Dykstra projection followed by exact $D^{-1/2} X D^{-1/2}$
+/// normalization (`PHYS-16`).
+fn project_nearest_psd_correlation(rho: &DMatrix<f64>) -> DMatrix<f64> {
+    let n = rho.nrows();
+    let clip_to_psd = |m: &DMatrix<f64>| {
+        from_eigenmodes(&symmetrised(m).symmetric_eigen(), |eigenvalue| {
+            eigenvalue.max(0.0)
+        })
+    };
+    let mut y = symmetrised(rho);
+    let mut ds = DMatrix::zeros(n, n);
+    for _ in 0..50 {
+        let r = &y - &ds;
+        let x = clip_to_psd(&r);
+        ds = &x - &r;
+        y = x.clone();
+        y.fill_diagonal(1.0);
+        let max_diag_err = (0..n)
+            .map(|i| (x[(i, i)] - 1.0).abs())
+            .fold(0.0_f64, f64::max);
+        if max_diag_err < 1e-12 {
+            break;
+        }
+    }
+    // Final exact PSD clip + congruent D^{-1/2} X D^{-1/2} normalization guarantees symmetry,
+    // exact unit diagonal, off-diagonals in [-1, 1], and exact positive semi-definiteness.
+    let x = clip_to_psd(&y);
+    let inv_sqrt: Vec<f64> = (0..n)
+        .map(|i| {
+            let d = x[(i, i)];
+            if d > 0.0 {
+                1.0 / d.sqrt()
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    symmetrised(&DMatrix::from_fn(n, n, |i, j| {
+        if i == j {
+            1.0
+        } else {
+            (x[(i, j)] * inv_sqrt[i] * inv_sqrt[j]).clamp(-1.0, 1.0)
+        }
+    }))
+}
+
 // ============================================================================
-// SLv1 Likelihood (CMS-NOTE-2017-001)
+// SLv1 (CMS-NOTE-2017-001) and SLv2 (arXiv:1809.05548 — cubic-moment expansion)
 // ============================================================================
 
-/// CMS Simplified Likelihood v1 (`CMS-NOTE-2017-001`):
-/// $\mu_i(r, \theta) = r s_i + b_i + \theta_i$ with multivariate Gaussian prior
-/// $\frac{1}{2}(\theta - \theta_{\text{gobs}})^\top C^{-1}(\theta - \theta_{\text{gobs}})$.
+/// CMS Simplified Likelihood of version `V`, 1 or 2:
 ///
-/// Parameter vector layout: `[theta_0, ..., theta_{K-1}, r]` (where $K = P$ for full-rank
-/// positive-definite covariance $C$, or $K = \operatorname{rank}(C)$ in whitened mode for
-/// rank-deficient covariances).
+/// $$\mu_i(r, \theta) = r s_i + A_i + B_i \theta_i + C_i \theta_i^2, \qquad \theta \sim \mathcal{N}(\theta_{\text{gobs}}, \rho)$$
+///
+/// Parameter vector layout: `[theta_0, ..., theta_{K-1}, r]` (where $K$ is the number of bins with a variance for
+/// full-rank positive-definite $\rho$, or $K = \operatorname{rank}(\rho)$ in whitened mode for a rank-deficient one).
 #[derive(Debug, Clone)]
-pub struct Slv1Likelihood {
+pub struct SlLikelihood<const V: u8> {
     pub bin_names: Vec<String>,
     pub observed: Vec<f64>,
-    pub background: Vec<f64>,
     pub signal_nominal: Vec<f64>,
-    pub covariance: DMatrix<f64>,
+    /// Quadratic expansion constant terms $A_i$.
+    pub a: Vec<f64>,
+    /// Quadratic expansion linear terms $B_i$.
+    pub b: Vec<f64>,
+    /// Quadratic expansion quadratic terms $C_i$.
+    pub c: Vec<f64>,
+    /// Covariance matrix of $\theta$: that of the background yields for `SLv1`, and for `SLv2` the
+    /// correlation matrix $\rho_{ij}$ of a unit-variance normal vector ($\rho_{ii} = 1$).
+    pub rho: DMatrix<f64>,
+    /// Indices of bins participating in $\theta$, in the order of their nuisance parameters.
+    active_bins: Vec<usize>,
     prior: GaussianPrior,
     /// Global observable center for the nuisance vector (zeros for observed data; moved for Asimov).
     pub gobs: Vec<f64>,
@@ -1802,30 +1573,349 @@ pub struct Slv1Likelihood {
     bounds: Vec<(f64, f64)>,
 }
 
-impl Slv1Likelihood {
+/// CMS Simplified Likelihood v1 (`CMS-NOTE-2017-001`):
+/// $\mu_i(r, \theta) = r s_i + b_i + \theta_i$ with multivariate Gaussian prior
+/// $\frac{1}{2}(\theta - \theta_{\text{gobs}})^\top C^{-1}(\theta - \theta_{\text{gobs}})$.
+pub type Slv1Likelihood = SlLikelihood<1>;
+
+/// CMS Simplified Likelihood v2 (`arXiv:1809.05548`, Buckley–Citron–Fichet–Kraml–Waltenberger–Wardle),
+/// where $(A_i, B_i, C_i, \rho_{ij})$ solve the exact Eqs. (2.6)–(2.9) / (6)–(12) matching the
+/// background mean $m_{1,i}$, covariance $m_{2,ij}$, and central third moment $m_{3,i}$:
+/// - $C_i = \sqrt{2 V_i} \sin\!\left(\frac{1}{3}\arcsin\!\left(\frac{m_{3,i}}{2\sqrt{2} V_i^{3/2}}\right)\right)$
+/// - $B_i = \sqrt{V_i - 2 C_i^2}$
+/// - $A_i = m_{1,i} - C_i$
+/// - $\rho_{ij} = \frac{2 m_{2,ij}}{B_i B_j + \sqrt{(B_i B_j)^2 + 8 C_i C_j m_{2,ij}}}$ for $i \ne j$, $\rho_{ii} = 1$.
+pub type Slv2Likelihood = SlLikelihood<2>;
+
+impl SlLikelihood<1> {
     /// Construct an `SLv1` likelihood from a [`SimplifiedLikelihood`].
     pub fn new(sl: &SimplifiedLikelihood) -> Result<Self, String> {
         sl.validate()?;
-        let prior = GaussianPrior::from_covariance(&sl.covariance, "Slv1Likelihood")?;
+        let p = sl.n_bins();
+        let prior = GaussianPrior::new(&sl.covariance, "Slv1Likelihood", "covariance")?;
+        let expansion = Expansion {
+            a: sl.background.clone(),
+            b: vec![1.0; p],
+            c: vec![0.0; p],
+        };
+        let active_bins = (0..p).collect();
+        Ok(Self::from_expansion(
+            sl,
+            expansion,
+            sl.covariance.clone(),
+            active_bins,
+            prior,
+        ))
+    }
+}
+
+/// The coefficients of $\mu_i - r s_i = A_i + B_i \theta_i + C_i \theta_i^2$ of every bin.
+struct Expansion {
+    a: Vec<f64>,
+    b: Vec<f64>,
+    c: Vec<f64>,
+}
+
+/// What to do about moments that `SLv2` cannot represent (`EXT-36`).
+struct Clamps {
+    allowed: bool,
+    warnings: Vec<String>,
+}
+
+const CLAMP_HINT: &str =
+    "; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings";
+
+impl Clamps {
+    /// `problem` is an error (which ends with `hint`), or a warning about what has been `clamped`.
+    fn clamp(&mut self, problem: String, hint: &str, clamped: String) -> Result<(), String> {
+        if !self.allowed {
+            return Err(problem + hint);
+        }
+        self.warnings.push(format!("{problem}; clamped {clamped}"));
+        Ok(())
+    }
+}
+
+impl SlLikelihood<2> {
+    /// Construct a strict `SLv2` likelihood from a [`SimplifiedLikelihood`] solving exact
+    /// `arXiv:1809.05548` Eqs. (2.6)–(2.9) / (6)–(12).
+    ///
+    /// Returns `Err` whenever the input covariance is not positive semi-definite (eigenvalue
+    /// `< -1e-10`), any bin has unrepresentable skewness ($|m_{3,i}|^2 > 8 m_{2,ii}^3$), any bin
+    /// pair requires $|\rho_{ij}| > 1$ or an imaginary correlation, or the resulting $\rho$ matrix
+    /// is not positive semi-definite (`EXT-36`). Never silently clamps moments!
+    ///
+    /// If `sl.third_moments` is `None`, all $m_{3,i} = 0$ (recovering `SLv1` smoothly).
+    pub fn new(sl: &SimplifiedLikelihood) -> Result<Self, String> {
+        Self::build(sl, false).map(|(lik, _)| lik)
+    }
+
+    /// Construct an `SLv2` likelihood with opt-in clamping of unrepresentable skewness/correlations,
+    /// returning `(likelihood, warnings)` so callers can surface every clamped moment on stderr and
+    /// in JSON output (`EXT-36`). Still refuses non-PSD input covariances.
+    pub fn new_clamped(sl: &SimplifiedLikelihood) -> Result<(Self, Vec<String>), String> {
+        Self::build(sl, true)
+    }
+
+    fn build(sl: &SimplifiedLikelihood, allow_clamp: bool) -> Result<(Self, Vec<String>), String> {
+        sl.validate()?;
+        let p = sl.n_bins();
+        let m3 = sl.third_moments.clone().unwrap_or_else(|| vec![0.0; p]);
+        let m2 = symmetrised(&sl.covariance);
+
+        // Validate input covariance is positive semi-definite BEFORE solving SLv2 coefficients (`EXT-36`).
+        let (min_ev, max_ev) = eigen_range(&m2.clone().symmetric_eigen());
+        if min_ev < -1e-10 * max_ev.max(1.0) {
+            return Err(format!(
+                "Slv2Likelihood: input covariance is not positive semi-definite (min eigenvalue {min_ev:.3e}, max {max_ev:.3e})"
+            ));
+        }
+
+        let mut clamps = Clamps {
+            allowed: allow_clamp,
+            warnings: Vec::new(),
+        };
+        let expansion = Self::solve_expansion(sl, &m2, &m3, &mut clamps)?;
+        let active_bins: Vec<usize> = (0..p).filter(|&i| m2[(i, i)] > 0.0).collect();
+
+        // Full P x P correlation matrix rho
+        let mut rho = DMatrix::identity(p, p);
+        for i in 0..p {
+            for j in (i + 1)..p {
+                let rho_ij = Self::solve_correlation((i, j), &expansion, &m2, &m3, &mut clamps)?;
+                rho[(i, j)] = rho_ij;
+                rho[(j, i)] = rho_ij;
+            }
+        }
+
+        // Build active sub-matrix of rho for GaussianPrior (`PHYS-16`):
+        // The element-wise correlation transform can break positive semi-definiteness even when
+        // the input covariance is PSD. Under `allow_clamp`, project to the nearest PSD correlation
+        // matrix with an explicit warning; otherwise fail naming the correlation matrix.
+        let na = active_bins.len();
+        let mut rho_active =
+            DMatrix::from_fn(na, na, |r, col| rho[(active_bins[r], active_bins[col])]);
+        if na > 0 {
+            let (min_ev, max_ev) = eigen_range(&symmetrised(&rho_active).symmetric_eigen());
+            if min_ev < -1e-10 * max_ev.max(1.0) {
+                if !allow_clamp {
+                    return Err(format!(
+                        "Slv2Likelihood: transformed correlation matrix is not positive semi-definite \
+                         (min eigenvalue {min_ev:.4}, max {max_ev:.4}); pass --allow-clamp or use \
+                         Slv2Likelihood::new_clamped to project to nearest PSD correlation matrix"
+                    ));
+                }
+                let projected = project_nearest_psd_correlation(&rho_active);
+                let max_delta = (&projected - &rho_active).amax();
+                clamps.warnings.push(format!(
+                    "Slv2Likelihood: transformed correlation matrix was not positive semi-definite \
+                     (min eigenvalue {min_ev:.4}, max {max_ev:.4}); projected to nearest PSD \
+                     correlation matrix (max |delta_rho| = {max_delta:.4})"
+                ));
+                for r in 0..na {
+                    for col in 0..na {
+                        rho[(active_bins[r], active_bins[col])] = projected[(r, col)];
+                    }
+                }
+                rho_active = projected;
+            }
+        }
+        let prior = GaussianPrior::new(
+            &rho_active,
+            "Slv2Likelihood",
+            "transformed correlation matrix",
+        )?;
+        let likelihood = Self::from_expansion(sl, expansion, rho, active_bins, prior);
+        Ok((likelihood, clamps.warnings))
+    }
+
+    /// $A_i$, $B_i$ and $C_i$ from the mean, variance and third moment of every bin.
+    fn solve_expansion(
+        sl: &SimplifiedLikelihood,
+        m2: &DMatrix<f64>,
+        m3: &[f64],
+        clamps: &mut Clamps,
+    ) -> Result<Expansion, String> {
+        let p = sl.n_bins();
+        let mut expansion = Expansion {
+            a: sl.background.clone(),
+            b: vec![0.0; p],
+            c: vec![0.0; p],
+        };
+        for i in 0..p {
+            let v_i = m2[(i, i)];
+            let bin = format!("bin {i} ('{}')", sl.bin_names[i]);
+            if v_i < -1e-10 {
+                return Err(format!(
+                    "Slv2Likelihood: negative diagonal variance {v_i} in {bin}"
+                ));
+            }
+            if v_i <= 0.0 {
+                if m3[i].abs() > 1e-12 {
+                    let problem = format!(
+                        "Slv2Likelihood: {bin} has zero variance ({v_i}) with non-zero third moment m3 = {:.6}",
+                        m3[i]
+                    );
+                    clamps.clamp(problem, "", "third moment to 0.0".into())?;
+                }
+                continue;
+            }
+            let largest = 2.0 * std::f64::consts::SQRT_2 * v_i * v_i.sqrt();
+            // Exact trigonometric root of 6 V_i C_i - 4 C_i^3 = m_{3,i}, smooth at m3 = 0:
+            // C_i = sqrt(2 V_i) * sin(asin(m3 / (2 sqrt(2) V^{3/2})) / 3).
+            let ratio = m3[i] / largest;
+            if ratio.abs() > 1.0 + 1e-12 {
+                let problem = format!(
+                    "Slv2Likelihood: {bin} third moment m3 = {:.6} exceeds representable bound ±{largest:.6} (|m3|^2 > 8 m2^3)",
+                    m3[i]
+                );
+                let clamped = format!("to {:.6}", largest * ratio.signum());
+                clamps.clamp(problem, CLAMP_HINT, clamped)?;
+            }
+            let ratio = ratio.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
+            let c_i = (2.0 * v_i).sqrt() * (ratio.asin() / 3.0).sin();
+            expansion.a[i] = sl.background[i] - c_i;
+            expansion.b[i] = (v_i - 2.0 * c_i * c_i).max(0.0).sqrt();
+            expansion.c[i] = c_i;
+        }
+        Ok(expansion)
+    }
+
+    /// $\rho_{ij}$ (Eq. 12 in cancellation-free Citardauq form).
+    fn solve_correlation(
+        (i, j): (usize, usize),
+        expansion: &Expansion,
+        m2: &DMatrix<f64>,
+        m3: &[f64],
+        clamps: &mut Clamps,
+    ) -> Result<f64, String> {
+        let bb = expansion.b[i] * expansion.b[j];
+        let cc = expansion.c[i] * expansion.c[j];
+        let m2_ij = m2[(i, j)];
+        if bb == 0.0 && cc == 0.0 {
+            if m2_ij.abs() > 1e-12 {
+                let problem = format!(
+                    "Slv2Likelihood: bins ({i}, {j}) have non-zero covariance {m2_ij:.6} with zero active variance"
+                );
+                clamps.clamp(problem, "", "rho to 0.0".into())?;
+            }
+            return Ok(0.0);
+        }
+        let unrepresentable = || {
+            format!(
+                "Slv2Likelihood: bins ({i}, {j}) covariance {m2_ij:.6} cannot be represented with third moments ({:.6}, {:.6})",
+                m3[i], m3[j]
+            )
+        };
+        let clamped_to = |rho: f64| {
+            let reproduced = bb * rho + 2.0 * cc * rho * rho;
+            format!("rho={rho:.6} (reproduced m2={reproduced:.6})")
+        };
+        let disc = bb * bb + 8.0 * cc * m2_ij;
+        let disc_tol = 1e-12 * (bb * bb + 8.0 * (cc * m2_ij).abs()).max(1.0);
+        if disc < -disc_tol {
+            let rho = if bb > 0.0 {
+                (2.0 * m2_ij / bb).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let problem = format!("{} (negative discriminant {disc:.3e})", unrepresentable());
+            clamps.clamp(problem, CLAMP_HINT, clamped_to(rho))?;
+            return Ok(rho);
+        }
+        let denom = bb + disc.max(0.0).sqrt();
+        if denom <= 0.0 {
+            if m2_ij.abs() > 1e-12 {
+                clamps.clamp(unrepresentable(), "", "rho=0.0".into())?;
+            }
+            return Ok(0.0);
+        }
+        let implied = 2.0 * m2_ij / denom;
+        let rho = implied.clamp(-1.0, 1.0);
+        if implied.abs() > 1.0 + 1e-10 {
+            let problem = format!(
+                "Slv2Likelihood: bins ({i}, {j}) implied correlation rho = {implied:.6} exceeds [-1, 1] for covariance {m2_ij:.6}"
+            );
+            clamps.clamp(problem, CLAMP_HINT, clamped_to(rho))?;
+        }
+        Ok(rho)
+    }
+
+    /// Compute the exact analytical background moments `(m1, m2, m3)` implied by `(A, B, C, rho)`
+    /// via `arXiv:1809.05548` Eqs. (6)–(8).
+    pub fn reproduced_moments(&self) -> (Vec<f64>, DMatrix<f64>, Vec<f64>) {
+        let p = self.n_bins();
+        let (b, c) = (&self.b, &self.c);
+        let m1 = (0..p).map(|i| self.a[i] + c[i]).collect();
+        let m2 = DMatrix::from_fn(p, p, |i, j| {
+            let rho = self.rho[(i, j)];
+            b[i] * b[j] * rho + 2.0 * c[i] * c[j] * rho * rho
+        });
+        let m3 = (0..p)
+            .map(|i| 6.0 * b[i] * b[i] * c[i] + 8.0 * c[i].powi(3))
+            .collect();
+        (m1, m2, m3)
+    }
+}
+
+/// The Poisson NLL of a bin (without its constant `ln n!`) with its first and second derivative in the yield.
+struct PoissonTerm {
+    nll: f64,
+    pull: f64,
+    weight: f64,
+}
+
+/// None for a yield that cannot give the observation.
+#[inline]
+fn poisson_term(yield_: f64, observed: f64) -> Option<PoissonTerm> {
+    if !yield_.is_finite() || yield_ < 0.0 || (yield_ == 0.0 && observed != 0.0) {
+        return None;
+    }
+    Some(if observed == 0.0 {
+        PoissonTerm {
+            nll: yield_,
+            pull: 1.0,
+            weight: 0.0,
+        }
+    } else {
+        PoissonTerm {
+            nll: yield_ - observed * yield_.ln(),
+            pull: 1.0 - observed / yield_,
+            weight: observed / (yield_ * yield_),
+        }
+    })
+}
+
+impl<const V: u8> SlLikelihood<V> {
+    fn from_expansion(
+        sl: &SimplifiedLikelihood,
+        Expansion { a, b, c }: Expansion,
+        rho: DMatrix<f64>,
+        active_bins: Vec<usize>,
+        prior: GaussianPrior,
+    ) -> Self {
         let k = prior.n_nuisances();
         let mut names: Vec<String> = (0..k).map(|i| format!("theta_{i}")).collect();
         names.push("r".to_string());
-        let mut initial = vec![0.0; k + 1];
-        initial[k] = 1.0;
-        let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); k + 1];
-        bounds[k] = (0.0, f64::INFINITY);
-        Ok(Self {
+        let mut initial = vec![0.0; k];
+        initial.push(1.0);
+        let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); k];
+        bounds.push((0.0, f64::INFINITY));
+        Self {
             bin_names: sl.bin_names.clone(),
             observed: sl.observed.clone(),
-            background: sl.background.clone(),
             signal_nominal: sl.signal_nominal.clone(),
-            covariance: sl.covariance.clone(),
+            a,
+            b,
+            c,
+            rho,
+            active_bins,
             prior,
             gobs: vec![0.0; k],
             names,
             initial,
             bounds,
-        })
+        }
     }
 
     /// Number of bins $P$.
@@ -1833,7 +1923,7 @@ impl Slv1Likelihood {
         self.observed.len()
     }
 
-    /// Number of nuisance parameters $K$ ($P$ when full-rank).
+    /// Number of nuisance parameters $K$.
     pub fn n_nuisances(&self) -> usize {
         self.prior.n_nuisances()
     }
@@ -1868,977 +1958,93 @@ impl Slv1Likelihood {
         out
     }
 
-    /// Expected counts $\mu_i(r, \theta)$ at parameter vector `params = [nuis..., r]`.
-    pub fn expected(&self, params: &[f64]) -> Vec<f64> {
-        let k = self.n_nuisances();
-        let r = params.get(k).copied().unwrap_or(0.0);
-        let theta = self.prior.map_to_theta(&params[..k.min(params.len())]);
-        (0..self.n_bins())
-            .map(|i| r * self.signal_nominal[i] + self.background[i] + theta[i])
-            .collect()
-    }
-
-    /// Evaluate NLL and analytic gradient for an arbitrary external signal vector `signal_eff`
-    /// (length `n_bins`), returning `(nll, d_nll_d_signal_eff, d_nll_d_nuis)`.
-    pub(crate) fn nll_and_grad_with_signal(
-        &self,
-        signal_eff: &[f64],
-        nuis: &[f64],
-    ) -> (f64, Vec<f64>, Vec<f64>) {
-        let p = self.n_bins();
-        let k = self.n_nuisances();
-        let theta = self.prior.map_to_theta(nuis);
-        let mut nll = 0.0;
-        let mut pull = vec![0.0; p];
-        for i in 0..p {
-            let mu = signal_eff[i] + self.background[i] + theta[i];
-            let n = self.observed[i];
-            if !mu.is_finite() {
-                return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-            }
-            if n == 0.0 {
-                if mu < 0.0 {
-                    return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-                }
-                nll += mu;
-                pull[i] = 1.0;
-            } else {
-                if mu <= 0.0 {
-                    return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-                }
-                nll += mu - n * mu.ln();
-                pull[i] = 1.0 - n / mu;
-            }
-        }
-        let (prior_nll, grad_nuis) = self.prior.prior_and_backprop(nuis, &self.gobs, &pull);
-        nll += prior_nll;
-        if !nll.is_finite() || grad_nuis.iter().any(|v| !v.is_finite()) {
-            return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-        }
-        (nll, pull, grad_nuis)
-    }
-
-    /// Negative log-likelihood at `params = [nuis..., r]`.
-    pub fn nll(&self, params: &[f64]) -> f64 {
-        self.nll_and_grad(params).0
-    }
-
-    /// Negative log-likelihood and exact analytic gradient at `params = [nuis..., r]`.
-    pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
-        let k = self.n_nuisances();
-        let p = self.n_bins();
-        if params.len() != k + 1 {
-            return (f64::INFINITY, vec![0.0; params.len()]);
-        }
-        let r = params[k];
-        if !r.is_finite() {
-            return (f64::INFINITY, vec![0.0; k + 1]);
-        }
-        let nuis = &params[..k];
-        match &self.prior {
-            GaussianPrior::FullRank { precision } => {
-                let mut nll = 0.0;
-                let mut grad = vec![0.0; k + 1];
-                let mut dr = 0.0;
-                for i in 0..p {
-                    let s_i = self.signal_nominal[i];
-                    let mu = r * s_i + self.background[i] + nuis[i];
-                    let n = self.observed[i];
-                    if !mu.is_finite() {
-                        return (f64::INFINITY, vec![0.0; k + 1]);
-                    }
-                    let pull_i = if n == 0.0 {
-                        if mu < 0.0 {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        nll += mu;
-                        1.0
-                    } else {
-                        if mu <= 0.0 {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        nll += mu - n * mu.ln();
-                        1.0 - n / mu
-                    };
-                    grad[i] = pull_i;
-                    dr += pull_i * s_i;
-                }
-                for i in 0..p {
-                    let mut q_i = 0.0;
-                    for j in 0..p {
-                        q_i += precision[(i, j)] * (nuis[j] - self.gobs[j]);
-                    }
-                    nll += 0.5 * (nuis[i] - self.gobs[i]) * q_i;
-                    grad[i] += q_i;
-                }
-                grad[k] = dr;
-                if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-                    return (f64::INFINITY, vec![0.0; k + 1]);
-                }
-                (nll, grad)
-            }
-            GaussianPrior::Whitened { factor } => {
-                let mut nll = 0.0;
-                let mut pull = vec![0.0; p];
-                let mut dr = 0.0;
-                for i in 0..p {
-                    let mut theta_i = 0.0;
-                    for c in 0..k {
-                        theta_i += factor[(i, c)] * nuis[c];
-                    }
-                    let s_i = self.signal_nominal[i];
-                    let mu = r * s_i + self.background[i] + theta_i;
-                    let n = self.observed[i];
-                    if !mu.is_finite() {
-                        return (f64::INFINITY, vec![0.0; k + 1]);
-                    }
-                    let pull_i = if n == 0.0 {
-                        if mu < 0.0 {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        nll += mu;
-                        1.0
-                    } else {
-                        if mu <= 0.0 {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        nll += mu - n * mu.ln();
-                        1.0 - n / mu
-                    };
-                    pull[i] = pull_i;
-                    dr += pull_i * s_i;
-                }
-                let mut grad = vec![0.0; k + 1];
-                for c in 0..k {
-                    let diff = nuis[c] - self.gobs[c];
-                    nll += 0.5 * diff * diff;
-                    let mut back = 0.0;
-                    for i in 0..p {
-                        back += factor[(i, c)] * pull[i];
-                    }
-                    grad[c] = back + diff;
-                }
-                grad[k] = dr;
-                if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-                    return (f64::INFINITY, vec![0.0; k + 1]);
-                }
-                (nll, grad)
-            }
-        }
-    }
-
-    /// Exact analytic Hessian $\nabla^2 \mathrm{NLL}$ at `params = [nuis..., r]` (`PHYS-25`).
-    pub fn hessian(&self, params: &[f64]) -> DMatrix<f64> {
-        let k = self.n_nuisances();
-        let p = self.n_bins();
-        let dim = k + 1;
-        if params.len() != dim {
-            return DMatrix::from_element(params.len(), params.len(), f64::NAN);
-        }
-        let r = params[k];
-        if !r.is_finite() {
-            return DMatrix::from_element(dim, dim, f64::NAN);
-        }
-        let nuis = &params[..k];
-        let mut w = vec![0.0; p];
-        let mut h_rr = 0.0;
-        match &self.prior {
-            GaussianPrior::FullRank { precision } => {
-                for i in 0..p {
-                    let s_i = self.signal_nominal[i];
-                    let mu = r * s_i + self.background[i] + nuis[i];
-                    let n = self.observed[i];
-                    if !mu.is_finite() {
-                        return DMatrix::from_element(dim, dim, f64::NAN);
-                    }
-                    let wi = if n == 0.0 {
-                        if mu < 0.0 {
-                            return DMatrix::from_element(dim, dim, f64::NAN);
-                        }
-                        0.0
-                    } else {
-                        if mu <= 0.0 {
-                            return DMatrix::from_element(dim, dim, f64::NAN);
-                        }
-                        n / (mu * mu)
-                    };
-                    w[i] = wi;
-                    h_rr += wi * s_i * s_i;
-                }
-                let mut h = DMatrix::zeros(dim, dim);
-                for a in 0..p {
-                    for b in 0..p {
-                        h[(a, b)] = precision[(a, b)];
-                    }
-                    h[(a, a)] += w[a];
-                    let h_ar = w[a] * self.signal_nominal[a];
-                    h[(a, k)] = h_ar;
-                    h[(k, a)] = h_ar;
-                }
-                h[(k, k)] = h_rr;
-                if h.iter().all(|v| v.is_finite()) {
-                    h
-                } else {
-                    DMatrix::from_element(dim, dim, f64::NAN)
-                }
-            }
-            GaussianPrior::Whitened { factor } => {
-                for i in 0..p {
-                    let mut theta_i = 0.0;
-                    for c in 0..k {
-                        theta_i += factor[(i, c)] * nuis[c];
-                    }
-                    let s_i = self.signal_nominal[i];
-                    let mu = r * s_i + self.background[i] + theta_i;
-                    let n = self.observed[i];
-                    if !mu.is_finite() {
-                        return DMatrix::from_element(dim, dim, f64::NAN);
-                    }
-                    let wi = if n == 0.0 {
-                        if mu < 0.0 {
-                            return DMatrix::from_element(dim, dim, f64::NAN);
-                        }
-                        0.0
-                    } else {
-                        if mu <= 0.0 {
-                            return DMatrix::from_element(dim, dim, f64::NAN);
-                        }
-                        n / (mu * mu)
-                    };
-                    w[i] = wi;
-                    h_rr += wi * s_i * s_i;
-                }
-                let mut h = DMatrix::zeros(dim, dim);
-                for a in 0..k {
-                    h[(a, a)] = 1.0;
-                }
-                for i in 0..p {
-                    let wi = w[i];
-                    if wi == 0.0 {
-                        continue;
-                    }
-                    let s_i = self.signal_nominal[i];
-                    for a in 0..k {
-                        let w_lia = wi * factor[(i, a)];
-                        for b in a..k {
-                            h[(a, b)] += w_lia * factor[(i, b)];
-                        }
-                        h[(a, k)] += w_lia * s_i;
-                    }
-                }
-                for a in 0..k {
-                    for b in (a + 1)..k {
-                        h[(b, a)] = h[(a, b)];
-                    }
-                    h[(k, a)] = h[(a, k)];
-                }
-                h[(k, k)] = h_rr;
-                if h.iter().all(|v| v.is_finite()) {
-                    h
-                } else {
-                    DMatrix::from_element(dim, dim, f64::NAN)
-                }
-            }
-        }
-    }
-
-    /// Maximum-likelihood fit (free `r >= 0` when `fixed_r == None`, or conditional fit at `r`).
-    pub fn fit(&self, fixed_r: Option<f64>) -> Result<FitResult, String> {
-        self.fit_from(fixed_r, None, true)
-    }
-
-    fn fit_from(
-        &self,
-        fixed_r: Option<f64>,
-        start: Option<&[f64]>,
-        compute_covariance: bool,
-    ) -> Result<FitResult, String> {
-        let k = self.n_nuisances();
-        // `PHYS-17`: For full-rank SLv1 (`theta_i == nuis[i]`), enforce physical positivity
-        // `mu_i = b_i + r * s_i + theta_i >= 0` as an exact box bound (and in free-r fits via the
-        // exact linear bijection `u_i = theta_i + r * s_i >= -b_i`) so empty bins at `mu_i = 0`
-        // converge cleanly instead of stalling at an infinite wall with zero gradient.
-        if let GaussianPrior::FullRank { precision } = &self.prior {
-            if k == self.n_bins() && start.is_none_or(|s| s.len() == k + 1) {
-                if let Some(r) = fixed_r {
-                    let mut bounds = self.bounds.clone();
-                    for (i, bnd) in bounds.iter_mut().enumerate().take(k) {
-                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                        let lo = -(self.background[i] + r * self.signal_nominal[i]) + eps;
-                        bnd.0 = bnd.0.max(lo);
-                    }
-                    let mut st = start.unwrap_or(&self.initial).to_vec();
-                    st[k] = r;
-                    for i in 0..k {
-                        if st[i] < bounds[i].0 {
-                            st[i] = bounds[i].0;
-                        } else if st[i] > bounds[i].1 {
-                            st[i] = bounds[i].1;
-                        }
-                    }
-                    return minimize_objective(
-                        &self.names,
-                        &self.initial,
-                        &bounds,
-                        &[],
-                        &[("r".to_string(), r)],
-                        Some(&st),
-                        compute_covariance,
-                        &|p| self.nll_and_grad(p),
-                        Some(&|p| self.hessian(p)),
-                    );
-                } else {
-                    // Free-r bijection: `u_i = theta_i + r * s_i`, `mu_i = b_i + u_i >= 0`.
-                    let mut u_bounds = self.bounds.clone();
-                    for (i, bnd) in u_bounds.iter_mut().enumerate().take(k) {
-                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                        bnd.0 = bnd.0.max(-self.background[i] + eps);
-                    }
-                    let p0 = start.unwrap_or(&self.initial);
-                    let mut u0 = vec![0.0; k + 1];
-                    let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
-                    u0[k] = r0;
-                    for i in 0..k {
-                        let ui = p0[i] + r0 * self.signal_nominal[i];
-                        u0[i] = ui.clamp(u_bounds[i].0, u_bounds[i].1);
-                    }
-                    // Precompute `Q * s` and `s^T Q s` once for exact analytic Hessian in u-coordinates.
-                    let mut qs = vec![0.0; k];
-                    let mut s_q_s = 0.0;
-                    for a in 0..k {
-                        let mut sum = 0.0;
-                        for b in 0..k {
-                            sum += precision[(a, b)] * self.signal_nominal[b];
-                        }
-                        qs[a] = sum;
-                        s_q_s += self.signal_nominal[a] * sum;
-                    }
-                    let eval_fg_u = |u: &[f64]| -> (f64, Vec<f64>) {
-                        let r = u[k];
-                        if !r.is_finite() {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        let mut nll = 0.0;
-                        let mut g_u = vec![0.0; k + 1];
-                        for i in 0..k {
-                            let mu = self.background[i] + u[i];
-                            let n = self.observed[i];
-                            if !mu.is_finite() {
-                                return (f64::INFINITY, vec![0.0; k + 1]);
-                            }
-                            if n == 0.0 {
-                                if mu < 0.0 {
-                                    return (f64::INFINITY, vec![0.0; k + 1]);
-                                }
-                                nll += mu;
-                                g_u[i] = 1.0;
-                            } else {
-                                if mu <= 0.0 {
-                                    return (f64::INFINITY, vec![0.0; k + 1]);
-                                }
-                                nll += mu - n * mu.ln();
-                                g_u[i] = 1.0 - n / mu;
-                            }
-                        }
-                        let mut dr = 0.0;
-                        for a in 0..k {
-                            let diff_a = u[a] - r * self.signal_nominal[a] - self.gobs[a];
-                            let mut q_a = 0.0;
-                            for b in 0..k {
-                                q_a += precision[(a, b)]
-                                    * (u[b] - r * self.signal_nominal[b] - self.gobs[b]);
-                            }
-                            nll += 0.5 * diff_a * q_a;
-                            g_u[a] += q_a;
-                            dr -= self.signal_nominal[a] * q_a;
-                        }
-                        g_u[k] = dr;
-                        if !nll.is_finite() || g_u.iter().any(|v| !v.is_finite()) {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        (nll, g_u)
-                    };
-                    let eval_h_u = |u: &[f64]| -> DMatrix<f64> {
-                        if !u[k].is_finite() {
-                            return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                        }
-                        let mut h = DMatrix::zeros(k + 1, k + 1);
-                        for a in 0..k {
-                            let mu = self.background[a] + u[a];
-                            let n = self.observed[a];
-                            if !mu.is_finite() {
-                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                            }
-                            let wi = if n == 0.0 {
-                                if mu < 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                0.0
-                            } else {
-                                if mu <= 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                n / (mu * mu)
-                            };
-                            for b in 0..k {
-                                h[(a, b)] = precision[(a, b)];
-                            }
-                            h[(a, a)] += wi;
-                            h[(a, k)] = -qs[a];
-                            h[(k, a)] = -qs[a];
-                        }
-                        h[(k, k)] = s_q_s;
-                        if h.iter().all(|v| v.is_finite()) {
-                            h
-                        } else {
-                            DMatrix::from_element(k + 1, k + 1, f64::NAN)
-                        }
-                    };
-                    let mut res = minimize_objective(
-                        &self.names,
-                        &u0,
-                        &u_bounds,
-                        &[],
-                        &[],
-                        Some(&u0),
-                        compute_covariance,
-                        &eval_fg_u,
-                        Some(&eval_h_u),
-                    )?;
-                    let r_hat = res.point[k];
-                    for i in 0..k {
-                        res.point[i] -= r_hat * self.signal_nominal[i];
-                    }
-                    res.values = res.point.clone();
-                    if compute_covariance
-                        && res.covariance.nrows() == k + 1
-                        && res.covariance.iter().all(|v| v.is_finite())
-                    {
-                        let mut a = DMatrix::identity(k + 1, k + 1);
-                        for i in 0..k {
-                            a[(i, k)] = -self.signal_nominal[i];
-                        }
-                        let cov_orig = &a * &res.covariance * a.transpose();
-                        res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
-                        for i in 0..=k {
-                            let v = res.covariance[(i, i)];
-                            res.errors[i] = if v.is_finite() && v >= 0.0 {
-                                v.sqrt()
-                            } else {
-                                f64::NAN
-                            };
-                        }
-                    }
-                    return Ok(res);
-                }
-            }
-        }
-
-        let fixed: Vec<(String, f64)> = match fixed_r {
-            Some(r) => vec![("r".to_string(), r)],
-            None => Vec::new(),
-        };
-        minimize_objective(
-            &self.names,
-            &self.initial,
-            &self.bounds,
-            &[],
-            &fixed,
-            start,
-            compute_covariance,
-            &|p| self.nll_and_grad(p),
-            Some(&|p| self.hessian(p)),
-        )
-    }
-
-    /// Asymptotic CLs upper limits (observed and 5 expected quantiles) for `SLv1`.
-    pub fn limits(&self, cl: f64, prefit_asimov: bool, observed: bool) -> Result<Limits, String> {
-        let k = self.n_nuisances();
-        let asimov = if prefit_asimov {
-            let obs_a: Vec<f64> = self.background.iter().map(|&b| b.max(0.0)).collect();
-            self.with_data(obs_a, Some(vec![0.0; k]))
-        } else {
-            let b_fit = self.fit_from(Some(0.0), None, false)?;
-            if !b_fit.converged || !b_fit.nll.is_finite() {
-                return Err(format!(
-                    "Slv1Likelihood::limits: background-only fit (r = 0) did not converge ({})",
-                    b_fit.message
-                ));
-            }
-            let exp_b: Vec<f64> = self
-                .expected(&b_fit.point)
-                .into_iter()
-                .map(|v| v.max(0.0))
-                .collect();
-            self.with_data(exp_b, Some(b_fit.point[..k].to_vec()))
-        };
-        let mut init_r0_data = self.initial.clone();
-        init_r0_data[k] = 0.0;
-        let mut init_r0_asimov = asimov.initial.clone();
-        init_r0_asimov[k] = 0.0;
-        init_r0_asimov[..k].copy_from_slice(&asimov.gobs[..k]);
-        sl_asymptotic_limits(
-            cl,
-            observed,
-            true,
-            k,
-            &init_r0_data,
-            &init_r0_asimov,
-            &|fr, st| self.fit_from(fr, st, false),
-            &|fr, st| asimov.fit_from(fr, st, false),
-        )
-    }
-
-    /// Asymptotic discovery significance ($q_0$, $Z$, $p_0$) for `SLv1`.
-    pub fn significance(&self, expected: bool, expect_signal: f64) -> Result<Significance, String> {
-        let k = self.n_nuisances();
-        let model = if expected {
-            let obs_a: Vec<f64> = (0..self.n_bins())
-                .map(|i| (self.background[i] + expect_signal * self.signal_nominal[i]).max(0.0))
-                .collect();
-            self.with_data(obs_a, Some(vec![0.0; k]))
-        } else {
-            self.clone()
-        };
-        let mut init_r0 = model.initial.clone();
-        init_r0[k] = 0.0;
-        sl_significance(k, &init_r0, true, &|fr, st| model.fit_from(fr, st, false))
-    }
-}
-
-// ============================================================================
-// SLv2 Likelihood (arXiv:1809.05548 — cubic-moment expansion)
-// ============================================================================
-
-/// CMS Simplified Likelihood v2 (`arXiv:1809.05548`, Buckley–Citron–Fichet–Kraml–Waltenberger–Wardle):
-///
-/// $$\mu_i(r, \theta) = r s_i + A_i + B_i \theta_i + C_i \theta_i^2, \qquad \theta \sim \mathcal{N}(\theta_{\text{gobs}}, \rho)$$
-///
-/// where $(A_i, B_i, C_i, \rho_{ij})$ solve the exact Eqs. (2.6)–(2.9) / (6)–(12) matching the
-/// background mean $m_{1,i}$, covariance $m_{2,ij}$, and central third moment $m_{3,i}$:
-/// - $C_i = \sqrt{2 V_i} \sin\!\left(\frac{1}{3}\arcsin\!\left(\frac{m_{3,i}}{2\sqrt{2} V_i^{3/2}}\right)\right)$
-/// - $B_i = \sqrt{V_i - 2 C_i^2}$
-/// - $A_i = m_{1,i} - C_i$
-/// - $\rho_{ij} = \frac{2 m_{2,ij}}{B_i B_j + \sqrt{(B_i B_j)^2 + 8 C_i C_j m_{2,ij}}}$ for $i \ne j$, $\rho_{ii} = 1$.
-#[derive(Debug, Clone)]
-pub struct Slv2Likelihood {
-    pub bin_names: Vec<String>,
-    pub observed: Vec<f64>,
-    pub signal_nominal: Vec<f64>,
-    /// Quadratic expansion constant terms $A_i = m_{1,i} - C_i$.
-    pub a: Vec<f64>,
-    /// Quadratic expansion linear terms $B_i = \sqrt{V_i - 2 C_i^2}$.
-    pub b: Vec<f64>,
-    /// Quadratic expansion quadratic terms $C_i$.
-    pub c: Vec<f64>,
-    /// Correlation matrix $\rho_{ij}$ of the unit-variance normal vector $\theta$ ($\rho_{ii} = 1$).
-    pub rho: DMatrix<f64>,
-    /// Indices of bins with positive variance ($V_i > 0$) participating in $\theta$.
-    active_bins: Vec<usize>,
-    prior: GaussianPrior,
-    /// Global observable center for the nuisance vector.
-    pub gobs: Vec<f64>,
-    names: Vec<String>,
-    initial: Vec<f64>,
-    bounds: Vec<(f64, f64)>,
-}
-
-impl Slv2Likelihood {
-    /// Construct a strict `SLv2` likelihood from a [`SimplifiedLikelihood`] solving exact
-    /// `arXiv:1809.05548` Eqs. (2.6)–(2.9) / (6)–(12).
-    ///
-    /// Returns `Err` whenever the input covariance is not positive semi-definite (eigenvalue
-    /// `< -1e-10`), any bin has unrepresentable skewness ($|m_{3,i}|^2 > 8 m_{2,ii}^3$), any bin
-    /// pair requires $|\rho_{ij}| > 1$ or an imaginary correlation, or the resulting $\rho$ matrix
-    /// is not positive semi-definite (`EXT-36`). Never silently clamps moments!
-    ///
-    /// If `sl.third_moments` is `None`, all $m_{3,i} = 0$ (recovering `SLv1` smoothly).
-    pub fn new(sl: &SimplifiedLikelihood) -> Result<Self, String> {
-        Self::build_internal(sl, false).map(|(lik, _)| lik)
-    }
-
-    /// Construct an `SLv2` likelihood with opt-in clamping of unrepresentable skewness/correlations,
-    /// returning `(likelihood, warnings)` so callers can surface every clamped moment on stderr and
-    /// in JSON output (`EXT-36`). Still refuses non-PSD input covariances.
-    pub fn new_clamped(sl: &SimplifiedLikelihood) -> Result<(Self, Vec<String>), String> {
-        Self::build_internal(sl, true)
-    }
-
-    fn build_internal(
-        sl: &SimplifiedLikelihood,
-        allow_clamp: bool,
-    ) -> Result<(Self, Vec<String>), String> {
-        sl.validate()?;
-        let p = sl.n_bins();
-        let m3_slice: Vec<f64> = sl.third_moments.clone().unwrap_or_else(|| vec![0.0; p]);
-
-        let sym_cov = (&sl.covariance + sl.covariance.transpose()) * 0.5;
-
-        // Validate input covariance is positive semi-definite BEFORE solving SLv2 coefficients (`EXT-36`).
-        {
-            let eig = sym_cov.clone().symmetric_eigen();
-            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig
-                .eigenvalues
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            if min_ev < -1e-10 * max_ev.max(1.0) {
-                return Err(format!(
-                    "Slv2Likelihood: input covariance is not positive semi-definite (min eigenvalue {min_ev:.3e}, max {max_ev:.3e})"
-                ));
-            }
-        }
-
-        let mut a = vec![0.0; p];
-        let mut b = vec![0.0; p];
-        let mut c = vec![0.0; p];
-        let mut active_bins: Vec<usize> = Vec::with_capacity(p);
-        let mut warnings: Vec<String> = Vec::new();
-
-        let two_sqrt2 = 2.0 * std::f64::consts::SQRT_2;
-        for i in 0..p {
-            let v_i = sym_cov[(i, i)];
-            if v_i < -1e-10 {
-                return Err(format!(
-                    "Slv2Likelihood: negative diagonal variance {v_i} in bin {i} ('{}')",
-                    sl.bin_names[i]
-                ));
-            }
-            if v_i <= 0.0 {
-                if m3_slice[i].abs() > 1e-12 {
-                    let msg = format!(
-                        "Slv2Likelihood: bin {i} ('{}') has zero variance ({v_i}) with non-zero third moment m3 = {:.6}",
-                        sl.bin_names[i], m3_slice[i]
-                    );
-                    if !allow_clamp {
-                        return Err(msg);
-                    }
-                    warnings.push(format!("{msg}; clamped third moment to 0.0"));
-                }
-                a[i] = sl.background[i];
-                b[i] = 0.0;
-                c[i] = 0.0;
-                continue;
-            }
-            active_bins.push(i);
-            let denom = two_sqrt2 * v_i * v_i.sqrt();
-            // Exact trigonometric root of 6 V_i C_i - 4 C_i^3 = m_{3,i}, smooth at m3 = 0:
-            // C_i = sqrt(2 V_i) * sin(asin(m3 / (2 sqrt(2) V^{3/2})) / 3).
-            let ratio_raw = m3_slice[i] / denom;
-            if ratio_raw.abs() > 1.0 + 1e-12 {
-                let bound = denom * ratio_raw.signum();
-                let msg = format!(
-                    "Slv2Likelihood: bin {i} ('{}') third moment m3 = {:.6} exceeds representable bound ±{denom:.6} (|m3|^2 > 8 m2^3)",
-                    sl.bin_names[i], m3_slice[i]
-                );
-                if !allow_clamp {
-                    return Err(format!(
-                        "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
-                    ));
-                }
-                warnings.push(format!("{msg}; clamped to {bound:.6}"));
-            }
-            let ratio = ratio_raw.clamp(-(1.0 - 1e-12), 1.0 - 1e-12);
-            let psi = ratio.asin() / 3.0;
-            let c_i = (2.0 * v_i).sqrt() * psi.sin();
-            let b_sq = (v_i - 2.0 * c_i * c_i).max(0.0);
-            let b_i = b_sq.sqrt();
-            let a_i = sl.background[i] - c_i;
-            a[i] = a_i;
-            b[i] = b_i;
-            c[i] = c_i;
-        }
-
-        // Build full P x P correlation matrix rho (Eq. 12 in cancellation-free Citardauq form)
-        let mut rho = DMatrix::identity(p, p);
-        for i in 0..p {
-            for j in (i + 1)..p {
-                let bb_ij = b[i] * b[j];
-                let cc_ij = c[i] * c[j];
-                let m2_ij = sym_cov[(i, j)];
-                let r_ij = if bb_ij == 0.0 && cc_ij == 0.0 {
-                    if m2_ij.abs() > 1e-12 {
-                        let msg = format!(
-                            "Slv2Likelihood: bins ({i}, {j}) have non-zero covariance {m2_ij:.6} with zero active variance"
-                        );
-                        if !allow_clamp {
-                            return Err(msg);
-                        }
-                        warnings.push(format!("{msg}; clamped rho to 0.0"));
-                    }
-                    0.0
-                } else {
-                    let disc_raw = bb_ij * bb_ij + 8.0 * cc_ij * m2_ij;
-                    let disc_tol = 1e-12 * (bb_ij * bb_ij + 8.0 * (cc_ij * m2_ij).abs()).max(1.0);
-                    if disc_raw < -disc_tol {
-                        let msg = format!(
-                            "Slv2Likelihood: bins ({i}, {j}) covariance {m2_ij:.6} cannot be represented with third moments ({:.6}, {:.6}) (negative discriminant {disc_raw:.3e})",
-                            m3_slice[i], m3_slice[j]
-                        );
-                        if !allow_clamp {
-                            return Err(format!(
-                                "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
-                            ));
-                        }
-                        let r_clamped = if bb_ij > 0.0 {
-                            (2.0 * m2_ij / bb_ij).clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let m2_rep = bb_ij * r_clamped + 2.0 * cc_ij * r_clamped * r_clamped;
-                        warnings.push(format!(
-                            "{msg}; clamped rho={r_clamped:.6} (reproduced m2={m2_rep:.6})"
-                        ));
-                        r_clamped
-                    } else {
-                        let disc = disc_raw.max(0.0);
-                        let denom = bb_ij + disc.sqrt();
-                        if denom <= 0.0 {
-                            if m2_ij.abs() > 1e-12 {
-                                let msg = format!(
-                                    "Slv2Likelihood: bins ({i}, {j}) covariance {m2_ij:.6} cannot be represented with third moments ({:.6}, {:.6})",
-                                    m3_slice[i], m3_slice[j]
-                                );
-                                if !allow_clamp {
-                                    return Err(msg);
-                                }
-                                warnings.push(format!("{msg}; clamped rho=0.0"));
-                            }
-                            0.0
-                        } else {
-                            let r_raw = 2.0 * m2_ij / denom;
-                            if r_raw.abs() > 1.0 + 1e-10 {
-                                let r_clamped = r_raw.clamp(-1.0, 1.0);
-                                let m2_rep =
-                                    bb_ij * r_clamped + 2.0 * cc_ij * r_clamped * r_clamped;
-                                let msg = format!(
-                                    "Slv2Likelihood: bins ({i}, {j}) implied correlation rho = {r_raw:.6} exceeds [-1, 1] for covariance {m2_ij:.6}"
-                                );
-                                if !allow_clamp {
-                                    return Err(format!(
-                                        "{msg}; pass --allow-clamp or use Slv2Likelihood::new_clamped to clamp with warnings"
-                                    ));
-                                }
-                                warnings.push(format!(
-                                    "{msg}; clamped rho={r_clamped:.6} (reproduced m2={m2_rep:.6})"
-                                ));
-                                r_clamped
-                            } else {
-                                r_raw.clamp(-1.0, 1.0)
-                            }
-                        }
-                    }
-                };
-                rho[(i, j)] = r_ij;
-                rho[(j, i)] = r_ij;
-            }
-        }
-
-        // Build active sub-matrix of rho for GaussianPrior (`PHYS-16`):
-        // The element-wise correlation transform can break positive semi-definiteness even when
-        // the input covariance is PSD. Under `allow_clamp`, project to the nearest PSD correlation
-        // matrix with an explicit warning; otherwise fail naming the correlation matrix.
-        let na = active_bins.len();
-        let mut rho_active =
-            DMatrix::from_fn(na, na, |r, col| rho[(active_bins[r], active_bins[col])]);
-        if na > 0 {
-            let sym_rho = (&rho_active + rho_active.transpose()) * 0.5;
-            let eig = sym_rho.symmetric_eigen();
-            let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-            let min_ev = eig
-                .eigenvalues
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            if min_ev < -1e-10 * max_ev.max(1.0) {
-                if !allow_clamp {
-                    return Err(format!(
-                        "Slv2Likelihood: transformed correlation matrix is not positive semi-definite \
-                         (min eigenvalue {min_ev:.4}, max {max_ev:.4}); pass --allow-clamp or use \
-                         Slv2Likelihood::new_clamped to project to nearest PSD correlation matrix"
-                    ));
-                }
-                let projected = project_nearest_psd_correlation(&rho_active);
-                let mut max_delta = 0.0_f64;
-                for r in 0..na {
-                    for col in 0..na {
-                        let d = (projected[(r, col)] - rho_active[(r, col)]).abs();
-                        if d > max_delta {
-                            max_delta = d;
-                        }
-                        rho[(active_bins[r], active_bins[col])] = projected[(r, col)];
-                    }
-                }
-                warnings.push(format!(
-                    "Slv2Likelihood: transformed correlation matrix was not positive semi-definite \
-                     (min eigenvalue {min_ev:.4}, max {max_ev:.4}); projected to nearest PSD \
-                     correlation matrix (max |delta_rho| = {max_delta:.4})"
-                ));
-                rho_active = projected;
-            }
-        }
-        let prior = GaussianPrior::from_matrix(
-            &rho_active,
-            "Slv2Likelihood",
-            "transformed correlation matrix",
-        )?;
-
-        let k = prior.n_nuisances();
-        let mut names: Vec<String> = (0..k).map(|i| format!("theta_{i}")).collect();
-        names.push("r".to_string());
-        let mut initial = vec![0.0; k + 1];
-        initial[k] = 1.0;
-        let mut bounds = vec![(f64::NEG_INFINITY, f64::INFINITY); k + 1];
-        bounds[k] = (0.0, f64::INFINITY);
-
-        Ok((
-            Self {
-                bin_names: sl.bin_names.clone(),
-                observed: sl.observed.clone(),
-                signal_nominal: sl.signal_nominal.clone(),
-                a,
-                b,
-                c,
-                rho,
-                active_bins,
-                prior,
-                gobs: vec![0.0; k],
-                names,
-                initial,
-                bounds,
-            },
-            warnings,
-        ))
-    }
-
-    /// Compute the exact analytical background moments `(m1, m2, m3)` implied by `(A, B, C, rho)`
-    /// via `arXiv:1809.05548` Eqs. (6)–(8).
-    pub fn reproduced_moments(&self) -> (Vec<f64>, DMatrix<f64>, Vec<f64>) {
-        let p = self.observed.len();
-        let m1: Vec<f64> = (0..p).map(|i| self.a[i] + self.c[i]).collect();
-        let mut m2 = DMatrix::zeros(p, p);
-        for i in 0..p {
-            for j in 0..p {
-                let r = self.rho[(i, j)];
-                m2[(i, j)] = self.b[i] * self.b[j] * r + 2.0 * self.c[i] * self.c[j] * r * r;
-            }
-        }
-        let m3: Vec<f64> = (0..p)
-            .map(|i| 6.0 * self.b[i] * self.b[i] * self.c[i] + 8.0 * self.c[i].powi(3))
-            .collect();
-        (m1, m2, m3)
-    }
-
-    /// Number of bins $P$.
-    pub fn n_bins(&self) -> usize {
-        self.observed.len()
-    }
-
-    /// Number of nuisance parameters $K$.
-    pub fn n_nuisances(&self) -> usize {
-        self.prior.n_nuisances()
-    }
-
-    /// Total number of parameters ($K + 1$, with `r` last).
-    pub fn n_params(&self) -> usize {
-        self.names.len()
-    }
-
-    /// Parameter names (`[theta_0, ..., r]`).
-    pub fn names(&self) -> &[String] {
-        &self.names
-    }
-
-    /// Default initial values.
-    pub fn initial(&self) -> &[f64] {
-        &self.initial
-    }
-
-    /// Default parameter bounds.
-    pub fn bounds(&self) -> &[(f64, f64)] {
-        &self.bounds
-    }
-
-    /// Clone with replaced observed counts and optional nuisance global observables.
-    pub fn with_data(&self, observed: Vec<f64>, gobs: Option<Vec<f64>>) -> Self {
-        let mut out = self.clone();
-        out.observed = observed;
-        if let Some(g) = gobs {
-            out.gobs = g;
-        }
-        out
+    /// Whether the yields are linear in every parameter, so that the NLL has a single minimum.
+    fn is_convex(&self) -> bool {
+        self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15)
     }
 
     /// Map nuisance coordinates `nuis` to full $P$-vector $\theta$ (0 for inactive zero-variance bins).
-    fn full_theta(&self, nuis: &[f64]) -> Vec<f64> {
-        let theta_active = self.prior.map_to_theta(nuis);
-        let mut theta = vec![0.0; self.n_bins()];
-        for (idx, &bin) in self.active_bins.iter().enumerate() {
-            theta[bin] = theta_active[idx];
+    fn full_theta<'a>(&self, nuis: &'a [f64]) -> Cow<'a, [f64]> {
+        let theta_active = self.prior.theta(nuis);
+        if self.active_bins.len() == self.n_bins() {
+            return theta_active;
         }
-        theta
+        let mut theta = vec![0.0; self.n_bins()];
+        for (&bin, &value) in self.active_bins.iter().zip(theta_active.iter()) {
+            theta[bin] = value;
+        }
+        Cow::Owned(theta)
     }
 
-    /// Expected counts $\mu_i(r, \theta) = r s_i + A_i + B_i \theta_i + C_i \theta_i^2$.
+    /// $\mu_i$ for a signal yield.
+    #[inline]
+    fn yield_in_bin(&self, i: usize, signal: f64, theta: f64) -> f64 {
+        signal + self.a[i] + self.b[i] * theta + self.c[i] * theta * theta
+    }
+
+    /// $d\mu_i / d\theta_i$.
+    #[inline]
+    fn slope_in_bin(&self, i: usize, theta: f64) -> f64 {
+        self.b[i] + 2.0 * self.c[i] * theta
+    }
+
+    /// The smallest yield that a fit may give a bin: an observed event needs a positive one.
+    fn smallest_yield(&self, i: usize) -> f64 {
+        if self.observed[i] == 0.0 {
+            0.0
+        } else {
+            1e-12
+        }
+    }
+
+    /// Expected counts $\mu_i(r, \theta)$ at parameter vector `params = [nuis..., r]`.
     pub fn expected(&self, params: &[f64]) -> Vec<f64> {
         let k = self.n_nuisances();
         let r = params.get(k).copied().unwrap_or(0.0);
         let theta = self.full_theta(&params[..k.min(params.len())]);
         (0..self.n_bins())
-            .map(|i| {
-                let t = theta[i];
-                r * self.signal_nominal[i] + self.a[i] + self.b[i] * t + self.c[i] * t * t
-            })
+            .map(|i| self.yield_in_bin(i, r * self.signal_nominal[i], theta[i]))
             .collect()
     }
 
-    /// Evaluate NLL and analytic gradient for an arbitrary external signal vector `signal_eff`,
-    /// returning `(nll, d_nll_d_signal_eff, d_nll_d_nuis)`.
-    pub(crate) fn nll_and_grad_with_signal(
+    /// The Poisson NLL of all bins and its derivatives in their yields. None if a yield cannot give the observation.
+    #[inline]
+    fn poisson_nll(&self, signal: impl Fn(usize) -> f64, theta: &[f64]) -> Option<(f64, Vec<f64>)> {
+        let p = self.n_bins();
+        let mut nll = 0.0;
+        let mut pull = Vec::with_capacity(p + 1);
+        for i in 0..p {
+            let mu = self.yield_in_bin(i, signal(i), theta[i]);
+            let term = poisson_term(mu, self.observed[i])?;
+            nll += term.nll;
+            pull.push(term.pull);
+        }
+        Some((nll, pull))
+    }
+
+    /// The gradient in the $\theta$ of the active bins, from the one in the yields.
+    fn d_theta(&self, mut pull: Vec<f64>, theta: &[f64]) -> Vec<f64> {
+        for (m, &i) in self.active_bins.iter().enumerate() {
+            pull[m] = pull[i] * self.slope_in_bin(i, theta[i]);
+        }
+        pull.truncate(self.active_bins.len());
+        pull
+    }
+
+    /// Evaluate NLL and analytic gradient for an arbitrary external signal vector `signal_eff`
+    /// (length `n_bins`), returning `(nll, d_nll_d_signal_eff, d_nll_d_nuis)`, or None if it is not finite.
+    fn nll_and_grad_with_signal(
         &self,
         signal_eff: &[f64],
         nuis: &[f64],
-    ) -> (f64, Vec<f64>, Vec<f64>) {
-        let p = self.n_bins();
-        let k = self.n_nuisances();
+    ) -> Option<(f64, Vec<f64>, Vec<f64>)> {
         let theta = self.full_theta(nuis);
-        let mut nll = 0.0;
-        let mut pull = vec![0.0; p];
-        for i in 0..p {
-            let t = theta[i];
-            let mu = signal_eff[i] + self.a[i] + self.b[i] * t + self.c[i] * t * t;
-            let n = self.observed[i];
-            if !mu.is_finite() {
-                return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-            }
-            if n == 0.0 {
-                if mu < 0.0 {
-                    return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-                }
-                nll += mu;
-                pull[i] = 1.0;
-            } else {
-                if mu <= 0.0 {
-                    return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-                }
-                nll += mu - n * mu.ln();
-                pull[i] = 1.0 - n / mu;
-            }
-        }
-        let d_theta_active: Vec<f64> = self
-            .active_bins
-            .iter()
-            .map(|&i| pull[i] * (self.b[i] + 2.0 * self.c[i] * theta[i]))
-            .collect();
-        let (prior_nll, grad_nuis) =
-            self.prior
-                .prior_and_backprop(nuis, &self.gobs, &d_theta_active);
-        nll += prior_nll;
-        if !nll.is_finite() || grad_nuis.iter().any(|v| !v.is_finite()) {
-            return (f64::INFINITY, vec![0.0; p], vec![0.0; k]);
-        }
-        (nll, pull, grad_nuis)
+        let (poisson_nll, pull) = self.poisson_nll(|i| signal_eff[i], &theta)?;
+        let d_theta = self.d_theta(pull.clone(), &theta);
+        let (prior_nll, grad_nuis) = self.prior.add_to(0.0, nuis, &self.gobs, d_theta);
+        let nll = poisson_nll + prior_nll;
+        let is_finite = nll.is_finite() && grad_nuis.iter().all(|v| v.is_finite());
+        is_finite.then_some((nll, pull, grad_nuis))
     }
 
     /// Negative log-likelihood at `params = [nuis..., r]`.
@@ -2849,217 +2055,130 @@ impl Slv2Likelihood {
     /// Negative log-likelihood and exact analytic gradient at `params = [nuis..., r]`.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
         let k = self.n_nuisances();
-        let p = self.n_bins();
-        if params.len() != k + 1 {
-            return (f64::INFINITY, vec![0.0; params.len()]);
+        if params.len() != k + 1 || !params[k].is_finite() {
+            return infeasible(params.len());
         }
-        let r = params[k];
-        if !r.is_finite() {
-            return (f64::INFINITY, vec![0.0; k + 1]);
-        }
-        let nuis = &params[..k];
+        let (r, nuis) = (params[k], &params[..k]);
         let theta = self.full_theta(nuis);
-        let mut nll = 0.0;
-        let mut pull = vec![0.0; p];
-        let mut dr = 0.0;
-        for i in 0..p {
-            let t = theta[i];
-            let s_i = self.signal_nominal[i];
-            let mu = r * s_i + self.a[i] + self.b[i] * t + self.c[i] * t * t;
-            let n = self.observed[i];
-            if !mu.is_finite() {
-                return (f64::INFINITY, vec![0.0; k + 1]);
-            }
-            let pull_i = if n == 0.0 {
-                if mu < 0.0 {
-                    return (f64::INFINITY, vec![0.0; k + 1]);
-                }
-                nll += mu;
-                1.0
-            } else {
-                if mu <= 0.0 {
-                    return (f64::INFINITY, vec![0.0; k + 1]);
-                }
-                nll += mu - n * mu.ln();
-                1.0 - n / mu
-            };
-            pull[i] = pull_i;
-            dr += pull_i * s_i;
+        let signal = |i: usize| r * self.signal_nominal[i];
+        let Some((nll, pull)) = self.poisson_nll(signal, &theta) else {
+            return infeasible(k + 1);
+        };
+        let mut d_r = 0.0;
+        for (pull_i, s_i) in pull.iter().zip(&self.signal_nominal) {
+            d_r += pull_i * s_i;
         }
-        let mut grad = vec![0.0; k + 1];
-        match &self.prior {
-            GaussianPrior::FullRank { precision } => {
-                for a in 0..k {
-                    let i = self.active_bins[a];
-                    let d_theta = pull[i] * (self.b[i] + 2.0 * self.c[i] * theta[i]);
-                    let mut q_a = 0.0;
-                    for b in 0..k {
-                        q_a += precision[(a, b)] * (nuis[b] - self.gobs[b]);
-                    }
-                    nll += 0.5 * (nuis[a] - self.gobs[a]) * q_a;
-                    grad[a] = d_theta + q_a;
-                }
-            }
-            GaussianPrior::Whitened { factor } => {
-                let na = self.active_bins.len();
-                let mut d_theta_active = vec![0.0; na];
-                for (m, &i) in self.active_bins.iter().enumerate() {
-                    d_theta_active[m] = pull[i] * (self.b[i] + 2.0 * self.c[i] * theta[i]);
-                }
-                for c in 0..k {
-                    let diff = nuis[c] - self.gobs[c];
-                    nll += 0.5 * diff * diff;
-                    let mut back = 0.0;
-                    for m in 0..na {
-                        back += factor[(m, c)] * d_theta_active[m];
-                    }
-                    grad[c] = back + diff;
-                }
-            }
-        }
-        grad[k] = dr;
-        if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-            return (f64::INFINITY, vec![0.0; k + 1]);
-        }
-        (nll, grad)
+        let d_theta = self.d_theta(pull, &theta);
+        let (nll, mut grad) = self.prior.add_to(nll, nuis, &self.gobs, d_theta);
+        grad.push(d_r);
+        finite_or_infeasible(nll, grad)
     }
 
     /// Exact analytic Hessian $\nabla^2 \mathrm{NLL}$ at `params = [nuis..., r]` (`PHYS-25`).
     pub fn hessian(&self, params: &[f64]) -> DMatrix<f64> {
         let k = self.n_nuisances();
-        let p = self.n_bins();
-        let dim = k + 1;
-        if params.len() != dim {
-            return DMatrix::from_element(params.len(), params.len(), f64::NAN);
+        let undefined = || DMatrix::from_element(params.len(), params.len(), f64::NAN);
+        if params.len() != k + 1 || !params[k].is_finite() {
+            return undefined();
         }
         let r = params[k];
-        if !r.is_finite() {
-            return DMatrix::from_element(dim, dim, f64::NAN);
-        }
         let theta = self.full_theta(&params[..k]);
-        let mut pull = vec![0.0; p];
-        let mut w = vec![0.0; p];
         let mut h_rr = 0.0;
-        for i in 0..p {
-            let t = theta[i];
-            let s_i = self.signal_nominal[i];
-            let mu = r * s_i + self.a[i] + self.b[i] * t + self.c[i] * t * t;
-            let n = self.observed[i];
-            if !mu.is_finite() {
-                return DMatrix::from_element(dim, dim, f64::NAN);
-            }
-            let (pull_i, wi) = if n == 0.0 {
-                if mu < 0.0 {
-                    return DMatrix::from_element(dim, dim, f64::NAN);
-                }
-                (1.0, 0.0)
-            } else {
-                if mu <= 0.0 {
-                    return DMatrix::from_element(dim, dim, f64::NAN);
-                }
-                (1.0 - n / mu, n / (mu * mu))
+        let mut terms = Vec::with_capacity(self.n_bins());
+        for (i, &s_i) in self.signal_nominal.iter().enumerate() {
+            let mu = self.yield_in_bin(i, r * s_i, theta[i]);
+            let Some(term) = poisson_term(mu, self.observed[i]) else {
+                return undefined();
             };
-            pull[i] = pull_i;
-            w[i] = wi;
-            h_rr += wi * s_i * s_i;
+            h_rr += term.weight * s_i * s_i;
+            terms.push(term);
         }
-        let na = self.active_bins.len();
-        let mut alpha = vec![0.0; na];
-        let mut beta = vec![0.0; na];
-        for (m, &i) in self.active_bins.iter().enumerate() {
-            let d_i = self.b[i] + 2.0 * self.c[i] * theta[i];
-            alpha[m] = w[i] * d_i * d_i + 2.0 * self.c[i] * pull[i];
-            beta[m] = w[i] * d_i * self.signal_nominal[i];
-        }
-        let mut h = DMatrix::zeros(dim, dim);
+        // Second derivatives of bin i in theta_i, and in theta_i and r
+        let derivatives = |i: usize| {
+            let (term, slope) = (&terms[i], self.slope_in_bin(i, theta[i]));
+            (
+                term.weight * slope * slope + 2.0 * self.c[i] * term.pull,
+                term.weight * slope * self.signal_nominal[i],
+            )
+        };
+        let mut h = DMatrix::zeros(k + 1, k + 1);
         match &self.prior {
             GaussianPrior::FullRank { precision } => {
-                for a in 0..k {
-                    for b in 0..k {
-                        h[(a, b)] = precision[(a, b)];
-                    }
-                    h[(a, a)] += alpha[a];
-                    h[(a, k)] = beta[a];
-                    h[(k, a)] = beta[a];
+                h.view_mut((0, 0), (k, k)).copy_from(precision);
+                for (m, &i) in self.active_bins.iter().enumerate() {
+                    let (curvature, mixed) = derivatives(i);
+                    h[(m, m)] += curvature;
+                    h[(m, k)] = mixed;
+                    h[(k, m)] = mixed;
                 }
             }
             GaussianPrior::Whitened { factor } => {
-                for a in 0..k {
-                    h[(a, a)] = 1.0;
-                }
-                for m in 0..na {
-                    let am = alpha[m];
-                    let bm = beta[m];
-                    if am != 0.0 {
+                h.fill_diagonal(1.0);
+                for (m, &i) in self.active_bins.iter().enumerate() {
+                    let (curvature, mixed) = derivatives(i);
+                    if curvature != 0.0 {
                         for a in 0..k {
-                            let am_lma = am * factor[(m, a)];
+                            let left = curvature * factor[(m, a)];
                             for b in a..k {
-                                h[(a, b)] += am_lma * factor[(m, b)];
+                                h[(a, b)] += left * factor[(m, b)];
                             }
                         }
                     }
-                    if bm != 0.0 {
+                    if mixed != 0.0 {
                         for a in 0..k {
-                            h[(a, k)] += bm * factor[(m, a)];
+                            // The versions round this product differently
+                            h[(a, k)] += if V == 1 {
+                                curvature * factor[(m, a)] * self.signal_nominal[i]
+                            } else {
+                                mixed * factor[(m, a)]
+                            };
                         }
                     }
                 }
-                for a in 0..k {
-                    for b in (a + 1)..k {
-                        h[(b, a)] = h[(a, b)];
-                    }
-                    h[(k, a)] = h[(a, k)];
-                }
+                h.fill_lower_triangle_with_upper_triangle();
             }
         }
         h[(k, k)] = h_rr;
         if h.iter().all(|v| v.is_finite()) {
             h
         } else {
-            DMatrix::from_element(dim, dim, f64::NAN)
+            undefined()
         }
     }
 
     /// Maximum-likelihood fit (free `r >= 0` when `fixed_r == None`, or conditional fit at `r`).
     pub fn fit(&self, fixed_r: Option<f64>) -> Result<FitResult, String> {
-        self.fit_from(fixed_r, None, true)
+        Ok(self.fit_from(fixed_r, None, true))
     }
 
     /// Per-active-bin feasible theta bounds enforcing `mu_i(r, theta_i) >= 0` (or `>= 1e-12` when `n_i > 0`)
-    /// for full-rank SLv2 at fixed `r` (`PHYS-17`).
+    /// for a full-rank prior at fixed `r` (`PHYS-17`).
     fn full_rank_theta_bounds_at_r(&self, r: f64) -> Vec<(f64, f64)> {
-        let k = self.n_nuisances();
         let mut bounds = self.bounds.clone();
-        for (idx, &i) in self.active_bins.iter().enumerate().take(k) {
-            let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-            let q = r * self.signal_nominal[i] + self.a[i] - eps;
-            let bi = self.b[i];
-            let ci = self.c[i];
-            if ci.abs() <= 1e-15 {
-                if bi > 0.0 {
-                    bounds[idx].0 = bounds[idx].0.max(-q / bi);
+        for ((lo, hi), &i) in bounds.iter_mut().zip(&self.active_bins) {
+            let (b, c) = (self.b[i], self.c[i]);
+            let q = r * self.signal_nominal[i] + self.a[i] - self.smallest_yield(i);
+            let disc = b * b - 4.0 * c * q;
+            if c.abs() <= 1e-15 {
+                if b > 0.0 {
+                    *lo = lo.max(-q / b);
                 }
-            } else if ci > 0.0 {
-                let disc = bi * bi - 4.0 * ci * q;
-                if disc > 0.0 {
-                    let s = disc.sqrt();
-                    let r_hi = if q >= 0.0 && bi > 0.0 {
-                        -2.0 * q / (bi + s)
+            } else if disc > 0.0 {
+                let s = disc.sqrt();
+                if c > 0.0 {
+                    let upper_root = if q >= 0.0 && b > 0.0 {
+                        -2.0 * q / (b + s)
                     } else {
-                        (-bi + s) / (2.0 * ci)
+                        (-b + s) / (2.0 * c)
                     };
-                    bounds[idx].0 = bounds[idx].0.max(r_hi);
-                }
-            } else {
-                // ci < 0: downward-opening parabola; feasible interval is [lo, hi] when disc > 0
-                let disc = bi * bi - 4.0 * ci * q;
-                if disc > 0.0 {
-                    let s = disc.sqrt();
-                    let lo = (-bi + s) / (2.0 * ci);
-                    let hi = (-bi - s) / (2.0 * ci);
-                    if lo <= hi {
-                        bounds[idx].0 = bounds[idx].0.max(lo);
-                        bounds[idx].1 = bounds[idx].1.min(hi);
+                    *lo = lo.max(upper_root);
+                } else {
+                    // Downward-opening parabola: the feasible interval lies between its roots
+                    let lower_root = (-b + s) / (2.0 * c);
+                    let upper_root = (-b - s) / (2.0 * c);
+                    if lower_root <= upper_root {
+                        *lo = lo.max(lower_root);
+                        *hi = hi.min(upper_root);
                     }
                 }
             }
@@ -3067,285 +2186,241 @@ impl Slv2Likelihood {
         bounds
     }
 
+    /// `PHYS-17`: for a full-rank prior (`theta` are the nuisance parameters), enforce the physical positivity
+    /// `mu_i >= 0` as an exact box bound, so empty bins at `mu_i = 0` converge cleanly instead of stalling at an
+    /// infinite wall with zero gradient. A fit with free `r` needs yields linear in `theta` for that.
     fn fit_from(
         &self,
         fixed_r: Option<f64>,
         start: Option<&[f64]>,
         compute_covariance: bool,
-    ) -> Result<FitResult, String> {
+    ) -> FitResult {
         let k = self.n_nuisances();
-        let is_full_rank = matches!(self.prior, GaussianPrior::FullRank { .. })
-            && k == self.active_bins.len()
-            && start.is_none_or(|s| s.len() == k + 1);
-        if is_full_rank {
-            if let Some(r) = fixed_r {
-                let bounds = self.full_rank_theta_bounds_at_r(r);
-                let mut st = start.unwrap_or(&self.initial).to_vec();
-                st[k] = r;
-                for i in 0..k {
-                    if bounds[i].0 <= bounds[i].1 {
-                        st[i] = st[i].clamp(bounds[i].0, bounds[i].1);
+        let mut start = start.unwrap_or(&self.initial).to_vec();
+        let mut bounds = Cow::Borrowed(&self.bounds);
+        let mut held = Vec::new();
+        let is_full_rank = matches!(self.prior, GaussianPrior::FullRank { .. });
+        if let Some(r) = fixed_r {
+            held.push((k, r));
+            if is_full_rank {
+                let feasible = self.full_rank_theta_bounds_at_r(r);
+                for (value, &(lo, hi)) in start[..k].iter_mut().zip(&feasible) {
+                    if lo <= hi {
+                        *value = value.clamp(lo, hi);
                     }
                 }
-                return minimize_objective(
-                    &self.names,
-                    &self.initial,
-                    &bounds,
-                    &[],
-                    &[("r".to_string(), r)],
-                    Some(&st),
-                    compute_covariance,
-                    &|p| self.nll_and_grad(p),
-                    Some(&|p| self.hessian(p)),
-                );
-            } else if self
-                .active_bins
-                .iter()
-                .all(|&i| self.c[i].abs() <= 1e-15 && self.b[i] > 0.0)
-            {
-                if let GaussianPrior::FullRank { precision } = &self.prior {
-                    // Symmetric full-rank SLv2 (`C_i == 0`): exact linear bijection `u_idx = theta_idx + r * s_i / B_i`
-                    let mut u_bounds = self.bounds.clone();
-                    let mut gamma = vec![0.0; k];
-                    let mut is_active = vec![false; self.n_bins()];
-                    for (idx, &i) in self.active_bins.iter().enumerate() {
-                        is_active[i] = true;
-                        gamma[idx] = self.signal_nominal[i] / self.b[i];
-                        let eps = if self.observed[i] == 0.0 { 0.0 } else { 1e-12 };
-                        u_bounds[idx].0 = u_bounds[idx].0.max((-self.a[i] + eps) / self.b[i]);
-                    }
-                    let inactive_bins: Vec<usize> =
-                        (0..self.n_bins()).filter(|&i| !is_active[i]).collect();
-                    let mut q_gamma = vec![0.0; k];
-                    let mut gamma_q_gamma = 0.0;
-                    for a in 0..k {
-                        let mut sum = 0.0;
-                        for b in 0..k {
-                            sum += precision[(a, b)] * gamma[b];
-                        }
-                        q_gamma[a] = sum;
-                        gamma_q_gamma += gamma[a] * sum;
-                    }
-                    let p0 = start.unwrap_or(&self.initial);
-                    let mut u0 = vec![0.0; k + 1];
-                    let r0 = p0[k].clamp(u_bounds[k].0, u_bounds[k].1);
-                    u0[k] = r0;
-                    for (idx, &i) in self.active_bins.iter().enumerate() {
-                        let ui = p0[idx] + r0 * self.signal_nominal[i] / self.b[i];
-                        u0[idx] = ui.clamp(u_bounds[idx].0, u_bounds[idx].1);
-                    }
-                    let eval_fg_u = |u: &[f64]| -> (f64, Vec<f64>) {
-                        let r = u[k];
-                        let mut orig = vec![0.0; k + 1];
-                        for idx in 0..k {
-                            orig[idx] = u[idx] - r * gamma[idx];
-                        }
-                        orig[k] = r;
-                        let (nll, g_orig) = self.nll_and_grad(&orig);
-                        if !nll.is_finite() {
-                            return (f64::INFINITY, vec![0.0; k + 1]);
-                        }
-                        let mut g_u = g_orig;
-                        let shift_dr: f64 = (0..k).map(|idx| gamma[idx] * g_u[idx]).sum();
-                        g_u[k] -= shift_dr;
-                        (nll, g_u)
-                    };
-                    let eval_h_u = |u: &[f64]| -> DMatrix<f64> {
-                        let r = u[k];
-                        if !r.is_finite() {
-                            return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                        }
-                        let mut h = DMatrix::zeros(k + 1, k + 1);
-                        for (idx, &i) in self.active_bins.iter().enumerate() {
-                            let mu = self.a[i] + self.b[i] * u[idx];
-                            let n = self.observed[i];
-                            if !mu.is_finite() {
-                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                            }
-                            let wi = if n == 0.0 {
-                                if mu < 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                0.0
-                            } else {
-                                if mu <= 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                n / (mu * mu)
-                            };
-                            for col in 0..k {
-                                h[(idx, col)] = precision[(idx, col)];
-                            }
-                            h[(idx, idx)] += wi * self.b[i] * self.b[i];
-                            h[(idx, k)] = -q_gamma[idx];
-                            h[(k, idx)] = -q_gamma[idx];
-                        }
-                        let mut inactive_rr = 0.0;
-                        for &i in &inactive_bins {
-                            let s_i = self.signal_nominal[i];
-                            let mu = r * s_i + self.a[i];
-                            let n = self.observed[i];
-                            if !mu.is_finite() {
-                                return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                            }
-                            let wi = if n == 0.0 {
-                                if mu < 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                0.0
-                            } else {
-                                if mu <= 0.0 {
-                                    return DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                                }
-                                n / (mu * mu)
-                            };
-                            inactive_rr += wi * s_i * s_i;
-                        }
-                        h[(k, k)] = gamma_q_gamma + inactive_rr;
-                        if h.iter().all(|v| v.is_finite()) {
-                            h
-                        } else {
-                            DMatrix::from_element(k + 1, k + 1, f64::NAN)
-                        }
-                    };
-                    let mut res = minimize_objective(
-                        &self.names,
-                        &u0,
-                        &u_bounds,
-                        &[],
-                        &[],
-                        Some(&u0),
-                        compute_covariance,
-                        &eval_fg_u,
-                        Some(&eval_h_u),
-                    )?;
-                    let r_hat = res.point[k];
-                    for (pt, &g_idx) in res.point.iter_mut().zip(&gamma) {
-                        *pt -= r_hat * g_idx;
-                    }
-                    res.values = res.point.clone();
-                    if compute_covariance
-                        && res.covariance.nrows() == k + 1
-                        && res.covariance.iter().all(|v| v.is_finite())
-                    {
-                        let mut a = DMatrix::identity(k + 1, k + 1);
-                        for (idx, &g_idx) in gamma.iter().enumerate() {
-                            a[(idx, k)] = -g_idx;
-                        }
-                        let cov_orig = &a * &res.covariance * a.transpose();
-                        res.covariance = (&cov_orig + cov_orig.transpose()) * 0.5;
-                        for i in 0..=k {
-                            let v = res.covariance[(i, i)];
-                            res.errors[i] = if v.is_finite() && v >= 0.0 {
-                                v.sqrt()
-                            } else {
-                                f64::NAN
-                            };
-                        }
-                    }
-                    return Ok(res);
-                }
+                bounds = Cow::Owned(feasible);
+            }
+        } else if let GaussianPrior::FullRank { precision } = &self.prior {
+            if self.is_convex() && self.active_bins.iter().all(|&i| self.b[i] > 0.0) {
+                return self.fit_in_shifted_theta(precision, &start, compute_covariance);
             }
         }
-
-        let fixed: Vec<(String, f64)> = match fixed_r {
-            Some(r) => vec![("r".to_string(), r)],
-            None => Vec::new(),
-        };
-        let res = minimize_objective(
-            &self.names,
-            &self.initial,
-            &self.bounds,
-            &[],
-            &fixed,
-            start,
+        let fit = minimize_objective(Objective {
+            names: &self.names,
+            bounds: &bounds,
+            start: start.clone(),
+            held,
+            eval: &|p: &[f64]| self.nll_and_grad(p),
+            hessian: Some(&|p| self.hessian(p)),
             compute_covariance,
-            &|p| self.nll_and_grad(p),
-            Some(&|p| self.hessian(p)),
-        )?;
-        // Fallback for skewed full-rank SLv2 free-r fit if an empty bin hit the `mu = 0` wall at r = 0:
-        if fixed_r.is_none() && is_full_rank && !res.converged {
-            if let Ok(r0_fit) = self.fit_from(Some(0.0), start, false) {
-                if r0_fit.converged && r0_fit.nll.is_finite() {
-                    let (_, g_r0) = self.nll_and_grad(&r0_fit.point);
-                    // Check if moving r > 0 increases the profiled NLL (confirming r = 0 boundary optimum)
-                    let dr = 1e-4;
-                    let r_step_worse = self
-                        .fit_from(Some(dr), Some(&r0_fit.point), false)
-                        .is_ok_and(|f| f.converged && f.nll >= r0_fit.nll - 1e-12);
-                    if g_r0[k].is_finite() && r_step_worse {
-                        let mut out = r0_fit;
-                        out.names = self.names.clone();
-                        out.values = out.point.clone();
-                        out.errors = vec![f64::NAN; k + 1];
-                        out.covariance = DMatrix::from_element(k + 1, k + 1, f64::NAN);
-                        if !out.at_bound.iter().any(|n| n == "r") {
-                            out.at_bound.push("r".into());
-                        }
-                        return Ok(out);
-                    }
-                }
-            }
+        });
+        if fixed_r.is_none() && is_full_rank && !fit.converged {
+            return self.optimum_without_signal(&start).unwrap_or(fit);
         }
-        Ok(res)
+        fit
     }
 
-    /// Asymptotic CLs upper limits (observed and 5 expected quantiles) for `SLv2`.
+    /// Fallback for a free-r fit of a skewed full-rank likelihood that an empty bin may have stopped at the
+    /// `mu = 0` wall: the fit at `r = 0`, if a small signal does not improve it (the optimum is at the bound).
+    fn optimum_without_signal(&self, start: &[f64]) -> Option<FitResult> {
+        let mut fit = self.fit_from(Some(0.0), Some(start), false);
+        if !is_minimum(&fit) {
+            return None;
+        }
+        let with_signal = self.fit_from(Some(1e-4), Some(&fit.point), false);
+        if !(with_signal.converged && with_signal.nll >= fit.nll - 1e-12) {
+            return None;
+        }
+        let n = self.n_params();
+        fit.names = self.names.clone();
+        fit.values = fit.point.clone();
+        fit.errors = vec![f64::NAN; n];
+        fit.covariance = DMatrix::from_element(n, n, f64::NAN);
+        fit.at_bound.push("r".into());
+        Some(fit)
+    }
+
+    /// Free-r fit of a full-rank likelihood with yields linear in `theta`, in the coordinates of the exact linear
+    /// bijection `u_m = theta_m + r * gamma_m` with `gamma_m = s_i / B_i`, where `mu_i = A_i + B_i * u_m >= 0` is a
+    /// box bound for every `r`.
+    fn fit_in_shifted_theta(
+        &self,
+        precision: &DMatrix<f64>,
+        start: &[f64],
+        compute_covariance: bool,
+    ) -> FitResult {
+        let k = self.n_nuisances();
+        let active = || self.active_bins.iter().copied().enumerate();
+        let inactive: Vec<usize> = (0..self.n_bins())
+            .filter(|i| !self.active_bins.contains(i))
+            .collect();
+        let gamma: Vec<f64> = active()
+            .map(|(_, i)| self.signal_nominal[i] / self.b[i])
+            .collect();
+        // Second derivatives of the prior in u and r, and in r alone
+        let q_gamma: Vec<f64> = (0..k)
+            .map(|m| row_dot(precision, m, gamma.iter().copied()))
+            .collect();
+        let mut gamma_q_gamma = 0.0;
+        for (g_m, q_m) in gamma.iter().zip(&q_gamma) {
+            gamma_q_gamma += g_m * q_m;
+        }
+
+        let mut bounds = self.bounds.clone();
+        let r0 = start[k].clamp(bounds[k].0, bounds[k].1);
+        let mut u0 = vec![r0; k + 1];
+        for (m, i) in active() {
+            let (lo, hi) = &mut bounds[m];
+            *lo = lo.max((-self.a[i] + self.smallest_yield(i)) / self.b[i]);
+            u0[m] = (start[m] + r0 * self.signal_nominal[i] / self.b[i]).clamp(*lo, *hi);
+        }
+
+        let eval = |u: &[f64]| {
+            let r = u[k];
+            let theta = |m: usize| u[m] - r * gamma[m];
+            if V == 1 {
+                // The yields depend on u alone: `r` acts through the prior only
+                let Some((mut nll, mut grad)) = self.poisson_nll(|_| 0.0, u) else {
+                    return infeasible(k + 1);
+                };
+                let mut d_r = 0.0;
+                for m in 0..k {
+                    let shifts = self.gobs.iter().enumerate().map(|(b, g)| theta(b) - g);
+                    let q_m = row_dot(precision, m, shifts);
+                    nll += 0.5 * (theta(m) - self.gobs[m]) * q_m;
+                    grad[m] += q_m;
+                    d_r -= gamma[m] * q_m;
+                }
+                grad.push(d_r);
+                return finite_or_infeasible(nll, grad);
+            }
+            let params: Vec<f64> = (0..k).map(theta).chain([r]).collect();
+            let (nll, mut grad) = self.nll_and_grad(&params);
+            let shift: f64 = (0..k).map(|m| gamma[m] * grad[m]).sum();
+            grad[k] -= shift;
+            (nll, grad)
+        };
+        let hessian = |u: &[f64]| {
+            let r = u[k];
+            let weight = |i: usize, mu: f64| {
+                let term = poisson_term(mu, self.observed[i]);
+                term.map_or(f64::NAN, |term| term.weight)
+            };
+            let mut h = DMatrix::zeros(k + 1, k + 1);
+            h.view_mut((0, 0), (k, k)).copy_from(precision);
+            for (m, i) in active() {
+                let weight = weight(i, self.a[i] + self.b[i] * u[m]);
+                h[(m, m)] += weight * self.b[i] * self.b[i];
+                h[(m, k)] = -q_gamma[m];
+                h[(k, m)] = -q_gamma[m];
+            }
+            let mut inactive_rr = 0.0;
+            for &i in &inactive {
+                let s_i = self.signal_nominal[i];
+                inactive_rr += weight(i, r * s_i + self.a[i]) * s_i * s_i;
+            }
+            h[(k, k)] = gamma_q_gamma + inactive_rr;
+            if r.is_finite() && h.iter().all(|v| v.is_finite()) {
+                h
+            } else {
+                DMatrix::from_element(k + 1, k + 1, f64::NAN)
+            }
+        };
+        let mut fit = minimize_objective(Objective {
+            names: &self.names,
+            bounds: &bounds,
+            start: u0,
+            held: Vec::new(),
+            eval: &eval,
+            hessian: Some(&hessian),
+            compute_covariance,
+        });
+
+        // Back to theta
+        let r_hat = fit.point[k];
+        for (value, gamma_m) in fit.point.iter_mut().zip(&gamma) {
+            *value -= r_hat * gamma_m;
+        }
+        fit.values = fit.point.clone();
+        if compute_covariance && fit.covariance.iter().all(|v| v.is_finite()) {
+            let mut jacobian = DMatrix::identity(k + 1, k + 1);
+            for (m, gamma_m) in gamma.iter().enumerate() {
+                jacobian[(m, k)] = -gamma_m;
+            }
+            fit.covariance = symmetrised(&(&jacobian * &fit.covariance * jacobian.transpose()));
+            fit.errors = diagonal_errors(&fit.covariance);
+        }
+        fit
+    }
+
+    /// Asymptotic CLs upper limits (observed and 5 expected quantiles).
     pub fn limits(&self, cl: f64, prefit_asimov: bool, observed: bool) -> Result<Limits, String> {
         let k = self.n_nuisances();
-        let is_convex = self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15);
-        let asimov = if prefit_asimov {
-            let obs_a: Vec<f64> = self.a.iter().map(|&ai| ai.max(0.0)).collect();
-            self.with_data(obs_a, Some(vec![0.0; k]))
+        let (yields, gobs) = if prefit_asimov {
+            (self.a.clone(), vec![0.0; k])
         } else {
-            let b_fit = self.fit_from(Some(0.0), None, false)?;
-            if !b_fit.converged || !b_fit.nll.is_finite() {
+            let mut b_fit = self.fit_from(Some(0.0), None, false);
+            if !is_minimum(&b_fit) {
                 return Err(format!(
-                    "Slv2Likelihood::limits: background-only fit (r = 0) did not converge ({})",
+                    "Slv{V}Likelihood::limits: background-only fit (r = 0) did not converge ({})",
                     b_fit.message
                 ));
             }
-            let exp_b: Vec<f64> = self
-                .expected(&b_fit.point)
-                .into_iter()
-                .map(|v| v.max(0.0))
-                .collect();
-            self.with_data(exp_b, Some(b_fit.point[..k].to_vec()))
+            let yields = self.expected(&b_fit.point);
+            b_fit.point.truncate(k);
+            (yields, b_fit.point)
         };
-        let mut init_r0_data = self.initial.clone();
-        init_r0_data[k] = 0.0;
-        let mut init_r0_asimov = asimov.initial.clone();
-        init_r0_asimov[k] = 0.0;
-        init_r0_asimov[..k].copy_from_slice(&asimov.gobs[..k]);
-        sl_asymptotic_limits(
-            cl,
-            observed,
-            is_convex,
-            k,
-            &init_r0_data,
-            &init_r0_asimov,
-            &|fr, st| self.fit_from(fr, st, false),
-            &|fr, st| asimov.fit_from(fr, st, false),
-        )
+        let yields = yields.iter().map(|v| v.max(0.0)).collect();
+        let asimov = self.with_data(yields, Some(gobs));
+        sl_asymptotic_limits(observed.then_some(self), &asimov, cl)
     }
 
-    /// Asymptotic discovery significance ($q_0$, $Z$, $p_0$) for `SLv2`.
+    /// Asymptotic discovery significance ($q_0$, $Z$, $p_0$).
     pub fn significance(&self, expected: bool, expect_signal: f64) -> Result<Significance, String> {
-        let k = self.n_nuisances();
-        let is_convex = self.active_bins.iter().all(|&i| self.c[i].abs() <= 1e-15);
-        let model = if expected {
-            let obs_a: Vec<f64> = (0..self.n_bins())
+        let zeros = vec![0.0; self.n_nuisances()];
+        let asimov = expected.then(|| {
+            let yields = (0..self.n_bins())
                 .map(|i| (self.a[i] + expect_signal * self.signal_nominal[i]).max(0.0))
                 .collect();
-            self.with_data(obs_a, Some(vec![0.0; k]))
-        } else {
-            self.clone()
-        };
-        let mut init_r0 = model.initial.clone();
-        init_r0[k] = 0.0;
-        sl_significance(k, &init_r0, is_convex, &|fr, st| {
-            model.fit_from(fr, st, false)
+            self.with_data(yields, Some(zeros.clone()))
+        });
+        let mut profile = SlProfile::new(asimov.as_ref().unwrap_or(self), &zeros)?;
+        let null = profile.nll_checked(0.0)?;
+        let raw_q = (2.0 * (null - profile.min_nll)).max(0.0);
+        let q0 = if profile.best_r > 0.0 { raw_q } else { 0.0 };
+        let z = q0.sqrt();
+        Ok(Significance {
+            significance: z,
+            q0,
+            best_r: profile.best_r,
+            pvalue: norm_sf(z),
+            uncapped: false,
+            null_signal: 0.0,
         })
+    }
+}
+
+/// What an objective returns where the likelihood is zero or undefined.
+fn infeasible(n: usize) -> (f64, Vec<f64>) {
+    (f64::INFINITY, vec![0.0; n])
+}
+
+fn finite_or_infeasible(nll: f64, grad: Vec<f64>) -> (f64, Vec<f64>) {
+    if nll.is_finite() && grad.iter().all(|v| v.is_finite()) {
+        (nll, grad)
+    } else {
+        infeasible(grad.len())
     }
 }
 
@@ -3354,27 +2429,62 @@ impl Slv2Likelihood {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-enum CompiledBlock {
+struct CompiledBlock {
+    name: String,
+    /// Indices of the shared parameters in the joint vector.
+    param_indices: Vec<usize>,
+    term: BlockTerm,
+}
+
+#[derive(Debug, Clone)]
+enum BlockTerm {
     MultivariateGaussian {
-        name: String,
-        param_indices: Vec<usize>,
         observed: Vec<f64>,
         precision: DMatrix<f64>,
     },
-    Slv1 {
-        name: String,
-        param_indices: Vec<usize>,
-        signal_templates: Vec<Vec<f64>>,
-        likelihood: Slv1Likelihood,
-        nuis_offset: usize,
-    },
-    Slv2 {
-        name: String,
-        param_indices: Vec<usize>,
-        signal_templates: Vec<Vec<f64>>,
-        likelihood: Slv2Likelihood,
-        nuis_offset: usize,
-    },
+    Slv1(SlBlock<1>),
+    Slv2(SlBlock<2>),
+}
+
+#[derive(Debug, Clone)]
+struct SlBlock<const V: u8> {
+    /// Signal yields per unit of each shared parameter.
+    signal_templates: Vec<Vec<f64>>,
+    likelihood: SlLikelihood<V>,
+    /// Index of the first nuisance parameter in the joint vector.
+    nuis_offset: usize,
+}
+
+impl<const V: u8> SlBlock<V> {
+    /// The NLL at `params`, with its gradient added to `grad`. None if it is not finite.
+    fn nll_and_add_grad(
+        &self,
+        param_indices: &[usize],
+        params: &[f64],
+        grad: &mut [f64],
+    ) -> Option<f64> {
+        let mut signal = vec![0.0; self.likelihood.n_bins()];
+        for (&index, template) in param_indices.iter().zip(&self.signal_templates) {
+            for (sum, s_i) in signal.iter_mut().zip(template) {
+                *sum += params[index] * s_i;
+            }
+        }
+        let nuis = self.nuis_offset..self.nuis_offset + self.likelihood.n_nuisances();
+        let (nll, pull, grad_nuis) = self
+            .likelihood
+            .nll_and_grad_with_signal(&signal, &params[nuis.clone()])?;
+        for (&index, template) in param_indices.iter().zip(&self.signal_templates) {
+            let mut slope = 0.0;
+            for (pull_i, s_i) in pull.iter().zip(template) {
+                slope += pull_i * s_i;
+            }
+            grad[index] += slope;
+        }
+        for (sum, slope) in grad[nuis].iter_mut().zip(&grad_nuis) {
+            *sum += slope;
+        }
+        Some(nll)
+    }
 }
 
 /// Composite likelihood $\mathcal{L}^{\text{expt}} \times \mathcal{L}^{\text{simpl}}$ combining
@@ -3435,14 +2545,7 @@ impl CompositeSlLikelihood {
 
     /// Names of all attached external blocks.
     pub fn block_names(&self) -> Vec<&str> {
-        self.blocks
-            .iter()
-            .map(|b| match b {
-                CompiledBlock::MultivariateGaussian { name, .. }
-                | CompiledBlock::Slv1 { name, .. }
-                | CompiledBlock::Slv2 { name, .. } => name.as_str(),
-            })
-            .collect()
+        self.blocks.iter().map(|b| b.name.as_str()).collect()
     }
 
     fn resolve_params(
@@ -3455,16 +2558,15 @@ impl CompositeSlLikelihood {
                 "CompositeSlLikelihood block '{block_name}': at least one shared parameter is required"
             ));
         }
-        let mut indices = Vec::with_capacity(param_names.len());
-        for pn in param_names {
-            let idx = self.model.names.iter().position(|n| n == pn).ok_or_else(|| {
+        let index = |name: &String| {
+            let position = self.model.names.iter().position(|n| n == name);
+            position.ok_or_else(|| {
                 format!(
-                    "CompositeSlLikelihood block '{block_name}': shared parameter '{pn}' not found in Model::names"
+                    "CompositeSlLikelihood block '{block_name}': shared parameter '{name}' not found in Model::names"
                 )
-            })?;
-            indices.push(idx);
-        }
-        Ok(indices)
+            })
+        };
+        param_names.iter().map(index).collect()
     }
 
     /// Attach a correlated multivariate-Gaussian external constraint block on shared parameters
@@ -3479,48 +2581,41 @@ impl CompositeSlLikelihood {
     ) -> Result<&mut Self, String> {
         let name = name.into();
         let d = param_names.len();
+        let invalid = |what: String| {
+            Err(format!(
+                "CompositeSlLikelihood Gaussian block '{name}': {what}"
+            ))
+        };
         if observed.len() != d {
-            return Err(format!(
-                "CompositeSlLikelihood Gaussian block '{name}': observed len {} != param_names len {d}",
+            return invalid(format!(
+                "observed len {} != param_names len {d}",
                 observed.len()
             ));
         }
-        if covariance.nrows() != d || covariance.ncols() != d {
-            return Err(format!(
-                "CompositeSlLikelihood Gaussian block '{name}': covariance shape {:?} != ({d}, {d})",
+        if covariance.shape() != (d, d) {
+            return invalid(format!(
+                "covariance shape {:?} != ({d}, {d})",
                 covariance.shape()
             ));
         }
         if observed.iter().any(|v| !v.is_finite()) || covariance.iter().any(|v| !v.is_finite()) {
-            return Err(format!(
-                "CompositeSlLikelihood Gaussian block '{name}': non-finite observed or covariance"
-            ));
+            return invalid("non-finite observed or covariance".into());
         }
         let param_indices = self.resolve_params(&name, &param_names)?;
-        let sym = (&covariance + covariance.transpose()) * 0.5;
-        let eig = sym.symmetric_eigen();
-        let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);
-        let min_ev = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(f64::INFINITY, f64::min);
+        let eig = symmetrised(&covariance).symmetric_eigen();
+        let (min_ev, max_ev) = eigen_range(&eig);
         if !(max_ev > 0.0 && min_ev > 1e-12 * max_ev) {
-            return Err(format!(
-                "CompositeSlLikelihood Gaussian block '{name}': covariance must be strictly positive definite (min eigenvalue {min_ev})"
+            return invalid(format!(
+                "covariance must be strictly positive definite (min eigenvalue {min_ev})"
             ));
         }
-        let mut precision = DMatrix::zeros(d, d);
-        for k in 0..d {
-            let v = eig.eigenvectors.column(k);
-            precision += (v * v.transpose()) * (1.0 / eig.eigenvalues[k]);
-        }
-        precision = (&precision + precision.transpose()) * 0.5;
-        self.blocks.push(CompiledBlock::MultivariateGaussian {
+        self.blocks.push(CompiledBlock {
             name,
             param_indices,
-            observed,
-            precision,
+            term: BlockTerm::MultivariateGaussian {
+                observed,
+                precision: from_eigenmodes(&eig, |eigenvalue| 1.0 / eigenvalue),
+            },
         });
         Ok(self)
     }
@@ -3533,12 +2628,8 @@ impl CompositeSlLikelihood {
         poi_name: impl Into<String>,
         sl: &SimplifiedLikelihood,
     ) -> Result<&mut Self, String> {
-        self.add_slv1_multi_poi_block(
-            name,
-            vec![poi_name.into()],
-            vec![sl.signal_nominal.clone()],
-            sl,
-        )
+        let templates = vec![sl.signal_nominal.clone()];
+        self.add_slv1_multi_poi_block(name, vec![poi_name.into()], templates, sl)
     }
 
     /// Attach an external `SLv1` block whose signal yield is a linear combination
@@ -3550,39 +2641,14 @@ impl CompositeSlLikelihood {
         signal_templates: Vec<Vec<f64>>,
         sl: &SimplifiedLikelihood,
     ) -> Result<&mut Self, String> {
-        let name = name.into();
         let likelihood = Slv1Likelihood::new(sl)?;
-        if signal_templates.len() != param_names.len() {
-            return Err(format!(
-                "CompositeSlLikelihood SLv1 block '{name}': signal_templates len {} != param_names len {}",
-                signal_templates.len(),
-                param_names.len()
-            ));
-        }
-        for (a, tpl) in signal_templates.iter().enumerate() {
-            if tpl.len() != likelihood.n_bins() {
-                return Err(format!(
-                    "CompositeSlLikelihood SLv1 block '{name}': template[{a}] len {} != n_bins {}",
-                    tpl.len(),
-                    likelihood.n_bins()
-                ));
-            }
-        }
-        let param_indices = self.resolve_params(&name, &param_names)?;
-        let nuis_offset = self.names.len();
-        for i in 0..likelihood.n_nuisances() {
-            self.names.push(format!("{name}__theta_{i}"));
-            self.initial.push(0.0);
-            self.bounds.push((f64::NEG_INFINITY, f64::INFINITY));
-        }
-        self.blocks.push(CompiledBlock::Slv1 {
-            name,
-            param_indices,
+        self.add_sl_block(
+            name.into(),
+            param_names,
             signal_templates,
             likelihood,
-            nuis_offset,
-        });
-        Ok(self)
+            BlockTerm::Slv1,
+        )
     }
 
     /// Attach an external `SLv2` cubic-moment block whose nominal signal template scales linearly
@@ -3593,12 +2659,8 @@ impl CompositeSlLikelihood {
         poi_name: impl Into<String>,
         sl: &SimplifiedLikelihood,
     ) -> Result<&mut Self, String> {
-        self.add_slv2_multi_poi_block(
-            name,
-            vec![poi_name.into()],
-            vec![sl.signal_nominal.clone()],
-            sl,
-        )
+        let templates = vec![sl.signal_nominal.clone()];
+        self.add_slv2_multi_poi_block(name, vec![poi_name.into()], templates, sl)
     }
 
     /// Attach an external `SLv2` cubic-moment block whose signal yield is a linear combination
@@ -3610,20 +2672,41 @@ impl CompositeSlLikelihood {
         signal_templates: Vec<Vec<f64>>,
         sl: &SimplifiedLikelihood,
     ) -> Result<&mut Self, String> {
-        let name = name.into();
         let likelihood = Slv2Likelihood::new(sl)?;
+        self.add_sl_block(
+            name.into(),
+            param_names,
+            signal_templates,
+            likelihood,
+            BlockTerm::Slv2,
+        )
+    }
+
+    fn add_sl_block<const V: u8>(
+        &mut self,
+        name: String,
+        param_names: Vec<String>,
+        signal_templates: Vec<Vec<f64>>,
+        likelihood: SlLikelihood<V>,
+        term: fn(SlBlock<V>) -> BlockTerm,
+    ) -> Result<&mut Self, String> {
+        let invalid = |what: String| {
+            Err(format!(
+                "CompositeSlLikelihood SLv{V} block '{name}': {what}"
+            ))
+        };
         if signal_templates.len() != param_names.len() {
-            return Err(format!(
-                "CompositeSlLikelihood SLv2 block '{name}': signal_templates len {} != param_names len {}",
+            return invalid(format!(
+                "signal_templates len {} != param_names len {}",
                 signal_templates.len(),
                 param_names.len()
             ));
         }
-        for (a, tpl) in signal_templates.iter().enumerate() {
-            if tpl.len() != likelihood.n_bins() {
-                return Err(format!(
-                    "CompositeSlLikelihood SLv2 block '{name}': template[{a}] len {} != n_bins {}",
-                    tpl.len(),
+        for (a, template) in signal_templates.iter().enumerate() {
+            if template.len() != likelihood.n_bins() {
+                return invalid(format!(
+                    "template[{a}] len {} != n_bins {}",
+                    template.len(),
                     likelihood.n_bins()
                 ));
             }
@@ -3635,12 +2718,14 @@ impl CompositeSlLikelihood {
             self.initial.push(0.0);
             self.bounds.push((f64::NEG_INFINITY, f64::INFINITY));
         }
-        self.blocks.push(CompiledBlock::Slv2 {
+        self.blocks.push(CompiledBlock {
             name,
             param_indices,
-            signal_templates,
-            likelihood,
-            nuis_offset,
+            term: term(SlBlock {
+                signal_templates,
+                likelihood,
+                nuis_offset,
+            }),
         });
         Ok(self)
     }
@@ -3652,131 +2737,71 @@ impl CompositeSlLikelihood {
 
     /// Joint negative log-likelihood and exact analytic gradient at `params`.
     pub fn nll_and_grad(&self, params: &[f64]) -> (f64, Vec<f64>) {
-        let total_n = self.names.len();
-        if params.len() != total_n {
-            return (f64::INFINITY, vec![0.0; params.len()]);
+        if params.len() != self.names.len() {
+            return infeasible(params.len());
         }
-        let n_model = self.model.names.len();
-        let (mut nll, model_grad) = self.model.nll_and_grad(&params[..n_model]);
+        let (mut nll, mut grad) = self.model.nll_and_grad(&params[..self.model.names.len()]);
         if !nll.is_finite() {
-            return (f64::INFINITY, vec![0.0; total_n]);
+            return infeasible(params.len());
         }
-        let mut grad = vec![0.0; total_n];
-        grad[..n_model].copy_from_slice(&model_grad);
+        grad.resize(params.len(), 0.0);
 
         for block in &self.blocks {
-            match block {
-                CompiledBlock::MultivariateGaussian {
-                    param_indices,
+            let indices = &block.param_indices;
+            let block_nll = match &block.term {
+                BlockTerm::MultivariateGaussian {
                     observed,
                     precision,
-                    ..
                 } => {
-                    let d = param_indices.len();
-                    let diff: Vec<f64> = (0..d)
-                        .map(|a| params[param_indices[a]] - observed[a])
-                        .collect();
-                    for a in 0..d {
-                        let mut q_a = 0.0;
-                        for b in 0..d {
-                            q_a += precision[(a, b)] * diff[b];
-                        }
-                        nll += 0.5 * diff[a] * q_a;
-                        grad[param_indices[a]] += q_a;
+                    let diff = |a: usize| params[indices[a]] - observed[a];
+                    for (a, &index) in indices.iter().enumerate() {
+                        let q_a = row_dot(precision, a, (0..indices.len()).map(diff));
+                        nll += 0.5 * diff(a) * q_a;
+                        grad[index] += q_a;
                     }
+                    continue;
                 }
-                CompiledBlock::Slv1 {
-                    param_indices,
-                    signal_templates,
-                    likelihood,
-                    nuis_offset,
-                    ..
-                } => {
-                    let nb = likelihood.n_bins();
-                    let k = likelihood.n_nuisances();
-                    let mut sig_eff = vec![0.0; nb];
-                    for (a, &p_idx) in param_indices.iter().enumerate() {
-                        let pv = params[p_idx];
-                        for i in 0..nb {
-                            sig_eff[i] += pv * signal_templates[a][i];
-                        }
-                    }
-                    let (bnll, pull, g_nuis) = likelihood.nll_and_grad_with_signal(
-                        &sig_eff,
-                        &params[*nuis_offset..*nuis_offset + k],
-                    );
-                    if !bnll.is_finite() {
-                        return (f64::INFINITY, vec![0.0; total_n]);
-                    }
-                    nll += bnll;
-                    for (a, &p_idx) in param_indices.iter().enumerate() {
-                        let mut da = 0.0;
-                        for i in 0..nb {
-                            da += pull[i] * signal_templates[a][i];
-                        }
-                        grad[p_idx] += da;
-                    }
-                    for j in 0..k {
-                        grad[*nuis_offset + j] += g_nuis[j];
-                    }
-                }
-                CompiledBlock::Slv2 {
-                    param_indices,
-                    signal_templates,
-                    likelihood,
-                    nuis_offset,
-                    ..
-                } => {
-                    let nb = likelihood.n_bins();
-                    let k = likelihood.n_nuisances();
-                    let mut sig_eff = vec![0.0; nb];
-                    for (a, &p_idx) in param_indices.iter().enumerate() {
-                        let pv = params[p_idx];
-                        for i in 0..nb {
-                            sig_eff[i] += pv * signal_templates[a][i];
-                        }
-                    }
-                    let (bnll, pull, g_nuis) = likelihood.nll_and_grad_with_signal(
-                        &sig_eff,
-                        &params[*nuis_offset..*nuis_offset + k],
-                    );
-                    if !bnll.is_finite() {
-                        return (f64::INFINITY, vec![0.0; total_n]);
-                    }
-                    nll += bnll;
-                    for (a, &p_idx) in param_indices.iter().enumerate() {
-                        let mut da = 0.0;
-                        for i in 0..nb {
-                            da += pull[i] * signal_templates[a][i];
-                        }
-                        grad[p_idx] += da;
-                    }
-                    for j in 0..k {
-                        grad[*nuis_offset + j] += g_nuis[j];
-                    }
-                }
-            }
+                BlockTerm::Slv1(sl) => sl.nll_and_add_grad(indices, params, &mut grad),
+                BlockTerm::Slv2(sl) => sl.nll_and_add_grad(indices, params, &mut grad),
+            };
+            let Some(block_nll) = block_nll else {
+                return infeasible(params.len());
+            };
+            nll += block_nll;
         }
-
-        if !nll.is_finite() || grad.iter().any(|v| !v.is_finite()) {
-            return (f64::INFINITY, vec![0.0; total_n]);
-        }
-        (nll, grad)
+        finite_or_infeasible(nll, grad)
     }
 
     /// Joint L-BFGS-B + Newton maximum-likelihood fit across the full `Model` and all attached
     /// external simplified-likelihood blocks.
     pub fn fit(&self, fixed: &[(String, f64)], start: Option<&[f64]>) -> Result<FitResult, String> {
-        minimize_objective(
-            &self.names,
-            &self.initial,
-            &self.bounds,
-            &self.model.constant,
-            fixed,
-            start,
-            true,
-            &|p| self.nll_and_grad(p),
-            None,
-        )
+        let mut held: Vec<(usize, f64)> = Vec::new();
+        for (name, value) in fixed {
+            let index = self.names.iter().position(|n| n == name);
+            let index = index.ok_or_else(|| format!("cannot fix '{name}': no such parameter"))?;
+            held.push((index, *value));
+        }
+        for &k in self.model.constant.iter() {
+            if !held.iter().any(|&(index, _)| index == k) {
+                held.push((k, self.initial[k]));
+            }
+        }
+        let start = start.unwrap_or(&self.initial);
+        if start.len() != self.names.len() {
+            return Err(format!(
+                "start vector len {} != parameter count {}",
+                start.len(),
+                self.names.len()
+            ));
+        }
+        Ok(minimize_objective(Objective {
+            names: &self.names,
+            bounds: &self.bounds,
+            start: start.to_vec(),
+            held,
+            eval: &|p: &[f64]| self.nll_and_grad(p),
+            hessian: None,
+            compute_covariance: true,
+        }))
     }
 }
