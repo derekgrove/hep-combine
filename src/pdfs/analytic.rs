@@ -2,7 +2,7 @@
 //! conventions, with exact analytic (or high-accuracy adaptive Gauss–Kronrod) normalization
 //! integrals and exact parameter derivatives.
 //!
-//! Each is a [`ShapePdf`]: plain functions of the parameter values.
+//! Each is a `ShapePdf`: plain functions of the parameter values.
 
 use std::f64::consts::PI;
 

@@ -59,7 +59,7 @@ pub use result::{
 use best_fit::{fit_from, global_fit, with_frozen_bins};
 use evaluate::{best_row, invalid, Findings, Scan};
 
-/// Configuration for [`multi_dim_fit`](super::multi_dim_fit).
+/// Configuration for [`multi_dim_fit`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MultiDimOptions {

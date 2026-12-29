@@ -89,7 +89,7 @@ pub enum ParamRef {
     /// Smooth $C^2$ vertical-morphing bin expression (`CMSHistFunc` / `RooParametricHist`).
     VerticalMorph(Box<VerticalMorphBin>),
     /// Flat clamped sum $\sum_k \max(t_k, \text{min\_val})$ (total bin yield matching
-    /// [`ParametricHistPdf`]'s per-bin underflow floor without deep AST nesting).
+    /// [`ParametricHistPdf`](super::ParametricHistPdf)'s per-bin underflow floor without deep AST nesting).
     SumClamped { terms: Vec<ParamRef>, min_val: f64 },
     /// Quadrature error sum $\sqrt{\sum_k (c_k e_k)^2}$ (`CMSHistErrorPropagator` Barlow-Beeston
     /// total bin MC-stat error, `NaN`-free when all $c_k e_k = 0$).

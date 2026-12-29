@@ -2012,7 +2012,7 @@ pub fn import_model_from_hs3_json_with_poi(
 
 /// Import a binned [`Model`] from an HS3 `v0.2` JSON string.
 ///
-/// Supports both HS3 `v0.2` models exported by [`export_model_to_hs3_json`] (verifying the
+/// Supports both HS3 `v0.2` models exported by [`export_model_to_hs3_json`](super::export_model_to_hs3_json) (verifying the
 /// `misc.hep_combine.normative_sha256` digest for exact `< 1e-11` self-round-trip parity and
 /// falling back strictly to normative HS3 nodes on any tamper/edit) and pure external HS3 `v0.2`
 /// workspaces (`pyhs3`, ROOT `RooJSONFactoryWSTool`, HEPData).

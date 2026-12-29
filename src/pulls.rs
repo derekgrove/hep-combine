@@ -1,6 +1,8 @@
 //! Complete, bug-free nuisance pull diagnostics (Combine's `diffNuisances.py` and `calculate_pulls.py` definitions).
 //!
-//! Implements all four Combine pull definitions cleanly on [`Diagnostics`], [`FitResult`], and [`Impacts`]:
+//! Implements all four Combine pull definitions cleanly on
+//! [`Diagnostics`](crate::diagnostics::Diagnostics), [`FitResult`](crate::fit::FitResult), and
+//! [`Impacts`](crate::impacts::Impacts):
 //! 1. [`PullDef::RelDiffAsymErrs`]: pre-fit normalized shift $(\hat\theta - \theta_0)/\sigma_{0,\mathrm{side}}$ and
 //!    post/pre-fit uncertainty ratio (constraint) $\hat\sigma/\sigma_0$.
 //! 2. [`PullDef::DiffPullAsym`]: Demortier--Lyons (CDF Note 5776) pull

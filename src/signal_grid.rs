@@ -33,7 +33,7 @@
 //!   exact first-order profile tangent $d\hat{\theta}/dr = -H_{\theta\theta}^{-1} H_{\theta r}$
 //!   and profiled Fisher curvature $I_r = H_{rr} - H_{r\theta} H_{\theta\theta}^{-1} H_{\theta r}$,
 //! - Hessian-preconditioned, tangent-warm-started profile fits reusing the cached background
-//!   [`Metric`],
+//!   [`Metric`](crate::fit::Metric),
 //! - bimodal-safe global S+B minimization (checking both the KKT-stationary $r = 0$ seed and an
 //!   independent S+B fit from `model.initial` to prevent local-basin trapping, `REV-09`),
 //! - exact analytical Asimov-minimum short-circuiting whenever Gibbs' inequality guarantees
