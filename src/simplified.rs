@@ -2013,8 +2013,8 @@ impl<const V: u8> SlLikelihood<V> {
         let p = self.n_bins();
         let mut nll = 0.0;
         let mut pull = Vec::with_capacity(p + 1);
-        for i in 0..p {
-            let mu = self.yield_in_bin(i, signal(i), theta[i]);
+        for (i, &theta) in theta.iter().enumerate().take(p) {
+            let mu = self.yield_in_bin(i, signal(i), theta);
             let term = poisson_term(mu, self.observed[i])?;
             nll += term.nll;
             pull.push(term.pull);

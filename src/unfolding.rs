@@ -1270,11 +1270,11 @@ pub fn toy_bias_test(
     // Per bin: mean and width of the pulls, and coverage, with the errors `errors_of` picks
     let pull_study = |errors_of: fn(&ToySample) -> &[f64]| {
         let (mut means, mut stds, mut coverages) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..k {
+        for (i, &truth) in injected_truth.iter().enumerate().take(k) {
             let mut pulls = Vec::with_capacity(n_converged);
             let mut covered = 0usize;
             for toy in &toys {
-                let (diff, error) = (toy.0[i] - injected_truth[i], errors_of(toy)[i]);
+                let (diff, error) = (toy.0[i] - truth, errors_of(toy)[i]);
                 if error > 0.0 && error.is_finite() {
                     pulls.push(diff / error);
                     covered += usize::from(diff.abs() <= error);

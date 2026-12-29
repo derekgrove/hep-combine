@@ -5535,7 +5535,9 @@ fn apply_hh_model(model: &mut Model, options: &[String]) -> Result<PhysicsModelS
         Sample(usize, GroupKey, usize),
         Diagram(usize, usize),
     }
-    let mut sample_groups: [BTreeMap<GroupKey, Vec<(String, Vec<f64>)>>; 2] = Default::default();
+    /// The samples of every group: their names and the factors of their couplings.
+    type SampleGroups = BTreeMap<GroupKey, Vec<(String, Vec<f64>)>>;
+    let mut sample_groups: [SampleGroups; 2] = Default::default();
     let mut diagram_groups: [HashSet<GroupKey>; 2] = Default::default();
     let mut templates: Vec<Option<CellTemplate>> = Vec::with_capacity(b.model.cells.len());
     for i in 0..b.model.cells.len() {
