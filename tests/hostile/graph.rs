@@ -357,6 +357,50 @@ fn data_from_tree(name: &str, columns: Vec<(&str, Column)>) -> Result<RooDataSet
 }
 
 #[test]
+fn tree_columns_of_other_types() {
+    let columns = |x, channel| {
+        vec![
+            ("x", x),
+            ("CMS_channel_idx", channel),
+            ("wgt", Column::F32(vec![1.0, 2.0])),
+        ]
+    };
+    let types = [
+        Column::I8(vec![3, 4]),
+        Column::U8(vec![3, 4]),
+        Column::I16(vec![3, 4]),
+        Column::U16(vec![3, 4]),
+        Column::I64(vec![3, 4]),
+        Column::U64(vec![3, 4]),
+        Column::F32(vec![3.0, 4.0]),
+    ];
+    for (i, x) in types.into_iter().enumerate() {
+        let states = Column::U16(vec![0, 1]);
+        let data = data_from_tree(&format!("types_{i}.root"), columns(x, states)).unwrap();
+        assert_eq!(data.columns, [[3.0, 4.0]]);
+        assert_eq!(data.cat_columns, [("CMS_channel".to_string(), vec![0, 1])]);
+        assert_eq!(data.weights, Some(vec![1.0, 2.0]));
+    }
+    // 2^32 + 1 is not state 1.
+    let x = Column::F64(vec![3.0, 4.0]);
+    let states = Column::I64(vec![0, (1 << 32) + 1]);
+    let error = data_from_tree("states.root", columns(x, states)).unwrap_err();
+    assert!(error.contains("4294967297 is out of range"), "{error}");
+}
+
+#[test]
+fn tree_without_entries() {
+    let columns = vec![
+        ("x", Column::F64(vec![])),
+        ("CMS_channel_idx", Column::I32(vec![])),
+        ("wgt", Column::F64(vec![])),
+    ];
+    let data = data_from_tree("empty.root", columns).unwrap();
+    assert_eq!((data.num_entries, data.sum_weights), (0, 0.0));
+    assert_eq!(data.columns, vec![Vec::<f64>::new()]);
+}
+
+#[test]
 fn tree_without_a_column() {
     let x = || Column::F64(vec![3.0]);
     let error = data_from_tree("missing.root", vec![("x", x())]).unwrap_err();

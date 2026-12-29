@@ -9,13 +9,12 @@ use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use hep_root::bulk::Values;
-use hep_root::columns::Kind;
 use hep_root::file::RootFile;
 use serde_json::{json, Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::workspace::graph::{
-    RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef,
-    RooVarDef, RooWorkspaceGraph,
+    category_states, RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef,
+    RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
 
 use super::read_nodes::{read_function, read_pdf};
@@ -1712,24 +1711,6 @@ pub(super) fn load_root_tree_dataset(
         cat_columns,
         weights,
     )
-}
-
-/// The state indices in a category branch.
-fn category_states(values: &Values, ctx: fmt::Arguments<'_>) -> Result<Vec<i32>, String> {
-    if matches!(values.kind, Kind::F32 | Kind::F64) {
-        return Err(format!(
-            "unsupported TTree branch numeric kind {:?} for category observable",
-            values.kind
-        ));
-    }
-    let state = |&value: &f64| {
-        let state = value as i32;
-        let is_exact = f64::from(state) == value;
-        is_exact
-            .then_some(state)
-            .ok_or_else(|| format!("{ctx}: state index {value} is out of range"))
-    };
-    values.to_f64_lossy().iter().map(state).collect()
 }
 
 fn parse_decl_data_hist(

@@ -2,6 +2,7 @@
 //! decoded `RooWorkspace`.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use hep_root::bulk::Values;
 use hep_root::columns::Kind;
@@ -348,15 +349,17 @@ impl<'r, S: ByteSource> StoreContext<'r, S> {
                 let index_name = format!("{var_name}_idx");
                 let branch = tree.branch(&index_name).or_else(|| tree.branch(&var_name));
                 let values = read(branch, "category branch", &index_name)?;
-                columns.cats.push((var_name, values_to_i32(&values)?));
+                let context = format_args!("RooDataSet {name}: category branch {index_name}");
+                let states = category_states(&values, context)?;
+                columns.cats.push((var_name, states));
             } else {
                 let values = read(tree.branch(&var_name), "branch", &var_name)?;
-                columns.reals.push((var_name, values_to_f64(&values)?));
+                columns.reals.push((var_name, values.to_f64_lossy()));
             }
         }
         if let Some(var) = weight_var {
             let values = read(tree.branch(var), "weight branch", var)?;
-            columns.weights = Some(values_to_f64(&values)?);
+            columns.weights = Some(values.to_f64_lossy());
         }
         let kinds = [
             "TTree column",
@@ -709,22 +712,23 @@ fn kahan_sum(xs: &[f64]) -> f64 {
     0.0 + sum
 }
 
-fn values_to_f64(values: &Values) -> DecodeResult<Vec<f64>> {
-    match values.kind {
-        Kind::I8 | Kind::U8 | Kind::U16 | Kind::Bool => Err(format!(
-            "unsupported TTree branch numeric kind {:?} for real observable",
-            values.kind
-        )),
-        _ => Ok(values.to_f64_lossy()),
-    }
-}
-
-fn values_to_i32(values: &Values) -> DecodeResult<Vec<i32>> {
-    match values.kind {
-        Kind::F32 | Kind::F64 | Kind::U16 | Kind::U64 => Err(format!(
+/// The state indices in a category branch.
+pub(crate) fn category_states(
+    values: &Values,
+    ctx: fmt::Arguments<'_>,
+) -> Result<Vec<i32>, String> {
+    if matches!(values.kind, Kind::F32 | Kind::F64) {
+        return Err(format!(
             "unsupported TTree branch numeric kind {:?} for category observable",
             values.kind
-        )),
-        _ => Ok(values.to_f64_lossy().iter().map(|&v| v as i32).collect()),
+        ));
     }
+    let state = |&value: &f64| {
+        let state = value as i32;
+        let is_exact = f64::from(state) == value;
+        is_exact
+            .then_some(state)
+            .ok_or_else(|| format!("{ctx}: state index {value} is out of range"))
+    };
+    values.to_f64_lossy().iter().map(state).collect()
 }

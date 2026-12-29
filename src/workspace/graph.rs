@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 use crate::workspace::streamer::DecodeResult;
 
+pub(crate) use datasets::category_states;
 pub(crate) use extract::extract_workspace;
 pub use extract::extract_workspace_objects;
 
