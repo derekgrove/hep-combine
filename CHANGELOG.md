@@ -17,8 +17,10 @@ Results that change for valid input:
 
 - **`BayesianToyMC`, `BayesianSimple`, `bayesian`: posteriors much narrower than the range of `r`.** The grid could miss
   the peak: 300,003 events over 300 of background with a signal of 10⁶ gave `r < 0.0683` instead of `0.3009`, and 5
-  events over 5 of background with a signal of 1000 `r < 0.0035` instead of `0.0063`. The grid now follows the width of
-  the peak, moments are taken about it, and the curve between the points cannot overshoot in the far tails.
+  events over 5 of background with a signal of 1000 `r < 0.0035` instead of `0.0063`. For cards with nuisance parameters
+  and a best fit at `r = 0`, limits below about 2 % of the range of `r` were off by 0.1 to 40 %, mostly too low. The grid
+  now follows the width of the peak, moments are taken about it, and the curve between the points cannot overshoot in the
+  far tails.
 - **`MultiDimFit -P` on a workspace holds the POIs it does not scan** unless `--floatOtherPOIs 1` is given, as Combine
   and the scans of text cards do (quirk Q012 was announced there, but not applied).
 - **p-values of a workspace scan have one degree of freedom per POI** (`--algo fixed`, and `--algo grid` with a floating

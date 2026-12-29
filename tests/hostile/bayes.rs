@@ -200,7 +200,7 @@ fn a_strong_signal_without_an_excess_has_a_limit_near_zero() {
                 ..BayesianOptions::default()
             },
         );
-        for signal in [1e3, 1e5, 1e7] {
+        for signal in [10.0, 30.0, 100.0, 1e3, 1e5, 1e7] {
             let what = format!("{observed} observed, signal {signal}");
             let channels = [("a", observed, signal, 5.0), ("b", 0.0, 1e-9, 1.0)];
             let model = counting(&channels, "scale rateParam b b 1 [0,10]");

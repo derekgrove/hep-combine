@@ -36,8 +36,8 @@ impl Peak {
         let error = fit.error_of(&model.names[k]);
         let error = error.filter(|sigma| sigma.is_finite() && *sigma > 1e-6);
         let sigma = error.unwrap_or_else(|| {
-            // For a best fit at a bound, mostly: a tenth of the range. If the likelihood vanishes over a tenth of
-            // that already, the distance over which it falls by a factor of about e.
+            // For a best fit at a bound, mostly: a tenth of the range. If the likelihood falls by a factor of e within
+            // a tenth of that, about a step of the grid, the distance over which it does.
             let rise = |distance: f64| {
                 let mut point = fit.point.clone();
                 point[k] += if point[k] + distance < hi {
@@ -48,7 +48,7 @@ impl Peak {
                 model.nll(&point) - fit.nll
             };
             let mut width = 0.1 * (hi - lo);
-            if rise(0.1 * width) > 20.0 {
+            if rise(0.1 * width) > 1.0 {
                 while width > 1e-9 * (hi - lo) && rise(width) > 1.0 {
                     width *= 0.5;
                 }
