@@ -18,10 +18,12 @@
 //!   bars, 1D likelihood scan & discrete envelope charts, asymptotic limits Brazil band,
 //!   significance, Goodness-of-Fit histogram, embedded raw SVG plots, and one-click JSON download.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use nalgebra::DMatrix;
+use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::datacard::{matches as glob_matches, Datacard};
@@ -29,7 +31,7 @@ use crate::discrete::EnvelopeScanResult;
 use crate::fit::FitResult;
 use crate::impacts::Impacts;
 use crate::model::Model;
-use crate::pulls::{PullTable, PullValue};
+use crate::pulls::PullTable;
 use crate::stats::{Limits, Significance, QUANTILES};
 use crate::zscore::GofSummary;
 
@@ -104,33 +106,30 @@ fn strip_tag_block(input: &str, tag: &str) -> String {
 /// Strip dangerous active-content elements (`<script>`, `<foreignObject>`), inline event handler
 /// attributes (`on*=`), and `javascript:` URIs from an externally supplied SVG string (`VAL-22`).
 fn sanitize_embedded_svg(svg: &str) -> String {
-    static RE_EVENT: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
-    static RE_JS_URI: std::sync::OnceLock<Option<regex::Regex>> = std::sync::OnceLock::new();
+    static EVENT_HANDLER: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r#"[ \t\r\n]+(?i-u:on[a-z]+)[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
+        )
+        .ok()
+    });
+    static SCRIPT_URI: LazyLock<Option<Regex>> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i-u:(?:xlink:)?href)[ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*(?i-u:javascript):[^"]*"|'[ \t\r\n]*(?i-u:javascript):[^']*')"#,
+        )
+        .ok()
+    });
 
-    let stripped = strip_tag_block(&strip_tag_block(svg, "script"), "foreignobject");
-    let no_events = match RE_EVENT.get_or_init(|| {
-        regex::Regex::new(
-            r#"[ \t\r\n]+[oO][nN][a-zA-Z]+[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
-        )
-        .ok()
-    }) {
-        Some(re) => re.replace_all(&stripped, "").into_owned(),
-        None => stripped,
-    };
-    let cleaned = match RE_JS_URI.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?:[xX][lL][iI][nN][kK]:)?[hH][rR][eE][fF][ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^"]*"|'[ \t\r\n]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:[^']*')"#,
-        )
-        .ok()
-    }) {
-        Some(re) => re.replace_all(&no_events, "").into_owned(),
-        None => no_events,
-    };
+    let mut cleaned = strip_tag_block(&strip_tag_block(svg, "script"), "foreignobject");
+    for pattern in [&EVENT_HANDLER, &SCRIPT_URI]
+        .into_iter()
+        .filter_map(|p| p.as_ref())
+    {
+        cleaned = pattern.replace_all(&cleaned, "").into_owned();
+    }
     let trimmed = cleaned.trim();
     if trimmed.to_ascii_lowercase().starts_with("<svg") && !trimmed.contains("xmlns=") {
-        if let Some(rest) = trimmed.get(4..) {
-            return format!(r#"<svg xmlns="http://www.w3.org/2000/svg"{rest}"#);
-        }
+        let rest = &trimmed["<svg".len()..];
+        return format!(r#"<svg xmlns="http://www.w3.org/2000/svg"{rest}"#);
     }
     cleaned
 }
@@ -140,32 +139,21 @@ fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
+        let mut group = [0u8; 4];
+        group[1..=chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(group);
+        for digit in 0..4 {
+            let sextet = (bits >> (18 - 6 * digit)) & 0x3f;
+            // One digit more than there are bytes; the rest of the group is padding.
+            let present = digit <= chunk.len();
+            out.push(if present {
+                TABLE[sextet as usize] as char
+            } else {
+                '='
+            });
         }
     }
     out
-}
-
-fn json_num(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
-    }
 }
 
 fn fmt_compact(v: f64) -> String {
@@ -176,11 +164,9 @@ fn fmt_compact(v: f64) -> String {
         return "0".into();
     }
     let s = format!("{v:.6}");
-    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-0" {
-        "0".into()
-    } else {
-        trimmed.to_string()
+    match s.trim_end_matches('0').trim_end_matches('.') {
+        "" | "-0" => "0".into(),
+        trimmed => trimmed.to_string(),
     }
 }
 
@@ -258,48 +244,55 @@ pub struct HtmlAnalysisReport {
 // 3. Structured JSON Payload Builders
 // ============================================================================
 
+// A number that is not finite becomes `null` in these payloads (`serde_json` has no other form).
+
+/// An uncertainty of this size or more is marked as large.
+const LARGE_UNCERTAINTY: f64 = 0.20;
+
 fn build_datacard_payload(
     card: &Datacard,
     model: Option<&Model>,
     title: &str,
     blind: bool,
 ) -> Value {
-    let processes: Vec<String> = card.processes().into_iter().map(String::from).collect();
-    let proc_is_signal: Vec<bool> = processes.iter().map(|p| card.signals.contains(p)).collect();
+    let processes = card.processes();
+    let proc_is_signal: Vec<bool> = processes
+        .iter()
+        .map(|&p| card.signals.contains(p))
+        .collect();
+    let n_signals = proc_is_signal.iter().filter(|&&s| s).count();
+    let rate_of_cell = |idx: usize| card.rates.get(idx).copied().unwrap_or(0.0);
+    let cell_rates: HashMap<(&str, &str), f64> = card
+        .cells
+        .iter()
+        .enumerate()
+        .map(|(idx, (bin, process))| ((bin.as_str(), process.as_str()), rate_of_cell(idx)))
+        .collect();
 
-    // Map (bin, proc) -> (cell_idx, rate)
-    let mut cell_lookup: HashMap<(&str, &str), (usize, f64)> = HashMap::new();
-    for (idx, (b, p)) in card.cells.iter().enumerate() {
-        let rate = card.rates.get(idx).copied().unwrap_or(0.0);
-        cell_lookup.insert((b.as_str(), p.as_str()), (idx, rate));
-    }
-
-    // Build per-channel rows for yield matrix
+    // Per-channel rows of the yield matrix
     let mut total_obs = 0.0_f64;
     let mut total_bkg = 0.0_f64;
     let mut total_sig = 0.0_f64;
-    let mut channels_json = Vec::with_capacity(card.bins.len());
-
+    let mut channels = Vec::with_capacity(card.bins.len());
     for (bi, bin) in card.bins.iter().enumerate() {
         let obs = card.observation.get(bi).copied().unwrap_or(0.0);
         if obs.is_finite() {
             total_obs += obs;
         }
+        let rates: Vec<Option<f64>> = processes
+            .iter()
+            .map(|&process| cell_rates.get(&(bin.as_str(), process)).copied())
+            .collect();
         let mut ch_sig = 0.0_f64;
         let mut ch_bkg = 0.0_f64;
-        let mut proc_rates = Vec::with_capacity(processes.len());
-        for (pi, proc_name) in processes.iter().enumerate() {
-            if let Some(&(_, rate)) = cell_lookup.get(&(bin.as_str(), proc_name.as_str())) {
-                proc_rates.push(json_num(rate));
-                if rate.is_finite() && rate > 0.0 {
-                    if proc_is_signal.get(pi).copied().unwrap_or(false) {
-                        ch_sig += rate;
-                    } else {
-                        ch_bkg += rate;
-                    }
-                }
+        for (rate, &is_signal) in rates.iter().zip(&proc_is_signal) {
+            let Some(rate) = rate.filter(|rate| rate.is_finite() && *rate > 0.0) else {
+                continue;
+            };
+            if is_signal {
+                ch_sig += rate;
             } else {
-                proc_rates.push(Value::Null);
+                ch_bkg += rate;
             }
         }
         total_sig += ch_sig;
@@ -308,322 +301,87 @@ fn build_datacard_payload(
         let auto_mc = card
             .auto_mc_stats
             .iter()
-            .filter(|a| glob_matches(&a.channel, bin))
-            .next_back()
+            .rfind(|a| glob_matches(&a.channel, bin))
             .map(|a| {
                 json!({
-                    "threshold": json_num(a.threshold),
+                    "threshold": a.threshold,
                     "include_signal": a.include_signal,
                     "hist_mode": a.hist_mode,
                     "active": a.threshold >= 0.0,
                 })
-            })
-            .unwrap_or(Value::Null);
+            });
 
-        channels_json.push(json!({
+        channels.push(json!({
             "name": bin,
-            "observation": if blind { Value::Null } else { json_num(obs) },
-            "rates": proc_rates,
-            "total_signal": json_num(ch_sig),
-            "total_background": json_num(ch_bkg),
-            "total_expected": json_num(ch_sig + ch_bkg),
+            "observation": (!blind).then_some(obs),
+            "rates": rates,
+            "total_signal": ch_sig,
+            "total_background": ch_bkg,
+            "total_expected": ch_sig + ch_bkg,
             "auto_mc_stats": auto_mc,
         }));
     }
 
-    // Group membership lookup
-    let mut groups_of: HashMap<&str, Vec<String>> = HashMap::new();
-    for (gname, members) in &card.groups {
-        for m in members {
-            groups_of.entry(m.as_str()).or_default().push(gname.clone());
-        }
-    }
-
-    // Cell labels for systematic matrix columns
-    let cell_headers: Vec<Value> = card
+    let cells: Vec<Value> = card
         .cells
         .iter()
         .enumerate()
-        .map(|(idx, (b, p))| {
+        .map(|(idx, (bin, process))| {
             json!({
                 "index": idx,
-                "bin": b,
-                "process": p,
-                "is_signal": card.signals.contains(p),
-                "rate": json_num(card.rates.get(idx).copied().unwrap_or(0.0)),
+                "bin": bin,
+                "process": process,
+                "is_signal": card.signals.contains(process),
+                "rate": rate_of_cell(idx),
             })
         })
         .collect();
 
-    // Systematic rows covering lnN, lnU, shape*, gmN, rateParam, formula, autoMCStats
-    let mut syst_rows: Vec<Value> = Vec::new();
-    let mut n_asym = 0usize;
-    let mut n_large = 0usize;
+    let systematics = systematic_rows(card);
+    // Only the lognormals, which are the first rows, count as asymmetric or large.
+    let lognormal_rows = &systematics[..card.lognormals.len()];
+    let count_flagged = |flag: &str| {
+        lognormal_rows
+            .iter()
+            .filter(|row| row[flag] == true)
+            .count()
+    };
+    let n_lnu = card.lognormals.iter().filter(|l| l.flat).count();
 
-    for ln in &card.lognormals {
-        let kind = if ln.flat { "lnU" } else { "lnN" };
-        let mut entries = Map::new();
-        let mut max_dev = 0.0_f64;
-        let mut has_asym = false;
-        for e in &ln.effects {
-            let dev = (e.kappa_up - 1.0).abs().max((e.kappa_down - 1.0).abs());
-            if dev.is_finite() && dev > max_dev {
-                max_dev = dev;
-            }
-            let sym = is_symmetric_lnn(e.kappa_down, e.kappa_up);
-            if !sym {
-                has_asym = true;
-            }
-            let display = if sym {
-                fmt_compact(e.kappa_up)
-            } else {
-                format!("{}/{}", fmt_compact(e.kappa_down), fmt_compact(e.kappa_up))
-            };
-            entries.insert(
-                e.cell.to_string(),
-                json!({
-                    "display": display,
-                    "kappa_down": json_num(e.kappa_down),
-                    "kappa_up": json_num(e.kappa_up),
-                    "dev": json_num(dev),
-                    "asymmetric": !sym,
-                    "large": dev >= 0.20,
-                }),
-            );
-        }
-        if has_asym {
-            n_asym += 1;
-        }
-        if max_dev >= 0.20 {
-            n_large += 1;
-        }
-        syst_rows.push(json!({
-            "name": ln.name,
-            "kind": kind,
-            "n_cells": ln.effects.len(),
-            "max_dev": json_num(max_dev),
-            "asymmetric": has_asym,
-            "large": max_dev >= 0.20,
-            "groups": groups_of.get(ln.name.as_str()).cloned().unwrap_or_default(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    for sh in &card.shape_systs {
-        let mut entries = Map::new();
-        let mut has_asym = false;
-        for &(cell, sc) in &sh.scales {
-            let asym = card.shape_opt_asym.get(&(sh.name.clone(), cell)).copied();
-            if asym.is_some() {
-                has_asym = true;
-            }
-            let display = match asym {
-                Some((kd, ku)) => format!("{}/{}", fmt_compact(kd), fmt_compact(ku)),
-                None => fmt_compact(sc),
-            };
-            entries.insert(
-                cell.to_string(),
-                json!({
-                    "display": display,
-                    "scale": json_num(sc),
-                    "asymmetric": asym.is_some(),
-                    "large": false,
-                }),
-            );
-        }
-        syst_rows.push(json!({
-            "name": sh.name,
-            "kind": sh.kind,
-            "n_cells": sh.scales.len(),
-            "max_dev": Value::Null,
-            "asymmetric": has_asym,
-            "large": false,
-            "groups": groups_of.get(sh.name.as_str()).cloned().unwrap_or_default(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    for gm in &card.gammas {
-        let mut entries = Map::new();
-        let rel_unc = if gm.n > 0.0 { 1.0 / gm.n.sqrt() } else { 1.0 };
-        for &(cell, alpha) in &gm.alphas {
-            entries.insert(
-                cell.to_string(),
-                json!({
-                    "display": format!("N={} α={}", gm.n.round() as i64, fmt_compact(alpha)),
-                    "gm_n": json_num(gm.n),
-                    "alpha": json_num(alpha),
-                    "dev": json_num(rel_unc),
-                    "asymmetric": false,
-                    "large": rel_unc >= 0.20,
-                }),
-            );
-        }
-        syst_rows.push(json!({
-            "name": gm.name,
-            "kind": "gmN",
-            "n_cells": gm.alphas.len(),
-            "max_dev": json_num(rel_unc),
-            "asymmetric": false,
-            "large": rel_unc >= 0.20,
-            "groups": groups_of.get(gm.name.as_str()).cloned().unwrap_or_default(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    for rp in &card.rate_params {
-        let mut entries = Map::new();
-        let mut n_matched = 0usize;
-        let bounds_txt = match rp.bounds {
-            Some((lo, hi)) => format!(" [{},{}]", fmt_compact(lo), fmt_compact(hi)),
-            None => String::new(),
-        };
-        let disp = format!("×{}{bounds_txt}", fmt_compact(rp.initial));
-        for (idx, (bin, proc_name)) in card.cells.iter().enumerate() {
-            if rp
-                .targets
-                .iter()
-                .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-            {
-                n_matched += 1;
-                entries.insert(
-                    idx.to_string(),
-                    json!({
-                        "display": disp,
-                        "asymmetric": false,
-                        "large": false,
-                    }),
-                );
-            }
-        }
-        syst_rows.push(json!({
-            "name": rp.name,
-            "kind": "rateParam",
-            "n_cells": n_matched,
-            "max_dev": Value::Null,
-            "asymmetric": false,
-            "large": false,
-            "groups": groups_of.get(rp.name.as_str()).cloned().unwrap_or_default(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    for f in &card.formulas {
-        let mut entries = Map::new();
-        let mut n_matched = 0usize;
-        let disp = format!("f({})", f.text);
-        for (idx, (bin, proc_name)) in card.cells.iter().enumerate() {
-            if f.targets
-                .iter()
-                .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-            {
-                n_matched += 1;
-                entries.insert(
-                    idx.to_string(),
-                    json!({
-                        "display": disp,
-                        "asymmetric": false,
-                        "large": false,
-                    }),
-                );
-            }
-        }
-        syst_rows.push(json!({
-            "name": f.name,
-            "kind": "rateParam",
-            "n_cells": n_matched,
-            "max_dev": Value::Null,
-            "asymmetric": false,
-            "large": false,
-            "groups": groups_of.get(f.name.as_str()).cloned().unwrap_or_default(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    for amc in &card.auto_mc_stats {
-        let mut entries = Map::new();
-        let mut n_matched = 0usize;
-        let disp = format!(
-            "thr={}{}",
-            fmt_compact(amc.threshold),
-            if amc.include_signal { " +sig" } else { "" }
-        );
-        for (idx, (bin, proc_name)) in card.cells.iter().enumerate() {
-            let is_sig = card.signals.contains(proc_name);
-            if glob_matches(&amc.channel, bin)
-                && amc.threshold >= 0.0
-                && (!is_sig || amc.include_signal)
-            {
-                n_matched += 1;
-                entries.insert(
-                    idx.to_string(),
-                    json!({
-                        "display": disp,
-                        "asymmetric": false,
-                        "large": false,
-                    }),
-                );
-            }
-        }
-        syst_rows.push(json!({
-            "name": format!("autoMCStats({})", amc.channel),
-            "kind": "autoMCStats",
-            "n_cells": n_matched,
-            "max_dev": Value::Null,
-            "asymmetric": false,
-            "large": false,
-            "groups": Vec::<String>::new(),
-            "entries": Value::Object(entries),
-        }));
-    }
-
-    let params_json: Vec<Value> = card
+    let params: Vec<Value> = card
         .params
         .iter()
         .map(|p| {
             json!({
                 "name": p.name,
-                "mean": json_num(p.mean),
-                "sigma_down": json_num(p.sigma_down),
-                "sigma_up": json_num(p.sigma_up),
-                "range": p.range.map(|(a, b)| json!([json_num(a), json_num(b)])),
+                "mean": p.mean,
+                "sigma_down": p.sigma_down,
+                "sigma_up": p.sigma_up,
+                "range": p.range,
             })
         })
         .collect();
 
-    let model_json = match model {
-        Some(m) => {
-            let poi_names: Vec<String> = m
-                .pois
-                .iter()
-                .filter_map(|&idx| m.names.get(idx).cloned())
-                .collect();
-            let bb_count = m.bb.iter().filter(|&&b| b).count();
-            let prefit_nll = if blind {
-                Value::Null
-            } else {
-                json_num(m.nll(&m.initial))
-            };
-            let warnings = if blind {
-                Vec::new()
-            } else {
-                m.warnings(&m.initial)
-            };
-            json!({
-                "n_params": m.names.len(),
-                "n_free": m.names.len().saturating_sub(m.constant.len()),
-                "n_constant": m.constant.len(),
-                "n_constraints": m.constraints.len(),
-                "n_poisson": m.poisson.len(),
-                "n_bb_bins": bb_count,
-                "n_templates": m.templates.len(),
-                "pois": poi_names,
-                "prefit_nll": prefit_nll,
-                "warnings": warnings,
-            })
-        }
-        None => Value::Null,
-    };
+    let model = model.map(|m| {
+        let pois: Vec<&String> = m.pois.iter().filter_map(|&idx| m.names.get(idx)).collect();
+        json!({
+            "n_params": m.names.len(),
+            "n_free": m.names.len().saturating_sub(m.constant.len()),
+            "n_constant": m.constant.len(),
+            "n_constraints": m.constraints.len(),
+            "n_poisson": m.poisson.len(),
+            "n_bb_bins": m.bb.iter().filter(|&&b| b).count(),
+            "n_templates": m.templates.len(),
+            "pois": pois,
+            "prefit_nll": (!blind).then(|| m.nll(&m.initial)),
+            "warnings": if blind { Vec::new() } else { m.warnings(&m.initial) },
+        })
+    });
+    let groups: Vec<Value> = card
+        .groups
+        .iter()
+        .map(|(name, members)| json!({"name": name, "members": members}))
+        .collect();
 
     json!({
         "title": title,
@@ -632,14 +390,14 @@ fn build_datacard_payload(
         "kpis": {
             "n_channels": card.bins.len(),
             "n_processes": processes.len(),
-            "n_signals": proc_is_signal.iter().filter(|&&s| s).count(),
-            "n_backgrounds": proc_is_signal.iter().filter(|&&s| !s).count(),
+            "n_signals": n_signals,
+            "n_backgrounds": processes.len() - n_signals,
             "n_cells": card.cells.len(),
-            "total_observation": if blind { Value::Null } else { json_num(total_obs) },
-            "total_background": json_num(total_bkg),
-            "total_signal": json_num(total_sig),
-            "n_lnn": card.lognormals.iter().filter(|l| !l.flat).count(),
-            "n_lnu": card.lognormals.iter().filter(|l| l.flat).count(),
+            "total_observation": (!blind).then_some(total_obs),
+            "total_background": total_bkg,
+            "total_signal": total_sig,
+            "n_lnn": card.lognormals.len() - n_lnu,
+            "n_lnu": n_lnu,
             "n_shape": card.shape_systs.len(),
             "n_gmn": card.gammas.len(),
             "n_rate_params": card.rate_params.len() + card.formulas.len(),
@@ -647,23 +405,216 @@ fn build_datacard_payload(
             "n_auto_mc_stats": card.auto_mc_stats.len(),
             "n_constrs": card.constrs.len(),
             "n_discretes": card.discretes.len(),
-            "n_asymmetric_systs": n_asym,
-            "n_large_systs": n_large,
+            "n_asymmetric_systs": count_flagged("asymmetric"),
+            "n_large_systs": count_flagged("large"),
         },
         "processes": processes,
         "process_is_signal": proc_is_signal,
-        "channels": channels_json,
-        "cells": cell_headers,
-        "systematics": syst_rows,
-        "param_constraints": params_json,
-        "groups": card.groups.iter().map(|(g, ms)| json!({"name": g, "members": ms})).collect::<Vec<_>>(),
-        "model": model_json,
+        "channels": channels,
+        "cells": cells,
+        "systematics": systematics,
+        "param_constraints": params,
+        "groups": groups,
+        "model": model,
+    })
+}
+
+/// The rows of the systematic matrix: `lnN`/`lnU` first, then `shape*`, `gmN`, `rateParam` with
+/// numbers and with formulas, and `autoMCStats`.
+fn systematic_rows(card: &Datacard) -> Vec<Value> {
+    let mut groups_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (group, members) in &card.groups {
+        for member in members {
+            groups_of.entry(member).or_default().push(group);
+        }
+    }
+    let groups_of = |name: &str| groups_of.get(name).cloned().unwrap_or_default();
+
+    let mut rows = Vec::new();
+    for ln in &card.lognormals {
+        let mut max_dev = 0.0_f64;
+        let mut entries = Vec::with_capacity(ln.effects.len());
+        for e in &ln.effects {
+            let dev = (e.kappa_up - 1.0).abs().max((e.kappa_down - 1.0).abs());
+            if dev.is_finite() && dev > max_dev {
+                max_dev = dev;
+            }
+            let symmetric = is_symmetric_lnn(e.kappa_down, e.kappa_up);
+            let display = if symmetric {
+                fmt_compact(e.kappa_up)
+            } else {
+                format!("{}/{}", fmt_compact(e.kappa_down), fmt_compact(e.kappa_up))
+            };
+            let entry = json!({
+                "display": display,
+                "kappa_down": e.kappa_down,
+                "kappa_up": e.kappa_up,
+                "dev": dev,
+                "asymmetric": !symmetric,
+                "large": dev >= LARGE_UNCERTAINTY,
+            });
+            entries.push((e.cell, entry));
+        }
+        let kind = if ln.flat { "lnU" } else { "lnN" };
+        rows.push(systematic_row(
+            &ln.name,
+            kind,
+            Some(max_dev),
+            groups_of(&ln.name),
+            entries,
+        ));
+    }
+
+    for sh in &card.shape_systs {
+        let entry = |&(cell, scale): &(usize, f64)| {
+            let asymmetric = card.shape_opt_asym.get(&(sh.name.clone(), cell));
+            let display = match asymmetric {
+                Some(&(down, up)) => format!("{}/{}", fmt_compact(down), fmt_compact(up)),
+                None => fmt_compact(scale),
+            };
+            let entry = json!({
+                "display": display,
+                "scale": scale,
+                "asymmetric": asymmetric.is_some(),
+                "large": false,
+            });
+            (cell, entry)
+        };
+        let entries = sh.scales.iter().map(entry).collect();
+        rows.push(systematic_row(
+            &sh.name,
+            &sh.kind,
+            None,
+            groups_of(&sh.name),
+            entries,
+        ));
+    }
+
+    for gm in &card.gammas {
+        let rel_unc = if gm.n > 0.0 { 1.0 / gm.n.sqrt() } else { 1.0 };
+        let entry = |&(cell, alpha): &(usize, f64)| {
+            let entry = json!({
+                "display": format!("N={} α={}", gm.n.round() as i64, fmt_compact(alpha)),
+                "gm_n": gm.n,
+                "alpha": alpha,
+                "dev": rel_unc,
+                "asymmetric": false,
+                "large": rel_unc >= LARGE_UNCERTAINTY,
+            });
+            (cell, entry)
+        };
+        let entries = gm.alphas.iter().map(entry).collect();
+        rows.push(systematic_row(
+            &gm.name,
+            "gmN",
+            Some(rel_unc),
+            groups_of(&gm.name),
+            entries,
+        ));
+    }
+
+    // Lines that name their cells by patterns show the same text in every cell they reach.
+    let entries_where = |display: String, reaches: &dyn Fn(&str, &str) -> bool| {
+        let reached = card
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, (bin, process))| reaches(bin, process));
+        reached
+            .map(|(cell, _)| {
+                (
+                    cell,
+                    json!({"display": display, "asymmetric": false, "large": false}),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let any_target = |targets: &[(String, String)], bin: &str, process: &str| {
+        targets
+            .iter()
+            .any(|(b, p)| glob_matches(b, bin) && glob_matches(p, process))
+    };
+
+    for rp in &card.rate_params {
+        let bounds = match rp.bounds {
+            Some((lo, hi)) => format!(" [{},{}]", fmt_compact(lo), fmt_compact(hi)),
+            None => String::new(),
+        };
+        let display = format!("×{}{bounds}", fmt_compact(rp.initial));
+        let entries = entries_where(display, &|bin, process| {
+            any_target(&rp.targets, bin, process)
+        });
+        rows.push(systematic_row(
+            &rp.name,
+            "rateParam",
+            None,
+            groups_of(&rp.name),
+            entries,
+        ));
+    }
+    for f in &card.formulas {
+        let display = format!("f({})", f.text);
+        let entries = entries_where(display, &|bin, process| {
+            any_target(&f.targets, bin, process)
+        });
+        rows.push(systematic_row(
+            &f.name,
+            "rateParam",
+            None,
+            groups_of(&f.name),
+            entries,
+        ));
+    }
+    for amc in &card.auto_mc_stats {
+        let with_signal = if amc.include_signal { " +sig" } else { "" };
+        let display = format!("thr={}{with_signal}", fmt_compact(amc.threshold));
+        let entries = entries_where(display, &|bin, process| {
+            glob_matches(&amc.channel, bin)
+                && amc.threshold >= 0.0
+                && (amc.include_signal || !card.signals.contains(process))
+        });
+        let name = format!("autoMCStats({})", amc.channel);
+        rows.push(systematic_row(
+            &name,
+            "autoMCStats",
+            None,
+            Vec::new(),
+            entries,
+        ));
+    }
+    rows
+}
+
+/// One row of the systematic matrix. `max_dev` is its largest relative effect, where the line gives one,
+/// and `entries` what it does to each cell it acts on.
+fn systematic_row(
+    name: &str,
+    kind: &str,
+    max_dev: Option<f64>,
+    groups: Vec<&str>,
+    entries: Vec<(usize, Value)>,
+) -> Value {
+    let n_cells = entries.len();
+    let asymmetric = entries.iter().any(|(_, entry)| entry["asymmetric"] == true);
+    let by_cell: Map<String, Value> = entries
+        .into_iter()
+        .map(|(cell, entry)| (cell.to_string(), entry))
+        .collect();
+    json!({
+        "name": name,
+        "kind": kind,
+        "n_cells": n_cells,
+        "max_dev": max_dev,
+        "asymmetric": asymmetric,
+        "large": max_dev.is_some_and(|dev| dev >= LARGE_UNCERTAINTY),
+        "groups": groups,
+        "entries": by_cell,
     })
 }
 
 fn build_covariance_payload(names: &[String], covariance: &DMatrix<f64>, title: &str) -> Value {
     let n = names.len().min(covariance.nrows()).min(covariance.ncols());
-    let used_names: Vec<String> = names.iter().take(n).cloned().collect();
+    let names = &names[..n];
 
     let sigmas: Vec<f64> = (0..n)
         .map(|i| {
@@ -675,88 +626,76 @@ fn build_covariance_payload(names: &[String], covariance: &DMatrix<f64>, title: 
             }
         })
         .collect();
-
-    let mut cov_rows: Vec<Vec<Value>> = Vec::with_capacity(n);
-    let mut corr_rows: Vec<Vec<Value>> = Vec::with_capacity(n);
-    let mut pairs: Vec<(usize, usize, f64, f64)> = Vec::new();
-    let mut max_abs_corr = 0.0_f64;
-    let mut n_pairs_gt_05 = 0usize;
-    let mut n_pairs_gt_08 = 0usize;
-    let mut min_var = f64::INFINITY;
-
-    for i in 0..n {
-        let diag = covariance[(i, i)];
-        if diag.is_finite() && diag < min_var {
-            min_var = diag;
+    let correlation = |i: usize, j: usize| {
+        let cij = covariance[(i, j)];
+        if !(sigmas[i].is_finite() && sigmas[j].is_finite()) {
+            f64::NAN
+        } else if i == j {
+            1.0
+        } else if cij.is_finite() {
+            (cij / (sigmas[i] * sigmas[j])).clamp(-1.0, 1.0)
+        } else {
+            f64::NAN
         }
-        let mut c_row = Vec::with_capacity(n);
-        let mut r_row = Vec::with_capacity(n);
-        for j in 0..n {
-            let cij = covariance[(i, j)];
-            c_row.push(json_num(cij));
-            let rho = if i == j {
-                if sigmas[i].is_finite() {
-                    1.0
-                } else {
-                    f64::NAN
-                }
-            } else if cij.is_finite() && sigmas[i].is_finite() && sigmas[j].is_finite() {
-                (cij / (sigmas[i] * sigmas[j])).clamp(-1.0, 1.0)
-            } else {
-                f64::NAN
-            };
-            r_row.push(json_num(rho));
+    };
+    let matrix = |element: &dyn Fn(usize, usize) -> f64| -> Vec<Vec<f64>> {
+        (0..n)
+            .map(|i| (0..n).map(|j| element(i, j)).collect())
+            .collect()
+    };
+    let corr_rows = matrix(&correlation);
 
-            if j > i && rho.is_finite() {
-                let ar = rho.abs();
-                if ar > max_abs_corr {
-                    max_abs_corr = ar;
-                }
-                if ar >= 0.5 {
-                    n_pairs_gt_05 += 1;
-                }
-                if ar >= 0.8 {
-                    n_pairs_gt_08 += 1;
-                }
-                pairs.push((i, j, rho, cij));
-            }
-        }
-        cov_rows.push(c_row);
-        corr_rows.push(r_row);
+    // The pairs by descending |rho|, ties in the order of (i, j).
+    let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+    for (i, row) in corr_rows.iter().enumerate() {
+        let above_diagonal = row.iter().enumerate().skip(i + 1);
+        pairs.extend(
+            above_diagonal
+                .filter(|(_, rho)| rho.is_finite())
+                .map(|(j, &rho)| (i, j, rho)),
+        );
     }
-
-    // Sort pairs by descending |rho| (deterministic tie-break by (i, j)).
-    pairs.sort_by(|a, b| {
-        b.2.abs()
-            .total_cmp(&a.2.abs())
-            .then_with(|| a.0.cmp(&b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
+    pairs.sort_by(|a, b| b.2.abs().total_cmp(&a.2.abs()));
+    let pairs_from = |rho_min: f64| {
+        pairs
+            .iter()
+            .filter(|(_, _, rho)| rho.abs() >= rho_min)
+            .count()
+    };
+    let min_variance = (0..n)
+        .map(|i| covariance[(i, i)])
+        .filter(|variance| variance.is_finite())
+        .fold(
+            f64::INFINITY,
+            |min, variance| if variance < min { variance } else { min },
+        );
 
     // Keep up to 5000 pairs in embedded JSON so very large 1000-NP matrices stay lightweight in HTML.
-    let pairs_json: Vec<Value> = pairs
+    let strongest_pairs: Vec<Value> = pairs
         .iter()
         .take(5000)
-        .map(|&(i, j, rho, cij)| {
+        .map(|&(i, j, rho)| {
             json!({
                 "i": i,
                 "j": j,
-                "param_i": used_names.get(i).cloned().unwrap_or_default(),
-                "param_j": used_names.get(j).cloned().unwrap_or_default(),
-                "corr": json_num(rho),
-                "abs_corr": json_num(rho.abs()),
-                "cov": json_num(cij),
+                "param_i": names[i],
+                "param_j": names[j],
+                "corr": rho,
+                "abs_corr": rho.abs(),
+                "cov": covariance[(i, j)],
             })
         })
         .collect();
 
-    let params_json: Vec<Value> = (0..n)
-        .map(|i| {
+    let params: Vec<Value> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
             json!({
                 "index": i,
-                "name": used_names.get(i).cloned().unwrap_or_default(),
-                "variance": json_num(covariance[(i, i)]),
-                "sigma": json_num(sigmas[i]),
+                "name": name,
+                "variance": covariance[(i, i)],
+                "sigma": sigmas[i],
             })
         })
         .collect();
@@ -764,191 +703,115 @@ fn build_covariance_payload(names: &[String], covariance: &DMatrix<f64>, title: 
     json!({
         "title": title,
         "n_params": n,
-        "names": used_names,
-        "sigmas": sigmas.iter().map(|&s| json_num(s)).collect::<Vec<_>>(),
-        "covariance": cov_rows,
+        "names": names,
+        "sigmas": sigmas,
+        "covariance": matrix(&|i, j| covariance[(i, j)]),
         "correlation": corr_rows,
-        "pairs": pairs_json,
-        "params": params_json,
+        "pairs": strongest_pairs,
+        "params": params,
         "kpis": {
             "n_params": n,
             "n_pairs": pairs.len(),
-            "max_abs_corr": json_num(max_abs_corr),
-            "n_pairs_ge_05": n_pairs_gt_05,
-            "n_pairs_ge_08": n_pairs_gt_08,
-            "min_variance": if min_var.is_finite() { json!(min_var) } else { Value::Null },
+            "max_abs_corr": pairs.first().map_or(0.0, |(_, _, rho)| rho.abs()),
+            "n_pairs_ge_05": pairs_from(0.5),
+            "n_pairs_ge_08": pairs_from(0.8),
+            "min_variance": min_variance,
         }
     })
 }
 
-fn pull_val_json(pv: PullValue) -> Value {
-    match pv {
-        PullValue::Defined(v) => json_num(v),
-        _ => Value::Null,
-    }
-}
-
+/// The nuisances of the pulls and impacts tab in the order of `impacts`, then those only `pulls` has.
 fn build_pulls_impacts_payload(pulls: Option<&PullTable>, impacts: Option<&Impacts>) -> Value {
-    let mut rows_by_name: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut rows: Map<String, Value> = Map::new();
 
-    if let Some(imp) = impacts {
-        for p in &imp.params {
-            if seen.insert(p.name.clone()) {
-                order.push(p.name.clone());
-            }
-            let [pre_lo, pre_val, pre_hi] = p.prefit;
-            let [fit_lo, fit_val, fit_hi] = p.fit;
-            let [r_lo, r_hat, r_hi] = p.r;
-            let s0 = 0.5 * ((pre_val - pre_lo).abs() + (pre_hi - pre_val).abs());
-            let pull = if p.constrained && s0 > 0.0 {
-                Some((fit_val - pre_val) / s0)
-            } else {
-                None
-            };
-            let constraint = if p.constrained && s0 > 0.0 {
-                Some(0.5 * ((fit_val - fit_lo).abs() + (fit_hi - fit_val).abs()) / s0)
-            } else {
-                None
-            };
-            let mut m = Map::new();
-            m.insert("name".into(), json!(p.name));
-            m.insert("constrained".into(), json!(p.constrained));
-            m.insert("groups".into(), json!(p.groups));
-            m.insert(
-                "prefit".into(),
-                json!([json_num(pre_lo), json_num(pre_val), json_num(pre_hi)]),
-            );
-            m.insert(
-                "fit".into(),
-                json!([json_num(fit_lo), json_num(fit_val), json_num(fit_hi)]),
-            );
-            m.insert("pull".into(), pull.map(json_num).unwrap_or(Value::Null));
-            m.insert(
-                "constraint".into(),
-                constraint.map(json_num).unwrap_or(Value::Null),
-            );
-            m.insert("impact_lo".into(), json_num(r_lo - r_hat));
-            m.insert("impact_hi".into(), json_num(r_hi - r_hat));
-            m.insert("impact".into(), json_num(p.impact));
-            m.insert("poi_at_lo".into(), json_num(r_lo));
-            m.insert("poi_hat".into(), json_num(r_hat));
-            m.insert("poi_at_hi".into(), json_num(r_hi));
-            rows_by_name.insert(p.name.clone(), m);
-        }
+    for p in impacts.iter().flat_map(|impacts| &impacts.params) {
+        let [pre_lo, pre_val, pre_hi] = p.prefit;
+        let [fit_lo, fit_val, fit_hi] = p.fit;
+        let [r_lo, r_hat, r_hi] = p.r;
+        let s0 = 0.5 * ((pre_val - pre_lo).abs() + (pre_hi - pre_val).abs());
+        let has_prior_width = p.constrained && s0 > 0.0;
+        let sigma = 0.5 * ((fit_val - fit_lo).abs() + (fit_hi - fit_val).abs());
+        let row = json!({
+            "name": p.name,
+            "constrained": p.constrained,
+            "groups": p.groups,
+            "prefit": p.prefit,
+            "fit": p.fit,
+            "pull": has_prior_width.then_some((fit_val - pre_val) / s0),
+            "constraint": has_prior_width.then_some(sigma / s0),
+            "impact_lo": r_lo - r_hat,
+            "impact_hi": r_hi - r_hat,
+            "impact": p.impact,
+            "poi_at_lo": r_lo,
+            "poi_hat": r_hat,
+            "poi_at_hi": r_hi,
+        });
+        rows.insert(p.name.clone(), row);
     }
 
-    if let Some(pt) = pulls {
-        for r in &pt.rows {
-            if seen.insert(r.name.clone()) {
-                order.push(r.name.clone());
-            }
-            let entry = rows_by_name.entry(r.name.clone()).or_insert_with(|| {
-                let mut m = Map::new();
-                m.insert("name".into(), json!(r.name));
-                m.insert("constrained".into(), json!(r.prior.constrained));
-                m.insert("groups".into(), json!(Vec::<String>::new()));
-                m
-            });
-            if let Some(fp) = r.primary() {
-                if !entry.contains_key("pull") || entry.get("pull") == Some(&Value::Null) {
-                    entry.insert("pull".into(), pull_val_json(fp.rel_diff));
-                }
-                if !entry.contains_key("constraint")
-                    || entry.get("constraint") == Some(&Value::Null)
-                {
-                    entry.insert(
-                        "constraint".into(),
-                        fp.constraint.map(json_num).unwrap_or(Value::Null),
-                    );
-                }
-                entry.insert("value".into(), json_num(fp.value));
-                entry.insert("err_lo".into(), json_num(fp.err_lo));
-                entry.insert("err_hi".into(), json_num(fp.err_hi));
-                entry.insert("diff_pull".into(), pull_val_json(fp.diff_pull));
-                entry.insert("unconst_pull".into(), pull_val_json(fp.unconst_pull));
-                entry.insert("compat_pull".into(), pull_val_json(fp.compat.pull));
-                entry.insert(
-                    "compat_data_only_val".into(),
-                    fp.compat
-                        .data_only_value
-                        .map(json_num)
-                        .unwrap_or(Value::Null),
-                );
-                entry.insert(
-                    "compat_data_only_err".into(),
-                    fp.compat.data_only_err.map(json_num).unwrap_or(Value::Null),
-                );
-                entry.insert(
-                    "rho_poi".into(),
-                    fp.rho_poi.map(json_num).unwrap_or(Value::Null),
-                );
-                entry.insert(
-                    "approx_impact".into(),
-                    fp.approx_impact.map(json_num).unwrap_or(Value::Null),
-                );
-                if !entry.contains_key("impact") {
-                    if let Some(ai) = fp.approx_impact {
-                        entry.insert("impact_lo".into(), json_num(-ai));
-                        entry.insert("impact_hi".into(), json_num(ai));
-                        entry.insert("impact".into(), json_num(ai.abs()));
-                        entry.insert("impact_approx".into(), json!(true));
-                    }
-                }
-            }
-        }
-    }
-
-    let rows: Vec<Value> = order
-        .into_iter()
-        .filter_map(|name| rows_by_name.remove(&name).map(Value::Object))
-        .collect();
-
-    let poi_name = impacts
-        .map(|i| i.poi.clone())
-        .or_else(|| pulls.map(|p| p.poi.clone()))
-        .unwrap_or_else(|| "r".to_string());
-    let poi_fit = impacts
-        .map(|i| {
-            json!([
-                json_num(i.poi_fit[0]),
-                json_num(i.poi_fit[1]),
-                json_num(i.poi_fit[2])
-            ])
-        })
-        .or_else(|| {
-            pulls.and_then(|p| match (p.poi_value, p.poi_error) {
-                (Some(v), Some(e)) => Some(json!([json_num(v - e), json_num(v), json_num(v + e)])),
-                _ => None,
+    for r in pulls.iter().flat_map(|pulls| &pulls.rows) {
+        let row = rows.entry(r.name.clone()).or_insert_with(|| {
+            json!({
+                "name": r.name,
+                "constrained": r.prior.constrained,
+                "groups": [],
             })
-        })
-        .unwrap_or(Value::Null);
+        });
+        let Some(fp) = r.primary() else { continue };
+        for (key, value) in [("pull", fp.rel_diff.value()), ("constraint", fp.constraint)] {
+            if row.get(key).is_none_or(Value::is_null) {
+                row[key] = json!(value);
+            }
+        }
+        row["value"] = json!(fp.value);
+        row["err_lo"] = json!(fp.err_lo);
+        row["err_hi"] = json!(fp.err_hi);
+        row["diff_pull"] = json!(fp.diff_pull.value());
+        row["unconst_pull"] = json!(fp.unconst_pull.value());
+        row["compat_pull"] = json!(fp.compat.pull.value());
+        row["compat_data_only_val"] = json!(fp.compat.data_only_value);
+        row["compat_data_only_err"] = json!(fp.compat.data_only_err);
+        row["rho_poi"] = json!(fp.rho_poi);
+        row["approx_impact"] = json!(fp.approx_impact);
+        if let (None, Some(impact)) = (row.get("impact"), fp.approx_impact) {
+            row["impact_lo"] = json!(-impact);
+            row["impact_hi"] = json!(impact);
+            row["impact"] = json!(impact.abs());
+            row["impact_approx"] = json!(true);
+        }
+    }
+
+    let poi = match (impacts, pulls) {
+        (Some(impacts), _) => &impacts.poi,
+        (None, Some(pulls)) => &pulls.poi,
+        (None, None) => "r",
+    };
+    let poi_fit = impacts.map(|impacts| impacts.poi_fit).or_else(|| {
+        let (value, error) = pulls.and_then(|p| p.poi_value.zip(p.poi_error))?;
+        Some([value - error, value, value + error])
+    });
 
     json!({
-        "poi": poi_name,
+        "poi": poi,
         "poi_fit": poi_fit,
         "has_exact_impacts": impacts.is_some(),
         "has_pulls": pulls.is_some(),
-        "rows": rows,
+        "rows": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
     })
 }
 
 fn build_fit_payload(fit: &FitResult) -> Value {
-    let at_bound_set: HashSet<&str> = fit.at_bound.iter().map(String::as_str).collect();
     let params: Vec<Value> = fit
         .names
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let val = fit.values.get(i).copied().unwrap_or(f64::NAN);
-            let err = fit.errors.get(i).copied().unwrap_or(f64::NAN);
             json!({
                 "index": i,
                 "name": name,
-                "value": json_num(val),
-                "error": json_num(err),
-                "at_bound": at_bound_set.contains(name.as_str()),
+                "value": fit.values.get(i),
+                "error": fit.errors.get(i),
+                "at_bound": fit.at_bound.contains(name),
             })
         })
         .collect();
@@ -958,158 +821,136 @@ fn build_fit_payload(fit: &FitResult) -> Value {
         .iter()
         .enumerate()
         .take(8)
-        .map(|(j, &ev)| {
-            let mut comps: Vec<(usize, f64)> = if j < fit.eigenvectors.ncols() {
-                (0..fit.eigenvectors.nrows())
-                    .map(|r| (r, fit.eigenvectors[(r, j)]))
+        .map(|(j, &eigenvalue)| {
+            let mut weights: Vec<(usize, f64)> = if j < fit.eigenvectors.ncols() {
+                fit.eigenvectors
+                    .column(j)
+                    .iter()
+                    .copied()
+                    .enumerate()
                     .collect()
             } else {
                 Vec::new()
             };
-            comps.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-            let sign = comps
-                .first()
-                .map(|&(_, v)| if v < 0.0 { -1.0 } else { 1.0 })
-                .unwrap_or(1.0);
-            let top_terms: Vec<Value> = comps
+            weights.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+            // The largest component is shown as positive.
+            let sign = match weights.first() {
+                Some(&(_, weight)) if weight < 0.0 => -1.0,
+                _ => 1.0,
+            };
+            let components: Vec<Value> = weights
                 .into_iter()
                 .take(4)
-                .map(|(r, w)| {
-                    json!({
-                        "name": fit.names.get(r).cloned().unwrap_or_default(),
-                        "weight": json_num(sign * w),
-                    })
+                .map(|(r, weight)| {
+                    let name = fit.names.get(r).map_or("", String::as_str);
+                    json!({"name": name, "weight": sign * weight})
                 })
                 .collect();
-            json!({
-                "eigenvalue": json_num(ev),
-                "components": top_terms,
-            })
+            json!({"eigenvalue": eigenvalue, "components": components})
         })
         .collect();
 
-    let cov_payload = build_covariance_payload(&fit.names, &fit.covariance, "Post-Fit Covariance");
-
     json!({
-        "nll": json_num(fit.nll),
-        "edm": json_num(fit.edm),
+        "nll": fit.nll,
+        "edm": fit.edm,
         "converged": fit.converged,
         "message": fit.message,
-        "seconds": json_num(fit.seconds),
+        "seconds": fit.seconds,
         "n_free": fit.names.len(),
         "at_bound": fit.at_bound,
         "warnings": fit.warnings,
         "params": params,
         "weakest_eigenvalues": weakest,
-        "covariance": cov_payload,
+        "covariance": build_covariance_payload(&fit.names, &fit.covariance, "Post-Fit Covariance"),
     })
 }
 
 fn build_scans_payload(scans: &[HtmlScanSeries], envelope: Option<&EnvelopeScanResult>) -> Value {
-    let series_json: Vec<Value> = scans
+    let series: Vec<Value> = scans
         .iter()
         .map(|s| {
-            let pts: Vec<Value> = s
-                .points
-                .iter()
-                .filter(|&&(x, y)| x.is_finite() && y.is_finite())
-                .map(|&(x, y)| json!([x, y]))
-                .collect();
+            let finite = |&&(x, y): &&(f64, f64)| x.is_finite() && y.is_finite();
             json!({
                 "label": s.label,
                 "poi_name": s.poi_name,
-                "points": pts,
-                "interval_68": s.interval_68.map(|(a, b)| json!([json_num(a), json_num(b)])),
-                "interval_95": s.interval_95.map(|(a, b)| json!([json_num(a), json_num(b)])),
+                "points": s.points.iter().filter(finite).collect::<Vec<_>>(),
+                "interval_68": s.interval_68,
+                "interval_95": s.interval_95,
             })
         })
         .collect();
 
-    let env_json = envelope.map(|env| {
-        let pts: Vec<Value> = env
+    let envelope = envelope.map(|env| {
+        let points: Vec<Value> = env
             .points
             .iter()
             .map(|p| {
                 json!({
-                    "poi_val": json_num(p.poi_val),
-                    "delta_2nll": json_num(p.delta_2nll),
-                    "bma_delta_2nll": json_num(p.bma_delta_2nll),
+                    "poi_val": p.poi_val,
+                    "delta_2nll": p.delta_2nll,
+                    "bma_delta_2nll": p.bma_delta_2nll,
                     "winning_label": p.winning_label,
-                    "per_combo_delta_2nll": p.per_combo_delta_2nll.iter().map(|&v| json_num(v)).collect::<Vec<_>>(),
+                    "per_combo_delta_2nll": p.per_combo_delta_2nll,
                 })
             })
             .collect();
         let switches: Vec<Value> = env
             .switching_points
             .iter()
-            .map(|(x, l, r)| json!({"poi_val": json_num(*x), "left_combo": l, "right_combo": r}))
+            .map(|(x, left, right)| json!({"poi_val": x, "left_combo": left, "right_combo": right}))
             .collect();
         json!({
             "poi": env.poi,
             "best_labels": env.best_fit.best_labels,
-            "penalized_nll": json_num(env.best_fit.penalized_nll),
-            "interval_68": env.interval_68.map(|(a, b)| json!([json_num(a), json_num(b)])),
-            "interval_95": env.interval_95.map(|(a, b)| json!([json_num(a), json_num(b)])),
+            "penalized_nll": env.best_fit.penalized_nll,
+            "interval_68": env.interval_68,
+            "interval_95": env.interval_95,
             "combo_labels": env.combo_labels,
             "switching_points": switches,
-            "points": pts,
+            "points": points,
         })
     });
 
-    json!({
-        "series": series_json,
-        "envelope": env_json,
-    })
+    json!({"series": series, "envelope": envelope})
 }
 
 fn build_limits_payload(limits: &Limits, blind: bool) -> Value {
-    let mut map = Map::new();
-    for (i, &(label, q)) in QUANTILES.iter().enumerate() {
-        map.insert(
-            label.to_string(),
-            json!({
-                "quantile": q,
-                "value": json_num(limits.expected[i]),
-            }),
-        );
-    }
+    let expected: Map<String, Value> = QUANTILES
+        .iter()
+        .zip(&limits.expected)
+        .map(|(&(label, q), value)| (label.to_string(), json!({"quantile": q, "value": value})))
+        .collect();
     json!({
-        "expected": Value::Object(map),
-        "observed": if blind { Value::Null } else { limits.observed.map(json_num).unwrap_or(Value::Null) },
+        "expected": expected,
+        "observed": limits.observed.filter(|_| !blind),
     })
 }
 
 fn build_significance_payload(sig: &Significance) -> Value {
     json!({
-        "significance": json_num(sig.significance),
-        "q0": json_num(sig.q0),
-        "best_r": json_num(sig.best_r),
-        "pvalue": json_num(sig.pvalue),
+        "significance": sig.significance,
+        "q0": sig.q0,
+        "best_r": sig.best_r,
+        "pvalue": sig.pvalue,
         "uncapped": sig.uncapped,
-        "null_signal": json_num(sig.null_signal),
+        "null_signal": sig.null_signal,
     })
 }
 
 fn build_gof_payload(gof: &GofSummary) -> Value {
-    let quantiles = gof.quantiles.map(|q| {
-        json!({
-            "q025": json_num(q.q025),
-            "q16": json_num(q.q16),
-            "q50": json_num(q.q50),
-            "q84": json_num(q.q84),
-            "q975": json_num(q.q975),
-        })
-    });
+    let quantiles = gof
+        .quantiles
+        .map(|q| json!({"q025": q.q025, "q16": q.q16, "q50": q.q50, "q84": q.q84, "q975": q.q975}));
     json!({
-        "mass": json_num(gof.mass),
+        "mass": gof.mass,
         "algo": gof.algo,
-        "obs": json_num(gof.obs),
+        "obs": gof.obs,
         "n_toys": gof.toys.len(),
         "n_dropped": gof.n_dropped,
-        "p_value": gof.p_value.map(json_num).unwrap_or(Value::Null),
-        "p_value_err": gof.p_value_err.map(json_num).unwrap_or(Value::Null),
+        "p_value": gof.p_value,
+        "p_value_err": gof.p_value_err,
         "quantiles": quantiles,
-        "toys": gof.toys.iter().take(5000).map(|&t| json_num(t)).collect::<Vec<_>>(),
+        "toys": gof.toys.iter().take(5000).collect::<Vec<_>>(),
     })
 }
 
@@ -1754,243 +1595,8 @@ function renderCovarianceWidget(mountId, data, state) {
 }
 "###;
 
-// ============================================================================
-// 5. Public HTML5 Renderers
-// ============================================================================
-
-/// Render a standalone, zero-CDN offline interactive HTML5 datacard inspector
-/// (surpasses CMS Combine's `view_datacard.html`).
-///
-/// Features:
-/// - KPI summary strip + optional compiled [`Model`] summary
-/// - Blind-by-default observation toggle (`REV-UX-12`)
-/// - Searchable channel × process yield matrix
-/// - Searchable & type-filterable systematic effect matrix highlighting asymmetric and large `lnN`,
-///   `shape*`, `gmN`, `rateParam`, and `autoMCStats`
-/// - Dark / light theme toggle and offline JSON download
-pub fn render_datacard_viewer_html(card: &Datacard, model: Option<&Model>, title: &str) -> String {
-    render_datacard_viewer_html_with_blind(card, model, title, true)
-}
-
-/// Render a standalone, zero-CDN offline interactive HTML5 datacard inspector with explicit
-/// blinding control (`EXT-43.4`). When `blind` is `true`, observed counts and pre-fit NLL are
-/// redacted from the embedded JSON payload (never written to the HTML file).
-pub fn render_datacard_viewer_html_with_blind(
-    card: &Datacard,
-    model: Option<&Model>,
-    title: &str,
-    blind: bool,
-) -> String {
-    let payload = build_datacard_payload(card, model, title, blind);
-    let json_script = escape_json_for_script(&payload);
-    let escaped_title = escape_html(title);
-    let escaped_path = escape_html(&card.path);
-    let init_unblinded = if blind { "false" } else { "true" };
-
-    let mut html = String::with_capacity(16 * 1024);
-    let _ = write!(
-        html,
-        r#"<!DOCTYPE html>
-<html lang="en" data-theme="light">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escaped_title}</title>
-<style>{BASE_CSS}</style>
-</head>
-<body>
-<header class="topbar">
-  <div class="brand">
-    <h1>{escaped_title}</h1>
-    <div class="sub">hep-combine offline datacard viewer &middot; {escaped_path}</div>
-  </div>
-  <div class="actions">
-    <button class="btn" id="download-json">Download JSON</button>
-    <button class="btn" id="theme-toggle">Dark Theme</button>
-  </div>
-</header>
-<main class="container">
-  <div id="datacard-root"></div>
-  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
-</main>
-<div class="tooltip" id="cf-tooltip"></div>
-<script>
-const DATACARD_DATA = {json_script};
-{SHARED_JS}
-const dcState = {{ unblinded: {init_unblinded}, chSearch: "", systSearch: "", systFilter: "ALL" }};
-document.getElementById("theme-toggle").onclick = toggleTheme;
-document.getElementById("download-json").onclick = function() {{
-  downloadText("datacard_summary.json", JSON.stringify(DATACARD_DATA, null, 2));
-}};
-renderDatacardWidget("datacard-root", DATACARD_DATA, dcState);
-</script>
-</body>
-</html>
-"#
-    );
-    html
-}
-
-/// Render a standalone, zero-CDN offline interactive HTML5 correlation & covariance heatmap viewer
-/// (surpasses CMS Combine's `view_cov_json.html`).
-///
-/// Features:
-/// - Interactive HiDPI HTML5 `<canvas>` correlation & covariance heatmap
-/// - Live `|rho| >= threshold` slider masking weak correlations in both heatmap and pairs table
-/// - Exact hover tooltip displaying `(param_i, param_j, corr, cov, sigma_i, sigma_j)`
-/// - Search filter, sortable top-correlated pairs table with inline diverging SVG bars,
-///   dark/light theme toggle, and offline JSON download
-pub fn render_covariance_viewer_html(
-    names: &[String],
-    covariance: &DMatrix<f64>,
-    title: &str,
-) -> String {
-    let payload = build_covariance_payload(names, covariance, title);
-    let json_script = escape_json_for_script(&payload);
-    let escaped_title = escape_html(title);
-
-    let mut html = String::with_capacity(16 * 1024);
-    let _ = write!(
-        html,
-        r#"<!DOCTYPE html>
-<html lang="en" data-theme="light">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escaped_title}</title>
-<style>{BASE_CSS}</style>
-</head>
-<body>
-<header class="topbar">
-  <div class="brand">
-    <h1>{escaped_title}</h1>
-    <div class="sub">hep-combine offline covariance &amp; correlation viewer</div>
-  </div>
-  <div class="actions">
-    <button class="btn" id="download-json">Download JSON</button>
-    <button class="btn" id="theme-toggle">Dark Theme</button>
-  </div>
-</header>
-<main class="container">
-  <div id="cov-root"></div>
-  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
-</main>
-<div class="tooltip" id="cf-tooltip"></div>
-<script>
-const COV_DATA = {json_script};
-{SHARED_JS}
-const covState = {{ threshold: 0.0, search: "", mode: "corr", sortKey: "abs_corr", sortAsc: false }};
-document.getElementById("theme-toggle").onclick = toggleTheme;
-document.getElementById("download-json").onclick = function() {{
-  downloadText("covariance.json", JSON.stringify(COV_DATA, null, 2));
-}};
-document.addEventListener("cf-theme-change", function() {{
-  renderCovarianceWidget("cov-root", COV_DATA, covState);
-}});
-renderCovarianceWidget("cov-root", COV_DATA, covState);
-</script>
-</body>
-</html>
-"#
-    );
-    html
-}
-
-/// Render the flagship single-file, zero-CDN offline CMS pre-approval HTML5 analysis dashboard.
-///
-/// Unifies all provided sections of [`HtmlAnalysisReport`] (datacard overview, fit summary &
-/// interactive covariance heatmap, sortable/searchable pulls & impacts table with inline SVG
-/// tornado & pull whisker graphics, 1D scan & discrete envelope SVG curves, asymptotic limits
-/// Brazil band, discovery significance, Goodness-of-Fit toy histogram, embedded raw SVG plots,
-/// and one-click JSON download) into one self-contained HTML5 file.
-pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
-    let title = if report.title.trim().is_empty() {
-        "hep-combine Analysis Report"
-    } else {
-        report.title.as_str()
-    };
-    let escaped_title = escape_html(title);
-    let subtitle_str = report
-        .subtitle
-        .as_deref()
-        .unwrap_or("hep-combine CMS pre-approval interactive dashboard");
-    let escaped_subtitle = escape_html(subtitle_str);
-
-    let datacard_json = report
-        .card
-        .as_ref()
-        .map(|c| build_datacard_payload(c, report.model.as_ref(), title, report.blind))
-        .unwrap_or(Value::Null);
-    let fit_json = report
-        .fit
-        .as_ref()
-        .map(build_fit_payload)
-        .unwrap_or(Value::Null);
-    let pulls_impacts_json = if report.pulls.is_some() || report.impacts.is_some() {
-        build_pulls_impacts_payload(report.pulls.as_ref(), report.impacts.as_ref())
-    } else {
-        Value::Null
-    };
-    let scans_json = if !report.scans.is_empty() || report.envelope.is_some() {
-        build_scans_payload(&report.scans, report.envelope.as_ref())
-    } else {
-        Value::Null
-    };
-    let limits_json = report
-        .limits
-        .as_ref()
-        .map(|l| build_limits_payload(l, report.blind))
-        .unwrap_or(Value::Null);
-    let significance_json = report
-        .significance
-        .as_ref()
-        .map(build_significance_payload)
-        .unwrap_or(Value::Null);
-    let gof_json = report
-        .gof
-        .as_ref()
-        .map(build_gof_payload)
-        .unwrap_or(Value::Null);
-
-    let root_payload = json!({
-        "format": "hep_combine_html_report_v1",
-        "title": title,
-        "subtitle": subtitle_str,
-        "blind": report.blind,
-        "notes": report.notes,
-        "datacard": datacard_json,
-        "fit": fit_json,
-        "pulls_impacts": pulls_impacts_json,
-        "scans": scans_json,
-        "limits": limits_json,
-        "significance": significance_json,
-        "gof": gof_json,
-        "n_svg_plots": report.svg_plots.len(),
-    });
-    let json_script = escape_json_for_script(&root_payload);
-
-    // Pre-render embedded SVG plot cards safely as base64 data-URI `<img>` tags (`VAL-22`) so
-    // browsers can never execute script, event handlers, `<foreignObject>`, or `javascript:` URIs.
-    let mut svg_cards_html = String::new();
-    for plot in &report.svg_plots {
-        let pt = escape_html(&plot.title);
-        let safe_svg = sanitize_embedded_svg(&plot.svg);
-        let b64 = base64_encode(safe_svg.as_bytes());
-        let _ = write!(
-            svg_cards_html,
-            r#"<div class="card svg-card"><h2>{pt}</h2><div><img src="data:image/svg+xml;base64,{b64}" alt="{pt}"/></div>"#
-        );
-        if let Some(cap) = &plot.caption {
-            let _ = write!(
-                svg_cards_html,
-                r#"<div style="margin-top:8px;font-size:12px;color:var(--muted)">{}</div>"#,
-                escape_html(cap)
-            );
-        }
-        svg_cards_html.push_str("</div>");
-    }
-
-    let report_js = r###"
+/// The script of the dashboard, on top of [`SHARED_JS`] and its data in `REPORT`.
+const REPORT_JS: &str = r###"
 const rState = {
   activeTab: "overview",
   unblinded: !REPORT.blind,
@@ -2386,82 +1992,235 @@ if (REPORT.limits || REPORT.significance || REPORT.gof) renderLimitsGofPanel();
 activateTab("overview");
 "###;
 
-    // Build dynamic tab buttons for populated sections.
-    let mut tabs_html =
-        String::from(r#"<button class="tab-btn active" data-tab="overview">Overview</button>"#);
-    if report.card.is_some() {
-        tabs_html.push_str(r#"<button class="tab-btn" data-tab="datacard">Datacard</button>"#);
-    }
-    if report.fit.is_some() {
-        tabs_html
-            .push_str(r#"<button class="tab-btn" data-tab="fit">Fit &amp; Covariance</button>"#);
-    }
-    if report.pulls.is_some() || report.impacts.is_some() {
-        tabs_html
-            .push_str(r#"<button class="tab-btn" data-tab="pulls">Pulls &amp; Impacts</button>"#);
-    }
-    if !report.scans.is_empty() || report.envelope.is_some() {
-        tabs_html
-            .push_str(r#"<button class="tab-btn" data-tab="scans">Scans &amp; Envelope</button>"#);
-    }
-    if report.limits.is_some() || report.significance.is_some() || report.gof.is_some() {
-        tabs_html.push_str(r#"<button class="tab-btn" data-tab="stats">Limits &amp; GoF</button>"#);
-    }
-    if !report.svg_plots.is_empty() {
-        tabs_html.push_str(r#"<button class="tab-btn" data-tab="plots">Plots</button>"#);
-    }
+// ============================================================================
+// 5. Public HTML5 Renderers
+// ============================================================================
 
-    let blind_btn_html = if report.blind {
-        String::from(r#"<span class="pill">BLINDED (observed data redacted)</span>"#)
-    } else if report.card.is_some() || report.limits.is_some() {
-        String::from(r#"<button class="btn" id="global-blind-toggle">Re-blind Data</button>"#)
-    } else {
-        String::new()
-    };
+/// Render a standalone, zero-CDN offline interactive HTML5 datacard inspector
+/// (surpasses CMS Combine's `view_datacard.html`).
+///
+/// Features:
+/// - KPI summary strip + optional compiled [`Model`] summary
+/// - Blind-by-default observation toggle (`REV-UX-12`)
+/// - Searchable channel × process yield matrix
+/// - Searchable & type-filterable systematic effect matrix highlighting asymmetric and large `lnN`,
+///   `shape*`, `gmN`, `rateParam`, and `autoMCStats`
+/// - Dark / light theme toggle and offline JSON download
+pub fn render_datacard_viewer_html(card: &Datacard, model: Option<&Model>, title: &str) -> String {
+    render_datacard_viewer_html_with_blind(card, model, title, true)
+}
 
-    let mut html = String::with_capacity(32 * 1024);
-    let _ = write!(
-        html,
+/// Render a standalone, zero-CDN offline interactive HTML5 datacard inspector with explicit
+/// blinding control (`EXT-43.4`). When `blind` is `true`, observed counts and pre-fit NLL are
+/// redacted from the embedded JSON payload (never written to the HTML file).
+pub fn render_datacard_viewer_html_with_blind(
+    card: &Datacard,
+    model: Option<&Model>,
+    title: &str,
+    blind: bool,
+) -> String {
+    let payload = escape_json_for_script(&build_datacard_payload(card, model, title, blind));
+    let subtitle = format!(
+        "hep-combine offline datacard viewer &middot; {}",
+        escape_html(&card.path)
+    );
+    let init_unblinded = !blind;
+    let script = format!(
+        r#"const DATACARD_DATA = {payload};
+{SHARED_JS}
+const dcState = {{ unblinded: {init_unblinded}, chSearch: "", systSearch: "", systFilter: "ALL" }};
+document.getElementById("theme-toggle").onclick = toggleTheme;
+document.getElementById("download-json").onclick = function() {{
+  downloadText("datacard_summary.json", JSON.stringify(DATACARD_DATA, null, 2));
+}};
+renderDatacardWidget("datacard-root", DATACARD_DATA, dcState);"#
+    );
+    html_page(
+        title,
+        &subtitle,
+        "",
+        r#"<div id="datacard-root"></div>"#,
+        &script,
+    )
+}
+
+/// Render a standalone, zero-CDN offline interactive HTML5 correlation & covariance heatmap viewer
+/// (surpasses CMS Combine's `view_cov_json.html`).
+///
+/// Features:
+/// - Interactive HiDPI HTML5 `<canvas>` correlation & covariance heatmap
+/// - Live `|rho| >= threshold` slider masking weak correlations in both heatmap and pairs table
+/// - Exact hover tooltip displaying `(param_i, param_j, corr, cov, sigma_i, sigma_j)`
+/// - Search filter, sortable top-correlated pairs table with inline diverging SVG bars,
+///   dark/light theme toggle, and offline JSON download
+pub fn render_covariance_viewer_html(
+    names: &[String],
+    covariance: &DMatrix<f64>,
+    title: &str,
+) -> String {
+    let payload = escape_json_for_script(&build_covariance_payload(names, covariance, title));
+    let script = format!(
+        r#"const COV_DATA = {payload};
+{SHARED_JS}
+const covState = {{ threshold: 0.0, search: "", mode: "corr", sortKey: "abs_corr", sortAsc: false }};
+document.getElementById("theme-toggle").onclick = toggleTheme;
+document.getElementById("download-json").onclick = function() {{
+  downloadText("covariance.json", JSON.stringify(COV_DATA, null, 2));
+}};
+document.addEventListener("cf-theme-change", function() {{
+  renderCovarianceWidget("cov-root", COV_DATA, covState);
+}});
+renderCovarianceWidget("cov-root", COV_DATA, covState);"#
+    );
+    let subtitle = "hep-combine offline covariance &amp; correlation viewer";
+    html_page(title, subtitle, "", r#"<div id="cov-root"></div>"#, &script)
+}
+
+/// The page around every viewer: style, top bar with the download and theme buttons, footer, tooltip and
+/// script. `subtitle`, `buttons`, `main` and `script` are HTML/JavaScript, `title` is plain text.
+fn html_page(title: &str, subtitle: &str, buttons: &str, main: &str, script: &str) -> String {
+    let title = escape_html(title);
+    format!(
         r#"<!DOCTYPE html>
 <html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{escaped_title}</title>
+<title>{title}</title>
 <style>{BASE_CSS}</style>
 </head>
 <body>
 <header class="topbar">
   <div class="brand">
-    <h1>{escaped_title}</h1>
-    <div class="sub">{escaped_subtitle}</div>
+    <h1>{title}</h1>
+    <div class="sub">{subtitle}</div>
   </div>
   <div class="actions">
-    {blind_btn_html}
-    <button class="btn" id="download-json">Download JSON</button>
+{buttons}    <button class="btn" id="download-json">Download JSON</button>
     <button class="btn" id="theme-toggle">Dark Theme</button>
   </div>
 </header>
 <main class="container">
-  <nav class="tabs">{tabs_html}</nav>
+  {main}
+  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
+</main>
+<div class="tooltip" id="cf-tooltip"></div>
+<script>
+{script}
+</script>
+</body>
+</html>
+"#
+    )
+}
+
+/// Render the flagship single-file, zero-CDN offline CMS pre-approval HTML5 analysis dashboard.
+///
+/// Unifies all provided sections of [`HtmlAnalysisReport`] (datacard overview, fit summary &
+/// interactive covariance heatmap, sortable/searchable pulls & impacts table with inline SVG
+/// tornado & pull whisker graphics, 1D scan & discrete envelope SVG curves, asymptotic limits
+/// Brazil band, discovery significance, Goodness-of-Fit toy histogram, embedded raw SVG plots,
+/// and one-click JSON download) into one self-contained HTML5 file.
+pub fn render_analysis_report_html(report: &HtmlAnalysisReport) -> String {
+    let title = if report.title.trim().is_empty() {
+        "hep-combine Analysis Report"
+    } else {
+        report.title.as_str()
+    };
+    let subtitle = report
+        .subtitle
+        .as_deref()
+        .unwrap_or("hep-combine CMS pre-approval interactive dashboard");
+
+    let has_pulls = report.pulls.is_some() || report.impacts.is_some();
+    let has_scans = !report.scans.is_empty() || report.envelope.is_some();
+    let payload = json!({
+        "format": "hep_combine_html_report_v1",
+        "title": title,
+        "subtitle": subtitle,
+        "blind": report.blind,
+        "notes": report.notes,
+        "datacard": report.card.as_ref().map(|card| {
+            build_datacard_payload(card, report.model.as_ref(), title, report.blind)
+        }),
+        "fit": report.fit.as_ref().map(build_fit_payload),
+        "pulls_impacts": has_pulls.then(|| {
+            build_pulls_impacts_payload(report.pulls.as_ref(), report.impacts.as_ref())
+        }),
+        "scans": has_scans.then(|| build_scans_payload(&report.scans, report.envelope.as_ref())),
+        "limits": report.limits.as_ref().map(|l| build_limits_payload(l, report.blind)),
+        "significance": report.significance.as_ref().map(build_significance_payload),
+        "gof": report.gof.as_ref().map(build_gof_payload),
+        "n_svg_plots": report.svg_plots.len(),
+    });
+
+    // Pre-render embedded SVG plot cards safely as base64 data-URI `<img>` tags (`VAL-22`) so
+    // browsers can never execute script, event handlers, `<foreignObject>`, or `javascript:` URIs.
+    let mut svg_cards_html = String::new();
+    for plot in &report.svg_plots {
+        let pt = escape_html(&plot.title);
+        let safe_svg = sanitize_embedded_svg(&plot.svg);
+        let b64 = base64_encode(safe_svg.as_bytes());
+        let _ = write!(
+            svg_cards_html,
+            r#"<div class="card svg-card"><h2>{pt}</h2><div><img src="data:image/svg+xml;base64,{b64}" alt="{pt}"/></div>"#
+        );
+        if let Some(cap) = &plot.caption {
+            let _ = write!(
+                svg_cards_html,
+                r#"<div style="margin-top:8px;font-size:12px;color:var(--muted)">{}</div>"#,
+                escape_html(cap)
+            );
+        }
+        svg_cards_html.push_str("</div>");
+    }
+
+    // A tab button for each section that has something to show.
+    let has_stats =
+        report.limits.is_some() || report.significance.is_some() || report.gof.is_some();
+    let tabs = [
+        ("datacard", "Datacard", report.card.is_some()),
+        ("fit", "Fit &amp; Covariance", report.fit.is_some()),
+        ("pulls", "Pulls &amp; Impacts", has_pulls),
+        ("scans", "Scans &amp; Envelope", has_scans),
+        ("stats", "Limits &amp; GoF", has_stats),
+        ("plots", "Plots", !report.svg_plots.is_empty()),
+    ];
+    let mut tabs_html =
+        String::from(r#"<button class="tab-btn active" data-tab="overview">Overview</button>"#);
+    for (id, label, _) in tabs.iter().filter(|(_, _, shown)| *shown) {
+        let _ = write!(
+            tabs_html,
+            r#"<button class="tab-btn" data-tab="{id}">{label}</button>"#
+        );
+    }
+
+    let blind_button = if report.blind {
+        r#"<span class="pill">BLINDED (observed data redacted)</span>"#
+    } else if report.card.is_some() || report.limits.is_some() {
+        r#"<button class="btn" id="global-blind-toggle">Re-blind Data</button>"#
+    } else {
+        ""
+    };
+    let main = format!(
+        r#"<nav class="tabs">{tabs_html}</nav>
   <section class="panel active" id="panel-overview"></section>
   <section class="panel" id="panel-datacard"></section>
   <section class="panel" id="panel-fit"></section>
   <section class="panel" id="panel-pulls"></section>
   <section class="panel" id="panel-scans"></section>
   <section class="panel" id="panel-stats"></section>
-  <section class="panel" id="panel-plots"><div class="svg-grid">{svg_cards_html}</div></section>
-  <div class="footer">Generated offline by hep-combine &middot; zero external dependencies</div>
-</main>
-<div class="tooltip" id="cf-tooltip"></div>
-<script>
-const REPORT = {json_script};
-{SHARED_JS}
-{report_js}
-</script>
-</body>
-</html>
-"#
+  <section class="panel" id="panel-plots"><div class="svg-grid">{svg_cards_html}</div></section>"#
     );
-    html
+    let script = format!(
+        "const REPORT = {};\n{SHARED_JS}\n{REPORT_JS}",
+        escape_json_for_script(&payload)
+    );
+    html_page(
+        title,
+        &escape_html(subtitle),
+        &format!("    {blind_button}\n"),
+        &main,
+        &script,
+    )
 }
