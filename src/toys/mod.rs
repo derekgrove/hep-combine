@@ -39,6 +39,7 @@ use crate::model::Model;
 use crn::CommonNumbers;
 use generator::Streams;
 
+pub(crate) use crn::sobol_u32;
 pub use crn::CrnSequence;
 pub(crate) use distributions::bifur_gauss_cdf;
 pub(crate) use generator::ToyGeneratorState;

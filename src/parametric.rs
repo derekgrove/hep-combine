@@ -23,6 +23,7 @@ use channel::UnbinnedChannel;
 pub use channel::{ParamComponent, ParametricChannel};
 pub use constraints::{CountConstraint, CountConstraintKind, MultiVarGaussianConstraint};
 pub use data::{BinnedParametricData, ChannelData, UnbinnedDataset};
+pub(crate) use fit::FreeNll;
 pub use fit::{fit_parametric, fit_parametric_with, ParametricFitOptions};
 use nll::{template_params, PreparedUnbinned};
 pub use pseudo_data::{

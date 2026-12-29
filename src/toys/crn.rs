@@ -102,7 +102,7 @@ fn sobol_direction_numbers() -> &'static [[u32; 32]; SOBOL_MAX_DIMS] {
 }
 
 /// Evaluate the 32-bit Sobol integer coordinate for `toy_index` in dimension `dim < 32` in O(popcnt).
-fn sobol_u32(toy_index: usize, dim: usize) -> u32 {
+pub(crate) fn sobol_u32(toy_index: usize, dim: usize) -> u32 {
     let dir = &sobol_direction_numbers()[dim];
     let mut x = toy_index as u32;
     let mut acc = 0u32;

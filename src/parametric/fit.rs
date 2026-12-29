@@ -67,16 +67,16 @@ fn block(matrix: &DMatrix<f64>, at: &[usize]) -> DMatrix<f64> {
 type Likelihood = fn(&ParametricModel, &[f64]) -> (f64, Vec<f64>);
 
 /// A likelihood as a function of the parameters `free`; the others stay at their value in `point`.
-struct FreeNll<'a> {
-    model: &'a ParametricModel,
+pub(crate) struct FreeNll<'a> {
+    pub model: &'a ParametricModel,
     likelihood: Likelihood,
     point: Vec<f64>,
-    free: Vec<usize>,
-    bounds: Vec<(f64, f64)>,
+    pub free: Vec<usize>,
+    pub bounds: Vec<(f64, f64)>,
 }
 
 impl<'a> FreeNll<'a> {
-    fn new(
+    pub fn new(
         model: &'a ParametricModel,
         likelihood: Likelihood,
         point: Vec<f64>,
@@ -92,7 +92,7 @@ impl<'a> FreeNll<'a> {
     }
 
     /// All parameters of the model, with the free ones at `x`.
-    fn expand(&self, x: &[f64]) -> Vec<f64> {
+    pub fn expand(&self, x: &[f64]) -> Vec<f64> {
         let mut point = self.point.clone();
         for (&k, &value) in self.free.iter().zip(x) {
             point[k] = value;
@@ -100,7 +100,7 @@ impl<'a> FreeNll<'a> {
         point
     }
 
-    fn value_and_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+    pub fn value_and_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
         let (value, gradient) = (self.likelihood)(self.model, &self.expand(x));
         (value, self.free.iter().map(|&k| gradient[k]).collect())
     }

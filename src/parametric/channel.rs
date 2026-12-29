@@ -114,6 +114,25 @@ impl ParametricChannel {
         }
     }
 
+    /// The components; an embedded datacard has none.
+    pub(crate) fn components(&self) -> &[ParamComponent] {
+        match self {
+            Self::Unbinned { components, .. } | Self::BinnedParametric { components, .. } => {
+                components
+            }
+            Self::BinnedTemplate { .. } => &[],
+        }
+    }
+
+    pub(crate) fn components_mut(&mut self) -> &mut [ParamComponent] {
+        match self {
+            Self::Unbinned { components, .. } | Self::BinnedParametric { components, .. } => {
+                components
+            }
+            Self::BinnedTemplate { .. } => &mut [],
+        }
+    }
+
     /// The observable that fit ranges restrict; an embedded datacard has none.
     pub(super) fn primary_observable(&self) -> Option<&str> {
         match self {
