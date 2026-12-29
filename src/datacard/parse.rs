@@ -271,7 +271,15 @@ impl Header {
             "kmax" => self.kmax = line.count()?,
             "shapes" => self.read_shapes(line)?,
             // The first `bin` line names the channels; the second (after observation) names each cell's bin.
-            "bin" if self.bins.is_none() => self.bins = Some(line.owned_words(1)),
+            "bin" if self.bins.is_none() => {
+                let names = line.owned_words(1);
+                let mut seen = HashSet::new();
+                if let Some(twice) = names.iter().find(|name| !seen.insert(*name)) {
+                    let error = format!("channel '{twice}' appears twice in the bin line");
+                    return Err(line.error(error));
+                }
+                self.bins = Some(names);
+            }
             "bin" => self.cell_bins = Some(line.owned_words(1)),
             "observation" | "Observation" => self.read_observation(line)?,
             // Two process lines: one of indices (all integers), one of names.
@@ -372,11 +380,7 @@ impl Header {
         if cells.iter().collect::<HashSet<_>>().len() != cells.len() {
             return refuse("a (bin, process) pair appears twice".into());
         }
-        // The cells of a bin that is there twice would all go to one of the two
-        let mut known: HashSet<&String> = HashSet::new();
-        if let Some(bin) = bins.iter().find(|&bin| !known.insert(bin)) {
-            return refuse(format!("channel {bin} appears twice on the bin line"));
-        }
+        let known: HashSet<&String> = bins.iter().collect();
         if let Some((bin, _)) = cells.iter().find(|(bin, _)| !known.contains(bin)) {
             return refuse(format!("bin {bin} of the rate block has no observation"));
         }

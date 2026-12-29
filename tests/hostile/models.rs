@@ -255,6 +255,25 @@ fn at(model: &Model, name: &str, value: f64) -> Vec<f64> {
     params
 }
 
+/// The analytic gradient agrees with central differences at `params`.
+fn check_gradient(model: &Model, params: &[f64]) {
+    let (_, gradient) = model.nll_and_grad(params);
+    for (k, analytic) in gradient.iter().enumerate() {
+        let shifted = |step: f64| {
+            let mut p = params.to_vec();
+            p[k] += step;
+            model.nll(&p)
+        };
+        let step = 1e-5;
+        let numeric = (shifted(step) - shifted(-step)) / (2.0 * step);
+        assert!(
+            (analytic - numeric).abs() < 1e-3 * (1.0 + numeric.abs()),
+            "{} at {params:?}: {analytic} {numeric}",
+            model.names[k]
+        );
+    }
+}
+
 #[test]
 fn channels_with_one_name_are_refused() {
     // The cells of `a` went to one of the two, and the other had an observation without a prediction
@@ -262,7 +281,7 @@ fn channels_with_one_name_are_refused() {
     let text = text.replace("bin a a b b", "bin a a a a");
     let text = text.replace("process sig bkg sig bkg", "process sig bkg sig2 bkg2");
     let error = card_error(&text);
-    assert!(error.contains("channel a appears twice"), "{error}");
+    assert!(error.contains("channel 'a' appears twice"), "{error}");
 
     let repeated = two_channel_card("1 5 2 10", "").replace("bin a a b b", "bin a a b a");
     let error = card_error(&repeated);
@@ -290,6 +309,82 @@ fn header_counts_at_the_integer_limit_are_compared() {
     }
 }
 
+#[test]
+fn formulas_that_depend_on_each_other_are_refused() {
+    for lines in [
+        "x rateParam a bkg @0*2 x",
+        "x rateParam a bkg @0*2 y\ny rateParam b bkg @0*2 x",
+        "x rateParam a bkg @0*2 y\ny rateParam b bkg @0*2 z\nz rateParam b sig @0*2 x",
+        "x rateParam a bkg @0*@1 z,x\nz rateParam b sig 1 [0,2]",
+    ] {
+        let error = card_error(&two_channel_card("1 5 2 10", lines));
+        assert!(
+            error.contains("rateParam") && error.contains("is not a parameter"),
+            "{lines}: {error}"
+        );
+    }
+    let error = card_error(&two_channel_card("1 5 2 10", "c constr c-1 0.1"));
+    assert!(error.contains("unknown parameter c"), "{error}");
+}
+
+#[test]
+fn processes_without_a_rate_have_no_yield() {
+    // Combine takes out a systematic that only acts on processes without a rate
+    let extra = "gone lnN 1.5 - - -\nkept lnN 1.5 1.2 - -";
+    let model = built(&two_channel_card("0 5 2 10", extra));
+    assert!(model.index("gone").is_none());
+    for value in [-5.0, 0.0, 5.0] {
+        let yields = model.cell_yields(&at(&model, "kept", value));
+        assert_eq!(yields[0], 0.0);
+        assert!(
+            yields.iter().all(|y| y.is_finite() && *y >= 0.0),
+            "{yields:?}"
+        );
+    }
+    assert!(model.nll(&model.initial).is_finite());
+    let error = card_error(&two_channel_card("1 0 2 10", ""));
+    assert!(error.contains("Bin a has no background"), "{error}");
+}
+
+/// A negative yield has no Poisson probability: infinity, which a fit reports, and not NaN.
+#[test]
+fn negative_rates_give_an_infinite_nll() {
+    let model = built(&two_channel_card("1 -5 2 10", ""));
+    for r in [0.0, 1.0, 4.0] {
+        assert_eq!(model.nll(&at(&model, "r", r)), f64::INFINITY, "r = {r}");
+    }
+    // enough signal makes the sum positive again
+    let compensated = model.nll(&at(&model, "r", 8.0));
+    assert!(compensated.is_finite(), "{compensated}");
+}
+
+#[test]
+fn extreme_asymmetric_lognormals_reach_their_kappas() {
+    let extra = "up lnN - 1e-5/1e5 - 0.5/3\nsame lnN - 1.2/1.3 - 0.9/0.8";
+    let model = built(&two_channel_card("1 5 2 10", extra));
+    for (name, value, expected) in [
+        ("up", 1.0, [5e5, 30.0]),
+        ("up", -1.0, [5e-5, 5.0]),
+        ("same", 1.0, [6.5, 8.0]),
+        ("same", -1.0, [6.0, 9.0]),
+        ("same", 0.0, [5.0, 10.0]),
+    ] {
+        let yields = model.cell_yields(&at(&model, name, value));
+        for (got, expected) in [yields[1], yields[3]].into_iter().zip(expected) {
+            let distance = (got / expected - 1.0).abs();
+            assert!(distance < 1e-12, "{name} = {value}: {got} {expected}");
+        }
+    }
+    // the interpolation meets the exponentials at |theta| = 0.5
+    for theta in [-0.5, 0.5, -1e-3, 0.0, 0.7] {
+        check_gradient(&model, &at(&model, "same", theta));
+    }
+    let far = model.nll(&at(&model, "up", 60.0));
+    assert!(!far.is_nan(), "{far}");
+    let error = card_error(&two_channel_card("1 5 2 10", "l lnN - 0/1.2 - -"));
+    assert!(error.contains("lnN kappas must be > 0"), "{error}");
+}
+
 /// One channel `ch` with a signal and a background from `shapes.root`.
 fn write_shape_card(dir: &Scratch, extra: &str) -> PathBuf {
     let text = format!(
@@ -302,6 +397,50 @@ fn write_shape_card(dir: &Scratch, extra: &str) -> PathBuf {
 const DATA: (&str, &[f64]) = ("data_obs", &[12.0, 19.0, 6.0]);
 const SIGNAL: (&str, &[f64]) = ("sig", &[1.0, 3.0, 2.0]);
 const BACKGROUND: (&str, &[f64]) = ("bkg", &[10.0, 20.0, 5.0]);
+
+#[test]
+fn morphing_reaches_its_templates_and_is_smooth_there() {
+    let dir = Scratch::new("morph");
+    let (up, down) = ([12.0, 18.0, 6.0], [9.0, 22.0, 4.0]);
+    dir.write_shapes(&[
+        DATA,
+        SIGNAL,
+        BACKGROUND,
+        ("bkg_jesUp", &up),
+        ("bkg_jesDown", &down),
+    ]);
+    for kind in ["shape", "shapeN2"] {
+        let model = load(&write_shape_card(&dir, &format!("jes {kind} - 1"))).unwrap();
+        let background = |theta: f64| -> Vec<f64> {
+            let yields = model.cell_yields(&at(&model, "jes", theta));
+            let cells = yields.into_iter().zip(&model.is_signal);
+            cells.filter(|(_, &s)| !s).map(|(y, _)| y).collect()
+        };
+        for (theta, template) in [(1.0, &up[..]), (0.0, BACKGROUND.1), (-1.0, &down[..])] {
+            for (got, expected) in background(theta).iter().zip(template) {
+                // the kappa of the integral has six decimals
+                let distance = (got / expected - 1.0).abs();
+                assert!(distance < 2e-6, "{kind} {theta}: {got} {expected}");
+            }
+        }
+        for boundary in [-1.0, 1.0] {
+            let inside = background(boundary * (1.0 - 1e-9));
+            let outside = background(boundary * (1.0 + 1e-9));
+            for (a, b) in inside.iter().zip(&outside) {
+                assert!((a - b).abs() < 1e-6, "{kind} {boundary}: {a} {b}");
+            }
+            check_gradient(&model, &at(&model, "jes", boundary));
+        }
+        // far outside a linear morph would be negative: Combine crops it
+        for theta in [-20.0, 20.0] {
+            let yields = background(theta);
+            assert!(
+                yields.iter().all(|y| *y > 0.0 && y.is_finite()),
+                "{yields:?}"
+            );
+        }
+    }
+}
 
 #[test]
 fn histograms_with_nan_or_infinity_are_refused() {
@@ -353,6 +492,110 @@ fn mc_statistics_need_finite_errors() {
     // without autoMCStats nothing uses them
     let model = load(&write_shape_card(&dir, "")).unwrap();
     assert!(model.nll(&model.initial).is_finite());
+}
+
+#[test]
+fn mc_statistics_of_empty_bins_stay_finite() {
+    let dir = Scratch::new("empty_bins");
+    // a bin without data, one without background, one without either
+    dir.write_shapes(&[
+        ("data_obs", &[0.0, 3.0, 0.0, 9.0]),
+        ("sig", &[1.0, 1.0, 0.0, 2.0]),
+        ("bkg", &[4.0, 0.0, 0.0, 8.0]),
+    ]);
+    for threshold in ["0", "10", "1e9"] {
+        let model = load(&write_shape_card(
+            &dir,
+            &format!("* autoMCStats {threshold}"),
+        ))
+        .unwrap();
+        for r in [0.01, 1.0, 3.0] {
+            let params = at(&model, "r", r);
+            assert!(model.nll(&params).is_finite(), "{threshold} r = {r}");
+            check_gradient(&model, &params);
+        }
+        // three events and nothing expected
+        let nll = model.nll(&at(&model, "r", 0.0));
+        assert!(!nll.is_nan() && nll > 10.0, "{threshold}: {nll}");
+    }
+}
+
+/// A file may be cut or damaged anywhere: an error or a card, and no panic or huge allocation.
+#[test]
+fn damaged_shapes_files_are_errors() {
+    let dir = Scratch::new("damaged");
+    dir.write_shapes(&[DATA, SIGNAL, BACKGROUND]);
+    let card = write_shape_card(&dir, "");
+    let path = dir.0.join("shapes.root");
+    let intact = std::fs::read(&path).unwrap();
+    assert!(load(&card).is_ok());
+    let mut refused = 0;
+    for at in (0..300).chain((300..intact.len()).step_by(37)) {
+        for byte in [0x00, 0x7F, 0xFF] {
+            let mut damaged = intact.clone();
+            damaged[at] = byte;
+            std::fs::write(&path, &damaged).unwrap();
+            if let Ok(model) = load(&card) {
+                assert!(!model.nll(&model.initial).is_nan(), "byte {at}");
+            } else {
+                refused += 1;
+            }
+        }
+    }
+    assert!(refused > 50, "{refused}");
+    for length in [0, 3, 63, 64, 100, intact.len() / 2, intact.len() - 1] {
+        std::fs::write(&path, &intact[..length]).unwrap();
+        assert!(load(&card).is_err(), "{length} bytes");
+    }
+}
+
+/// Every line cut short or with a word replaced: the reader indexes words by position.
+#[test]
+fn damaged_cards_are_errors() {
+    let extra = "l lnN 1.1 0.9/1.2 - 1.3\nu lnU - 1.5 - -\ng gmN 5 - 1 - -\nm gmM 0.1 - 0.2 -\n\
+                 t trG 0.1 -0.1 - -\nf unif -1 1 0.1 - - -\nd dFD 2 - 0.1 - -\n\
+                 x rateParam a bkg 1 [0,2]\ny rateParam b bkg @0*2 x\np param 0 -1/+1 [-3,3]\n\
+                 c constr x-p {x,p} 0.1\ne extArg 1 [0,2]\nq flatParam\nz discrete\n\
+                 grp group = l u\ngrp group += g\n* autoMCStats 10 1 1\nnuisance edit drop * * u";
+    let text = two_channel_card("1 5 2 10", extra);
+    assert!(
+        datacard::parse("card.txt", &text).is_ok(),
+        "{:?}",
+        datacard::parse("card.txt", &text)
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    let odd = [
+        "nan", "inf", "-", "", "1e999", "-1", "[", "[1,0]", "@9", "a/b", "é", "=",
+    ];
+    let mut refused = 0;
+    for (n, line) in lines.iter().enumerate() {
+        let words: Vec<&str> = line.split(' ').collect();
+        let mut variants: Vec<Vec<&str>> = (0..words.len()).map(|k| words[..k].to_vec()).collect();
+        for k in 0..words.len() {
+            for word in odd {
+                let mut variant = words.clone();
+                variant[k] = word;
+                variants.push(variant);
+            }
+        }
+        for variant in variants {
+            let mut damaged = lines.clone();
+            let line = variant.join(" ");
+            damaged[n] = &line;
+            let card = datacard::parse("card.txt", &damaged.join("\n"));
+            match card
+                .map_err(|e| e.to_string())
+                .and_then(|card| Model::new(&card, None).map_err(|e| e.to_string()))
+            {
+                Ok(model) => assert!(!model.nll(&model.initial).is_nan(), "{line}"),
+                Err(e) => {
+                    assert!(!e.is_empty());
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert!(refused > 500, "{refused}");
 }
 
 /// The fields of a `Snapshot` are public: arrays that do not fit each other are an error, not a panic.
