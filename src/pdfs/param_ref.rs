@@ -307,7 +307,26 @@ impl ParamRef {
     /// `Const`, `Param`, and `Obs`).
     #[inline]
     pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
-        self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut ExprScratch::new());
+        if !self.accum_direct_grad(adjoint, grad_out) {
+            // Made here, since even an empty workspace costs more than the direct case.
+            self.accum_compound_grad(x, params, adjoint, grad_out, &mut ExprScratch::new());
+        }
+    }
+
+    /// Accumulate the gradient of a constant, an observable or a parameter; `false` for the
+    /// derived parameters.
+    #[inline]
+    fn accum_direct_grad(&self, adjoint: f64, grad_out: &mut [f64]) -> bool {
+        match self {
+            Self::Const(_) | Self::Obs(_) => true,
+            Self::Param(i) => {
+                if let Some(slot) = grad_out.get_mut(*i) {
+                    *slot += adjoint;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` using a reusable
@@ -323,14 +342,8 @@ impl ParamRef {
         grad_out: &mut [f64],
         scratch: &mut ExprScratch,
     ) {
-        match self {
-            Self::Const(_) | Self::Obs(_) => {}
-            Self::Param(i) => {
-                if let Some(slot) = grad_out.get_mut(*i) {
-                    *slot += adjoint;
-                }
-            }
-            _ => self.accum_compound_grad(x, params, adjoint, grad_out, scratch),
+        if !self.accum_direct_grad(adjoint, grad_out) {
+            self.accum_compound_grad(x, params, adjoint, grad_out, scratch);
         }
     }
 
