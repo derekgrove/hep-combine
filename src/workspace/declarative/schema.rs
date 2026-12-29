@@ -221,8 +221,9 @@ impl NodeKeys {
             .chain(field_keys.copied())
     }
 
-    pub fn contains(&self, key: &str) -> bool {
-        self.iter().any(|k| k == key)
+    /// Whether the dialect accepts `key`, with the signature of `[&str]::contains`.
+    pub fn contains(&self, key: &&str) -> bool {
+        self.iter().any(|k| k == *key)
     }
 
     /// Accepted keys of the field called `name`, or `None` when the kind has no such field.

@@ -3,6 +3,7 @@
 //! Organized around one canonical schema registry ([`schema`]) driving:
 //! - `toml_io`: physicist-friendly declarative TOML/JSON parsing & export
 //! - `hs3_io`: standard HS3 `v0.2` JSON import & lossless export
+//! - `read_nodes`: function and PDF nodes of both
 //! - `validate`: reference, domain, and PDF DAG acyclicity validation
 //! - `inspect`: human-readable terminal workspace summary
 //!
@@ -13,6 +14,7 @@ pub mod schema;
 
 mod hs3_io;
 mod inspect;
+mod read_nodes;
 mod toml_io;
 mod validate;
 
@@ -429,27 +431,17 @@ pub(super) fn resolve_real_ref_list(
     Ok(out)
 }
 
-pub(super) fn req_arg_field(
-    obj: &JsonMap<String, JsonValue>,
-    keys: &[&str],
-    owner: &str,
-    canonical: &str,
-    graph: &mut RooWorkspaceGraph,
-) -> Result<String, String> {
-    for k in keys {
-        if let Some(v) = obj.get(*k) {
-            return resolve_real_ref(v, format_args!("{owner}_{canonical}"), graph);
-        }
-    }
-    Err(format!(
-        "'{owner}' missing required field '{canonical}' (aliases: {})",
-        keys.join("/")
-    ))
-}
-
 // =============================================================================
 // Low-Level JSON & Numeric Helpers
 // =============================================================================
+
+/// The value under the first of `keys` that is present.
+pub(super) fn first_of<'a>(
+    obj: &'a JsonMap<String, JsonValue>,
+    keys: &[&str],
+) -> Option<&'a JsonValue> {
+    keys.iter().find_map(|key| obj.get(*key))
+}
 
 pub(super) fn req_nonempty_string(
     obj: &JsonMap<String, JsonValue>,
@@ -568,50 +560,45 @@ pub(super) fn parse_bounds_pair_unbounded(
     ))
 }
 
+/// Parse every element of an array with `item`, which gets the element's `ctx[i]` for its errors.
+/// `expected` says in an error what the value must be.
+pub(super) fn parse_each<T>(
+    val: &JsonValue,
+    expected: &str,
+    ctx: fmt::Arguments<'_>,
+    item: impl Fn(&JsonValue, fmt::Arguments<'_>) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| format!("{ctx} must be {expected}"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, v) in arr.iter().enumerate() {
+        out.push(item(v, format_args!("{ctx}[{i}]"))?);
+    }
+    Ok(out)
+}
+
 pub(super) fn parse_string_list(
     val: &JsonValue,
     ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<String>, String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be an array of strings"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
+    parse_each(val, "an array of strings", ctx, |item, ctx| {
         let s = item
             .as_str()
-            .ok_or_else(|| format!("{ctx}[{i}] must be a string"))?;
-        out.push(s.to_string());
-    }
-    Ok(out)
+            .ok_or_else(|| format!("{ctx} must be a string"))?;
+        Ok(s.to_string())
+    })
 }
 
 pub(super) fn parse_f64_list(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<f64>, String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("{ctx} must be an array of numbers"))?;
-    let mut out = Vec::with_capacity(arr.len());
-    for (i, item) in arr.iter().enumerate() {
-        out.push(parse_finite_f64(item, format_args!("{ctx}[{i}]"))?);
-    }
-    Ok(out)
+    parse_each(val, "an array of numbers", ctx, parse_finite_f64)
 }
 
-pub(super) fn parse_nested_f64_list(
-    obj: &JsonMap<String, JsonValue>,
-    key: &str,
+pub(super) fn parse_f64_rows(
+    val: &JsonValue,
     ctx: fmt::Arguments<'_>,
 ) -> Result<Vec<Vec<f64>>, String> {
-    match obj.get(key) {
-        Some(JsonValue::Array(rows)) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for (i, row) in rows.iter().enumerate() {
-                out.push(parse_f64_list(row, format_args!("{ctx}.{key}[{i}]"))?);
-            }
-            Ok(out)
-        }
-        None => Ok(Vec::new()),
-        _ => Err(format!("{ctx}.{key} must be an array of float arrays")),
-    }
+    parse_each(val, "an array of float arrays", ctx, parse_f64_list)
 }
 
 pub(super) fn parse_row_matrix(
