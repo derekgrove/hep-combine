@@ -103,6 +103,7 @@ pub fn jeffreys_fisher_info(model: &Model, mu: f64) -> f64 {
     // The information in the bins, with the variance `nu + T^2` of a bin with MC statistics.
     let parameters = [&[poi], nuisances.as_slice()].concat();
     let mut slopes = jacobian.bin_slopes(model, &parameters);
+    let mut weighted = slopes.clone();
     for bin in 0..model.bins.len() {
         let mc_stat = if model.bb[bin] {
             jacobian.t_b[bin]
@@ -111,16 +112,16 @@ pub fn jeffreys_fisher_info(model: &Model, mu: f64) -> f64 {
         };
         let variance = jacobian.nu_b[bin] + mc_stat * mc_stat;
         let is_usable = variance > 1e-18 && variance.is_finite();
-        for slopes in &mut slopes {
-            slopes[bin] = if is_usable {
-                slopes[bin] / variance.sqrt()
+        for (slopes, weighted) in slopes.iter_mut().zip(&mut weighted) {
+            if is_usable {
+                weighted[bin] = 1.0 / variance * slopes[bin];
             } else {
-                0.0
-            };
+                (slopes[bin], weighted[bin]) = (0.0, 0.0);
+            }
         }
     }
     let of_bins = |i: usize, j: usize| -> f64 {
-        let products = slopes[i].iter().zip(&slopes[j]);
+        let products = weighted[i].iter().zip(&slopes[j]);
         products.map(|(a, b)| a * b).sum()
     };
     let of_poi = of_bins(0, 0);
@@ -133,28 +134,33 @@ pub fn jeffreys_fisher_info(model: &Model, mu: f64) -> f64 {
     let mut on_nuisances = DMatrix::zeros(n, n);
     for i in 0..n {
         for j in 0..=i {
-            let information = of_bins(1 + i, 1 + j);
+            let information = of_bins(1 + j, 1 + i);
             on_nuisances[(i, j)] = information;
             on_nuisances[(j, i)] = information;
         }
     }
     for (i, &k) in nuisances.iter().enumerate() {
-        on_nuisances[(i, i)] += 1e-12;
-        if model.is_constraint_ignored(k) {
-            continue;
-        }
-        if let Some(c) = model.constraints.iter().find(|c| c.index == k) {
+        let constraint = model.constraints.iter().find(|c| c.index == k);
+        let of_constraint = if model.is_constraint_ignored(k) {
+            0.0
+        } else if let Some(c) = constraint {
             let sigma = 0.5 * (c.sigma_down + c.sigma_up);
             if sigma > 0.0 && sigma.is_finite() {
-                on_nuisances[(i, i)] += 1.0 / (sigma * sigma);
+                1.0 / (sigma * sigma)
+            } else {
+                0.0
             }
         } else if model.poisson.contains(&k) {
-            on_nuisances[(i, i)] += 1.0 / point[k].max(1e-9);
-        }
+            1.0 / point[k].max(1e-9)
+        } else {
+            0.0
+        };
+        on_nuisances[(i, i)] += of_constraint;
+        on_nuisances[(i, i)] += 1e-12;
     }
 
     // What is left for the POI after a fit of the nuisance parameters.
-    let shared = DVector::from_fn(n, |i, _| of_bins(1 + i, 0));
+    let shared = DVector::from_fn(n, |i, _| of_bins(0, 1 + i));
     let lost = on_nuisances
         .lu()
         .solve(&shared)
