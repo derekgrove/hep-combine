@@ -18,9 +18,6 @@ pub const MAX_ROOT_HEADER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// header corruption rather than an allocation-cap rejection.
 pub const ROOT_MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Maximum length of a class name, name or title in a key.
-const LONGEST_KEY_STRING: usize = 1024;
-
 const RAISE_THE_CAP: &str = "set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase";
 
 /// Active configurable per-key/per-read allocation cap (`WS-15`).
@@ -152,12 +149,9 @@ impl Fields {
         let mut len = short_len as usize;
         if len == 255 {
             let n = self.i32(field)?;
-            len = usize::try_from(n)
-                .ok()
-                .filter(|&len| len <= LONGEST_KEY_STRING)
-                .ok_or_else(|| {
-                    format!("corrupted ROOT header: invalid string length {n} for {field}")
-                })?;
+            len = usize::try_from(n).map_err(|_| {
+                format!("corrupted ROOT header: invalid string length {n} for {field}")
+            })?;
         }
         self.take(len)
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
@@ -303,14 +297,14 @@ impl UntrustedFile {
         })
     }
 
-    /// The `TKey` header stored at `offset` in front of its `nbytes` bytes.
+    /// The `TKey` header stored at `offset` in front of its object, in at most `max_len` bytes.
     fn stored_key(
         &mut self,
         offset: (u64, &str),
-        nbytes: u64,
+        max_len: u64,
         ctx: &str,
     ) -> Result<RawKey, String> {
-        let mut fields = self.read(offset.0, nbytes.min(256))?;
+        let mut fields = self.read(offset.0, max_len)?;
         let key = self.key(&mut fields, ctx)?;
         if key.nbytes > 0 {
             self.check_span(offset, (key.nbytes, &format!("{ctx}.fNbytes")))?;
@@ -377,7 +371,7 @@ impl UntrustedFile {
             let seek_info = (seek_info, "fSeekInfo");
             self.check_span(seek_info, (nbytes_info, "fNbytesInfo"))?;
             // The size of the decompressed TStreamerInfo list counts too.
-            self.stored_key(seek_info, nbytes_info, "TStreamerInfo")?;
+            self.stored_key(seek_info, nbytes_info.min(256), "TStreamerInfo")?;
         }
         Ok(begin + nbytes_name)
     }
@@ -459,7 +453,8 @@ impl UntrustedFile {
             let seek_key = (key.seek_key, seek_field.as_str());
             self.check_span(seek_key, (key.nbytes, &format!("{ctx}.fNbytes")))?;
             // The header in front of the object repeats that of the key list.
-            self.stored_key(seek_key, key.nbytes, &format!("{ctx}@disk"))?;
+            let max_len = key.nbytes.min(key.key_len.max(256));
+            self.stored_key(seek_key, max_len, &format!("{ctx}@disk"))?;
             if key.class_name.starts_with("TDirectory")
                 && key.nbytes >= key.key_len + key.obj_len
                 && key.obj_len >= 22

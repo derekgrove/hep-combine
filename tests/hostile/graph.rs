@@ -133,6 +133,21 @@ fn files_that_are_cut_off() {
 }
 
 #[test]
+fn files_with_long_names_and_titles() {
+    for len in [100, 200, 300, 2000] {
+        let path = scratch(&format!("long_{len}.root"));
+        let mut dir = Directory::new();
+        dir.add_named(Named::new("n".repeat(len), "t".repeat(len)))
+            .unwrap();
+        dir.write_file(&path, &Options::default()).unwrap();
+        validate_root_file_header(&path).unwrap();
+        assert!(list_rooworkspaces(&path).unwrap().is_empty());
+        let error = read_rooworkspace(&path, None).unwrap_err();
+        assert!(error.contains("no RooWorkspace keys found"), "{error}");
+    }
+}
+
+#[test]
 fn names_of_workspaces() {
     let path = vector("simul_2d_ws.root");
     for name in ["w_simul", "/w_simul", "w_simul/", "w_simul;1"] {
