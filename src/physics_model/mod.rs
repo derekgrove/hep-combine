@@ -274,15 +274,13 @@ pub(crate) fn parse_var_spec(
     }
 }
 
-/// Parse a float accepting `inf`, `+inf`, `-inf`, `infinity`, `-infinity`.
+/// Parse a float accepting `inf`, `+inf`, `-inf`, `infinity`, `-infinity`, but not NaN: no value, bound or
+/// coefficient of a physics model can be one.
 pub(crate) fn parse_f64_or_inf(s: &str) -> Result<f64, String> {
     let t = s.trim();
-    match t.to_ascii_lowercase().as_str() {
-        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
-        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
-        _ => t
-            .parse::<f64>()
-            .map_err(|_| format!("cannot parse '{t}' as float")),
+    match t.parse::<f64>() {
+        Ok(v) if !v.is_nan() => Ok(v),
+        _ => Err(format!("cannot parse '{t}' as float")),
     }
 }
 

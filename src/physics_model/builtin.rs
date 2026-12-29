@@ -5449,6 +5449,12 @@ fn invert_hh_design_matrix(
         ));
     }
     let rows: Vec<f64> = points.iter().flat_map(|p| (mode.term_values)(p)).collect();
+    // The decomposition below never ends, or panics, on entries whose squares overflow
+    if !rows.iter().map(|v| v * v).sum::<f64>().is_finite() {
+        return Err(format!(
+            "HHModel ({label}): a benchmark coupling is infinite or too large"
+        ));
+    }
     let svd = DMatrix::from_row_slice(n, k, &rows).svd(true, true);
     let singular = svd.singular_values.iter().copied();
     let s_max = singular.clone().fold(0.0_f64, f64::max);
