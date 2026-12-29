@@ -371,6 +371,8 @@ const TOTAL: usize = 2;
 
 /// Which cells belong to which bins, channels and integrated yields ("norms": one process over all bins of a channel).
 struct Layout {
+    /// Whether any bin has a Barlow-Beeston-lite parameter.
+    has_mc_stat: bool,
     bin_cells: Vec<Vec<usize>>,
     /// The channels in the order of their first bin, each with its bins.
     channels: Vec<(String, Vec<usize>)>,
@@ -411,6 +413,7 @@ impl Layout {
             }));
         }
         Layout {
+            has_mc_stat: model.bb.contains(&true),
             bin_cells,
             channels,
             channel_of,
@@ -437,7 +440,11 @@ struct Prediction {
 impl Prediction {
     fn new(model: &Model, layout: &Layout, params: &[f64]) -> Self {
         let coeffs = model.cell_coeffs(params);
-        let mc_error = model.mc_error(&coeffs);
+        let mc_error = if layout.has_mc_stat {
+            model.mc_error(&coeffs)
+        } else {
+            vec![0.0; model.bins.len()]
+        };
         let own = model.cell_yields_from_coeffs(params, &coeffs);
         let cells = own.as_ref().unwrap_or(&coeffs);
         let mut shares = vec![0.0; cells.len()];
@@ -959,6 +966,7 @@ impl<'a> Draws<'a> {
         let Central {
             model,
             params,
+            layout,
             mc_value,
             mc_width,
             ..
@@ -1000,7 +1008,10 @@ impl<'a> Draws<'a> {
         // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's yields,
         // and so is each process's share of the shift (CMSHistErrorPropagator computes both from the processes'
         // current normalisations).
-        let mut drawn = Prediction::new(model, &self.around.layout, &point);
+        let mut drawn = Prediction::new(model, layout, &point);
+        if !layout.has_mc_stat {
+            return drawn;
+        }
         for (b, shift) in drawn.shift.iter_mut().enumerate() {
             let own = rng.normal(0.0, 1.0) * mc_width[b];
             let slopes = self.mc_slopes[b].iter().zip(&deviation);

@@ -12,10 +12,15 @@
 //! at most `gtol`, or a relative reduction of the function in one iteration at most `ftol`.
 //! (L-BFGS-B's generalized Cauchy point and subspace minimisation are replaced by the simpler active-set rule of
 //! step 1; without bounds the two are the same L-BFGS.)
+//!
+//! With a Hessian of a point nearby ([`minimize_preconditioned`]) the estimate starts from its inverse instead of a
+//! multiple of the identity.
 
 use std::collections::VecDeque;
 
-use nalgebra::{Cholesky, DMatrix, DVector, Dyn};
+use nalgebra::DMatrix;
+
+use crate::equilibrated::{selected, Equilibrated, EquilibratedCholesky};
 
 /// Settings of `minimize`, with scipy's names.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,12 +71,19 @@ pub struct Outcome {
 /// The function being minimised: its value and gradient at a point.
 pub type Objective<'a> = dyn FnMut(&[f64]) -> (f64, Vec<f64>) + 'a;
 
-const C1: f64 = 1e-3;
-const C2: f64 = 0.9;
+const SUFFICIENT_DECREASE: f64 = 1e-3;
+const CURVATURE: f64 = 0.9;
 const LINE_SEARCH_EVALUATIONS: usize = 20;
+
+const SMALL_GRADIENT: &str = "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL";
+const SMALL_REDUCTION: &str = "CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH";
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn difference(a: &[f64], b: &[f64]) -> Vec<f64> {
+    a.iter().zip(b).map(|(a, b)| a - b).collect()
 }
 
 /// The largest component of the projected gradient: how far a unit steepest-descent step moves inside the bounds.
@@ -90,264 +102,7 @@ pub fn minimize(
     bounds: &[(f64, f64)],
     options: &Options,
 ) -> Outcome {
-    let n = x0.len();
-    let mut x: Vec<f64> = x0
-        .iter()
-        .zip(bounds)
-        .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
-        .collect();
-    let (mut f, mut g) = fg(&x);
-    let mut evaluations = 1;
-    let mut iterations = 0;
-    // The last steps s = x_new - x and gradient changes y = g_new - g, newest last, with 1 / (s.y).
-    let mut history: VecDeque<(Vec<f64>, Vec<f64>, f64)> = VecDeque::new();
-    let done =
-        |x: Vec<f64>, f: f64, gradient: Vec<f64>, iterations, evaluations, message: &str| Outcome {
-            x,
-            f,
-            gradient,
-            iterations,
-            evaluations,
-            message: message.to_string(),
-        };
-
-    if !f.is_finite() {
-        return done(
-            x,
-            f,
-            g,
-            0,
-            evaluations,
-            "ABNORMAL: THE FUNCTION IS NOT FINITE AT THE START",
-        );
-    }
-    if projected_gradient_norm(&x, &g, bounds) <= options.gtol {
-        return done(
-            x,
-            f,
-            g,
-            0,
-            evaluations,
-            "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
-        );
-    }
-    loop {
-        if iterations >= options.max_iterations {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT",
-            );
-        }
-        if evaluations >= options.max_evaluations {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "STOP: TOTAL NO. OF F,G EVALUATIONS EXCEEDS LIMIT",
-            );
-        }
-
-        // 1. free variables: not held at a bound by a gradient pushing outwards
-        let free: Vec<bool> = (0..n)
-            .map(|i| !((x[i] <= bounds[i].0 && g[i] > 0.0) || (x[i] >= bounds[i].1 && g[i] < 0.0)))
-            .collect();
-
-        // 2. direction: -H g over the free variables (two-loop recursion)
-        let mut q: Vec<f64> = (0..n).map(|i| if free[i] { g[i] } else { 0.0 }).collect();
-        let mut alphas = Vec::with_capacity(history.len());
-        for (s, y, rho) in history.iter().rev() {
-            let alpha = rho * dot(s, &q);
-            for i in 0..n {
-                q[i] -= alpha * y[i];
-            }
-            alphas.push(alpha);
-        }
-        if let Some((s, y, _)) = history.back() {
-            let gamma = dot(s, y) / dot(y, y);
-            q.iter_mut().for_each(|v| *v *= gamma);
-        }
-        for ((s, y, rho), alpha) in history.iter().zip(alphas.iter().rev()) {
-            let beta = rho * dot(y, &q);
-            for i in 0..n {
-                q[i] += s[i] * (alpha - beta);
-            }
-        }
-        let mut d: Vec<f64> = (0..n).map(|i| if free[i] { -q[i] } else { 0.0 }).collect();
-        let slope = dot(&g, &d);
-        // not downhill (or NaN): forget the history and go down the gradient
-        if slope.is_nan() || slope >= 0.0 {
-            history.clear();
-            d = (0..n).map(|i| if free[i] { -g[i] } else { 0.0 }).collect();
-        }
-
-        // 3. line search, no further than the first bound along d
-        let a_max = (0..n)
-            .filter(|&i| d[i] != 0.0)
-            .map(|i| {
-                if d[i] < 0.0 {
-                    (bounds[i].0 - x[i]) / d[i]
-                } else {
-                    (bounds[i].1 - x[i]) / d[i]
-                }
-            })
-            .fold(f64::INFINITY, f64::min);
-        let first = if history.is_empty() {
-            1.0 / dot(&d, &d).sqrt()
-        } else {
-            1.0
-        };
-        let found = line_search(
-            fg,
-            &x,
-            f,
-            &g,
-            &d,
-            first.min(a_max),
-            a_max,
-            bounds,
-            &mut evaluations,
-        );
-        let Some((x_new, f_new, g_new)) = found else {
-            if !history.is_empty() {
-                history.clear(); // try again from steepest descent
-                continue;
-            }
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "ABNORMAL: LINE SEARCH FAILED",
-            );
-        };
-
-        let s: Vec<f64> = (0..n).map(|i| x_new[i] - x[i]).collect();
-        let y: Vec<f64> = (0..n).map(|i| g_new[i] - g[i]).collect();
-        let sy = dot(&s, &y);
-        if sy > f64::EPSILON * dot(&y, &y) {
-            if history.len() == options.memory {
-                history.pop_front();
-            }
-            history.push_back((s, y, 1.0 / sy));
-        }
-        let f_old = f;
-        (x, f, g) = (x_new, f_new, g_new);
-        iterations += 1;
-
-        if projected_gradient_norm(&x, &g, bounds) <= options.gtol {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
-            );
-        }
-        if f_old - f <= options.ftol * f_old.abs().max(f.abs()).max(1.0) {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH",
-            );
-        }
-    }
-}
-
-/// Diagonally equilibrated Cholesky factor of a symmetric free-variable Hessian sub-block $H_{FF}$:
-/// factors $E = D H_{FF} D$ with $D_{ii} = 1/\sqrt{H_{ii}}$ so wide parameter-scale spreads remain
-/// well-conditioned, and solves $H_{FF} z = q_F$ via $z = D E^{-1} (D q_F)$.
-struct EquilibratedCholesky {
-    d: Vec<f64>,
-    chol: Cholesky<f64, Dyn>,
-}
-
-impl EquilibratedCholesky {
-    fn from_submatrix(h: &DMatrix<f64>, free_idx: &[usize]) -> Option<Self> {
-        let m = free_idx.len();
-        if m == 0 || h.nrows() != h.ncols() {
-            return None;
-        }
-        let dim = h.nrows();
-        let mut d = Vec::with_capacity(m);
-        for &idx in free_idx {
-            if idx >= dim {
-                return None;
-            }
-            let diag = h[(idx, idx)];
-            if !diag.is_finite() || diag <= 0.0 {
-                return None;
-            }
-            d.push(1.0 / diag.sqrt());
-        }
-        let mut eq = DMatrix::zeros(m, m);
-        for r in 0..m {
-            eq[(r, r)] = 1.0;
-            for c in (r + 1)..m {
-                let raw = 0.5 * (h[(free_idx[r], free_idx[c])] + h[(free_idx[c], free_idx[r])]);
-                if !raw.is_finite() {
-                    return None;
-                }
-                let v = raw * d[r] * d[c];
-                eq[(r, c)] = v;
-                eq[(c, r)] = v;
-            }
-        }
-        let chol = eq.cholesky()?;
-        let l = chol.l();
-        for i in 0..m {
-            let piv = l[(i, i)];
-            if !piv.is_finite() || piv <= 1e-8 {
-                return None;
-            }
-        }
-        Some(Self { d, chol })
-    }
-
-    fn solve_free(&self, q_free: &[f64]) -> Vec<f64> {
-        let m = self.d.len();
-        let rhs = DVector::from_fn(m, |i, _| self.d[i] * q_free[i]);
-        let sol = self.chol.solve(&rhs);
-        (0..m).map(|i| self.d[i] * sol[i]).collect()
-    }
-}
-
-/// Scale-invariant preconditioned EDM $\tfrac{1}{2} g_F^\top H_{FF}^{-1} g_F$ on the active
-/// non-bound-held subspace using `hessian` (`REV-19`).
-///
-/// Returns `Some(0.0)` when every variable is held at a bound, `Some(edm)` when `H_{FF}` is
-/// strictly positive definite, and `None` when `hessian` has mismatched shape or is not SPD.
-fn precond_active_edm(
-    x: &[f64],
-    g: &[f64],
-    bounds: &[(f64, f64)],
-    hessian: &DMatrix<f64>,
-) -> Option<f64> {
-    let n = x.len();
-    if hessian.nrows() != n || hessian.ncols() != n {
-        return None;
-    }
-    let free_idx: Vec<usize> = (0..n)
-        .filter(|&i| !((x[i] <= bounds[i].0 && g[i] > 0.0) || (x[i] >= bounds[i].1 && g[i] < 0.0)))
-        .collect();
-    if free_idx.is_empty() {
-        return Some(0.0);
-    }
-    let chol = EquilibratedCholesky::from_submatrix(hessian, &free_idx)?;
-    let g_f: Vec<f64> = free_idx.iter().map(|&i| g[i]).collect();
-    let z_f = chol.solve_free(&g_f);
-    let edm = 0.5 * dot(&g_f, &z_f);
-    (edm.is_finite() && edm >= 0.0).then_some(edm)
+    descend(fg, x0, bounds, options, None)
 }
 
 /// Minimise `fg` (value and gradient) from `x0` within `bounds` using Hessian-preconditioned
@@ -371,438 +126,352 @@ pub fn minimize_preconditioned(
     hessian: &DMatrix<f64>,
 ) -> Outcome {
     let n = x0.len();
-    let mut x: Vec<f64> = x0
-        .iter()
-        .zip(bounds)
-        .map(|(&v, &(lo, hi))| v.clamp(lo, hi))
-        .collect();
-    let (mut f, mut g) = fg(&x);
-    let mut evaluations = 1;
-    let mut iterations = 0;
-    let mut history: VecDeque<(Vec<f64>, Vec<f64>, f64)> = VecDeque::new();
-    let done =
-        |x: Vec<f64>, f: f64, gradient: Vec<f64>, iterations, evaluations, message: &str| Outcome {
-            x,
-            f,
-            gradient,
-            iterations,
-            evaluations,
-            message: message.to_string(),
-        };
-
-    if !f.is_finite() || g.iter().any(|c| !c.is_finite()) {
-        return done(
-            x,
-            f,
-            g,
-            0,
-            evaluations,
-            "ABNORMAL: THE FUNCTION IS NOT FINITE AT THE START",
-        );
-    }
-    let valid_h = hessian.nrows() == n && hessian.ncols() == n;
-    let edm_tol0 = 1e-12_f64.max(4.0 * f64::EPSILON * f.abs().max(1.0));
-    let pg0_edm_ok = if valid_h {
-        precond_active_edm(&x, &g, bounds, hessian).is_none_or(|e| e <= edm_tol0)
-    } else {
-        true
+    let metric = Metric {
+        hessian: (hessian.shape() == (n, n)).then_some(hessian),
+        factor: None,
+        is_trusted: true,
     };
-    if projected_gradient_norm(&x, &g, bounds) <= options.gtol && pg0_edm_ok {
-        return done(
-            x,
-            f,
-            g,
-            0,
-            evaluations,
-            "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
-        );
+    descend(fg, x0, bounds, options, Some(metric))
+}
+
+/// The Hessian of a point nearby over the free variables.
+struct Metric<'a> {
+    hessian: Option<&'a DMatrix<f64>>,
+    /// Its factorization over the free variables, if it is positive definite there.
+    factor: Option<EquilibratedCholesky>,
+    /// Whether its direction has not failed for these free variables.
+    is_trusted: bool,
+}
+
+impl Metric<'_> {
+    fn restrict_to(&mut self, free: &[usize]) {
+        let block = self.hessian.and_then(|h| Equilibrated::new(h, free));
+        self.factor = block.and_then(|block| block.cholesky(1e-8));
+        self.is_trusted = true;
     }
 
-    let mut cached_free_mask: Vec<bool> = Vec::new();
-    let mut cached_free_idx: Vec<usize> = Vec::new();
-    let mut cached_chol: Option<EquilibratedCholesky> = None;
+    /// The estimated distance to the minimum, g^T H^-1 g / 2 over the free variables (`REV-19`).
+    fn edm(&self, gradient: &[f64], free: &[usize]) -> Option<f64> {
+        let slope = selected(gradient, free);
+        let step = self.factor.as_ref()?.solve(&slope);
+        let edm = 0.5 * dot(slope.as_slice(), step.as_slice());
+        (edm.is_finite() && edm >= 0.0).then_some(edm)
+    }
+}
 
+/// A step s, the change y of the gradient over it, and 1 / (s.y).
+type Correction = (Vec<f64>, Vec<f64>, f64);
+
+fn descend(
+    fg: &mut Objective,
+    x0: &[f64],
+    bounds: &[(f64, f64)],
+    options: &Options,
+    mut metric: Option<Metric>,
+) -> Outcome {
+    let x: Vec<f64> = (x0.iter().zip(bounds))
+        .map(|(x, &(lo, hi))| x.clamp(lo, hi))
+        .collect();
+    let (f, gradient) = fg(&x);
+    let mut now = Outcome {
+        x,
+        f,
+        gradient,
+        iterations: 0,
+        evaluations: 1,
+        message: String::new(),
+    };
+    let stop = |now: Outcome, message: &str| Outcome {
+        message: message.to_string(),
+        ..now
+    };
+    if !now.f.is_finite() || now.gradient.iter().any(|g| !g.is_finite()) {
+        return stop(now, "ABNORMAL: THE FUNCTION IS NOT FINITE AT THE START");
+    }
+    let mut free = free_variables(&now, bounds);
+    if let Some(metric) = &mut metric {
+        metric.restrict_to(&free);
+    }
+    // With a metric, a small gradient is only the end if the EDM is small too.
+    let edm = |now: &Outcome, metric: &Option<Metric>, free: &[usize]| {
+        metric.as_ref().and_then(|m| m.edm(&now.gradient, free))
+    };
+    let edm_tolerance = |f: f64| 1e-12_f64.max(4.0 * f64::EPSILON * f.abs().max(1.0));
+    let has_small_gradient = |now: &Outcome, edm: Option<f64>| {
+        projected_gradient_norm(&now.x, &now.gradient, bounds) <= options.gtol
+            && edm.is_none_or(|edm| edm <= edm_tolerance(now.f))
+    };
+    if has_small_gradient(&now, edm(&now, &metric, &free)) {
+        return stop(now, SMALL_GRADIENT);
+    }
+
+    // newest last
+    let mut history: VecDeque<Correction> = VecDeque::new();
     loop {
-        if iterations >= options.max_iterations {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT",
-            );
+        if now.iterations >= options.max_iterations {
+            return stop(now, "STOP: TOTAL NO. OF ITERATIONS REACHED LIMIT");
         }
-        if evaluations >= options.max_evaluations {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "STOP: TOTAL NO. OF F,G EVALUATIONS EXCEEDS LIMIT",
-            );
+        if now.evaluations >= options.max_evaluations {
+            return stop(now, "STOP: TOTAL NO. OF F,G EVALUATIONS EXCEEDS LIMIT");
         }
 
-        // 1. Active-set free mask: variables not held at a bound by an outward-pushing gradient
-        let free: Vec<bool> = (0..n)
-            .map(|i| !((x[i] <= bounds[i].0 && g[i] > 0.0) || (x[i] >= bounds[i].1 && g[i] < 0.0)))
-            .collect();
-
-        if free != cached_free_mask {
+        // the direction of the whole estimate, or if that is not downhill of the metric alone, or else of the gradient
+        let trusted = metric.as_ref().filter(|metric| metric.is_trusted);
+        let mut factor = trusted.and_then(|metric| metric.factor.as_ref());
+        let mut d = direction(&now.gradient, &free, &history, factor);
+        if !is_downhill(&now.gradient, &d) {
             history.clear();
-            cached_free_idx = (0..n).filter(|&i| free[i]).collect();
-            cached_chol = if valid_h {
-                EquilibratedCholesky::from_submatrix(hessian, &cached_free_idx)
-            } else {
-                None
-            };
-            cached_free_mask = free;
+            d = direction(&now.gradient, &free, &history, factor);
         }
-
-        if cached_free_idx.is_empty() {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
-            );
+        let has_factor = factor.is_some();
+        if !is_downhill(&now.gradient, &d) {
+            factor = None;
+            d = direction(&now.gradient, &free, &history, factor);
         }
-
-        // 2. Two-loop recursion on the active free subspace with initial metric H_{FF}^{-1}
-        let mut q = vec![0.0; n];
-        for &i in &cached_free_idx {
-            q[i] = g[i];
-        }
-        let mut alphas = Vec::with_capacity(history.len());
-        for (s, y, rho) in history.iter().rev() {
-            let alpha = rho * dot(s, &q);
-            for &i in &cached_free_idx {
-                q[i] -= alpha * y[i];
-            }
-            alphas.push(alpha);
-        }
-
-        if let Some(ref chol) = cached_chol {
-            let q_f: Vec<f64> = cached_free_idx.iter().map(|&i| q[i]).collect();
-            let z_f = chol.solve_free(&q_f);
-            for (&i, &z) in cached_free_idx.iter().zip(&z_f) {
-                q[i] = z;
-            }
-        } else if let Some((s, y, _)) = history.back() {
-            let yy = dot(y, y);
-            if yy > 0.0 {
-                let gamma = dot(s, y) / yy;
-                for &i in &cached_free_idx {
-                    q[i] *= gamma;
-                }
-            }
-        }
-
-        for ((s, y, rho), alpha) in history.iter().zip(alphas.iter().rev()) {
-            let beta = rho * dot(y, &q);
-            for &i in &cached_free_idx {
-                q[i] += s[i] * (alpha - beta);
-            }
-        }
-
-        let mut d = vec![0.0; n];
-        for &i in &cached_free_idx {
-            d[i] = -q[i];
-        }
-        let mut used_precond_step = cached_chol.is_some();
-        let mut slope = dot(&g, &d);
-
-        // Downhill safety guard: clear history -> try pure -H_{FF}^{-1} g_F -> steepest descent -g_F
-        if slope.is_nan() || slope >= 0.0 {
-            history.clear();
-            if let Some(ref chol) = cached_chol {
-                let g_f: Vec<f64> = cached_free_idx.iter().map(|&i| g[i]).collect();
-                let z_f = chol.solve_free(&g_f);
-                d.fill(0.0);
-                for (&i, &z) in cached_free_idx.iter().zip(&z_f) {
-                    d[i] = -z;
-                }
-                slope = dot(&g, &d);
-            }
-            if slope.is_nan() || slope >= 0.0 {
-                used_precond_step = false;
-                d.fill(0.0);
-                for &i in &cached_free_idx {
-                    d[i] = -g[i];
-                }
-            }
-        }
-
-        // 3. Strong-Wolfe line search, never past the first bound along d
-        let a_max = cached_free_idx
-            .iter()
-            .copied()
-            .filter(|&i| d[i] != 0.0)
-            .map(|i| {
-                if d[i] < 0.0 {
-                    (bounds[i].0 - x[i]) / d[i]
-                } else {
-                    (bounds[i].1 - x[i]) / d[i]
-                }
-            })
-            .fold(f64::INFINITY, f64::min);
-
-        let first = if history.is_empty() && !used_precond_step {
-            let dn = dot(&d, &d).sqrt();
-            if dn > 0.0 && dn.is_finite() {
-                1.0 / dn
-            } else {
-                1.0
-            }
-        } else {
-            // Newton scale when preconditioned (or whenever L-BFGS history is populated)
+        let length = dot(&d, &d).sqrt();
+        let is_scaled = factor.is_some() || !history.is_empty();
+        let first = if is_scaled || length == 0.0 || !length.is_finite() {
             1.0
+        } else {
+            1.0 / length
         };
-
-        let found = line_search_preconditioned(
-            fg,
-            &x,
-            f,
-            &g,
-            &d,
-            first.min(a_max),
-            a_max,
-            bounds,
-            &mut evaluations,
-        );
-        let Some((x_new, f_new, g_new)) = found else {
+        let rounding = 4.0 * f64::EPSILON * now.f.abs().max(1.0);
+        let rounding = metric.is_some().then_some(rounding);
+        let Some((x, f, gradient)) = line_search(fg, &mut now, &d, first, bounds, rounding) else {
+            // try again without the history, then without the metric
             if !history.is_empty() {
                 history.clear();
-                continue;
+            } else if let Some(metric) = metric.as_mut().filter(|_| has_factor) {
+                metric.is_trusted = false;
+            } else {
+                return stop(now, "ABNORMAL: LINE SEARCH FAILED");
             }
-            if cached_chol.is_some() {
-                // Drop stale preconditioner on this active set and retry with steepest descent.
-                cached_chol = None;
-                continue;
-            }
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "ABNORMAL: LINE SEARCH FAILED",
-            );
+            continue;
         };
 
-        let mut s = vec![0.0; n];
-        let mut y = vec![0.0; n];
-        for &i in &cached_free_idx {
-            s[i] = x_new[i] - x[i];
-            y[i] = g_new[i] - g[i];
+        let step = difference(&x, &now.x);
+        let mut change = difference(&gradient, &now.gradient);
+        if metric.is_some() {
+            // the metric and the history are those of the free variables alone
+            let mut of_free = vec![0.0; change.len()];
+            for &i in &free {
+                of_free[i] = change[i];
+            }
+            change = of_free;
         }
-        let sy = dot(&s, &y);
-        if sy > f64::EPSILON * dot(&y, &y) {
+        let along = dot(&step, &change);
+        if along > f64::EPSILON * dot(&change, &change) {
             if history.len() == options.memory {
                 history.pop_front();
             }
-            history.push_back((s, y, 1.0 / sy));
+            history.push_back((step, change, 1.0 / along));
         }
+        let had_history = !history.is_empty();
+        let last_f = now.f;
+        (now.x, now.f, now.gradient) = (x, f, gradient);
+        now.iterations += 1;
 
-        let f_old = f;
-        (x, f, g) = (x_new, f_new, g_new);
-        iterations += 1;
-
-        let edm_tol = 1e-12_f64.max(4.0 * f64::EPSILON * f.abs().max(1.0));
-        let precond_edm = if valid_h {
-            precond_active_edm(&x, &g, bounds, hessian)
-        } else {
-            None
-        };
-        if projected_gradient_norm(&x, &g, bounds) <= options.gtol
-            && precond_edm.is_none_or(|e| e <= edm_tol)
-        {
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
-            );
+        let now_free = free_variables(&now, bounds);
+        if let Some(metric) = metric.as_mut().filter(|_| now_free != free) {
+            history.clear();
+            metric.restrict_to(&now_free);
         }
-        if f_old - f <= options.ftol * f_old.abs().max(f.abs()).max(1.0) {
-            // If stale L-BFGS history stalled on a weak direction while preconditioned EDM is
-            // still high, reset history once so the next step applies pure -H_{FF}^{-1} g_F.
-            if !history.is_empty() && precond_edm.is_some_and(|e| e > 1e-6_f64.max(edm_tol)) {
+        free = now_free;
+        let edm = edm(&now, &metric, &free);
+        if has_small_gradient(&now, edm) {
+            return stop(now, SMALL_GRADIENT);
+        }
+        if last_f - now.f <= options.ftol * last_f.abs().max(now.f.abs()).max(1.0) {
+            // a stale history can stall on a weak direction: once more with the metric alone
+            if had_history && edm.is_some_and(|edm| edm > 1e-6_f64.max(edm_tolerance(now.f))) {
                 history.clear();
                 continue;
             }
-            return done(
-                x,
-                f,
-                g,
-                iterations,
-                evaluations,
-                "CONVERGENCE: RELATIVE REDUCTION OF F <= FACTR*EPSMCH",
-            );
+            return stop(now, SMALL_REDUCTION);
         }
     }
+}
+
+/// The variables that are not held at a bound by a gradient pushing outwards.
+fn free_variables(now: &Outcome, bounds: &[(f64, f64)]) -> Vec<usize> {
+    let is_free = |&i: &usize| {
+        let (x, slope, (lo, hi)) = (now.x[i], now.gradient[i], bounds[i]);
+        !((x <= lo && slope > 0.0) || (x >= hi && slope < 0.0))
+    };
+    (0..now.x.len()).filter(is_free).collect()
+}
+
+fn is_downhill(gradient: &[f64], d: &[f64]) -> bool {
+    dot(gradient, d) < 0.0
+}
+
+/// -H g over the free variables, by the two-loop recursion. H starts from the inverse of the factorized Hessian, or
+/// else from a multiple of the identity.
+fn direction(
+    gradient: &[f64],
+    free: &[usize],
+    history: &VecDeque<Correction>,
+    factor: Option<&EquilibratedCholesky>,
+) -> Vec<f64> {
+    let mut q = vec![0.0; gradient.len()];
+    for &i in free {
+        q[i] = gradient[i];
+    }
+    let mut alphas = Vec::with_capacity(history.len());
+    for (step, change, inverse) in history.iter().rev() {
+        let alpha = inverse * dot(step, &q);
+        for (q, y) in q.iter_mut().zip(change) {
+            *q -= alpha * y;
+        }
+        alphas.push(alpha);
+    }
+    if let Some(factor) = factor {
+        let solved = factor.solve(&selected(&q, free));
+        for (&i, value) in free.iter().zip(&solved) {
+            q[i] = *value;
+        }
+    } else if let Some((step, change, _)) = history.back() {
+        let scale = dot(step, change) / dot(change, change);
+        q.iter_mut().for_each(|q| *q *= scale);
+    }
+    for ((step, change, inverse), alpha) in history.iter().zip(alphas.iter().rev()) {
+        let beta = inverse * dot(change, &q);
+        for (q, s) in q.iter_mut().zip(step) {
+            *q += s * (alpha - beta);
+        }
+    }
+    let mut d = vec![0.0; gradient.len()];
+    for &i in free {
+        d[i] = -q[i];
+    }
+    d
+}
+
+/// The step at which variable x reaches a bound along d, if it moves towards one, and that bound.
+fn reach(x: f64, d: f64, (lo, hi): (f64, f64)) -> Option<(f64, f64)> {
+    let bound = if d < 0.0 { lo } else { hi };
+    (d != 0.0).then(|| ((bound - x) / d, bound))
 }
 
 /// x + a d, with every variable whose bound the step reaches put exactly on it.
 fn step_to(x: &[f64], d: &[f64], a: f64, bounds: &[(f64, f64)]) -> Vec<f64> {
-    (0..x.len())
-        .map(|i| {
-            let (lo, hi) = bounds[i];
-            if d[i] < 0.0 && (lo - x[i]) / d[i] <= a {
-                lo
-            } else if d[i] > 0.0 && (hi - x[i]) / d[i] <= a {
-                hi
-            } else {
-                x[i] + a * d[i]
-            }
-        })
-        .collect()
+    let moved = |((&x, &d), &bounds): ((&f64, &f64), &(f64, f64))| match reach(x, d, bounds) {
+        Some((step, bound)) if step <= a => bound,
+        _ => x + a * d,
+    };
+    x.iter().zip(d).zip(bounds).map(moved).collect()
 }
 
-/// The minimiser of the cubic through (a, f, f') at two points, or the midpoint when that is not well defined or
-/// falls within a tenth of the interval of either end.
-fn interpolate(lo: (f64, f64, f64), hi: (f64, f64, f64)) -> f64 {
-    let ((a1, f1, d1), (a2, f2, d2)) = (lo, hi);
-    let mid = 0.5 * (a1 + a2);
-    if !(f1.is_finite() && f2.is_finite() && d1.is_finite() && d2.is_finite()) {
-        return mid;
+/// The function along the direction of a line search.
+#[derive(Clone, Copy)]
+struct Trial {
+    step: f64,
+    value: f64,
+    slope: f64,
+}
+
+/// The minimiser of the cubic through two trials, or the midpoint when that is not well defined or falls within a
+/// tenth of the interval of either end.
+fn interpolate(a: Trial, b: Trial) -> f64 {
+    let middle = 0.5 * (a.step + b.step);
+    if ![a.value, b.value, a.slope, b.slope]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return middle;
     }
-    let e1 = d1 + d2 - 3.0 * (f1 - f2) / (a1 - a2);
-    let e2 = (e1 * e1 - d1 * d2).sqrt() * (a2 - a1).signum();
-    let a = a2 - (a2 - a1) * (d2 + e2 - e1) / (d2 - d1 + 2.0 * e2);
-    let (left, right) = (a1.min(a2), a1.max(a2));
+    let e1 = a.slope + b.slope - 3.0 * (a.value - b.value) / (a.step - b.step);
+    let e2 = (e1 * e1 - a.slope * b.slope).sqrt() * (b.step - a.step).signum();
+    let step = b.step - (b.step - a.step) * (b.slope + e2 - e1) / (b.slope - a.slope + 2.0 * e2);
+    let (left, right) = (a.step.min(b.step), a.step.max(b.step));
     let margin = 0.1 * (right - left);
-    if a.is_finite() && a > left + margin && a < right - margin {
-        a
+    if step.is_finite() && step > left + margin && step < right - margin {
+        step
     } else {
-        mid
+        middle
     }
 }
 
-/// A step along `d` from `x` satisfying the strong Wolfe conditions (Nocedal and Wright, algorithms 3.5 and 3.6),
-/// at most `a_max`. Returns the new point, its value and gradient; if no step satisfies them within the
-/// evaluation budget, the lowest point found with sufficient decrease; `None` if there is none.
-#[allow(clippy::too_many_arguments)]
+/// A step along `d` satisfying the strong Wolfe conditions (Nocedal and Wright, algorithms 3.5 and 3.6), at most to
+/// the first bound. Returns the new point, its value and gradient; if no step satisfies them within the evaluation
+/// budget, the lowest point found with sufficient decrease; `None` if there is none.
+///
+/// With `rounding`, the rounding error of the function, also a step that makes the slope much smaller while the
+/// function stays the same within that error (Hager and Zhang's approximate Wolfe condition). Near the minimum of a
+/// large function (an NLL of 1e5 has a rounding error of 3e-11) nothing else can be found.
 fn line_search(
     fg: &mut Objective,
-    x: &[f64],
-    f0: f64,
-    g0: &[f64],
+    now: &mut Outcome,
     d: &[f64],
     first: f64,
-    a_max: f64,
     bounds: &[(f64, f64)],
-    evaluations: &mut usize,
+    rounding: Option<f64>,
 ) -> Option<(Vec<f64>, f64, Vec<f64>)> {
-    let slope0 = dot(g0, d);
-    // (step, value, slope) at the low end (lowest value with sufficient decrease so far) and the high end.
-    let mut lo = (0.0, f0, slope0);
-    let mut lo_point: Option<(Vec<f64>, f64, Vec<f64>)> = None;
-    let mut hi: Option<(f64, f64, f64)> = None;
-    let mut a = first;
+    let start = Trial {
+        step: 0.0,
+        value: now.f,
+        slope: dot(&now.gradient, d),
+    };
+    let furthest = (0..d.len())
+        .filter_map(|i| reach(now.x[i], d[i], bounds[i]))
+        .fold(f64::INFINITY, |nearest, (step, _)| nearest.min(step));
+    // the lowest trial with sufficient decrease so far, and the other end of the interval with a minimum
+    let mut low = start;
+    let mut low_point = None;
+    let mut high: Option<Trial> = None;
+    let mut step = first.min(furthest);
     for _ in 0..LINE_SEARCH_EVALUATIONS {
-        let point = step_to(x, d, a, bounds);
-        let (f, g) = fg(&point);
-        *evaluations += 1;
-        let slope = dot(&g, d);
-        if !f.is_finite() || f > f0 + C1 * a * slope0 || f >= lo.1 {
-            hi = Some((a, f, slope));
-        } else {
-            if slope.abs() <= -C2 * slope0 {
-                return Some((point, f, g));
-            }
-            let toward_hi = match hi {
-                Some(h) => h.0 - lo.0,
-                None => 1.0,
-            };
-            if slope * toward_hi >= 0.0 {
-                hi = Some(lo);
-            }
-            lo = (a, f, slope);
-            lo_point = Some((point, f, g));
-        }
-        a = match hi {
-            // not bracketed yet: still going down; stop at the bound, else go further
-            None if lo.0 >= a_max => return lo_point,
-            None => (4.0 * lo.0).min(a_max),
-            Some(h) if (h.0 - lo.0).abs() <= 1e-12 * lo.0.abs().max(1e-12) => break,
-            Some(h) => interpolate(lo, h),
+        let x = step_to(&now.x, d, step, bounds);
+        let (value, gradient) = fg(&x);
+        now.evaluations += 1;
+        let trial = Trial {
+            step,
+            value,
+            slope: dot(&gradient, d),
         };
-    }
-    lo_point
-}
-
-/// Strong-Wolfe line search for [`minimize_preconditioned`] with an IEEE-754 roundoff guard
-/// (Hager–Zhang approximate Wolfe condition): when `x` is already near the minimum of a large-|f|
-/// objective (e.g. `|NLL| ~ 1e5`, 1 ULP ~ `3e-11`), a unit Newton step `a = 1` can slash the
-/// directional derivative by orders of magnitude while `f` ties `f0` to within a few ULPs.
-/// Accepting such a step prevents burning 20 line-search bisections inside floating-point noise.
-#[allow(clippy::too_many_arguments)]
-fn line_search_preconditioned(
-    fg: &mut Objective,
-    x: &[f64],
-    f0: f64,
-    g0: &[f64],
-    d: &[f64],
-    first: f64,
-    a_max: f64,
-    bounds: &[(f64, f64)],
-    evaluations: &mut usize,
-) -> Option<(Vec<f64>, f64, Vec<f64>)> {
-    let slope0 = dot(g0, d);
-    let f_eps = 4.0 * f64::EPSILON * f0.abs().max(1.0);
-    let mut lo = (0.0, f0, slope0);
-    let mut lo_point: Option<(Vec<f64>, f64, Vec<f64>)> = None;
-    let mut hi: Option<(f64, f64, f64)> = None;
-    let mut a = first;
-    for _ in 0..LINE_SEARCH_EVALUATIONS {
-        let point = step_to(x, d, a, bounds);
-        let (f, g) = fg(&point);
-        *evaluations += 1;
-        let slope = dot(&g, d);
-        let exact_decrease = f.is_finite() && f <= f0 + C1 * a * slope0 && f < lo.1;
-        if exact_decrease {
-            if slope.abs() <= -C2 * slope0 {
-                return Some((point, f, g));
-            }
-            let toward_hi = match hi {
-                Some(h) => h.0 - lo.0,
-                None => 1.0,
-            };
-            if slope * toward_hi >= 0.0 {
-                hi = Some(lo);
-            }
-            lo = (a, f, slope);
-            lo_point = Some((point, f, g));
-        } else if f.is_finite()
-            && slope.is_finite()
-            && slope > slope0
-            && (f <= f0 && slope.abs() <= -C2 * slope0
-                || f <= f0 + f_eps && slope.abs() <= 0.1 * (-slope0))
-            && (lo_point.is_none() || f <= lo.1 + f_eps)
+        let is_flat = trial.slope.abs() <= -CURVATURE * start.slope;
+        let is_same = |rounding: f64| {
+            let is_flatter = trial.slope.abs() <= -0.1 * start.slope;
+            trial.slope.is_finite()
+                && trial.slope > start.slope
+                && (value <= start.value && is_flat
+                    || value <= start.value + rounding && is_flatter)
+                && (low_point.is_none() || value <= low.value + rounding)
+        };
+        if value.is_finite()
+            && value <= start.value + SUFFICIENT_DECREASE * step * start.slope
+            && value < low.value
         {
-            // Hager–Zhang approximate Wolfe acceptance within IEEE-754 roundoff of `f0`.
-            return Some((point, f, g));
+            if is_flat {
+                return Some((x, value, gradient));
+            }
+            if trial.slope * high.map_or(1.0, |high| high.step - low.step) >= 0.0 {
+                high = Some(low);
+            }
+            low = trial;
+            low_point = Some((x, value, gradient));
+        } else if value.is_finite() && rounding.is_some_and(is_same) {
+            return Some((x, value, gradient));
         } else {
-            hi = Some((a, f, slope));
+            high = Some(trial);
         }
-        a = match hi {
-            None if lo.0 >= a_max => return lo_point,
-            None => (4.0 * lo.0).min(a_max),
-            Some(h) if (h.0 - lo.0).abs() <= 1e-12 * lo.0.abs().max(1e-12) => break,
-            Some(h) => interpolate(lo, h),
+        step = match high {
+            // not bracketed yet: still going down; stop at the bound, else go further
+            None if low.step >= furthest => break,
+            None => (4.0 * low.step).min(furthest),
+            Some(high) if (high.step - low.step).abs() <= 1e-12 * low.step.abs().max(1e-12) => {
+                break
+            }
+            Some(high) => interpolate(low, high),
         };
     }
-    lo_point
+    low_point
 }
 
 #[cfg(test)]
 mod tests {
+    use nalgebra::DVector;
+
     use super::*;
 
     #[test]

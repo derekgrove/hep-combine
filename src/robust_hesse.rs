@@ -33,15 +33,17 @@
 //! is 2e4 there, so a change of 1e-5 in its elements is up to 0.7% in an error; Combine's own two fits of the card,
 //! with Minuit's strategy 0 and 1, are 3.5% apart. The CHANGELOG has the other cards.
 
-use std::path::Path;
-
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
-const TARGET: f64 = 0.1;
-const LOW: f64 = 0.095;
-const HIGH: f64 = 0.105;
+use crate::fit::FitResult;
+use crate::model::{McStatModel, Model, NllScratch};
+
+mod differences;
+mod result;
+
+use differences::{FirstDifferences, Stencil, Surface, Variables};
+pub use result::{load_robust_hesse_json, save_robust_hesse_json, RobustHesseResult};
 
 /// What was computed.
 #[derive(Debug, Clone)]
@@ -54,269 +56,6 @@ pub struct RobustHesse {
     pub removed: Vec<usize>,
 }
 
-/// Complete serializable `--robustHesseSave` / `--robustHesseLoad` covariance snapshot (`INF-17`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RobustHesseResult {
-    /// Floating parameter names in matrix row/column order.
-    pub names: Vec<String>,
-    /// Parameter values at which RobustHesse was evaluated (parallel to `names`).
-    pub values: Vec<f64>,
-    /// Standard errors `sqrt(diag(covariance))` (parallel to `names`).
-    pub errors: Vec<f64>,
-    /// Symmetric covariance matrix (`n x n`, row-major).
-    pub covariance: Vec<Vec<f64>>,
-    /// Correlation matrix (`n x n`, row-major).
-    pub correlation: Vec<Vec<f64>>,
-    /// Ascending eigenvalues of the saved symmetric covariance matrix (`n`).
-    pub eigenvalues: Vec<f64>,
-    /// Number of NLL evaluations performed by RobustHesse.
-    pub evaluations: usize,
-    /// Names of parameters removed during stencil search, active-bound exclusion, or eigenvalue pruning.
-    pub removed: Vec<String>,
-}
-
-impl RobustHesseResult {
-    /// Build a validated [`RobustHesseResult`] from parameter names, values, and covariance matrix.
-    pub fn from_parts(
-        names: Vec<String>,
-        values: Vec<f64>,
-        covariance: &DMatrix<f64>,
-        evaluations: usize,
-        removed: Vec<String>,
-    ) -> Result<Self, String> {
-        let n = names.len();
-        if values.len() != n {
-            return Err(format!(
-                "robust_hesse: values length {} does not match names length {n}",
-                values.len()
-            ));
-        }
-        if covariance.nrows() != n || covariance.ncols() != n {
-            return Err(format!(
-                "robust_hesse: covariance shape {}x{} does not match {n} parameter(s)",
-                covariance.nrows(),
-                covariance.ncols()
-            ));
-        }
-        if values.iter().any(|v| !v.is_finite()) || covariance.iter().any(|v| !v.is_finite()) {
-            return Err(
-                "robust_hesse: cannot build RobustHesseResult from non-finite values or covariance"
-                    .into(),
-            );
-        }
-        let errors: Vec<f64> = (0..n)
-            .map(|i| {
-                let v = covariance[(i, i)];
-                if v < -1e-12 {
-                    Err(format!(
-                        "robust_hesse: negative diagonal variance cov[({i},{i})] = {v:.3e} for '{}'",
-                        names[i]
-                    ))
-                } else if v <= 0.0 {
-                    Ok(0.0)
-                } else {
-                    Ok(v.sqrt())
-                }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let cov_rows: Vec<Vec<f64>> = (0..n)
-            .map(|r| (0..n).map(|c| covariance[(r, c)]).collect())
-            .collect();
-        let corr_rows: Vec<Vec<f64>> = (0..n)
-            .map(|r| {
-                (0..n)
-                    .map(|c| {
-                        let dr = errors[r];
-                        let dc = errors[c];
-                        if r == c {
-                            if dr > 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                        } else if dr > 0.0 && dc > 0.0 {
-                            (covariance[(r, c)] / (dr * dc)).clamp(-1.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let eigenvalues = if n == 0 {
-            Vec::new()
-        } else {
-            let sym = (covariance + covariance.transpose()) * 0.5;
-            let mut evs: Vec<f64> = sym.symmetric_eigen().eigenvalues.iter().copied().collect();
-            evs.sort_by(f64::total_cmp);
-            if evs.iter().any(|v| !v.is_finite()) {
-                return Err("robust_hesse: non-finite covariance eigenvalues".into());
-            }
-            evs
-        };
-        Ok(RobustHesseResult {
-            names,
-            values,
-            errors,
-            covariance: cov_rows,
-            correlation: corr_rows,
-            eigenvalues,
-            evaluations,
-            removed,
-        })
-    }
-
-    /// Validate matrix shapes, parameter counts, and finiteness.
-    pub fn validate(&self) -> Result<(), String> {
-        let n = self.names.len();
-        if self.values.len() != n {
-            return Err(format!(
-                "robust_hesse: values length {} != names length {n}",
-                self.values.len()
-            ));
-        }
-        if self.errors.len() != n {
-            return Err(format!(
-                "robust_hesse: errors length {} != names length {n}",
-                self.errors.len()
-            ));
-        }
-        if self.eigenvalues.len() != n {
-            return Err(format!(
-                "robust_hesse: eigenvalues length {} != names length {n}",
-                self.eigenvalues.len()
-            ));
-        }
-        if self.covariance.len() != n || self.covariance.iter().any(|row| row.len() != n) {
-            return Err(format!(
-                "robust_hesse: covariance must be {n}x{n}, got {} rows",
-                self.covariance.len()
-            ));
-        }
-        if self.correlation.len() != n || self.correlation.iter().any(|row| row.len() != n) {
-            return Err(format!(
-                "robust_hesse: correlation must be {n}x{n}, got {} rows",
-                self.correlation.len()
-            ));
-        }
-        if self.values.iter().any(|v| !v.is_finite())
-            || self.errors.iter().any(|v| !v.is_finite() || *v < 0.0)
-            || self.eigenvalues.iter().any(|v| !v.is_finite())
-            || self
-                .covariance
-                .iter()
-                .flat_map(|r| r.iter())
-                .any(|v| !v.is_finite())
-            || self
-                .correlation
-                .iter()
-                .flat_map(|r| r.iter())
-                .any(|v| !v.is_finite())
-        {
-            return Err(
-                "robust_hesse: saved RobustHesseResult contains non-finite or invalid entries"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
-    /// Convert `self.covariance` into a `DMatrix<f64>`.
-    pub fn covariance_matrix(&self) -> Result<DMatrix<f64>, String> {
-        self.validate()?;
-        let n = self.names.len();
-        Ok(DMatrix::from_fn(n, n, |r, c| self.covariance[r][c]))
-    }
-
-    /// Convert `self.correlation` into a `DMatrix<f64>`.
-    pub fn correlation_matrix(&self) -> Result<DMatrix<f64>, String> {
-        self.validate()?;
-        let n = self.names.len();
-        Ok(DMatrix::from_fn(n, n, |r, c| self.correlation[r][c]))
-    }
-
-    /// Apply a loaded [`RobustHesseResult`] (`--robustHesseLoad`) onto `result`, matching
-    /// parameters by name and updating `result.covariance` and `result.errors`.
-    pub fn apply_to_fit(&self, result: &mut crate::fit::FitResult) -> Result<(), String> {
-        self.validate()?;
-        let m = result.names.len();
-        let mut mapping = Vec::with_capacity(m);
-        for name in &result.names {
-            let pos = self.names.iter().position(|n| n == name).ok_or_else(|| {
-                format!("robust_hesse: loaded covariance is missing parameter '{name}'")
-            })?;
-            mapping.push(pos);
-        }
-        let mut cov = DMatrix::zeros(m, m);
-        for (r, &sr) in mapping.iter().enumerate() {
-            for (c, &sc) in mapping.iter().enumerate() {
-                cov[(r, c)] = self.covariance[sr][sc];
-            }
-        }
-        let errors: Vec<f64> = (0..m).map(|i| variance_to_error(cov[(i, i)])).collect();
-        result.covariance = cov;
-        result.errors = errors;
-        Ok(())
-    }
-}
-
-/// Save a [`RobustHesseResult`] to JSON (`--robustHesseSave`, `INF-17`).
-pub fn save_robust_hesse_json(
-    result: &RobustHesseResult,
-    path: impl AsRef<Path>,
-) -> Result<(), String> {
-    result.validate()?;
-    let path = path.as_ref();
-    let payload = serde_json::to_string_pretty(result)
-        .map_err(|e| format!("robust_hesse: failed to serialize JSON: {e}"))?;
-    std::fs::write(path, payload)
-        .map_err(|e| format!("robust_hesse: failed to write {}: {e}", path.display()))
-}
-
-/// Load and validate a [`RobustHesseResult`] from JSON (`--robustHesseLoad`, `INF-17`).
-pub fn load_robust_hesse_json(path: impl AsRef<Path>) -> Result<RobustHesseResult, String> {
-    let path = path.as_ref();
-    let raw = std::fs::read_to_string(path)
-        .map_err(|e| format!("robust_hesse: failed to read {}: {e}", path.display()))?;
-    let parsed: RobustHesseResult = serde_json::from_str(&raw)
-        .map_err(|e| format!("robust_hesse: failed to parse {}: {e}", path.display()))?;
-    parsed.validate()?;
-    Ok(parsed)
-}
-
-/// A parameter's three stencil points in units of `scale`, and their finite-difference coefficients for the first and
-/// second derivative; the middle one may be off centre when the two sides reached the band at different distances.
-#[derive(Clone)]
-struct Stencil {
-    scale: f64,
-    points: [f64; 3],
-    d1: [f64; 3],
-    d2: [f64; 3],
-}
-
-/// Vandermonde solution, as `getFdCoeffs`.
-///
-/// Returns `Err` if the stencil points are non-finite or collapsed (singular Vandermonde system)
-/// instead of panicking (`INF-16`).
-fn coefficients(s: [f64; 3], order: usize) -> Result<[f64; 3], String> {
-    if !s.iter().all(|v| v.is_finite()) {
-        return Err(format!("robust_hesse: non-finite stencil points {s:?}"));
-    }
-    let m = DMatrix::from_fn(3, 3, |r, c| s[c].powi(r as i32));
-    let mut b = nalgebra::DVector::zeros(3);
-    b[order] = if order == 2 { 2.0 } else { 1.0 };
-    let x = m
-        .lu()
-        .solve(&b)
-        .ok_or_else(|| format!("robust_hesse: collapsed or singular stencil points {s:?}"))?;
-    if !x.iter().all(|v| v.is_finite()) {
-        return Err(format!(
-            "robust_hesse: non-finite finite-difference coefficients for stencil {s:?}"
-        ));
-    }
-    Ok([x[0], x[1], x[2]])
-}
-
 /// Convert a covariance diagonal entry to a standard error without silently clamping `NaN` or
 /// negative variances to `0.0` (`ARCH-05`).
 fn variance_to_error(v: f64) -> f64 {
@@ -327,90 +66,9 @@ fn variance_to_error(v: f64) -> f64 {
     }
 }
 
-/// One side of a parameter: the distance from `x` at which the NLL has risen into the band, if there is one before
-/// the bound. `delta(point)` is the NLL rise with this parameter at `point`.
-fn side(
-    delta: &dyn Fn(f64) -> f64,
-    x: f64,
-    step: f64,
-    bound: f64,
-    count: &mut usize,
-) -> Option<f64> {
-    if !(x.is_finite() && step.is_finite() && step != 0.0) {
-        return None;
-    }
-    let mut trial = if step > 0.0 {
-        (x + step).min(bound)
-    } else {
-        (x + step).max(bound)
-    };
-    if !trial.is_finite() || trial == x {
-        return None;
-    }
-    let close = (trial - bound).abs() < 1e-12;
-    let mut d = delta(trial);
-    *count += 1;
-    if d.is_nan() {
-        return None;
-    }
-    if d < LOW {
-        if close {
-            return None;
-        }
-        // findBound: double until past the target, or the bound
-        let mut mult = 2.0;
-        for _ in 0..100 {
-            trial = if step > 0.0 {
-                (x + step * mult).min(bound)
-            } else {
-                (x + step * mult).max(bound)
-            };
-            if !trial.is_finite() {
-                return None;
-            }
-            d = delta(trial);
-            *count += 1;
-            if d.is_nan() {
-                return None;
-            }
-            if d > TARGET || (trial - bound).abs() < 1e-12 {
-                break;
-            }
-            mult *= 2.0;
-        }
-        if !d.is_finite() && d.is_sign_negative() {
-            return None;
-        }
-        if d < LOW {
-            return None;
-        }
-    }
-    if d > HIGH {
-        // improveWithBisect, between x and the point
-        let (mut lo, mut hi) = (x, trial);
-        for _ in 0..20 {
-            let mid = 0.5 * (lo + hi);
-            d = delta(mid);
-            *count += 1;
-            trial = mid;
-            if d.is_nan() {
-                hi = mid;
-                continue;
-            }
-            if d < LOW {
-                lo = mid;
-            } else if d > HIGH {
-                hi = mid;
-            } else {
-                break;
-            }
-        }
-    }
-    let dx = trial - x;
-    if !dx.is_finite() || dx == 0.0 || !d.is_finite() {
-        return None;
-    }
-    Some(dx)
+fn errors_of(covariance: &DMatrix<f64>) -> Vec<f64> {
+    let variances = covariance.diagonal();
+    variances.iter().map(|v| variance_to_error(*v)).collect()
 }
 
 /// The covariance as Combine's RobustHesse computes it at the minimum `x`. `start` holds each parameter's first trial
@@ -436,153 +94,6 @@ pub fn robust_hesse_with_protected(
     robust_hesse_with_separate_pairs(nll, x, start, bounds, protected, &|_, _| false)
 }
 
-fn build_stencil(
-    delta: &dyn Fn(f64) -> f64,
-    x: f64,
-    start: f64,
-    bound: (f64, f64),
-) -> (Option<Stencil>, usize) {
-    let mut count = 0;
-    let err = if start > 0.0 && start.is_finite() {
-        start
-    } else {
-        1e-3
-    };
-    let hi = side(delta, x, err, bound.1, &mut count);
-    let lo = side(delta, x, -err, bound.0, &mut count);
-    let (scale, points) = match (lo, hi) {
-        (Some(l), Some(h)) if l < 0.0 && h > 0.0 => {
-            let s = 0.5 * (h - l);
-            (s, [l / s, 0.0, h / s])
-        }
-        (_, Some(h)) if h > 0.0 => (h, [0.0, 0.5, 1.0]),
-        (Some(l), _) if l < 0.0 => (-l, [-1.0, -0.5, 0.0]),
-        _ => return (None, count),
-    };
-    if !(scale.is_finite() && scale > 0.0) {
-        return (None, count);
-    }
-    let (Ok(d1), Ok(d2)) = (coefficients(points, 1), coefficients(points, 2)) else {
-        return (None, count);
-    };
-    (
-        Some(Stencil {
-            scale,
-            points,
-            d1,
-            d2,
-        }),
-        count,
-    )
-}
-
-/// Exact single-bin NLL contribution of an unmasked `GaussianBbLite` bin `j` at expected yield
-/// `v`, MC error `t`, observed count `n`, global observable `g`, and fixed BB-lite parameter `x`
-/// (matching `Model::eval_bb_bins_scalar_into` for `saturated = false`).
-#[inline]
-fn bb_bin_nll(v: f64, t: f64, n: f64, g: f64, x: f64) -> f64 {
-    let mu = v + t * x;
-    if !mu.is_finite() {
-        return f64::INFINITY;
-    }
-    let data = if n == 0.0 {
-        mu.max(0.0)
-    } else if mu <= 0.0 {
-        return f64::INFINITY;
-    } else {
-        mu - n * mu.ln()
-    };
-    data + 0.5 * (x - g) * (x - g)
-}
-
-/// As Combine: prune up to 20 non-finite or non-positive-eigenvalue unprotected parameters from `h`,
-/// invert the surviving submatrix, and scatter the top-left `n_out x n_out` block (in original parameter
-/// indices `0..n_out`) rescaled by the stencil scales.
-fn prune_and_invert(
-    h: &DMatrix<f64>,
-    kept: &[usize],
-    stencils: &[Stencil],
-    n_out: usize,
-    protected: &[usize],
-    removed: &mut Vec<usize>,
-) -> DMatrix<f64> {
-    let m = kept.len();
-    let mut alive: Vec<usize> = (0..m).collect();
-    for _ in 0..20 {
-        // (nothing left: every parameter is held, or has been removed)
-        if alive.is_empty() {
-            break;
-        }
-        let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
-        if sub.iter().any(|v| !v.is_finite()) {
-            let worst = (0..alive.len())
-                .filter(|&p| !protected.contains(&kept[alive[p]]))
-                .filter(|&p| {
-                    (0..alive.len()).any(|q| !sub[(p, q)].is_finite() || !sub[(q, p)].is_finite())
-                })
-                .max_by_key(|&p| {
-                    (0..alive.len())
-                        .filter(|&q| !sub[(p, q)].is_finite() || !sub[(q, p)].is_finite())
-                        .count()
-                });
-            let Some(worst) = worst else {
-                break;
-            };
-            removed.push(kept[alive[worst]]);
-            alive.remove(worst);
-            continue;
-        }
-        let eig = sub.symmetric_eigen();
-        let max_ev = eig
-            .eigenvalues
-            .iter()
-            .copied()
-            .fold(0.0_f64, |a, b| a.max(b.abs()));
-        let (idx, val) =
-            eig.eigenvalues
-                .iter()
-                .enumerate()
-                .fold(
-                    (0, f64::INFINITY),
-                    |b, (i, &v)| if v < b.1 { (i, v) } else { b },
-                );
-        if val.is_finite() && val > 1e-12 * max_ev.max(1.0) {
-            break;
-        }
-        let col = eig.eigenvectors.column(idx);
-        let worst = (0..alive.len())
-            .filter(|&p| !protected.contains(&kept[alive[p]]) && col[p].abs() > 1e-12)
-            .max_by(|&p, &q| col[p].abs().total_cmp(&col[q].abs()));
-        let Some(worst) = worst else {
-            // Only protected parameters (or parameters orthogonal to the singular direction) remain.
-            break;
-        };
-        removed.push(kept[alive[worst]]);
-        alive.remove(worst);
-    }
-    let sub = DMatrix::from_fn(alive.len(), alive.len(), |r, c| h[(alive[r], alive[c])]);
-    let inv = if sub.iter().all(|v| v.is_finite()) {
-        sub.try_inverse()
-            .unwrap_or_else(|| DMatrix::from_element(alive.len(), alive.len(), f64::NAN))
-    } else {
-        DMatrix::from_element(alive.len(), alive.len(), f64::NAN)
-    };
-    let mut covariance = DMatrix::zeros(n_out, n_out);
-    for (r, &a) in alive.iter().enumerate() {
-        let ka = kept[a];
-        if ka >= n_out {
-            continue;
-        }
-        for (c, &b) in alive.iter().enumerate() {
-            let kb = kept[b];
-            if kb < n_out {
-                covariance[(ka, kb)] = inv[(r, c)] * stencils[a].scale * stencils[b].scale;
-            }
-        }
-    }
-    covariance
-}
-
 /// Like [`robust_hesse_with_protected`], for a likelihood in which some pairs of parameters share no term:
 /// `separate(i, j)`, asked for i < j, says so. The mixed derivative of such a pair is zero and is not evaluated
 /// (Combine evaluates it and finds rounding noise). Two bins' Barlow-Beeston-lite parameters are such a pair, and
@@ -596,8 +107,8 @@ pub fn robust_hesse_with_separate_pairs(
     separate: &(dyn Fn(usize, usize) -> bool + Sync),
 ) -> RobustHesse {
     let n = x.len();
-    let f0 = nll(x);
-    if !f0.is_finite() {
+    let at_minimum = nll(x);
+    if !at_minimum.is_finite() {
         return RobustHesse {
             covariance: DMatrix::from_element(n, n, f64::NAN),
             errors: vec![f64::NAN; n],
@@ -605,114 +116,125 @@ pub fn robust_hesse_with_separate_pairs(
             removed: Vec::new(),
         };
     }
-    let found: Vec<(Option<Stencil>, usize)> = (0..n)
-        .into_par_iter()
-        .map(|i| {
-            let delta = |v: f64| {
-                let mut p = x.to_vec();
-                p[i] = v;
-                nll(&p) - f0
-            };
-            build_stencil(&delta, x[i], start[i], bounds[i])
-        })
-        .collect();
-    let mut evaluations: usize = found.iter().map(|f| f.1).sum();
-    let mut kept: Vec<usize> = Vec::with_capacity(n);
-    let mut stencils: Vec<Stencil> = Vec::with_capacity(n);
-    for (i, (st, _)) in found.iter().enumerate() {
-        if let Some(st) = st {
-            kept.push(i);
-            stencils.push(st.clone());
-        }
-    }
-    let m = kept.len();
-
-    let value = |a: usize, sa: f64, b: Option<(usize, f64)>| -> f64 {
-        let mut p = x.to_vec();
-        p[kept[a]] = x[kept[a]] + sa * stencils[a].scale;
-        if let Some((j, sb)) = b {
-            p[kept[j]] = x[kept[j]] + sb * stencils[j].scale;
-        }
-        nll(&p) - f0
-    };
-    // the single-parameter values, once each
-    let singles: Vec<[f64; 3]> = (0..m)
-        .into_par_iter()
-        .map(|a| {
-            let mut out = [0.0; 3];
-            for (slot, &pt) in out.iter_mut().zip(&stencils[a].points) {
-                if pt != 0.0 {
-                    *slot = value(a, pt, None);
-                }
-            }
-            out
-        })
-        .collect();
-    evaluations += 2 * m;
-    let pairs: Vec<(usize, usize)> = (0..m)
-        .flat_map(|a| (a + 1..m).map(move |b| (a, b)))
-        .filter(|&(a, b)| !separate(kept[a], kept[b]))
-        .collect();
-    evaluations += 4 * pairs.len();
-    let off: Vec<f64> = pairs
-        .par_iter()
-        .map(|&(a, b)| {
-            let (sa, sb) = (&stencils[a], &stencils[b]);
-            let mut h = 0.0;
-            for k in 0..3 {
-                for l in 0..3 {
-                    let (pa, pb) = (sa.points[k], sb.points[l]);
-                    let f = match (pa == 0.0, pb == 0.0) {
-                        (true, true) => 0.0,
-                        (false, true) => singles[a][k],
-                        (true, false) => singles[b][l],
-                        (false, false) => value(a, pa, Some((b, pb))),
-                    };
-                    h += sa.d1[k] * sb.d1[l] * f;
-                }
-            }
-            h
-        })
-        .collect();
-    let mut h = DMatrix::zeros(m, m);
-    for a in 0..m {
-        h[(a, a)] = (0..3)
-            .map(|k| stencils[a].d2[k] * singles[a][k])
-            .sum::<f64>();
-    }
-    for (&(a, b), v) in pairs.iter().zip(off) {
-        h[(a, b)] = v;
-        h[(b, a)] = v;
-    }
-
-    let mut removed: Vec<usize> = (0..n).filter(|i| found[*i].0.is_none()).collect();
-    let covariance = prune_and_invert(&h, &kept, &stencils, n, protected, &mut removed);
-    let errors = (0..n)
-        .map(|i| variance_to_error(covariance[(i, i)]))
-        .collect();
+    let surface = Function { nll, x, at_minimum };
+    let mut variables = Variables::new(&surface, x, start, bounds);
+    let singles = variables.first_differences(&surface, |_| ());
+    let hessian = variables.hessian(&surface, &singles, separate);
+    let covariance = differences::prune_and_invert(&hessian, &mut variables, n, protected);
     RobustHesse {
+        errors: errors_of(&covariance),
         covariance,
-        errors,
-        evaluations,
-        removed,
+        evaluations: variables.evaluations,
+        removed: variables.removed,
     }
 }
 
-/// Replace a fit's covariance and errors by Combine's `--robustHesse` ones and return the
-/// complete serializable [`RobustHesseResult`] (`--robustHesseSave`, `INF-17`).
-pub fn apply_and_capture(
-    model: &crate::model::Model,
-    result: &mut crate::fit::FitResult,
-    log: &dyn Fn(&str),
-) -> Result<RobustHesseResult, String> {
-    let (evals, removed_names) = apply_inner(model, result, log);
-    RobustHesseResult::from_parts(
-        result.names.clone(),
-        result.values.clone(),
-        &result.covariance,
-        evals,
-        removed_names,
-    )
+/// Any function of its variables.
+struct Function<'a> {
+    nll: &'a (dyn Fn(&[f64]) -> f64 + Sync),
+    x: &'a [f64],
+    at_minimum: f64,
+}
+
+impl Surface for Function<'_> {
+    type Buffers = Vec<f64>;
+
+    fn buffers(&self) -> Vec<f64> {
+        self.x.to_vec()
+    }
+
+    fn rise(&self, point: &mut Vec<f64>, moves: &[(usize, f64)]) -> f64 {
+        for &(i, value) in moves {
+            point[i] = value;
+        }
+        let rise = (self.nll)(point) - self.at_minimum;
+        for &(i, _) in moves {
+            point[i] = self.x[i];
+        }
+        rise
+    }
+}
+
+/// The NLL of a model as a function of some of its parameters.
+struct ModelNll<'a> {
+    model: &'a Model,
+    /// All parameters at the minimum.
+    point: &'a [f64],
+    at_minimum: f64,
+    /// The parameters of the model that are variables here.
+    parameters: &'a [usize],
+}
+
+impl Surface for ModelNll<'_> {
+    type Buffers = (NllScratch, Vec<f64>);
+
+    fn buffers(&self) -> Self::Buffers {
+        (NllScratch::for_model(self.model), self.point.to_vec())
+    }
+
+    fn rise(&self, (scratch, point): &mut Self::Buffers, moves: &[(usize, f64)]) -> f64 {
+        for &(i, value) in moves {
+            point[self.parameters[i]] = value;
+        }
+        let rise = self.model.nll_with_scratch(point, scratch) - self.at_minimum;
+        for &(i, _) in moves {
+            let k = self.parameters[i];
+            point[k] = self.point[k];
+        }
+        rise
+    }
+}
+
+/// The part of the NLL (`GaussianBbLite`) that depends on the MC-statistical parameter of one bin.
+#[derive(Clone, Copy)]
+struct BinTerm {
+    /// The expected yield, and its MC-statistical error.
+    expected: f64,
+    mc_error: f64,
+    observed: f64,
+    /// The global observable of the parameter.
+    global: f64,
+    /// The best value of the parameter.
+    best: f64,
+}
+
+impl BinTerm {
+    /// As `Model::eval_bb_bins_scalar_into` has it for `saturated = false`.
+    #[inline]
+    fn nll(&self, x: f64) -> f64 {
+        let mu = self.expected + self.mc_error * x;
+        if !mu.is_finite() {
+            return f64::INFINITY;
+        }
+        let data = if self.observed == 0.0 {
+            mu.max(0.0)
+        } else if mu <= 0.0 {
+            return f64::INFINITY;
+        } else {
+            mu - self.observed * mu.ln()
+        };
+        data + 0.5 * (x - self.global) * (x - self.global)
+    }
+
+    /// The finite difference of the term in the parameter.
+    fn difference(&self, stencil: &Stencil, coefficients: &[f64; 3]) -> f64 {
+        let at_best = self.nll(self.best);
+        let mut sum = 0.0;
+        for (coefficient, point) in coefficients.iter().zip(stencil.points) {
+            if point != 0.0 {
+                sum += coefficient * (self.nll(self.best + point * stencil.scale) - at_best);
+            }
+        }
+        sum
+    }
+
+    fn with_yields(self, (expected, mc_error): (f64, f64)) -> Self {
+        BinTerm {
+            expected,
+            mc_error,
+            ..self
+        }
+    }
 }
 
 /// The first step tried for a bin's Barlow-Beeston-lite parameter. Combine's is the parameter's error when its
@@ -724,521 +246,312 @@ pub fn apply_and_capture(
 /// that differ by 2e-6 of themselves at most.
 const BB_FIRST_STEP: f64 = 1.0;
 
-/// Exact full-space RobustHesse over `active_model` and `bb_bins` exploiting the exact additive
-/// structure `NLL(theta, x) = C(theta) + sum_j l_j(V_j(theta), T_j(theta), x_j)`:
-/// - Fitted stencils, singles, and fitted-fitted off-diagonals reuse thread-local `NllScratch`
-///   with zero `Model` clones (identical to `held.nll(&p)` to the bit).
-/// - Per-bin BB-lite stencils, diagonals, and fitted-BB mixed derivatives evaluate only bin `j`'s
-///   scalar `bb_bin_nll` using `(V_j, T_j)` captured during the fitted single-parameter pass
-///   (exact because `sum_l d1_l = 0` cancels every term outside bin `j` identically).
-/// - When the diagonal BB block `D` and the Schur complement `S = A - B D^-1 B^T` satisfy a
-///   rigorous lower bound guaranteeing `lambda_min(H) > 1e-12 * max(||H||_F, 1)`, the fitted block
-///   of `H^-1` is `S^-1` directly; otherwise the full `(mf + mb) x (mf + mb)` matrix is assembled
-///   and pruned with Combine's exact 20-step eigenvalue loop.
-#[allow(clippy::too_many_arguments)]
-fn apply_model_hessian(
-    model: &crate::model::Model,
-    p0: &[f64],
-    active_model: &[usize],
-    active_values: &[f64],
-    active_errors: &[f64],
-    active_bounds: &[(f64, f64)],
-    protected: &[usize],
-    bb_bins: &[usize],
-) -> (DMatrix<f64>, usize, Vec<usize>) {
-    use crate::model::NllScratch;
+/// The Hessian over the fitted parameters A and the bins' MC-statistical parameters, whose block D is diagonal.
+struct BlockHessian {
+    fitted: DMatrix<f64>,
+    /// The diagonal of D.
+    bins: DVector<f64>,
+    /// The mixed derivatives, a row for every fitted parameter.
+    mixed: DMatrix<f64>,
+}
 
-    let n_fitted = active_model.len();
-    let n_bb = bb_bins.len();
-    let bb_best = if n_bb > 0 {
-        model.expected(p0).1
-    } else {
-        Vec::new()
-    };
-    let held_owned = if n_bb > 0 {
-        let mut held_at = model.bb_frozen.clone();
-        for &j in bb_bins {
-            held_at[j] = Some(bb_best[j]);
+impl BlockHessian {
+    /// The inverse of the Schur complement S = A - B D^-1 B^T, which is the fitted block of the inverse Hessian, if
+    /// there are bins and Combine would not remove any parameter. With H = L diag(S, D) L^T and L^-1 = [[I, -B D^-1], [0, I]],
+    /// lambda_min(H) >= min(lambda_min(S), min(D)) / (1 + ||B D^-1||_F)^2: a proof if that is above
+    /// 1e-12 max(||H||_F, 1).
+    fn inverse_of_fitted(&self) -> Option<DMatrix<f64>> {
+        let all = self.fitted.iter().chain(&self.mixed).chain(&self.bins);
+        let has_bins = !self.bins.is_empty();
+        if !has_bins || self.bins.min() <= 0.0 || all.into_iter().any(|v| !v.is_finite()) {
+            return None;
         }
-        Some(model.with_bb_frozen(held_at))
-    } else {
-        None
-    };
-    let held = held_owned.as_ref().unwrap_or(model);
-
-    let mut base_scratch = NllScratch::for_model(held);
-    let f0 = held.nll_with_scratch(p0, &mut base_scratch);
-    if !f0.is_finite() {
-        return (
-            DMatrix::from_element(n_fitted, n_fitted, f64::NAN),
-            1,
-            Vec::new(),
-        );
+        let mut schur = self.fitted.clone();
+        let (mut mixed_norm, mut ratio_norm) = (0.0, 0.0);
+        for (column, d) in self.mixed.column_iter().zip(&self.bins) {
+            let inverse = 1.0 / d;
+            for (r, &element) in column.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                mixed_norm += element * element;
+                let ratio = element * inverse;
+                ratio_norm += ratio * ratio;
+                for (c, &other) in column.iter().enumerate().skip(r) {
+                    if other != 0.0 {
+                        schur[(r, c)] -= ratio * other;
+                        if c != r {
+                            schur[(c, r)] -= ratio * other;
+                        }
+                    }
+                }
+            }
+        }
+        let norm = self.fitted.norm_squared() + 2.0 * mixed_norm + self.bins.norm_squared();
+        let smallest_schur = schur.clone().symmetric_eigen().eigenvalues.min();
+        let bound = smallest_schur.min(self.bins.min()) / (1.0 + ratio_norm.sqrt()).powi(2);
+        if !smallest_schur.is_finite() || bound <= 1e-12 * norm.sqrt().max(1.0) {
+            return None;
+        }
+        schur.try_inverse()
     }
-    let bb_base: Vec<(f64, f64, f64, f64, f64, f64)> = if n_bb > 0 {
-        let (base_nu, base_t) = base_scratch.last_bin_yields();
-        bb_bins
+
+    /// The whole matrix, the bins after the fitted parameters.
+    fn dense(&self) -> DMatrix<f64> {
+        let (fitted, bins) = self.mixed.shape();
+        let mut all = DMatrix::zeros(fitted + bins, fitted + bins);
+        all.view_mut((0, 0), (fitted, fitted))
+            .copy_from(&self.fitted);
+        all.view_mut((0, fitted), (fitted, bins))
+            .copy_from(&self.mixed);
+        all.view_mut((fitted, 0), (bins, fitted))
+            .copy_from(&self.mixed.transpose());
+        all.view_mut((fitted, fitted), (bins, bins))
+            .set_diagonal(&self.bins);
+        all
+    }
+}
+
+/// Where RobustHesse starts: the fitted parameters it varies, with their first steps, and the bins whose
+/// MC-statistical parameters it varies.
+struct Start<'a> {
+    point: &'a [f64],
+    parameters: &'a [usize],
+    values: &'a [f64],
+    steps: &'a [f64],
+    protected: &'a [usize],
+    bins: &'a [usize],
+}
+
+/// Exact full-space RobustHesse over the fitted parameters and the bins' MC-statistical ones, exploiting the exact
+/// additive structure `NLL(theta, x) = C(theta) + sum_j l_j(V_j(theta), T_j(theta), x_j)`: whatever moves the
+/// parameter of a bin is a finite difference of that bin's term alone (exact because `sum_l d1_l = 0` cancels every
+/// other term identically), with the yields `(V_j, T_j)` kept from the evaluations for the fitted parameters.
+///
+/// Returns the covariance of the fitted parameters, the number of evaluations of the NLL, and the parameters removed
+/// (the bins after the fitted ones).
+fn model_covariance(model: &Model, start: &Start) -> (DMatrix<f64>, usize, Vec<usize>) {
+    let n = start.parameters.len();
+    let mut held = None;
+    if !start.bins.is_empty() {
+        let mut frozen = model.bb_frozen.clone();
+        let best = model.expected(start.point).1;
+        for &j in start.bins {
+            frozen[j] = Some(best[j]);
+        }
+        held = Some(model.with_bb_frozen(frozen));
+    }
+    let held = held.as_ref().unwrap_or(model);
+    let mut scratch = NllScratch::for_model(held);
+    let at_minimum = held.nll_with_scratch(start.point, &mut scratch);
+    if !at_minimum.is_finite() {
+        return (DMatrix::from_element(n, n, f64::NAN), 1, Vec::new());
+    }
+    let yields_of = |scratch: &NllScratch, j: usize| {
+        let (expected, mc_error) = scratch.last_bin_yields();
+        (expected[j], mc_error[j])
+    };
+    let term = |&j: &usize| {
+        let (expected, mc_error) = yields_of(&scratch, j);
+        BinTerm {
+            expected,
+            mc_error,
+            observed: held.n_obs[j],
+            global: held.bb_gobs[j],
+            best: held.bb_frozen[j].unwrap_or_default(),
+        }
+    };
+    let terms: Vec<BinTerm> = start.bins.iter().map(term).collect();
+
+    let surface = ModelNll {
+        model: held,
+        point: start.point,
+        at_minimum,
+        parameters: start.parameters,
+    };
+    let bounds: Vec<(f64, f64)> = start.parameters.iter().map(|&k| model.bounds[k]).collect();
+    let mut variables = Variables::new(&surface, start.values, start.steps, &bounds);
+    let of_bins = (start.bins.iter().zip(&terms)).map(|(&j, term)| {
+        let (lo, hi) = model.bb_effective_bounds(j);
+        let at_best = term.nll(term.best);
+        let rise = |x: f64| term.nll(x) - at_best;
+        let bounds = (lo.min(term.best), hi.max(term.best));
+        Stencil::find(rise, term.best, BB_FIRST_STEP, bounds)
+    });
+    let bin_stencils: Vec<(Option<Stencil>, usize)> = of_bins.collect();
+    let mut kept_bins = Vec::new();
+    for (b, (stencil, _)) in bin_stencils.into_iter().enumerate() {
+        match stencil {
+            Some(stencil) => kept_bins.push((b, stencil)),
+            None => variables.removed.push(n + b),
+        }
+    }
+    if variables.kept.is_empty() {
+        let covariance = DMatrix::zeros(n, n);
+        return (covariance, variables.evaluations, variables.removed);
+    }
+
+    let singles = variables.first_differences(&surface, |(scratch, _)| {
+        let yields = kept_bins
             .iter()
-            .map(|&j| {
-                let (v, t, n, g, x0) = (
-                    base_nu[j],
-                    base_t[j],
-                    held.n_obs[j],
-                    held.bb_gobs[j],
-                    bb_best[j],
-                );
-                let l0 = bb_bin_nll(v, t, n, g, x0);
-                (v, t, n, g, x0, l0)
-            })
-            .collect()
-    } else {
-        Vec::new()
+            .map(|(b, _)| yields_of(scratch, start.bins[*b]));
+        yields.collect::<Vec<(f64, f64)>>()
+    });
+    let mixed_row = |(stencil, single): (&Stencil, &FirstDifferences<Vec<(f64, f64)>>)| {
+        let of_bin = |(at, (b, of_bin)): (usize, &(usize, Stencil))| {
+            let term = terms[*b];
+            let central = (term.expected, term.mc_error);
+            let yields = single
+                .kept
+                .each_ref()
+                .map(|kept| kept.as_ref().map_or(central, |y| y[at]));
+            if yields == [central; 3] {
+                return 0.0;
+            }
+            let slopes = yields.map(|y| term.with_yields(y).difference(of_bin, &of_bin.first));
+            let products = stencil.first.iter().zip(slopes);
+            products.fold(0.0, |sum, (coefficient, slope)| sum + coefficient * slope)
+        };
+        kept_bins
+            .iter()
+            .enumerate()
+            .map(of_bin)
+            .collect::<Vec<f64>>()
+    };
+    let rows = variables.stencils.par_iter().zip(&singles).map(mixed_row);
+    let rows: Vec<f64> = rows.flatten().collect();
+    let of_bins = (kept_bins.iter())
+        .map(|(b, stencil)| terms[*b].difference(stencil, &stencil.second))
+        .collect();
+    let hessian = BlockHessian {
+        fitted: variables.hessian(&surface, &singles, &|_, _| false),
+        bins: DVector::from_vec(of_bins),
+        mixed: DMatrix::from_row_iterator(variables.kept.len(), kept_bins.len(), rows),
     };
 
-    // 1. Stencils for fitted parameters (parallel, reusing thread-local NllScratch)
-    let found_f: Vec<(Option<Stencil>, usize)> = (0..n_fitted)
-        .into_par_iter()
-        .map_init(
-            || (NllScratch::for_model(held), p0.to_vec()),
-            |(scratch, p), pos| {
-                let mi = active_model[pos];
-                let x0 = active_values[pos];
-                let p_cell = std::cell::RefCell::new((scratch, p));
-                let delta = |v: f64| {
-                    let mut guard = p_cell.borrow_mut();
-                    let (ref mut scr, ref mut pv) = *guard;
-                    pv[mi] = v;
-                    let val = held.nll_with_scratch(pv, scr) - f0;
-                    pv[mi] = x0;
-                    val
-                };
-                build_stencil(&delta, x0, active_errors[pos], active_bounds[pos])
-            },
-        )
-        .collect();
-    let mut evaluations: usize = found_f.iter().map(|f| f.1).sum();
-
-    // 2. Stencils for BB-lite parameters (exact O(1) per-bin scalar NLL, respecting
-    //    `bb_effective_bounds`, which is unbounded under Combine's default `OPTIMIZE_BOUNDS=1`
-    //    and `[-7, 7]` when `bb_range = Some(7.0)` under `OPTIMIZE_BOUNDS=0`).
-    let found_b: Vec<(Option<Stencil>, usize)> = (0..n_bb)
-        .into_par_iter()
-        .map(|b| {
-            let j = bb_bins[b];
-            let (v0, t0, n_obs, g_obs, x0, l0) = bb_base[b];
-            let (lo, hi) = model.bb_effective_bounds(j);
-            let bound = (lo.min(x0), hi.max(x0));
-            let delta = |v: f64| bb_bin_nll(v0, t0, n_obs, g_obs, v) - l0;
-            build_stencil(&delta, x0, BB_FIRST_STEP, bound)
-        })
-        .collect();
-
-    let mut kept_f: Vec<usize> = Vec::with_capacity(n_fitted);
-    let mut stencils_f: Vec<Stencil> = Vec::with_capacity(n_fitted);
-    let mut removed: Vec<usize> = Vec::new();
-    for (pos, (st, _)) in found_f.into_iter().enumerate() {
-        match st {
-            Some(st) => {
-                kept_f.push(pos);
-                stencils_f.push(st);
-            }
-            None => removed.push(pos),
-        }
+    if let Some(inverse) = hessian.inverse_of_fitted() {
+        let covariance = variables.unscaled(&inverse, n);
+        return (covariance, variables.evaluations, variables.removed);
     }
-    let mut kept_b: Vec<usize> = Vec::with_capacity(n_bb);
-    let mut stencils_b: Vec<Stencil> = Vec::with_capacity(n_bb);
-    for (b, (st, _)) in found_b.into_iter().enumerate() {
-        match st {
-            Some(st) => {
-                kept_b.push(b);
-                stencils_b.push(st);
-            }
-            None => removed.push(n_fitted + b),
-        }
+    for (b, stencil) in kept_bins {
+        variables.kept.push(n + b);
+        variables.stencils.push(stencil);
     }
-    let mf = kept_f.len();
-    let mb = kept_b.len();
-    if mf == 0 {
-        return (DMatrix::zeros(n_fitted, n_fitted), evaluations, removed);
-    }
+    let covariance =
+        differences::prune_and_invert(&hessian.dense(), &mut variables, n, start.protected);
+    (covariance, variables.evaluations, variables.removed)
+}
 
-    // 3. Fitted single-parameter values, capturing `(nu_b, t_b)` for every kept BB bin at each
-    //    non-zero fitted stencil point (zero extra forward passes for the fitted-BB block).
-    type FittedSingleSample = ([f64; 3], [Vec<(f64, f64)>; 3]);
-    let singles_and_vt: Vec<FittedSingleSample> = (0..mf)
-        .into_par_iter()
-        .map_init(
-            || (NllScratch::for_model(held), p0.to_vec()),
-            |(scratch, p), a| {
-                let pos = kept_f[a];
-                let mi = active_model[pos];
-                let x0 = active_values[pos];
-                let st = &stencils_f[a];
-                let mut out = [0.0; 3];
-                let mut vt: [Vec<(f64, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-                for k in 0..3 {
-                    let pt = st.points[k];
-                    if pt != 0.0 {
-                        p[mi] = x0 + pt * st.scale;
-                        out[k] = held.nll_with_scratch(p, scratch) - f0;
-                        p[mi] = x0;
-                        if mb > 0 {
-                            let (nu, t) = scratch.last_bin_yields();
-                            vt[k] = kept_b
-                                .iter()
-                                .map(|&b| {
-                                    let j = bb_bins[b];
-                                    (nu[j], t[j])
-                                })
-                                .collect();
-                        }
-                    }
-                }
-                (out, vt)
-            },
-        )
-        .collect();
-    evaluations += 2 * mf;
-
-    // 4. Diagonal of the BB block (exact single-bin differences)
-    let diag_b: Vec<f64> = (0..mb)
-        .into_par_iter()
-        .map(|b| {
-            let (v0, t0, n_obs, g_obs, x0, l0) = bb_base[kept_b[b]];
-            let st = &stencils_b[b];
-            let mut d = 0.0;
-            for l in 0..3 {
-                let pt = st.points[l];
-                if pt != 0.0 {
-                    let f = bb_bin_nll(v0, t0, n_obs, g_obs, x0 + pt * st.scale) - l0;
-                    d += st.d2[l] * f;
-                }
-            }
-            d
-        })
-        .collect();
-
-    // 5. Fitted-fitted block `A` (`mf x mf`)
-    let ff_pairs: Vec<(usize, usize)> = (0..mf)
-        .flat_map(|a| (a + 1..mf).map(move |b| (a, b)))
-        .collect();
-    evaluations += 4 * ff_pairs.len();
-    let ff_off: Vec<f64> = ff_pairs
-        .par_iter()
-        .map_init(
-            || (NllScratch::for_model(held), p0.to_vec()),
-            |(scratch, p), &(a, b)| {
-                let (pos_a, pos_b) = (kept_f[a], kept_f[b]);
-                let (mi_a, mi_b) = (active_model[pos_a], active_model[pos_b]);
-                let (xa0, xb0) = (active_values[pos_a], active_values[pos_b]);
-                let (sa, sb) = (&stencils_f[a], &stencils_f[b]);
-                let mut h = 0.0;
-                for k in 0..3 {
-                    let pa = sa.points[k];
-                    for l in 0..3 {
-                        let pb = sb.points[l];
-                        let f = match (pa == 0.0, pb == 0.0) {
-                            (true, true) => 0.0,
-                            (false, true) => singles_and_vt[a].0[k],
-                            (true, false) => singles_and_vt[b].0[l],
-                            (false, false) => {
-                                p[mi_a] = xa0 + pa * sa.scale;
-                                p[mi_b] = xb0 + pb * sb.scale;
-                                let val = held.nll_with_scratch(p, scratch) - f0;
-                                p[mi_a] = xa0;
-                                p[mi_b] = xb0;
-                                val
-                            }
-                        };
-                        h += sa.d1[k] * sb.d1[l] * f;
-                    }
-                }
-                h
-            },
-        )
-        .collect();
-    let mut a_mat = DMatrix::zeros(mf, mf);
-    for a in 0..mf {
-        a_mat[(a, a)] = (0..3)
-            .map(|k| stencils_f[a].d2[k] * singles_and_vt[a].0[k])
-            .sum::<f64>();
-    }
-    for (&(a, b), v) in ff_pairs.iter().zip(ff_off) {
-        a_mat[(a, b)] = v;
-        a_mat[(b, a)] = v;
-    }
-
-    // 6. Fitted-BB off-diagonal block `B` (`mf x mb`), exact via single-bin differences
-    let b_rows: Vec<Vec<f64>> = if mb == 0 {
-        Vec::new()
-    } else {
-        (0..mf)
-            .into_par_iter()
-            .map(|a| {
-                let sa = &stencils_f[a];
-                let vt_a = &singles_and_vt[a].1;
-                let mut row = vec![0.0; mb];
-                for b in 0..mb {
-                    let (v0, t0, n_obs, g_obs, x0, _l0) = bb_base[kept_b[b]];
-                    let changed = (0..3).any(|k| sa.points[k] != 0.0 && vt_a[k][b] != (v0, t0));
-                    if !changed {
-                        continue;
-                    }
-                    let sb = &stencils_b[b];
-                    let mut h_ab = 0.0;
-                    for (k, vt_k) in vt_a.iter().enumerate() {
-                        let pa = sa.points[k];
-                        let (vk, tk) = if pa == 0.0 { (v0, t0) } else { vt_k[b] };
-                        let l_k0 = bb_bin_nll(vk, tk, n_obs, g_obs, x0);
-                        let mut inner = 0.0;
-                        for l in 0..3 {
-                            let pb = sb.points[l];
-                            if pb != 0.0 {
-                                let f = bb_bin_nll(vk, tk, n_obs, g_obs, x0 + pb * sb.scale) - l_k0;
-                                inner += sb.d1[l] * f;
-                            }
-                        }
-                        h_ab += sa.d1[k] * inner;
-                    }
-                    row[b] = h_ab;
-                }
-                row
-            })
-            .collect()
-    };
-
-    // 7. Provably-exact block-Schur fast path when `mb > 0`:
-    //    H = L diag(S, D) L^T with L^-1 = [[I, -B D^-1], [0, I]] implies
-    //    lambda_min(H) >= min(lambda_min(S), min(D)) / (1 + ||B D^-1||_F)^2.
-    //    When this lower bound exceeds 1e-12 * max(||H||_F, 1), H is strictly positive definite
-    //    with zero eigenvalue removals and the fitted block of H^-1 is identically S^-1.
-    if mb > 0 {
-        let all_finite = a_mat.iter().all(|v| v.is_finite())
-            && diag_b.iter().all(|v| v.is_finite() && *v > 0.0)
-            && b_rows.iter().all(|r| r.iter().all(|v| v.is_finite()));
-        if all_finite {
-            let mut schur = a_mat.clone();
-            let mut bd_inv_norm2 = 0.0_f64;
-            let mut b_norm2 = 0.0_f64;
-            for b in 0..mb {
-                let inv_d = 1.0 / diag_b[b];
-                for r in 0..mf {
-                    let br = b_rows[r][b];
-                    if br == 0.0 {
-                        continue;
-                    }
-                    b_norm2 += br * br;
-                    let br_d = br * inv_d;
-                    bd_inv_norm2 += br_d * br_d;
-                    for c in r..mf {
-                        let bc = b_rows[c][b];
-                        if bc != 0.0 {
-                            let delta = br_d * bc;
-                            schur[(r, c)] -= delta;
-                            if c != r {
-                                schur[(c, r)] -= delta;
-                            }
-                        }
-                    }
-                }
-            }
-            let d_min = diag_b.iter().copied().fold(f64::INFINITY, f64::min);
-            let a_norm2: f64 = a_mat.iter().map(|v| v * v).sum();
-            let d_norm2: f64 = diag_b.iter().map(|v| v * v).sum();
-            let h_frob = (a_norm2 + 2.0 * b_norm2 + d_norm2).sqrt();
-            let eig_s = schur.clone().symmetric_eigen();
-            let s_min = eig_s
-                .eigenvalues
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min);
-            let denom = (1.0 + bd_inv_norm2.sqrt()).powi(2);
-            let ev_lower_bound = s_min.min(d_min) / denom;
-            if s_min.is_finite() && ev_lower_bound > 1e-12 * h_frob.max(1.0) {
-                if let Some(inv_s) = schur.try_inverse() {
-                    let mut cov = DMatrix::zeros(n_fitted, n_fitted);
-                    for r in 0..mf {
-                        for c in 0..mf {
-                            cov[(kept_f[r], kept_f[c])] =
-                                inv_s[(r, c)] * stencils_f[r].scale * stencils_f[c].scale;
-                        }
-                    }
-                    return (cov, evaluations, removed);
-                }
-            }
-        }
-    }
-
-    // Exact dense fallback (always used when `mb == 0`, or when `H` has non-finite entries,
-    // a non-positive BB diagonal, or a negative / near-singular eigenvalue needing Combine's
-    // 20-step eigenvector pruning).
-    let m = mf + mb;
-    let mut h = DMatrix::zeros(m, m);
-    for r in 0..mf {
-        for c in 0..mf {
-            h[(r, c)] = a_mat[(r, c)];
-        }
-        for b in 0..mb {
-            let v = b_rows[r][b];
-            h[(r, mf + b)] = v;
-            h[(mf + b, r)] = v;
-        }
-    }
-    for b in 0..mb {
-        h[(mf + b, mf + b)] = diag_b[b];
-    }
-    let mut kept_all = Vec::with_capacity(m);
-    kept_all.extend_from_slice(&kept_f);
-    kept_all.extend(kept_b.iter().map(|&b| n_fitted + b));
-    let mut stencils_all = Vec::with_capacity(m);
-    stencils_all.extend_from_slice(&stencils_f);
-    stencils_all.extend_from_slice(&stencils_b);
-    let cov = prune_and_invert(
-        &h,
-        &kept_all,
-        &stencils_all,
-        n_fitted,
-        protected,
-        &mut removed,
-    );
-    (cov, evaluations, removed)
+/// Replace a fit's covariance and errors by Combine's `--robustHesse` ones and return the
+/// complete serializable [`RobustHesseResult`] (`--robustHesseSave`, `INF-17`).
+pub fn apply_and_capture(
+    model: &Model,
+    result: &mut FitResult,
+    log: &dyn Fn(&str),
+) -> Result<RobustHesseResult, String> {
+    let (evaluations, removed) = apply_inner(model, result, log);
+    RobustHesseResult::from_parts(
+        result.names.clone(),
+        result.values.clone(),
+        &result.covariance,
+        evaluations,
+        removed,
+    )
 }
 
 /// Replace a fit's covariance and errors by Combine's `--robustHesse` ones: those of the parameters it floated,
 /// from the Hessian over them and the bins' Barlow-Beeston-lite parameters (the module's documentation says why).
-pub fn apply(
-    model: &crate::model::Model,
-    result: &mut crate::fit::FitResult,
-    log: &dyn Fn(&str),
-) -> usize {
+pub fn apply(model: &Model, result: &mut FitResult, log: &dyn Fn(&str)) -> usize {
     apply_inner(model, result, log).0
 }
 
-fn apply_inner(
-    model: &crate::model::Model,
-    result: &mut crate::fit::FitResult,
-    log: &dyn Fn(&str),
-) -> (usize, Vec<String>) {
+/// The number of evaluations and the names of the parameters removed.
+fn apply_inner(model: &Model, result: &mut FitResult, log: &dyn Fn(&str)) -> (usize, Vec<String>) {
+    let n = result.names.len();
+    let parameters: Option<Vec<usize>> = result.names.iter().map(|n| model.index(n)).collect();
     // (a fit that floated nothing has no Hessian: the background-only fit of a card without a nuisance)
-    if result.names.is_empty() {
-        return (0, Vec::new());
-    }
-    let Some(free): Option<Vec<usize>> = result.names.iter().map(|n| model.index(n)).collect()
-    else {
+    let Some(parameters) = parameters.filter(|_| n > 0) else {
         return (0, Vec::new());
     };
-    let bounds: Vec<(f64, f64)> = free.iter().map(|&i| model.bounds[i]).collect();
+    let is_poi = |i: usize| model.pois.contains(&parameters[i]) || result.names[i] == model.poi;
     // EXT-26: exclude non-POI parameters held at an active bound (matching fit()'s free-block
     // inverse and Combine Hesse on bound-held correlated nuisances like B1/B1b, while preserving
     // Combine's `--robustHesse 1` one-sided POI error when a POI itself sits on its bound).
-    let active_idx: Vec<usize> = (0..result.names.len())
-        .filter(|&k| {
-            let name = &result.names[k];
-            let model_idx = free[k];
-            let is_poi = model.pois.contains(&model_idx) || name == &model.poi;
-            is_poi || !result.at_bound.contains(name)
-        })
-        .collect();
-    let mut removed_names: Vec<String> = (0..result.names.len())
-        .filter(|k| !active_idx.contains(k))
-        .map(|k| result.names[k].clone())
-        .collect();
-    let held_removed = removed_names.len();
-    if active_idx.is_empty() {
-        result.covariance = DMatrix::zeros(result.names.len(), result.names.len());
-        result.errors = vec![0.0; result.names.len()];
+    let (active, on_bound): (Vec<usize>, Vec<usize>) =
+        (0..n).partition(|&i| is_poi(i) || !result.at_bound.contains(&result.names[i]));
+    let mut removed: Vec<String> = on_bound.iter().map(|&i| result.names[i].clone()).collect();
+    if active.is_empty() {
+        result.covariance = DMatrix::zeros(n, n);
+        result.errors = vec![0.0; n];
         log(&format!(
-            "  robust Hessian: 0 NLL evaluations, {held_removed} parameters removed"
+            "  robust Hessian: 0 NLL evaluations, {} parameters removed",
+            removed.len()
         ));
-        return (0, removed_names);
+        return (0, removed);
     }
-    let active_model: Vec<usize> = active_idx.iter().map(|&k| free[k]).collect();
-    let active_values: Vec<f64> = active_idx.iter().map(|&k| result.values[k]).collect();
-    let diag_fallback = active_idx
-        .iter()
-        .any(|&k| !(result.errors[k] > 0.0 && result.errors[k].is_finite()))
-        .then(|| crate::krylov::hessian_diag(model, &result.point));
-    let active_errors: Vec<f64> = active_idx
-        .iter()
-        .map(|&k| {
-            let e = result.errors[k];
-            if e > 0.0 && e.is_finite() {
-                e
-            } else if let Some(ref d) = diag_fallback {
-                let dk = d[free[k]];
-                if dk > 0.0 && dk.is_finite() {
-                    1.0 / dk.sqrt()
-                } else {
-                    1e-3
-                }
-            } else {
-                1e-3
-            }
-        })
-        .collect();
-    let active_bounds: Vec<(f64, f64)> = active_idx.iter().map(|&k| bounds[k]).collect();
-    let protected: Vec<usize> = active_idx
-        .iter()
-        .enumerate()
-        .filter_map(|(pos, &k)| {
-            let model_idx = free[k];
-            let is_poi = model.pois.contains(&model_idx) || result.names[k] == model.poi;
-            is_poi.then_some(pos)
-        })
-        .collect();
+
     // The bins' Barlow-Beeston-lite parameters, after the fitted ones: each at the value that is best at the
     // minimum, stepped like any other parameter with everything else held. (The multiplicative Gamma model is not
     // Combine's and keeps its parameters profiled.)
-    let n_fitted = active_idx.len();
-    let bb_bins: Vec<usize> = if model.mc_stat_model == crate::model::McStatModel::GaussianBbLite {
-        (0..model.bb.len())
-            .filter(|&j| model.bb[j] && model.bb_frozen[j].is_none() && !model.channel_mask[j])
-            .collect()
+    let is_active_bin =
+        |&j: &usize| model.bb[j] && model.bb_frozen[j].is_none() && !model.channel_mask[j];
+    let bins: Vec<usize> = if model.mc_stat_model == McStatModel::GaussianBbLite {
+        (0..model.bb.len()).filter(is_active_bin).collect()
     } else {
         Vec::new()
     };
-    let mut p0 = result.point.clone();
-    for (k, &i) in active_model.iter().enumerate() {
-        p0[i] = active_values[k];
+    let of_active: Vec<usize> = active.iter().map(|&i| parameters[i]).collect();
+    let values: Vec<f64> = active.iter().map(|&i| result.values[i]).collect();
+    let mut point = result.point.clone();
+    for (&k, value) in of_active.iter().zip(&values) {
+        point[k] = *value;
     }
-    let (active_cov, evaluations, removed) = apply_model_hessian(
+    let positive = |v: f64| Some(v).filter(|v| v.is_finite() && *v > 0.0);
+    let has_errors = active.iter().all(|&i| positive(result.errors[i]).is_some());
+    let curvature = if has_errors {
+        Vec::new()
+    } else {
+        crate::krylov::hessian_diag(model, &result.point)
+    };
+    let step = |&i: &usize| {
+        let from_curvature = || Some(1.0 / positive(curvature[parameters[i]])?.sqrt());
+        positive(result.errors[i])
+            .or_else(from_curvature)
+            .unwrap_or(1e-3)
+    };
+    let (covariance, evaluations, positions) = model_covariance(
         model,
-        &p0,
-        &active_model,
-        &active_values,
-        &active_errors,
-        &active_bounds,
-        &protected,
-        &bb_bins,
+        &Start {
+            point: &point,
+            parameters: &of_active,
+            values: &values,
+            steps: &active.iter().map(step).collect::<Vec<f64>>(),
+            protected: &(0..active.len())
+                .filter(|&at| is_poi(active[at]))
+                .collect::<Vec<usize>>(),
+            bins: &bins,
+        },
     );
-    for pos in removed {
-        if let Some(&orig) = active_idx.get(pos) {
-            removed_names.push(result.names[orig].clone());
-        } else if let Some(&j) = bb_bins.get(pos - n_fitted) {
-            removed_names.push(model.bb_names[j].clone());
-        }
-    }
-    if !bb_bins.is_empty() {
+    let name = |at: usize| match active.get(at) {
+        Some(&i) => result.names[i].clone(),
+        None => model.bb_names[bins[at - active.len()]].clone(),
+    };
+    removed.extend(positions.into_iter().map(name));
+    if !bins.is_empty() {
         log(&format!(
-            "  robust Hessian: over {n_fitted} fitted parameters and the {} bins' MC-statistics parameters, as Combine's",
-            bb_bins.len()
+            "  robust Hessian: over {} fitted parameters and the {} bins' MC-statistics parameters, as Combine's",
+            active.len(),
+            bins.len()
         ));
     }
-    let mut full_cov = DMatrix::zeros(result.names.len(), result.names.len());
-    for (ra, &ia) in active_idx.iter().enumerate() {
-        for (rb, &ib) in active_idx.iter().enumerate() {
-            full_cov[(ia, ib)] = active_cov[(ra, rb)];
+    log(&format!(
+        "  robust Hessian: {evaluations} NLL evaluations, {} parameters removed",
+        removed.len()
+    ));
+    let mut full = DMatrix::zeros(n, n);
+    for (r, &i) in active.iter().enumerate() {
+        for (c, &k) in active.iter().enumerate() {
+            full[(i, k)] = covariance[(r, c)];
         }
     }
-    let full_errors: Vec<f64> = (0..result.names.len())
-        .map(|i| variance_to_error(full_cov[(i, i)]))
-        .collect();
-    log(&format!(
-        "  robust Hessian: {} NLL evaluations, {} parameters removed",
-        evaluations,
-        removed_names.len()
-    ));
-    result.covariance = full_cov;
-    result.errors = full_errors;
-    (evaluations, removed_names)
+    result.errors = errors_of(&full);
+    result.covariance = full;
+    (evaluations, removed)
 }

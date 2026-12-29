@@ -57,7 +57,7 @@ pub use yields::{
     ToyPrediction, ToyPredictions, Yield, Yields,
 };
 
-fn check_count(n: f64) -> Result<(), String> {
+pub(crate) fn check_count(n: f64) -> Result<(), String> {
     if n.is_finite() && n >= 0.0 {
         Ok(())
     } else {
@@ -67,23 +67,29 @@ fn check_count(n: f64) -> Result<(), String> {
     }
 }
 
+/// Above this count the interval is taken from its limit for large counts, sqrt(n) and sqrt(n) + 1, which is good to
+/// 1e-5 there. The time of the exact one grows with sqrt(n).
+pub(crate) const LARGE_COUNT: f64 = 1e10;
+
 /// Checked 68% Poisson (Garwood) interval of a count: `(lower_error, upper_error)`.
 ///
 /// Returns an error when `n` is negative or non-finite (`INF-02`).
 pub fn try_garwood(n: f64) -> Result<(f64, f64), String> {
     check_count(n)?;
-    let lo = if n > 0.0 {
-        let dof = 2.0 * n;
+    if n > LARGE_COUNT {
+        return Ok((n.sqrt(), n.sqrt() + 1.0));
+    }
+    let quantile = |dof: f64, side: &str, p: f64| {
         let chi2 = ChiSquared::new(dof)
-            .map_err(|e| format!("garwood: invalid lower chi-squared dof {dof}: {e}"))?;
-        n - chi2.inverse_cdf(0.158655) / 2.0
+            .map_err(|e| format!("garwood: invalid {side} chi-squared dof {dof}: {e}"))?;
+        Ok::<f64, String>(chi2.inverse_cdf(p) / 2.0)
+    };
+    let lo = if n > 0.0 {
+        n - quantile(2.0 * n, "lower", 0.158655)?
     } else {
         0.0
     };
-    let dof_hi = 2.0 * n + 2.0;
-    let chi2_hi = ChiSquared::new(dof_hi)
-        .map_err(|e| format!("garwood: invalid upper chi-squared dof {dof_hi}: {e}"))?;
-    let hi = chi2_hi.inverse_cdf(0.841345) / 2.0 - n;
+    let hi = quantile(2.0 * n + 2.0, "upper", 0.841345)? - n;
     Ok((lo, hi))
 }
 
@@ -701,7 +707,7 @@ pub fn fit_diagnostics_profiled(
     )?;
 
     let background_only = background_only_fixed(model);
-    let mut result_b = background_only_fit(model, &background_only, log)?;
+    let mut result_b = background_only_fit(model, &background_only, "background-only fit", log)?;
     if base.robust_hesse {
         crate::robust_hesse::apply(model, &mut result_b, log);
     }
@@ -710,6 +716,11 @@ pub fn fit_diagnostics_profiled(
     let stage_s = if base.skip_sb {
         None
     } else {
+        log(if base.init_from_bonly {
+            "signal-plus-background fit (r free, >= 0, initialized from B-only):"
+        } else {
+            "signal-plus-background fit (r free, >= 0):"
+        });
         let mut result = signal_fit(model, &point_b, base.init_from_bonly, log)?;
         if base.robust_hesse {
             crate::robust_hesse::apply(model, &mut result, log);
@@ -820,10 +831,11 @@ pub fn fit_diagnostics_profiled(
     })
 }
 
-/// The fit with every POI held at 0.
-fn background_only_fit(
+/// The fit with every POI held at 0, announced as `title`.
+pub(crate) fn background_only_fit(
     model: &Model,
     fixed: &[(String, f64)],
+    title: &str,
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
     let poi = &model.poi;
@@ -831,37 +843,36 @@ fn background_only_fit(
         let names: Vec<&str> = fixed.iter().map(|(name, _)| name.as_str()).collect();
         let names = names.join(", ");
         log(&format!(
-            "note: background-only fit fixes all POIs [{names}] = 0 (note: CMS Combine FitDiagnostics fixes only primary POI '{poi}')"
+            "note: {} fixes all POIs [{names}] = 0 (note: CMS Combine FitDiagnostics fixes only primary POI '{poi}')",
+            title.replace(':', "")
         ));
-        log(&format!("background-only fit (all POIs [{names}] = 0):"));
+        log(&format!("{title} (all POIs [{names}] = 0):"));
     } else {
-        log(&format!("background-only fit ({poi} = 0):"));
+        log(&format!("{title} ({poi} = 0):"));
     }
     Ok(fit(model, fixed, None, log)?)
 }
 
 /// The fit with the POIs free, from the usual start (with `init_from_bonly`, from the background-only fit `point_b`
 /// with the POIs at their initial values) and from `point_b` itself: the lower of the two.
-fn signal_fit(
+pub(crate) fn signal_fit(
     model: &Model,
     point_b: &[f64],
     init_from_bonly: bool,
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
-    let first = if init_from_bonly {
-        log("signal-plus-background fit (r free, >= 0, initialized from B-only):");
-        let mut start = point_b.to_vec();
+    let mut start = None;
+    if init_from_bonly {
+        let mut point = point_b.to_vec();
         for (poi, _) in background_only_fixed(model) {
             if let Some(k) = model.index(&poi) {
                 let (lo, hi) = model.bounds[k];
-                start[k] = model.initial[k].clamp(lo, hi);
+                point[k] = model.initial[k].clamp(lo, hi);
             }
         }
-        fit(model, &[], Some(&start), log)?
-    } else {
-        log("signal-plus-background fit (r free, >= 0):");
-        fit(model, &[], None, log)?
-    };
+        start = Some(point);
+    }
+    let first = fit(model, &[], start.as_deref(), log)?;
     let from_b = fit(model, &[], Some(point_b), &crate::quiet)?;
     Ok(if from_b.nll < first.nll {
         from_b

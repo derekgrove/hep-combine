@@ -37,6 +37,7 @@ pub mod diagnostics;
 pub mod differentiable;
 #[doc(hidden)]
 pub mod discrete;
+mod equilibrated;
 pub mod error;
 #[doc(hidden)]
 pub mod exotic_pdfs;
