@@ -8,28 +8,29 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+use serde_json::{json, Map as JsonMap, Value as JsonValue};
 
 use crate::workspace::graph::{
-    RooBinning, RooCatDef, RooDataHistDef, RooFuncDef, RooModelConfigDef, RooPdfDef, RooVarDef,
-    RooWorkspaceGraph,
+    RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef,
+    RooVarDef, RooWorkspaceGraph,
 };
 
 use super::read_nodes::{parse_hs3_axis_names, read_function, read_pdf};
-use super::schema::{
-    resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind, PdfKind, HS3_DIST_EXPONENTIAL,
-    HS3_VERSION,
-};
+use super::schema::{resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind, PdfKind, HS3_VERSION};
 use super::toml_io::{
     finalize_dataset, load_csv_dataset, load_root_tree_dataset, parse_decl_category,
     parse_delimiter, parse_fit_ranges_spec, parse_inline_cat_columns, parse_named_ranges_map,
 };
 use super::validate::validate_workspace;
+use super::write_nodes::{
+    is_written_with_model, put_fit_ranges, put_named_ranges, write_function, write_functions,
+    write_pdf, TableWriter,
+};
 use super::{
-    check_allowed_keys, empty_graph, json_f64, json_f64_vec, json_string_vec, kahan_sum,
-    opt_string, parse_bool, parse_f64_bound, parse_f64_list, parse_finite_f64, parse_row_matrix,
-    parse_string_list, parse_usize, push_unique, req_f64_field, req_nonempty_string,
-    validate_strictly_increasing, UNBOUNDED_MAX, UNBOUNDED_MIN,
+    check_allowed_keys, empty_graph, json_f64, kahan_sum, opt_string, parse_bool, parse_f64_bound,
+    parse_f64_list, parse_finite_f64, parse_row_matrix, parse_string_list, parse_usize,
+    push_unique, req_f64_field, req_nonempty_string, validate_strictly_increasing, UNBOUNDED_MAX,
+    UNBOUNDED_MIN,
 };
 
 // =============================================================================
@@ -1530,342 +1531,210 @@ fn unwrap_hs3_neg_exponential_helpers(graph: &mut RooWorkspaceGraph) {
 // =============================================================================
 
 fn build_hs3_json_value(graph: &RooWorkspaceGraph) -> Result<JsonValue, String> {
-    let mut root = JsonMap::new();
+    let mut root = new_object();
 
-    // 1. metadata
-    let mut meta = JsonMap::new();
-    meta.insert(
-        "hs3_version".to_string(),
-        JsonValue::String(HS3_VERSION.to_string()),
-    );
-    meta.insert("name".to_string(), JsonValue::String(graph.name.clone()));
+    let mut metadata = new_object();
+    metadata.put("hs3_version", HS3_VERSION);
+    metadata.put("name", graph.name.as_str());
     if !graph.title.is_empty() {
-        meta.insert("title".to_string(), JsonValue::String(graph.title.clone()));
+        metadata.put("title", graph.title.as_str());
     }
-    root.insert("metadata".to_string(), JsonValue::Object(meta));
+    root.put("metadata", metadata.into_map());
 
-    // 2. domains (all variable bounds & binnings)
+    // One domain with the bounds and binnings of all variables.
     let mut axes = Vec::with_capacity(graph.variables.len());
     for var in graph.variables.values() {
-        let mut ax = JsonMap::new();
-        ax.insert("name".to_string(), JsonValue::String(var.name.clone()));
-        ax.insert("min".to_string(), json_f64(var.min)?);
-        ax.insert("max".to_string(), json_f64(var.max)?);
-        match &var.bins {
-            Some(RooBinning::Uniform { nbins, lo, hi }) => {
-                ax.insert(
-                    "nbins".to_string(),
-                    JsonValue::Number(JsonNumber::from(*nbins)),
-                );
-                if (*lo - var.min).abs() > 0.0 {
-                    ax.insert("binning_min".to_string(), json_f64(*lo)?);
-                }
-                if (*hi - var.max).abs() > 0.0 {
-                    ax.insert("binning_max".to_string(), json_f64(*hi)?);
-                }
-            }
-            Some(RooBinning::Variable { edges }) => {
-                ax.insert("edges".to_string(), json_f64_vec(edges)?);
-            }
-            Some(RooBinning::Unsupported(cls)) => {
-                ax.insert(
-                    "unsupported_binning".to_string(),
-                    JsonValue::String(cls.clone()),
-                );
-            }
-            None => {}
-        }
-        let nr = graph.var_named_ranges(&var.name);
-        if !nr.is_empty() {
-            let mut rmap = JsonMap::new();
-            for (rname, (lo, hi)) in nr {
-                rmap.insert(rname, json_f64_vec(&[lo, hi])?);
-            }
-            ax.insert("ranges".to_string(), JsonValue::Object(rmap));
-        }
-        axes.push(JsonValue::Object(ax));
+        let mut axis = new_object();
+        axis.put("name", var.name.as_str());
+        put_bounds_and_binning(&mut axis, var)?;
+        put_named_ranges(&mut axis, var, graph)?;
+        axes.push(axis.into_value());
     }
-    let mut default_domain = JsonMap::new();
-    default_domain.insert(
-        "name".to_string(),
-        JsonValue::String("default_domain".to_string()),
-    );
-    default_domain.insert(
-        "type".to_string(),
-        JsonValue::String("product_domain".to_string()),
-    );
-    default_domain.insert("axes".to_string(), JsonValue::Array(axes));
-    root.insert(
-        "domains".to_string(),
-        JsonValue::Array(vec![JsonValue::Object(default_domain)]),
-    );
+    let mut domain = new_object();
+    domain.put("name", "default_domain");
+    domain.put("type", "product_domain");
+    domain.put("axes", axes);
+    root.put("domains", vec![domain.into_value()]);
 
-    // 3. parameter_points (live values + snapshots)
-    let mut param_points = Vec::new();
-    let mut live_params = Vec::with_capacity(graph.variables.len());
-    for var in graph.variables.values() {
-        live_params.push(export_hs3_var_param(var, false)?);
-    }
-    let mut default_pp = JsonMap::new();
-    default_pp.insert(
-        "name".to_string(),
-        JsonValue::String("default_values".to_string()),
+    // The current values, then the snapshots.
+    let mut current = new_object();
+    current.put("name", "default_values");
+    current.put(
+        "parameters",
+        write_parameters(graph.variables.values(), false)?,
     );
-    default_pp.insert("parameters".to_string(), JsonValue::Array(live_params));
-    param_points.push(JsonValue::Object(default_pp));
-
-    for (snap_name, snap_vars) in &graph.snapshots {
-        let mut sp = Vec::with_capacity(snap_vars.len());
-        for var in snap_vars {
-            sp.push(export_hs3_var_param(var, true)?);
-        }
-        let mut pp = JsonMap::new();
-        pp.insert("name".to_string(), JsonValue::String(snap_name.clone()));
-        pp.insert("is_snapshot".to_string(), JsonValue::Bool(true));
-        pp.insert("parameters".to_string(), JsonValue::Array(sp));
-        param_points.push(JsonValue::Object(pp));
+    let mut parameter_points = vec![current.into_value()];
+    for (name, vars) in &graph.snapshots {
+        let mut snapshot = new_object();
+        snapshot.put("name", name.as_str());
+        snapshot.put("is_snapshot", true);
+        snapshot.put("parameters", write_parameters(vars, true)?);
+        parameter_points.push(snapshot.into_value());
     }
-    root.insert(
-        "parameter_points".to_string(),
-        JsonValue::Array(param_points),
-    );
+    root.put("parameter_points", parameter_points);
 
-    // 4. functions (also emit any formula present in graph.formulas but missing from graph.functions)
-    let mut funcs = Vec::new();
-    let mut used_func_names: HashSet<String> = graph.variables.keys().cloned().collect();
-    for (fname, fdef) in &graph.functions {
-        used_func_names.insert(fname.clone());
-        funcs.push(export_hs3_function(fname, fdef)?);
-    }
-    for (fname, form) in &graph.formulas {
-        if !graph.functions.contains_key(fname) {
-            used_func_names.insert(fname.clone());
-            let fdef = RooFuncDef::Formula {
-                expression: form.expression.clone(),
-                dependents: form.dependents.clone(),
-            };
-            funcs.push(export_hs3_function(fname, &fdef)?);
-        }
-    }
-
-    // 5. distributions (PDFs)
+    let mut functions = write_functions(graph, Dialect::Hs3)?;
+    let mut distributions = Vec::with_capacity(graph.pdfs.len());
     // PAR-02: HS3 `exponential_dist` is `exp(-c * x)`. For `Exponential { negate: false }`
     // (`exp(+lambda * x)`), emit a standard HS3 `generic_function` `-@0` so exported JSON
     // has the exact right sign in both external HS3 consumers and round-trip imports.
-    let mut dists = Vec::with_capacity(graph.pdfs.len());
-    for (pname, pdef) in &graph.pdfs {
-        if let RooPdfDef::Exponential {
+    let mut negation_names: HashSet<String> = HashSet::new();
+    for (name, pdf) in &graph.pdfs {
+        let RooPdfDef::Exponential {
             x,
             lambda,
             negate: false,
-        } = pdef
+        } = pdf
+        else {
+            distributions.push(write_pdf(name, pdf, Dialect::Hs3)?);
+            continue;
+        };
+        let mut negated = format!("__hs3_neg_{name}");
+        let mut suffix = 1usize;
+        while graph.variables.contains_key(&negated)
+            || graph.functions.contains_key(&negated)
+            || graph.formulas.contains_key(&negated)
+            || graph.pdfs.contains_key(&negated)
+            || negation_names.contains(&negated)
         {
-            let mut neg_name = format!("__hs3_neg_{pname}");
-            let mut suffix = 1usize;
-            while used_func_names.contains(&neg_name) || graph.pdfs.contains_key(&neg_name) {
-                neg_name = format!("__hs3_neg_{pname}_{suffix}");
-                suffix += 1;
-            }
-            used_func_names.insert(neg_name.clone());
-            let neg_def = RooFuncDef::Formula {
-                expression: "-@0".to_string(),
-                dependents: vec![lambda.clone()],
-            };
-            funcs.push(export_hs3_function(&neg_name, &neg_def)?);
-
-            let mut o = JsonMap::new();
-            o.insert("name".to_string(), JsonValue::String(pname.clone()));
-            o.insert(
-                "type".to_string(),
-                JsonValue::String(HS3_DIST_EXPONENTIAL.to_string()),
-            );
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("c".to_string(), JsonValue::String(neg_name));
-            dists.push(JsonValue::Object(o));
-        } else {
-            dists.push(export_hs3_pdf(pname, pdef)?);
+            negated = format!("__hs3_neg_{name}_{suffix}");
+            suffix += 1;
         }
+        let negation = RooFuncDef::Formula {
+            expression: "-@0".to_string(),
+            dependents: vec![lambda.clone()],
+        };
+        functions.push(write_function(&negated, &negation, Dialect::Hs3)?);
+        let pdf = RooPdfDef::Exponential {
+            x: x.clone(),
+            lambda: negated.clone(),
+            negate: true,
+        };
+        distributions.push(write_pdf(name, &pdf, Dialect::Hs3)?);
+        negation_names.insert(negated);
     }
-    root.insert("functions".to_string(), JsonValue::Array(funcs));
-    root.insert("distributions".to_string(), JsonValue::Array(dists));
+    root.put("functions", functions);
+    root.put("distributions", distributions);
 
-    // 6. data (unbinned RooDataSets + binned RooDataHists)
-    let mut data_items = Vec::with_capacity(graph.datasets.len() + graph.data_hists.len());
+    let mut data = Vec::with_capacity(graph.datasets.len() + graph.data_hists.len());
     for ds in graph.datasets.values() {
-        data_items.push(export_hs3_dataset(ds, graph)?);
+        data.push(export_hs3_dataset(ds, graph)?);
     }
     for dh in graph.data_hists.values() {
-        data_items.push(export_hs3_data_hist(dh)?);
+        data.push(export_hs3_data_hist(dh)?);
     }
-    root.insert("data".to_string(), JsonValue::Array(data_items));
+    root.put("data", data);
 
-    // 7. likelihoods & analyses (ModelConfigs)
-    let fit_range_names = graph.fit_range_names();
-    let fit_ranges = graph.fit_ranges();
     let mut likelihoods = Vec::with_capacity(graph.model_configs.len());
     let mut analyses = Vec::with_capacity(graph.model_configs.len());
-    for (mc_idx, mc) in graph.model_configs.iter().enumerate() {
-        let lh_name = format!("{}_likelihood", mc.name);
-        let mut lh = JsonMap::new();
-        lh.insert("name".to_string(), JsonValue::String(lh_name.clone()));
-        let dists_vec: Vec<JsonValue> = mc
-            .pdf
-            .iter()
-            .map(|p| JsonValue::String(p.clone()))
-            .collect();
-        lh.insert("distributions".to_string(), JsonValue::Array(dists_vec));
-        let data_key = format!("{}_data", mc.name);
-        let data_vec: Vec<JsonValue> = graph
-            .named_sets
-            .get(&data_key)
-            .map(|list| list.iter().map(|d| JsonValue::String(d.clone())).collect())
-            .unwrap_or_default();
-        lh.insert("data".to_string(), JsonValue::Array(data_vec));
-        likelihoods.push(JsonValue::Object(lh));
+    for (i, mc) in graph.model_configs.iter().enumerate() {
+        let likelihood_name = format!("{}_likelihood", mc.name);
+        let data = graph.named_sets.get(&format!("{}_data", mc.name));
+        likelihoods.push(json!({
+            "name": likelihood_name,
+            "distributions": mc.pdf.as_slice(),
+            "data": data.map(Vec::as_slice).unwrap_or_default(),
+        }));
 
-        let mut an = JsonMap::new();
-        an.insert("name".to_string(), JsonValue::String(mc.name.clone()));
-        an.insert("likelihood".to_string(), JsonValue::String(lh_name));
-        an.insert(
-            "domains".to_string(),
-            JsonValue::Array(vec![JsonValue::String("default_domain".to_string())]),
-        );
-        an.insert(
-            "init".to_string(),
-            JsonValue::String("default_values".to_string()),
-        );
-        an.insert(
-            "parameters_of_interest".to_string(),
-            json_string_vec(&mc.pois),
-        );
-        an.insert("observables".to_string(), json_string_vec(&mc.observables));
-        an.insert("nuisances".to_string(), json_string_vec(&mc.nuisances));
-        an.insert(
-            "global_observables".to_string(),
-            json_string_vec(&mc.global_observables),
-        );
-        if mc_idx == 0 {
-            if !fit_range_names.is_empty() {
-                an.insert("fit_ranges".to_string(), json_string_vec(&fit_range_names));
-            } else if !fit_ranges.is_empty() {
-                let mut arr = Vec::with_capacity(fit_ranges.len());
-                for &(lo, hi) in &fit_ranges {
-                    arr.push(json_f64_vec(&[lo, hi])?);
-                }
-                an.insert("fit_ranges".to_string(), JsonValue::Array(arr));
-            }
+        let mut analysis = new_object();
+        analysis.put("name", mc.name.as_str());
+        analysis.put("likelihood", likelihood_name);
+        analysis.put("domains", vec!["default_domain"]);
+        analysis.put("init", "default_values");
+        analysis.put("parameters_of_interest", mc.pois.as_slice());
+        analysis.put("observables", mc.observables.as_slice());
+        analysis.put("nuisances", mc.nuisances.as_slice());
+        analysis.put("global_observables", mc.global_observables.as_slice());
+        if i == 0 {
+            put_fit_ranges(&mut analysis, graph)?;
         }
-        analyses.push(JsonValue::Object(an));
+        analyses.push(analysis.into_value());
     }
-    root.insert("likelihoods".to_string(), JsonValue::Array(likelihoods));
-    root.insert("analyses".to_string(), JsonValue::Array(analyses));
+    root.put("likelihoods", likelihoods);
+    root.put("analyses", analyses);
 
-    // 8. misc (categories, named_sets, discrete_params for exact lossless round-trip)
-    let mut misc = JsonMap::new();
-    let mut cats = Vec::with_capacity(graph.categories.len());
-    for cat in graph.categories.values() {
-        cats.push(export_hs3_category(cat));
+    // What HS3 has no place for, so that a round trip loses nothing.
+    let mut misc = new_object();
+    if !graph.categories.is_empty() {
+        let categories: Vec<_> = graph.categories.values().map(export_hs3_category).collect();
+        misc.put("categories", categories);
     }
-    if !cats.is_empty() {
-        misc.insert("categories".to_string(), JsonValue::Array(cats));
-    }
-    if !graph.named_sets.is_empty() {
-        let mut ns = JsonMap::new();
-        let has_models = !graph.model_configs.is_empty();
-        for (k, v) in &graph.named_sets {
-            if k.starts_with(RooWorkspaceGraph::NAMED_RANGE_PREFIX) {
-                continue;
-            }
-            if has_models
-                && (k == RooWorkspaceGraph::FIT_RANGES_KEY
-                    || k == RooWorkspaceGraph::FIT_RANGE_NAMES_KEY)
-            {
-                continue;
-            }
-            ns.insert(k.clone(), json_string_vec(v));
-        }
-        if !ns.is_empty() {
-            misc.insert("named_sets".to_string(), JsonValue::Object(ns));
+    let mut named_sets = new_object();
+    for (key, members) in &graph.named_sets {
+        // Named ranges are written with their variable, and fit ranges with the first analysis.
+        if !key.starts_with(RooWorkspaceGraph::NAMED_RANGE_PREFIX)
+            && !is_written_with_model(key, graph)
+        {
+            named_sets.put(key, members.as_slice());
         }
     }
-    misc.insert(
-        "discrete_params".to_string(),
-        json_string_vec(&graph.discrete_params),
-    );
+    let named_sets = named_sets.into_map();
+    if !named_sets.is_empty() {
+        misc.put("named_sets", named_sets);
+    }
+    misc.put("discrete_params", graph.discrete_params.as_slice());
     if !graph.snapshot_categories.is_empty() {
-        let mut sc_map = JsonMap::new();
-        for (snap_name, snap_cats) in &graph.snapshot_categories {
-            let arr: Vec<JsonValue> = snap_cats.iter().map(export_hs3_category).collect();
-            sc_map.insert(snap_name.clone(), JsonValue::Array(arr));
+        let mut by_snapshot = new_object();
+        for (name, cats) in &graph.snapshot_categories {
+            let cats: Vec<_> = cats.iter().map(export_hs3_category).collect();
+            by_snapshot.put(name, cats);
         }
-        misc.insert("snapshot_categories".to_string(), JsonValue::Object(sc_map));
+        misc.put("snapshot_categories", by_snapshot.into_map());
     }
-    root.insert("misc".to_string(), JsonValue::Object(misc));
+    root.put("misc", misc.into_map());
+    Ok(root.into_value())
+}
 
-    Ok(JsonValue::Object(root))
+fn new_object() -> TableWriter {
+    TableWriter::new(Dialect::Hs3)
 }
 
 fn export_hs3_category(cat: &RooCatDef) -> JsonValue {
-    let mut cobj = JsonMap::new();
-    cobj.insert("name".to_string(), JsonValue::String(cat.name.clone()));
-    let states: Vec<JsonValue> = cat
-        .states
-        .iter()
-        .map(|(lbl, idx)| {
-            JsonValue::Array(vec![
-                JsonValue::String(lbl.clone()),
-                JsonValue::Number(JsonNumber::from(*idx)),
-            ])
-        })
-        .collect();
-    cobj.insert("states".to_string(), JsonValue::Array(states));
-    cobj.insert(
-        "index".to_string(),
-        JsonValue::Number(JsonNumber::from(cat.index)),
-    );
-    JsonValue::Object(cobj)
+    json!({"name": cat.name, "states": cat.states, "index": cat.index})
 }
 
-fn export_hs3_var_param(var: &RooVarDef, include_bounds: bool) -> Result<JsonValue, String> {
-    let mut p = JsonMap::new();
-    p.insert("name".to_string(), JsonValue::String(var.name.clone()));
-    if !var.title.is_empty() {
-        p.insert("title".to_string(), JsonValue::String(var.title.clone()));
-    }
-    p.insert("value".to_string(), json_f64(var.value)?);
-    p.insert("const".to_string(), JsonValue::Bool(var.constant));
-    if var.error > 0.0 {
-        p.insert("error".to_string(), json_f64(var.error)?);
-    }
-    if include_bounds {
-        p.insert("min".to_string(), json_f64(var.min)?);
-        p.insert("max".to_string(), json_f64(var.max)?);
-        match &var.bins {
-            Some(RooBinning::Uniform { nbins, lo, hi }) => {
-                p.insert(
-                    "nbins".to_string(),
-                    JsonValue::Number(JsonNumber::from(*nbins)),
-                );
-                if (*lo - var.min).abs() > 0.0 {
-                    p.insert("binning_min".to_string(), json_f64(*lo)?);
-                }
-                if (*hi - var.max).abs() > 0.0 {
-                    p.insert("binning_max".to_string(), json_f64(*hi)?);
-                }
+fn write_parameters<'v>(
+    vars: impl IntoIterator<Item = &'v RooVarDef>,
+    include_bounds: bool,
+) -> Result<Vec<JsonValue>, String> {
+    vars.into_iter()
+        .map(|var| {
+            let mut param = new_object();
+            param.put("name", var.name.as_str());
+            if !var.title.is_empty() {
+                param.put("title", var.title.as_str());
             }
-            Some(RooBinning::Variable { edges }) => {
-                p.insert("edges".to_string(), json_f64_vec(edges)?);
+            param.float("value", var.value)?;
+            param.put("const", var.constant);
+            if var.error > 0.0 {
+                param.float("error", var.error)?;
             }
-            Some(RooBinning::Unsupported(cls)) => {
-                p.insert(
-                    "unsupported_binning".to_string(),
-                    JsonValue::String(cls.clone()),
-                );
+            if include_bounds {
+                put_bounds_and_binning(&mut param, var)?;
             }
-            None => {}
+            Ok(param.into_value())
+        })
+        .collect()
+}
+
+fn put_bounds_and_binning(object: &mut TableWriter, var: &RooVarDef) -> Result<(), String> {
+    object.float("min", var.min)?;
+    object.float("max", var.max)?;
+    match &var.bins {
+        Some(RooBinning::Uniform { nbins, lo, hi }) => {
+            object.put("nbins", *nbins);
+            if (*lo - var.min).abs() > 0.0 {
+                object.float("binning_min", *lo)?;
+            }
+            if (*hi - var.max).abs() > 0.0 {
+                object.float("binning_max", *hi)?;
+            }
         }
+        Some(RooBinning::Variable { edges }) => object.floats("edges", edges)?,
+        Some(RooBinning::Unsupported(class)) => object.put("unsupported_binning", class.as_str()),
+        None => {}
     }
-    Ok(JsonValue::Object(p))
+    Ok(())
 }
 
 fn format_portable_expr_named(
@@ -1945,7 +1814,7 @@ fn format_portable_expr_named(
 /// Rewrite positional `@0`, `@1`, ... placeholders to named dependent identifiers (and `^` to
 /// `pow(a, b)` when present) for portable HS3 `v0.2` / `pyhs3` compatibility while preserving
 /// exact round-trip idempotency for formulas without `^`.
-fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String {
+pub(super) fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String {
     if expr.contains('^') {
         if let Ok(ast) = crate::formula::parse(expr) {
             if let Some(rendered) = format_portable_expr_named(&ast, dependents) {
@@ -1987,942 +1856,29 @@ fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String 
     out
 }
 
-#[deny(clippy::wildcard_enum_match_arm)]
-fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, String> {
-    let mut o = JsonMap::new();
-    o.insert("name".to_string(), JsonValue::String(name.to_string()));
-    o.insert(
-        "type".to_string(),
-        JsonValue::String(FuncKind::of_def(fdef).spec().hs3_type.to_string()),
-    );
-    match fdef {
-        RooFuncDef::Const(v) => {
-            o.insert("value".to_string(), json_f64(*v)?);
-        }
-        RooFuncDef::Formula {
-            expression,
-            dependents,
-        } => {
-            o.insert(
-                "expression".to_string(),
-                JsonValue::String(rewrite_positional_to_named_hs3(expression, dependents)),
-            );
-            o.insert("dependents".to_string(), json_string_vec(dependents));
-        }
-        RooFuncDef::Product(factors) => {
-            o.insert("factors".to_string(), json_string_vec(factors));
-        }
-        RooFuncDef::Addition(terms) => {
-            o.insert("summands".to_string(), json_string_vec(terms));
-        }
-        RooFuncDef::LinearVar { var, slope, offset } => {
-            o.insert("x".to_string(), JsonValue::String(var.clone()));
-            o.insert("slope".to_string(), JsonValue::String(slope.clone()));
-            o.insert("offset".to_string(), JsonValue::String(offset.clone()));
-        }
-        RooFuncDef::RecursiveFraction(items) => {
-            o.insert("coeffs".to_string(), json_string_vec(items));
-        }
-        RooFuncDef::ProcessNormalization {
-            nominal,
-            sym_log_kappas,
-            asym_log_kappas,
-            other_factors,
-        } => {
-            o.insert("nominal".to_string(), json_f64(*nominal)?);
-            let mut syms = Vec::with_capacity(sym_log_kappas.len());
-            for (p, lk) in sym_log_kappas {
-                syms.push(JsonValue::Array(vec![
-                    JsonValue::String(p.clone()),
-                    json_f64(*lk)?,
-                ]));
-            }
-            o.insert("sym_log_kappas".to_string(), JsonValue::Array(syms));
-            let mut asyms = Vec::with_capacity(asym_log_kappas.len());
-            for (p, lo, hi) in asym_log_kappas {
-                asyms.push(JsonValue::Array(vec![
-                    JsonValue::String(p.clone()),
-                    json_f64(*lo)?,
-                    json_f64(*hi)?,
-                ]));
-            }
-            o.insert("asym_log_kappas".to_string(), JsonValue::Array(asyms));
-            o.insert("other_factors".to_string(), json_string_vec(other_factors));
-        }
-        RooFuncDef::AsymPow {
-            kappa_low,
-            kappa_high,
-            theta,
-        } => {
-            o.insert(
-                "kappa_low".to_string(),
-                JsonValue::String(kappa_low.clone()),
-            );
-            o.insert(
-                "kappa_high".to_string(),
-                JsonValue::String(kappa_high.clone()),
-            );
-            o.insert("theta".to_string(), JsonValue::String(theta.clone()));
-        }
-        RooFuncDef::Spline1D {
-            x,
-            xs,
-            ys,
-            interp_type,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("xs".to_string(), json_f64_vec(xs)?);
-            o.insert("ys".to_string(), json_f64_vec(ys)?);
-            o.insert(
-                "interp_type".to_string(),
-                JsonValue::String(interp_type.clone()),
-            );
-        }
-        RooFuncDef::HistFunc {
-            observables,
-            data_hist,
-            interpolation_order,
-            cdf_boundaries,
-        } => {
-            o.insert("observables".to_string(), json_string_vec(observables));
-            o.insert(
-                "data_hist".to_string(),
-                JsonValue::String(data_hist.clone()),
-            );
-            o.insert(
-                "interpolation_order".to_string(),
-                JsonValue::from(*interpolation_order),
-            );
-            o.insert(
-                "cdf_boundaries".to_string(),
-                JsonValue::Bool(*cdf_boundaries),
-            );
-        }
-        RooFuncDef::CmsHistFunc {
-            x,
-            bin_edges,
-            bin_widths,
-            nominal,
-            bin_errors,
-            vmorphs,
-            vmorph_templates,
-            vtype,
-            vsmooth_par,
-            divide_by_width,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), json_f64_vec(bin_widths)?);
-            o.insert("nominal".to_string(), json_f64_vec(nominal)?);
-            o.insert("bin_errors".to_string(), json_f64_vec(bin_errors)?);
-            o.insert("vmorphs".to_string(), json_string_vec(vmorphs));
-            if !vmorph_templates.is_empty() {
-                let mut pairs = Vec::with_capacity(vmorph_templates.len());
-                for (down, up) in vmorph_templates {
-                    pairs.push(JsonValue::Array(vec![
-                        json_f64_vec(down)?,
-                        json_f64_vec(up)?,
-                    ]));
-                }
-                o.insert("vmorph_templates".to_string(), JsonValue::Array(pairs));
-            }
-            o.insert("vtype".to_string(), JsonValue::from(*vtype));
-            o.insert("vsmooth_par".to_string(), json_f64(*vsmooth_par)?);
-            o.insert(
-                "divide_by_width".to_string(),
-                JsonValue::Bool(*divide_by_width),
-            );
-        }
-        RooFuncDef::CmsHistFuncWrapper { x, func, err, idx } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("func".to_string(), JsonValue::String(func.clone()));
-            o.insert("err".to_string(), JsonValue::String(err.clone()));
-            o.insert("idx".to_string(), JsonValue::from(*idx as u64));
-        }
-        RooFuncDef::CmsHistErrorPropagator {
-            x,
-            funcs,
-            coeffs,
-            binpars,
-            bintypes,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("funcs".to_string(), json_string_vec(funcs));
-            o.insert("coeffs".to_string(), json_string_vec(coeffs));
-            o.insert("binpars".to_string(), json_string_vec(binpars));
-            let bt = bintypes
-                .iter()
-                .map(|row| {
-                    JsonValue::Array(row.iter().map(|&u| JsonValue::from(u as u64)).collect())
-                })
-                .collect();
-            o.insert("bintypes".to_string(), JsonValue::Array(bt));
-        }
-        RooFuncDef::CmsHistSum {
-            x,
-            bin_edges,
-            bin_widths,
-            morphpars,
-            coeffpars,
-            binpars,
-            n_procs,
-            n_morphs,
-            storage,
-            process_fields,
-            vmorph_fields,
-            bin_errors,
-            vtype,
-            vsmooth_par,
-            bintypes,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), json_f64_vec(bin_widths)?);
-            o.insert("morphpars".to_string(), json_string_vec(morphpars));
-            o.insert("coeffpars".to_string(), json_string_vec(coeffpars));
-            o.insert("binpars".to_string(), json_string_vec(binpars));
-            o.insert("n_procs".to_string(), JsonValue::from(*n_procs as u64));
-            o.insert("n_morphs".to_string(), JsonValue::from(*n_morphs as u64));
-            let mut st_arr = Vec::with_capacity(storage.len());
-            for row in storage {
-                st_arr.push(json_f64_vec(row)?);
-            }
-            o.insert("storage".to_string(), JsonValue::Array(st_arr));
-            o.insert(
-                "process_fields".to_string(),
-                JsonValue::Array(process_fields.iter().map(|&v| JsonValue::from(v)).collect()),
-            );
-            o.insert(
-                "vmorph_fields".to_string(),
-                JsonValue::Array(vmorph_fields.iter().map(|&v| JsonValue::from(v)).collect()),
-            );
-            if !bin_errors.is_empty() {
-                let mut be_arr = Vec::with_capacity(bin_errors.len());
-                for row in bin_errors {
-                    be_arr.push(json_f64_vec(row)?);
-                }
-                o.insert("bin_errors".to_string(), JsonValue::Array(be_arr));
-            }
-            o.insert(
-                "vtype".to_string(),
-                JsonValue::Array(vtype.iter().map(|&v| JsonValue::from(v)).collect()),
-            );
-            o.insert("vsmooth_par".to_string(), json_f64_vec(vsmooth_par)?);
-            if !bintypes.is_empty() {
-                let bt = bintypes
-                    .iter()
-                    .map(|row| {
-                        JsonValue::Array(row.iter().map(|&u| JsonValue::from(u as u64)).collect())
-                    })
-                    .collect();
-                o.insert("bintypes".to_string(), JsonValue::Array(bt));
-            }
-        }
-        RooFuncDef::CmsHistHorizontalMorph {
-            x,
-            bin_edges,
-            bin_widths,
-            bin_errors,
-            hmorph,
-            hpoints,
-            templates,
-            vmorphs,
-            vmorph_templates,
-            htype,
-            mtype,
-            vtype,
-            vsmooth_par,
-            divide_by_width,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), json_f64_vec(bin_widths)?);
-            o.insert("bin_errors".to_string(), json_f64_vec(bin_errors)?);
-            o.insert("hmorph".to_string(), JsonValue::String(hmorph.clone()));
-            o.insert("hpoints".to_string(), json_f64_vec(hpoints)?);
-            let mut t_arr = Vec::with_capacity(templates.len());
-            for row in templates {
-                t_arr.push(json_f64_vec(row)?);
-            }
-            o.insert("templates".to_string(), JsonValue::Array(t_arr));
-            if !vmorphs.is_empty() {
-                o.insert("vmorphs".to_string(), json_string_vec(vmorphs));
-            }
-            if !vmorph_templates.is_empty() {
-                let mut hps = Vec::with_capacity(vmorph_templates.len());
-                for hp in vmorph_templates {
-                    let mut pairs = Vec::with_capacity(hp.len());
-                    for (dn, up) in hp {
-                        pairs.push(JsonValue::Array(vec![json_f64_vec(dn)?, json_f64_vec(up)?]));
-                    }
-                    hps.push(JsonValue::Array(pairs));
-                }
-                o.insert("vmorph_templates".to_string(), JsonValue::Array(hps));
-            }
-            o.insert("htype".to_string(), JsonValue::from(*htype));
-            o.insert("mtype".to_string(), JsonValue::from(*mtype));
-            o.insert("vtype".to_string(), JsonValue::from(*vtype));
-            o.insert("vsmooth_par".to_string(), json_f64(*vsmooth_par)?);
-            o.insert(
-                "divide_by_width".to_string(),
-                JsonValue::Bool(*divide_by_width),
-            );
-        }
-        RooFuncDef::Unsupported {
-            class_name,
-            servers,
-        } => {
-            o.insert(
-                "class_name".to_string(),
-                JsonValue::String(class_name.clone()),
-            );
-            o.insert("servers".to_string(), json_string_vec(servers));
-        }
-    }
-    Ok(JsonValue::Object(o))
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
-    let mut o = JsonMap::new();
-    o.insert("name".to_string(), JsonValue::String(name.to_string()));
-    o.insert(
-        "type".to_string(),
-        JsonValue::String(PdfKind::of_def(pdef).spec().hs3_type.to_string()),
-    );
-    match pdef {
-        RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("sigma".to_string(), JsonValue::String(sigma.clone()));
-        }
-        RooPdfDef::CrystalBall {
-            x,
-            mean,
-            sigma,
-            alpha,
-            n,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("sigma".to_string(), JsonValue::String(sigma.clone()));
-            o.insert("alpha".to_string(), JsonValue::String(alpha.clone()));
-            o.insert("n".to_string(), JsonValue::String(n.clone()));
-        }
-        RooPdfDef::DoubleCrystalBall {
-            x,
-            mean,
-            sigma,
-            sigma_r,
-            alpha_l,
-            n_l,
-            alpha_r,
-            n_r,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("sigma".to_string(), JsonValue::String(sigma.clone()));
-            if let Some(sr) = sigma_r {
-                o.insert("sigma_r".to_string(), JsonValue::String(sr.clone()));
-            }
-            o.insert("alpha_l".to_string(), JsonValue::String(alpha_l.clone()));
-            o.insert("n_l".to_string(), JsonValue::String(n_l.clone()));
-            o.insert("alpha_r".to_string(), JsonValue::String(alpha_r.clone()));
-            o.insert("n_r".to_string(), JsonValue::String(n_r.clone()));
-        }
-        RooPdfDef::Voigtian {
-            x,
-            mean,
-            width,
-            sigma,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("width".to_string(), JsonValue::String(width.clone()));
-            o.insert("sigma".to_string(), JsonValue::String(sigma.clone()));
-        }
-        RooPdfDef::BreitWigner { x, mean, width } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("width".to_string(), JsonValue::String(width.clone()));
-        }
-        RooPdfDef::Argus { x, m0, c, p } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("m0".to_string(), JsonValue::String(m0.clone()));
-            o.insert("c".to_string(), JsonValue::String(c.clone()));
-            o.insert("p".to_string(), JsonValue::String(p.clone()));
-        }
-        RooPdfDef::Exponential { x, lambda, negate } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("c".to_string(), JsonValue::String(lambda.clone()));
-            if !*negate {
-                o.insert("negate".to_string(), JsonValue::Bool(false));
-            }
-        }
-        RooPdfDef::SumExp { x, terms } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            let arr: Vec<JsonValue> = terms
-                .iter()
-                .map(|(c, l)| {
-                    JsonValue::Array(vec![
-                        JsonValue::String(c.clone()),
-                        JsonValue::String(l.clone()),
-                    ])
-                })
-                .collect();
-            o.insert("terms".to_string(), JsonValue::Array(arr));
-        }
-        RooPdfDef::PowerLaw { x, exponent } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("exponent".to_string(), JsonValue::String(exponent.clone()));
-        }
-        RooPdfDef::Laurent { x, terms } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            let mut arr = Vec::with_capacity(terms.len());
-            for (c, p) in terms {
-                arr.push(JsonValue::Array(vec![
-                    JsonValue::String(c.clone()),
-                    json_f64(*p)?,
-                ]));
-            }
-            o.insert("terms".to_string(), JsonValue::Array(arr));
-        }
-        RooPdfDef::Dijet { x, sqrt_s, params } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("sqrt_s".to_string(), json_f64(*sqrt_s)?);
-            o.insert("params".to_string(), json_string_vec(params));
-        }
-        RooPdfDef::Bernstein {
-            x,
-            coeffs,
-            xmin,
-            xmax,
-            squared,
-            implicit_c0,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("coefficients".to_string(), json_string_vec(coeffs));
-            if let Some(lo) = xmin {
-                o.insert("xmin".to_string(), json_f64(*lo)?);
-            }
-            if let Some(hi) = xmax {
-                o.insert("xmax".to_string(), json_f64(*hi)?);
-            }
-            if *squared {
-                o.insert("squared".to_string(), JsonValue::Bool(true));
-            }
-            if *implicit_c0 {
-                o.insert("implicit_c0".to_string(), JsonValue::Bool(true));
-            }
-        }
-        RooPdfDef::Chebychev { x, coeffs } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("coefficients".to_string(), json_string_vec(coeffs));
-        }
-        RooPdfDef::Polynomial {
-            x,
-            coeffs,
-            lowest_order,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("coefficients".to_string(), json_string_vec(coeffs));
-            o.insert(
-                "lowest_order".to_string(),
-                JsonValue::Number(JsonNumber::from(*lowest_order)),
-            );
-        }
-        RooPdfDef::GenericPdf {
-            formula,
-            dependents,
-        } => {
-            o.insert(
-                "expression".to_string(),
-                JsonValue::String(rewrite_positional_to_named_hs3(formula, dependents)),
-            );
-            o.insert("dependents".to_string(), json_string_vec(dependents));
-        }
-        RooPdfDef::HistPdf {
-            observables,
-            data_hist,
-            interpolation_order,
-        } => {
-            o.insert("observables".to_string(), json_string_vec(observables));
-            o.insert("data".to_string(), JsonValue::String(data_hist.clone()));
-            o.insert(
-                "interpolation_order".to_string(),
-                JsonValue::Number(JsonNumber::from(*interpolation_order)),
-            );
-        }
-        RooPdfDef::ParametricShapeBinPdf {
-            pdf,
-            observable,
-            bin_edges,
-        } => {
-            o.insert("pdf".to_string(), JsonValue::String(pdf.clone()));
-            o.insert(
-                "observable".to_string(),
-                JsonValue::String(observable.clone()),
-            );
-            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
-        }
-        RooPdfDef::AddPdf {
-            pdfs,
-            coeffs,
-            recursive,
-            extended,
-            ref_coef_range_name,
-        } => {
-            o.insert("summands".to_string(), json_string_vec(pdfs));
-            o.insert("coefficients".to_string(), json_string_vec(coeffs));
-            o.insert("recursive".to_string(), JsonValue::Bool(*recursive));
-            o.insert("extended".to_string(), JsonValue::Bool(*extended));
-            if let Some(rn) = ref_coef_range_name {
-                o.insert(
-                    "ref_coef_range_name".to_string(),
-                    JsonValue::String(rn.clone()),
-                );
-            }
-        }
-        RooPdfDef::ExtendPdf {
-            pdf,
-            norm,
-            range_name,
-        } => {
-            o.insert("pdf".to_string(), JsonValue::String(pdf.clone()));
-            o.insert("norm".to_string(), JsonValue::String(norm.clone()));
-            if let Some(rn) = range_name {
-                o.insert("range_name".to_string(), JsonValue::String(rn.clone()));
-            }
-        }
-        RooPdfDef::ProdPdf {
-            pdfs,
-            conditional_obs,
-        } => {
-            o.insert("factors".to_string(), json_string_vec(pdfs));
-            if !conditional_obs.is_empty() {
-                let mut cmap = JsonMap::new();
-                for (p, obs) in conditional_obs {
-                    cmap.insert(p.clone(), json_string_vec(obs));
-                }
-                o.insert(
-                    "conditional_observables".to_string(),
-                    JsonValue::Object(cmap),
-                );
-            }
-        }
-        RooPdfDef::Simultaneous {
-            index_cat,
-            channel_pdfs,
-        } => {
-            o.insert(
-                "index_cat".to_string(),
-                JsonValue::String(index_cat.clone()),
-            );
-            let mut ch_map = JsonMap::new();
-            for (lbl, p) in channel_pdfs {
-                ch_map.insert(lbl.clone(), JsonValue::String(p.clone()));
-            }
-            o.insert("channels".to_string(), JsonValue::Object(ch_map));
-        }
-        RooPdfDef::MultiPdf {
-            cat,
-            pdfs,
-            correction,
-            per_pdf_corrections,
-        } => {
-            o.insert("category".to_string(), JsonValue::String(cat.clone()));
-            o.insert("pdfs".to_string(), json_string_vec(pdfs));
-            o.insert("correction".to_string(), json_f64(*correction)?);
-            o.insert(
-                "per_pdf_corrections".to_string(),
-                json_f64_vec(per_pdf_corrections)?,
-            );
-        }
-        RooPdfDef::BifurGauss {
-            x,
-            mean,
-            sigma_l,
-            sigma_r,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("sigma_l".to_string(), JsonValue::String(sigma_l.clone()));
-            o.insert("sigma_r".to_string(), JsonValue::String(sigma_r.clone()));
-        }
-        RooPdfDef::Uniform { observables } => {
-            o.insert("x".to_string(), json_string_vec(observables));
-        }
-        RooPdfDef::Gamma { x, gamma, beta, mu } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("gamma".to_string(), JsonValue::String(gamma.clone()));
-            o.insert("beta".to_string(), JsonValue::String(beta.clone()));
-            o.insert("mu".to_string(), JsonValue::String(mu.clone()));
-        }
-        RooPdfDef::Poisson {
-            x,
-            mean,
-            no_rounding,
-            protect_negative,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mean".to_string(), JsonValue::String(mean.clone()));
-            o.insert("no_rounding".to_string(), JsonValue::Bool(*no_rounding));
-            o.insert(
-                "protect_negative".to_string(),
-                JsonValue::Bool(*protect_negative),
-            );
-        }
-        RooPdfDef::ParametricHist {
-            x,
-            pars,
-            bin_edges,
-            morph_coeffs,
-            smooth_region,
-            morph_diffs,
-            morph_sums,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("pars".to_string(), json_string_vec(pars));
-            o.insert("bin_edges".to_string(), json_f64_vec(bin_edges)?);
-            if !morph_coeffs.is_empty() {
-                o.insert("morph_coeffs".to_string(), json_string_vec(morph_coeffs));
-                o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
-            }
-            if !morph_diffs.is_empty() {
-                let mut arr = Vec::with_capacity(morph_diffs.len());
-                for row in morph_diffs {
-                    arr.push(json_f64_vec(row)?);
-                }
-                o.insert("morph_diffs".to_string(), JsonValue::Array(arr));
-            }
-            if !morph_sums.is_empty() {
-                let mut arr = Vec::with_capacity(morph_sums.len());
-                for row in morph_sums {
-                    arr.push(json_f64_vec(row)?);
-                }
-                o.insert("morph_sums".to_string(), JsonValue::Array(arr));
-            }
-        }
-        RooPdfDef::RealSumPdf {
-            funcs,
-            coeffs,
-            extended,
-            do_floor,
-        } => {
-            o.insert("funcs".to_string(), json_string_vec(funcs));
-            o.insert("coeffs".to_string(), json_string_vec(coeffs));
-            o.insert("extended".to_string(), JsonValue::Bool(*extended));
-            o.insert("do_floor".to_string(), JsonValue::Bool(*do_floor));
-        }
-        RooPdfDef::FftConv {
-            x,
-            pdf1,
-            pdf2,
-            buffer_fraction,
-            buffer_strategy,
-            n_bins,
-            shift1,
-            shift2,
-            cache_obs,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("pdf1".to_string(), JsonValue::String(pdf1.clone()));
-            o.insert("pdf2".to_string(), JsonValue::String(pdf2.clone()));
-            o.insert("buffer_fraction".to_string(), json_f64(*buffer_fraction)?);
-            if *buffer_strategy != 0 {
-                o.insert(
-                    "buffer_strategy".to_string(),
-                    JsonValue::Number(JsonNumber::from(*buffer_strategy)),
-                );
-            }
-            if let Some(nb) = n_bins {
-                o.insert(
-                    "n_bins".to_string(),
-                    JsonValue::Number(JsonNumber::from(*nb as u64)),
-                );
-            }
-            if *shift1 != 0.0 {
-                o.insert("shift1".to_string(), json_f64(*shift1)?);
-            }
-            if *shift2 != 0.0 {
-                o.insert("shift2".to_string(), json_f64(*shift2)?);
-            }
-            if !cache_obs.is_empty() {
-                o.insert("cache_obs".to_string(), json_string_vec(cache_obs));
-            }
-        }
-        RooPdfDef::FastVerticalInterpHistPdf2D {
-            x,
-            y,
-            coefs,
-            funcs,
-            smooth_region,
-            smooth_algo,
-            conditional,
-            inline_x_edges,
-            inline_y_edges,
-            inline_nominal,
-            inline_morph_diffs,
-            inline_morph_sums,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("y".to_string(), JsonValue::String(y.clone()));
-            o.insert("coefs".to_string(), json_string_vec(coefs));
-            if !funcs.is_empty() {
-                o.insert("funcs".to_string(), json_string_vec(funcs));
-            }
-            o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
-            o.insert(
-                "smooth_algo".to_string(),
-                JsonValue::Number(JsonNumber::from(*smooth_algo)),
-            );
-            o.insert("conditional".to_string(), JsonValue::Bool(*conditional));
-            if !inline_nominal.is_empty() {
-                o.insert("x_edges".to_string(), json_f64_vec(inline_x_edges)?);
-                o.insert("y_edges".to_string(), json_f64_vec(inline_y_edges)?);
-                o.insert("nominal".to_string(), json_f64_vec(inline_nominal)?);
-                let mut diffs_arr = Vec::with_capacity(inline_morph_diffs.len());
-                for d in inline_morph_diffs {
-                    diffs_arr.push(json_f64_vec(d)?);
-                }
-                let mut sums_arr = Vec::with_capacity(inline_morph_sums.len());
-                for s in inline_morph_sums {
-                    sums_arr.push(json_f64_vec(s)?);
-                }
-                o.insert("morph_diffs".to_string(), JsonValue::Array(diffs_arr));
-                o.insert("morph_sums".to_string(), JsonValue::Array(sums_arr));
-            }
-        }
-        RooPdfDef::ModZ {
-            x,
-            a,
-            b,
-            c,
-            m,
-            w,
-            bern_coeffs,
-            xmin,
-            xmax,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("a".to_string(), JsonValue::String(a.clone()));
-            if let Some(bv) = b {
-                o.insert("b".to_string(), JsonValue::String(bv.clone()));
-            }
-            if let Some(cv) = c {
-                o.insert("c".to_string(), JsonValue::String(cv.clone()));
-            }
-            if let Some(mv) = m {
-                o.insert("m".to_string(), JsonValue::String(mv.clone()));
-            }
-            if let Some(wv) = w {
-                o.insert("w".to_string(), JsonValue::String(wv.clone()));
-            }
-            if !bern_coeffs.is_empty() {
-                o.insert("bern_coeffs".to_string(), json_string_vec(bern_coeffs));
-            }
-            if let Some(lo) = xmin {
-                o.insert("xmin".to_string(), json_f64(*lo)?);
-            }
-            if let Some(hi) = xmax {
-                o.insert("xmax".to_string(), json_f64(*hi)?);
-            }
-        }
-        RooPdfDef::SumTwoExp {
-            x,
-            a1,
-            a2,
-            f,
-            m,
-            offset,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("a1".to_string(), JsonValue::String(a1.clone()));
-            o.insert("a2".to_string(), JsonValue::String(a2.clone()));
-            o.insert("f".to_string(), JsonValue::String(f.clone()));
-            if let Some(mv) = m {
-                o.insert("m".to_string(), JsonValue::String(mv.clone()));
-            }
-            o.insert("offset".to_string(), JsonValue::Bool(*offset));
-        }
-        RooPdfDef::Lognormal {
-            x,
-            m0,
-            k,
-            use_standard_parametrization,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("m0".to_string(), JsonValue::String(m0.clone()));
-            o.insert("k".to_string(), JsonValue::String(k.clone()));
-            if *use_standard_parametrization {
-                o.insert(
-                    "use_standard_parametrization".to_string(),
-                    JsonValue::Bool(true),
-                );
-            }
-        }
-        RooPdfDef::Novosibirsk {
-            x,
-            peak,
-            width,
-            tail,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("peak".to_string(), JsonValue::String(peak.clone()));
-            o.insert("width".to_string(), JsonValue::String(width.clone()));
-            o.insert("tail".to_string(), JsonValue::String(tail.clone()));
-        }
-        RooPdfDef::Johnson {
-            x,
-            mu,
-            lambda,
-            gamma,
-            delta,
-            mass_threshold,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("mu".to_string(), JsonValue::String(mu.clone()));
-            o.insert("lambda".to_string(), JsonValue::String(lambda.clone()));
-            o.insert("gamma".to_string(), JsonValue::String(gamma.clone()));
-            o.insert("delta".to_string(), JsonValue::String(delta.clone()));
-            if let Some(thr) = mass_threshold {
-                o.insert("mass_threshold".to_string(), json_f64(*thr)?);
-            }
-        }
-        RooPdfDef::ExpPdf { x, a1, m, offset } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("a1".to_string(), JsonValue::String(a1.clone()));
-            if let Some(mv) = m {
-                o.insert("m".to_string(), JsonValue::String(mv.clone()));
-            }
-            if *offset {
-                o.insert("offset".to_string(), JsonValue::Bool(true));
-            }
-        }
-        RooPdfDef::PowerLawPdf {
-            x,
-            exponent,
-            m,
-            offset,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("exponent".to_string(), JsonValue::String(exponent.clone()));
-            if let Some(mv) = m {
-                o.insert("m".to_string(), JsonValue::String(mv.clone()));
-            }
-            if *offset {
-                o.insert("offset".to_string(), JsonValue::Bool(true));
-            }
-        }
-        RooPdfDef::FastVerticalInterpHistPdf {
-            x,
-            coefs,
-            funcs,
-            smooth_region,
-            smooth_algo,
-            inline_edges,
-            inline_nominal,
-            inline_morph_diffs,
-            inline_morph_sums,
-        } => {
-            o.insert("x".to_string(), JsonValue::String(x.clone()));
-            o.insert("coefs".to_string(), json_string_vec(coefs));
-            if !funcs.is_empty() {
-                o.insert("funcs".to_string(), json_string_vec(funcs));
-            }
-            o.insert("smooth_region".to_string(), json_f64(*smooth_region)?);
-            o.insert("smooth_algo".to_string(), JsonValue::from(*smooth_algo));
-            if !inline_nominal.is_empty() {
-                o.insert("edges".to_string(), json_f64_vec(inline_edges)?);
-                o.insert("nominal".to_string(), json_f64_vec(inline_nominal)?);
-                let mut diffs_arr = Vec::with_capacity(inline_morph_diffs.len());
-                for d in inline_morph_diffs {
-                    diffs_arr.push(json_f64_vec(d)?);
-                }
-                let mut sums_arr = Vec::with_capacity(inline_morph_sums.len());
-                for s in inline_morph_sums {
-                    sums_arr.push(json_f64_vec(s)?);
-                }
-                o.insert("morph_diffs".to_string(), JsonValue::Array(diffs_arr));
-                o.insert("morph_sums".to_string(), JsonValue::Array(sums_arr));
-            }
-        }
-        RooPdfDef::VerticalInterpPdf {
-            funcs,
-            coefs,
-            quadratic_region,
-            quadratic_algo,
-            pdf_floor,
-            integral_floor,
-        } => {
-            o.insert("funcs".to_string(), json_string_vec(funcs));
-            o.insert("coefs".to_string(), json_string_vec(coefs));
-            o.insert("quadratic_region".to_string(), json_f64(*quadratic_region)?);
-            o.insert(
-                "quadratic_algo".to_string(),
-                JsonValue::from(*quadratic_algo),
-            );
-            o.insert("pdf_floor".to_string(), json_f64(*pdf_floor)?);
-            o.insert("integral_floor".to_string(), json_f64(*integral_floor)?);
-        }
-        RooPdfDef::MultiVarGaussian {
-            x,
-            mu,
-            cov,
-            precision,
-        } => {
-            o.insert("x".to_string(), json_string_vec(x));
-            o.insert("mu".to_string(), json_string_vec(mu));
-            if !cov.is_empty() {
-                o.insert("cov".to_string(), json_f64_vec(cov)?);
-            }
-            if !precision.is_empty() {
-                o.insert("precision".to_string(), json_f64_vec(precision)?);
-            }
-        }
-        RooPdfDef::Unsupported {
-            class_name,
-            servers,
-        } => {
-            o.insert(
-                "class_name".to_string(),
-                JsonValue::String(class_name.clone()),
-            );
-            o.insert("servers".to_string(), json_string_vec(servers));
-        }
-    }
-    Ok(JsonValue::Object(o))
-}
-
-fn export_hs3_dataset(
-    ds: &crate::workspace::graph::RooDataSetDef,
-    graph: &RooWorkspaceGraph,
-) -> Result<JsonValue, String> {
-    let mut o = JsonMap::new();
-    o.insert("name".to_string(), JsonValue::String(ds.name.clone()));
-    o.insert(
-        "type".to_string(),
-        JsonValue::String("unbinned".to_string()),
-    );
+fn export_hs3_dataset(ds: &RooDataSetDef, graph: &RooWorkspaceGraph) -> Result<JsonValue, String> {
+    let mut out = new_object();
+    out.put("name", ds.name.as_str());
+    out.put("type", "unbinned");
 
     let mut axes = Vec::with_capacity(ds.observables.len());
     for obs in &ds.observables {
-        let mut ax = JsonMap::new();
-        ax.insert("name".to_string(), JsonValue::String(obs.clone()));
-        if let Some(v) = graph.variables.get(obs) {
-            ax.insert("min".to_string(), json_f64(v.min)?);
-            ax.insert("max".to_string(), json_f64(v.max)?);
+        let mut axis = new_object();
+        axis.put("name", obs.as_str());
+        if let Some(var) = graph.variables.get(obs) {
+            axis.float("min", var.min)?;
+            axis.float("max", var.max)?;
         }
-        axes.push(JsonValue::Object(ax));
+        axes.push(axis.into_value());
     }
-    o.insert("axes".to_string(), JsonValue::Array(axes));
+    out.put("axes", axes);
 
     let mut entries = Vec::with_capacity(ds.num_entries);
     if !ds.observables.is_empty() {
-        for row_idx in 0..ds.num_entries {
-            let mut row = Vec::with_capacity(ds.observables.len());
-            for col in &ds.columns {
-                let v = col.get(row_idx).copied().ok_or_else(|| {
+        for i in 0..ds.num_entries {
+            let mut row = Vec::with_capacity(ds.columns.len());
+            for column in &ds.columns {
+                let v = column.get(i).copied().ok_or_else(|| {
                     format!(
                         "dataset '{}': column shorter than num_entries ({})",
                         ds.name, ds.num_entries
@@ -2933,40 +1889,34 @@ fn export_hs3_dataset(
             entries.push(JsonValue::Array(row));
         }
     }
-    o.insert("entries".to_string(), JsonValue::Array(entries));
+    out.put("entries", entries);
 
-    if let Some(ref w) = ds.weights {
-        o.insert("weights".to_string(), json_f64_vec(w)?);
+    if let Some(weights) = &ds.weights {
+        out.floats("weights", weights)?;
     }
     if !ds.cat_columns.is_empty() {
-        let mut cmap = JsonMap::new();
-        for (cname, vals) in &ds.cat_columns {
-            let arr: Vec<JsonValue> = vals
-                .iter()
-                .map(|&i| JsonValue::Number(JsonNumber::from(i)))
-                .collect();
-            cmap.insert(cname.clone(), JsonValue::Array(arr));
+        let mut cat_columns = new_object();
+        for (cat, states) in &ds.cat_columns {
+            cat_columns.put(cat, states.as_slice());
         }
-        o.insert("cat_columns".to_string(), JsonValue::Object(cmap));
+        out.put("cat_columns", cat_columns.into_map());
     }
-
-    Ok(JsonValue::Object(o))
+    Ok(out.into_value())
 }
 
 fn export_hs3_data_hist(dh: &RooDataHistDef) -> Result<JsonValue, String> {
-    let mut o = JsonMap::new();
-    o.insert("name".to_string(), JsonValue::String(dh.name.clone()));
-    o.insert("type".to_string(), JsonValue::String("binned".to_string()));
-
+    let mut out = new_object();
+    out.put("name", dh.name.as_str());
+    out.put("type", "binned");
     let mut axes = Vec::with_capacity(dh.observables.len());
-    for (obs, edges) in dh.observables.iter().zip(dh.bin_edges.iter()) {
-        let mut ax = JsonMap::new();
-        ax.insert("name".to_string(), JsonValue::String(obs.clone()));
-        ax.insert("edges".to_string(), json_f64_vec(edges)?);
-        axes.push(JsonValue::Object(ax));
+    for (obs, edges) in dh.observables.iter().zip(&dh.bin_edges) {
+        let mut axis = new_object();
+        axis.put("name", obs.as_str());
+        axis.floats("edges", edges)?;
+        axes.push(axis.into_value());
     }
-    o.insert("axes".to_string(), JsonValue::Array(axes));
-    o.insert("contents".to_string(), json_f64_vec(&dh.weights)?);
-    o.insert("sumw2".to_string(), json_f64_vec(&dh.sumw2)?);
-    Ok(JsonValue::Object(o))
+    out.put("axes", axes);
+    out.floats("contents", &dh.weights)?;
+    out.floats("sumw2", &dh.sumw2)?;
+    Ok(out.into_value())
 }

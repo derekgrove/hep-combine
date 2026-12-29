@@ -3,7 +3,7 @@
 //! Organized around one canonical schema registry ([`schema`]) driving:
 //! - `toml_io`: physicist-friendly declarative TOML/JSON parsing & export
 //! - `hs3_io`: standard HS3 `v0.2` JSON import & lossless export
-//! - `read_nodes`: function and PDF nodes of both
+//! - `read_nodes`, `write_nodes`: function and PDF nodes of both
 //! - `validate`: reference, domain, and PDF DAG acyclicity validation
 //! - `inspect`: human-readable terminal workspace summary
 //!
@@ -17,6 +17,7 @@ mod inspect;
 mod read_nodes;
 mod toml_io;
 mod validate;
+mod write_nodes;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -665,18 +666,6 @@ pub(super) fn json_f64(v: f64) -> Result<JsonValue, String> {
     } else {
         Err("cannot encode NaN as JSON".to_string())
     }
-}
-
-pub(super) fn json_f64_vec(xs: &[f64]) -> Result<JsonValue, String> {
-    let mut arr = Vec::with_capacity(xs.len());
-    for &x in xs {
-        arr.push(json_f64(x)?);
-    }
-    Ok(JsonValue::Array(arr))
-}
-
-pub(super) fn json_string_vec(xs: &[String]) -> JsonValue {
-    JsonValue::Array(xs.iter().map(|s| JsonValue::String(s.clone())).collect())
 }
 
 pub(super) fn push_unique(vec: &mut Vec<String>, item: String) {

@@ -3,14 +3,14 @@
 //! All `RooPdfDef` and `RooFuncDef` dispatch paths use `#[deny(clippy::wildcard_enum_match_arm)]`
 //! and enforce strict unknown-key rejection against the canonical schema registry (`PAR-14`).
 
-use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use hep_root::bulk::Values;
 use hep_root::columns::Kind;
 use hep_root::file::RootFile;
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+use serde_json::{json, Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::workspace::graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFuncDef, RooModelConfigDef, RooPdfDef,
@@ -20,12 +20,16 @@ use crate::workspace::graph::{
 use super::read_nodes::{read_function, read_pdf};
 use super::schema::{Dialect, FuncKind, PdfKind};
 use super::validate::{reachable_pdfs, validate_workspace};
+use super::write_nodes::{
+    is_written_with_model, put_fit_ranges, put_named_ranges, write_functions, write_pdf,
+    TableWriter,
+};
 use super::{
-    alloc_const_ref, check_allowed_keys, dedup_in_place, empty_graph, kahan_sum, opt_string,
-    parse_bool, parse_bounds_pair, parse_bounds_pair_unbounded, parse_f64_bound, parse_f64_list,
-    parse_finite_f64, parse_i32, parse_row_matrix, parse_string_list, parse_usize, push_unique,
-    req_f64_field, req_nonempty_string, resolve_real_ref, validate_strictly_increasing,
-    UNBOUNDED_MAX, UNBOUNDED_MIN,
+    alloc_const_ref, check_allowed_keys, dedup_in_place, empty_graph, json_f64, kahan_sum,
+    opt_string, parse_bool, parse_bounds_pair, parse_bounds_pair_unbounded, parse_f64_bound,
+    parse_f64_list, parse_finite_f64, parse_i32, parse_row_matrix, parse_string_list, parse_usize,
+    push_unique, req_f64_field, req_nonempty_string, resolve_real_ref,
+    validate_strictly_increasing, UNBOUNDED_MAX, UNBOUNDED_MIN,
 };
 
 // =============================================================================
@@ -65,47 +69,29 @@ pub fn parse_declarative_json(
 /// Uses the canonical TOML kind names from [`super::schema`] so every [`RooPdfDef`] and
 /// [`RooFuncDef`] variant round-trips cleanly through [`parse_declarative_toml`].
 pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, String> {
-    let mut root = toml::map::Map::new();
+    let mut root = new_table();
 
-    // 1. Workspace metadata.
-    let mut ws_tbl = toml::map::Map::new();
-    ws_tbl.insert("name".to_string(), toml::Value::String(graph.name.clone()));
+    let mut workspace = new_table();
+    workspace.put("name", graph.name.as_str());
     if !graph.title.is_empty() {
-        ws_tbl.insert(
-            "title".to_string(),
-            toml::Value::String(graph.title.clone()),
-        );
+        workspace.put("title", graph.title.as_str());
     }
-    root.insert("workspace".to_string(), toml::Value::Table(ws_tbl));
+    root.put("workspace", workspace.into_map());
 
-    // Identify observables and POIs from model_configs so variables emit in the cleanest section.
-    let mut obs_set: HashSet<&str> = HashSet::new();
-    let mut poi_set: HashSet<&str> = HashSet::new();
-    for mc in &graph.model_configs {
-        for o in &mc.observables {
-            obs_set.insert(o.as_str());
-        }
-        for p in &mc.pois {
-            poi_set.insert(p.as_str());
-        }
-    }
-    for ds in graph.datasets.values() {
-        for o in &ds.observables {
-            obs_set.insert(o.as_str());
-        }
-    }
-    for dh in graph.data_hists.values() {
-        for o in &dh.observables {
-            obs_set.insert(o.as_str());
-        }
-    }
-
-    // 2. Observables & Parameters.
-    let mut observables_arr = Vec::new();
-    let mut parameters_arr = Vec::new();
-    let mut emitted_obs_names: HashSet<&str> = HashSet::new();
+    // Observables and POIs of the models and datasets decide in which section a variable goes.
+    let models = &graph.model_configs;
+    let pois: HashSet<&String> = models.iter().flat_map(|mc| &mc.pois).collect();
+    let observables: HashSet<&String> = models
+        .iter()
+        .flat_map(|mc| &mc.observables)
+        .chain(graph.datasets.values().flat_map(|ds| &ds.observables))
+        .chain(graph.data_hists.values().flat_map(|dh| &dh.observables))
+        .collect();
+    let mut observable_tables = Vec::new();
+    let mut parameter_tables = Vec::new();
+    let mut written_observables: HashSet<&str> = HashSet::new();
     for var in graph.variables.values() {
-        let is_obs = obs_set.contains(var.name.as_str())
+        let is_observable = observables.contains(&var.name)
             && !var.constant
             && var.min.is_finite()
             && var.max.is_finite()
@@ -113,289 +99,207 @@ pub fn export_declarative_toml(graph: &RooWorkspaceGraph) -> Result<String, Stri
             && var.min > UNBOUNDED_MIN * 0.5
             && var.max < UNBOUNDED_MAX * 0.5
             && !matches!(var.bins, Some(RooBinning::Unsupported(_)));
-        if is_obs {
-            emitted_obs_names.insert(var.name.as_str());
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(var.name.clone()));
-            if !var.title.is_empty() {
-                tbl.insert("title".to_string(), toml::Value::String(var.title.clone()));
-            }
-            tbl.insert("min".to_string(), toml_f64(var.min)?);
-            tbl.insert("max".to_string(), toml_f64(var.max)?);
-            tbl.insert("value".to_string(), toml_f64(var.value)?);
-            if var.error > 0.0 {
-                tbl.insert("error".to_string(), toml_f64(var.error)?);
-            }
-            match &var.bins {
-                Some(RooBinning::Uniform { nbins, .. }) => {
-                    tbl.insert("bins".to_string(), toml::Value::Integer(*nbins as i64));
-                }
-                Some(RooBinning::Variable { edges }) => {
-                    tbl.insert("edges".to_string(), toml_f64_vec(edges)?);
-                }
-                Some(RooBinning::Unsupported(_)) | None => {}
-            }
-            let nr = graph.var_named_ranges(&var.name);
-            if !nr.is_empty() {
-                let mut rmap = toml::map::Map::new();
-                for (rname, (lo, hi)) in nr {
-                    rmap.insert(rname, toml_f64_vec(&[lo, hi])?);
-                }
-                tbl.insert("ranges".to_string(), toml::Value::Table(rmap));
-            }
-            observables_arr.push(toml::Value::Table(tbl));
+        if is_observable {
+            written_observables.insert(&var.name);
+            observable_tables.push(write_observable(var, graph)?);
         } else {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(var.name.clone()));
-            if !var.title.is_empty() {
-                tbl.insert("title".to_string(), toml::Value::String(var.title.clone()));
-            }
-            tbl.insert("initial".to_string(), toml_f64(var.value)?);
-            if var.constant {
-                tbl.insert("const".to_string(), toml::Value::Boolean(true));
-            }
-            if poi_set.contains(var.name.as_str()) {
-                tbl.insert("poi".to_string(), toml::Value::Boolean(true));
-            }
-            if var.min > UNBOUNDED_MIN * 0.5 || var.max < UNBOUNDED_MAX * 0.5 {
-                tbl.insert(
-                    "bounds".to_string(),
-                    toml::Value::Array(vec![toml_bound(var.min)?, toml_bound(var.max)?]),
-                );
-            }
-            if var.error > 0.0 {
-                tbl.insert("error".to_string(), toml_f64(var.error)?);
-            }
-            parameters_arr.push(toml::Value::Table(tbl));
+            parameter_tables.push(write_parameter(var, pois.contains(&var.name))?);
         }
     }
-    if !observables_arr.is_empty() {
-        root.insert(
-            "observable".to_string(),
-            toml::Value::Array(observables_arr),
-        );
-    }
-    if !parameters_arr.is_empty() {
-        root.insert("parameter".to_string(), toml::Value::Array(parameters_arr));
-    }
-
-    // 3. Categories.
-    if !graph.categories.is_empty() {
-        let mut cats_arr = Vec::with_capacity(graph.categories.len());
-        for cat in graph.categories.values() {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(cat.name.clone()));
-            let states: Vec<toml::Value> = cat
-                .states
-                .iter()
-                .map(|(lbl, idx)| {
-                    toml::Value::Array(vec![
-                        toml::Value::String(lbl.clone()),
-                        toml::Value::Integer(*idx as i64),
-                    ])
-                })
-                .collect();
-            tbl.insert("states".to_string(), toml::Value::Array(states));
-            tbl.insert("index".to_string(), toml::Value::Integer(cat.index as i64));
-            if graph.discrete_params.contains(&cat.name) {
-                tbl.insert("discrete".to_string(), toml::Value::Boolean(true));
-            }
-            cats_arr.push(toml::Value::Table(tbl));
+    put_tables(&mut root, "observable", observable_tables, Ok)?;
+    put_tables(&mut root, "parameter", parameter_tables, Ok)?;
+    put_tables(&mut root, "category", graph.categories.values(), |cat| {
+        let mut table = new_table();
+        table.put("name", cat.name.as_str());
+        table.put("states", json!(cat.states));
+        table.put("index", cat.index);
+        if graph.discrete_params.contains(&cat.name) {
+            table.put("discrete", true);
         }
-        root.insert("category".to_string(), toml::Value::Array(cats_arr));
-    }
+        Ok(table)
+    })?;
 
-    // 4. Functions & standalone formulas.
-    let mut funcs_arr = Vec::new();
-    for (fname, fdef) in &graph.functions {
-        funcs_arr.push(toml::Value::Table(export_decl_func(fname, fdef)?));
+    let functions = write_functions(graph, Dialect::Toml)?;
+    if !functions.is_empty() {
+        root.put("function", functions);
     }
-    for (fname, form) in &graph.formulas {
-        if !graph.functions.contains_key(fname) {
-            let fdef = RooFuncDef::Formula {
-                expression: form.expression.clone(),
-                dependents: form.dependents.clone(),
-            };
-            funcs_arr.push(toml::Value::Table(export_decl_func(fname, &fdef)?));
-        }
-    }
-    if !funcs_arr.is_empty() {
-        root.insert("function".to_string(), toml::Value::Array(funcs_arr));
-    }
-
-    // 5. PDFs.
     if !graph.pdfs.is_empty() {
-        let mut pdfs_arr = Vec::with_capacity(graph.pdfs.len());
-        for (pname, pdef) in &graph.pdfs {
-            pdfs_arr.push(toml::Value::Table(export_decl_pdf(pname, pdef)?));
-        }
-        root.insert("pdf".to_string(), toml::Value::Array(pdfs_arr));
+        let pdfs: Result<Vec<_>, _> = graph
+            .pdfs
+            .iter()
+            .map(|(name, pdf)| write_pdf(name, pdf, Dialect::Toml))
+            .collect();
+        root.put("pdf", pdfs?);
     }
 
-    // 6. Datasets.
-    if !graph.datasets.is_empty() {
-        let mut ds_arr = Vec::with_capacity(graph.datasets.len());
-        for ds in graph.datasets.values() {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(ds.name.clone()));
-            tbl.insert("observables".to_string(), toml_string_vec(&ds.observables));
-            let mut col_map = toml::map::Map::new();
-            for (obs, col) in ds.observables.iter().zip(ds.columns.iter()) {
-                col_map.insert(obs.clone(), toml_f64_vec(col)?);
-            }
-            tbl.insert("columns".to_string(), toml::Value::Table(col_map));
-            if !ds.cat_columns.is_empty() {
-                let mut cmap = toml::map::Map::new();
-                for (cname, vals) in &ds.cat_columns {
-                    cmap.insert(
-                        cname.clone(),
-                        toml::Value::Array(
-                            vals.iter()
-                                .map(|&i| toml::Value::Integer(i as i64))
-                                .collect(),
-                        ),
-                    );
-                }
-                tbl.insert("cat_columns".to_string(), toml::Value::Table(cmap));
-            }
-            if let Some(ref w) = ds.weights {
-                tbl.insert("weights".to_string(), toml_f64_vec(w)?);
-            }
-            ds_arr.push(toml::Value::Table(tbl));
+    put_tables(&mut root, "dataset", graph.datasets.values(), |ds| {
+        let mut table = new_table();
+        table.put("name", ds.name.as_str());
+        table.put("observables", ds.observables.as_slice());
+        let mut columns = new_table();
+        for (obs, column) in ds.observables.iter().zip(&ds.columns) {
+            columns.floats(obs, column)?;
         }
-        root.insert("dataset".to_string(), toml::Value::Array(ds_arr));
-    }
+        table.put("columns", columns.into_map());
+        if !ds.cat_columns.is_empty() {
+            let mut cat_columns = new_table();
+            for (cat, states) in &ds.cat_columns {
+                cat_columns.put(cat, states.as_slice());
+            }
+            table.put("cat_columns", cat_columns.into_map());
+        }
+        if let Some(weights) = &ds.weights {
+            table.floats("weights", weights)?;
+        }
+        Ok(table)
+    })?;
+    put_tables(&mut root, "data_hist", graph.data_hists.values(), |dh| {
+        let mut table = new_table();
+        table.put("name", dh.name.as_str());
+        table.put("observables", dh.observables.as_slice());
+        table.float_rows("bin_edges", &dh.bin_edges)?;
+        table.floats("counts", &dh.weights)?;
+        table.floats("sumw2", &dh.sumw2)?;
+        Ok(table)
+    })?;
 
-    // 7. DataHists.
-    if !graph.data_hists.is_empty() {
-        let mut dh_arr = Vec::with_capacity(graph.data_hists.len());
-        for dh in graph.data_hists.values() {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(dh.name.clone()));
-            tbl.insert("observables".to_string(), toml_string_vec(&dh.observables));
-            let mut edges_outer = Vec::with_capacity(dh.bin_edges.len());
-            for ax_edges in &dh.bin_edges {
-                edges_outer.push(toml_f64_vec(ax_edges)?);
-            }
-            tbl.insert("bin_edges".to_string(), toml::Value::Array(edges_outer));
-            tbl.insert("counts".to_string(), toml_f64_vec(&dh.weights)?);
-            tbl.insert("sumw2".to_string(), toml_f64_vec(&dh.sumw2)?);
-            dh_arr.push(toml::Value::Table(tbl));
+    let mut named_sets = new_table();
+    for (key, members) in &graph.named_sets {
+        // Ranges of an observable are written with it, and fit ranges with the first model.
+        let written_with_observable = key
+            .strip_prefix(RooWorkspaceGraph::NAMED_RANGE_PREFIX)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(var, _)| written_observables.contains(var));
+        if !written_with_observable && !is_written_with_model(key, graph) {
+            named_sets.put(key, members.as_slice());
         }
-        root.insert("data_hist".to_string(), toml::Value::Array(dh_arr));
     }
-
-    // 8. Named sets, discrete_params, snapshots.
-    if !graph.named_sets.is_empty() {
-        let mut ns_tbl = toml::map::Map::new();
-        let has_models = !graph.model_configs.is_empty();
-        for (k, v) in &graph.named_sets {
-            if let Some(rest) = k.strip_prefix(RooWorkspaceGraph::NAMED_RANGE_PREFIX) {
-                if let Some((vname, _)) = rest.split_once(':') {
-                    if emitted_obs_names.contains(vname) {
-                        continue;
-                    }
-                }
-            }
-            if has_models
-                && (k == RooWorkspaceGraph::FIT_RANGES_KEY
-                    || k == RooWorkspaceGraph::FIT_RANGE_NAMES_KEY)
-            {
-                continue;
-            }
-            ns_tbl.insert(k.clone(), toml_string_vec(v));
-        }
-        if !ns_tbl.is_empty() {
-            root.insert("named_sets".to_string(), toml::Value::Table(ns_tbl));
-        }
+    let named_sets = named_sets.into_map();
+    if !named_sets.is_empty() {
+        root.put("named_sets", named_sets);
     }
     if !graph.discrete_params.is_empty() {
-        root.insert(
-            "discrete_params".to_string(),
-            toml_string_vec(&graph.discrete_params),
-        );
-    }
-    if !graph.snapshots.is_empty() {
-        let mut snaps = Vec::with_capacity(graph.snapshots.len());
-        for (sname, svars) in &graph.snapshots {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(sname.clone()));
-            let mut vals_tbl = toml::map::Map::new();
-            for v in svars {
-                let mut vtbl = toml::map::Map::new();
-                vtbl.insert("value".to_string(), toml_f64(v.value)?);
-                vtbl.insert("const".to_string(), toml::Value::Boolean(v.constant));
-                vals_tbl.insert(v.name.clone(), toml::Value::Table(vtbl));
-            }
-            if let Some(scats) = graph.snapshot_categories.get(sname) {
-                for c in scats {
-                    vals_tbl.insert(c.name.clone(), toml::Value::Integer(c.index as i64));
-                }
-            }
-            tbl.insert("values".to_string(), toml::Value::Table(vals_tbl));
-            snaps.push(toml::Value::Table(tbl));
-        }
-        root.insert("snapshot".to_string(), toml::Value::Array(snaps));
+        root.put("discrete_params", graph.discrete_params.as_slice());
     }
 
-    // 9. ModelConfigs.
-    if !graph.model_configs.is_empty() {
-        let fit_range_names = graph.fit_range_names();
-        let fit_ranges = graph.fit_ranges();
-        let mut models_arr = Vec::with_capacity(graph.model_configs.len());
-        for (mc_idx, mc) in graph.model_configs.iter().enumerate() {
-            let mut tbl = toml::map::Map::new();
-            tbl.insert("name".to_string(), toml::Value::String(mc.name.clone()));
-            if let Some(ref p) = mc.pdf {
-                tbl.insert("pdf".to_string(), toml::Value::String(p.clone()));
-            }
-            let data_key = format!("{}_data", mc.name);
-            if let Some(dlist) = graph.named_sets.get(&data_key) {
-                if let Some(first) = dlist.first() {
-                    if graph.datasets.contains_key(first) || graph.data_hists.contains_key(first) {
-                        tbl.insert("data".to_string(), toml::Value::String(first.clone()));
-                    }
-                }
-            }
-            tbl.insert("observables".to_string(), toml_string_vec(&mc.observables));
-            tbl.insert("pois".to_string(), toml_string_vec(&mc.pois));
-            tbl.insert("nuisances".to_string(), toml_string_vec(&mc.nuisances));
-            tbl.insert(
-                "global_observables".to_string(),
-                toml_string_vec(&mc.global_observables),
-            );
-            if mc_idx == 0 {
-                if !fit_range_names.is_empty() {
-                    tbl.insert("fit_ranges".to_string(), toml_string_vec(&fit_range_names));
-                } else if !fit_ranges.is_empty() {
-                    let mut arr = Vec::with_capacity(fit_ranges.len());
-                    for &(lo, hi) in &fit_ranges {
-                        arr.push(toml_f64_vec(&[lo, hi])?);
-                    }
-                    tbl.insert("fit_ranges".to_string(), toml::Value::Array(arr));
-                }
-            }
-            models_arr.push(toml::Value::Table(tbl));
+    put_tables(&mut root, "snapshot", &graph.snapshots, |(name, vars)| {
+        let mut values = new_table();
+        for var in vars {
+            let mut value = new_table();
+            value.float("value", var.value)?;
+            value.put("const", var.constant);
+            values.put(&var.name, value.into_map());
         }
-        root.insert("models".to_string(), toml::Value::Array(models_arr));
-    }
+        for cat in graph.snapshot_categories.get(name).into_iter().flatten() {
+            values.put(&cat.name, cat.index);
+        }
+        let mut table = new_table();
+        table.put("name", name.as_str());
+        table.put("values", values.into_map());
+        Ok(table)
+    })?;
 
-    Ok(format_toml_document(&root))
+    put_tables(&mut root, "models", models.iter().enumerate(), |(i, mc)| {
+        let mut table = new_table();
+        table.put("name", mc.name.as_str());
+        table.optional_string("pdf", &mc.pdf);
+        let data = graph.named_sets.get(&format!("{}_data", mc.name));
+        if let Some(data) = data.and_then(|names| names.first()) {
+            if graph.datasets.contains_key(data) || graph.data_hists.contains_key(data) {
+                table.put("data", data.as_str());
+            }
+        }
+        table.put("observables", mc.observables.as_slice());
+        table.put("pois", mc.pois.as_slice());
+        table.put("nuisances", mc.nuisances.as_slice());
+        table.put("global_observables", mc.global_observables.as_slice());
+        if i == 0 {
+            put_fit_ranges(&mut table, graph)?;
+        }
+        Ok(table)
+    })?;
+
+    Ok(format_toml_document(&root.into_map()))
 }
 
-fn format_toml_key(k: &str) -> String {
-    if !k.is_empty()
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        k.to_string()
+fn new_table() -> TableWriter {
+    TableWriter::new(Dialect::Toml)
+}
+
+/// Add a `[[key]]` section with one table per item, unless there are no items.
+fn put_tables<T>(
+    root: &mut TableWriter,
+    key: &str,
+    items: impl IntoIterator<Item = T>,
+    write: impl Fn(T) -> Result<TableWriter, String>,
+) -> Result<(), String> {
+    let tables: Result<Vec<_>, _> = items
+        .into_iter()
+        .map(|item| write(item).map(TableWriter::into_value))
+        .collect();
+    let tables = tables?;
+    if !tables.is_empty() {
+        root.put(key, tables);
+    }
+    Ok(())
+}
+
+fn write_observable(var: &RooVarDef, graph: &RooWorkspaceGraph) -> Result<TableWriter, String> {
+    let mut table = new_table();
+    table.put("name", var.name.as_str());
+    if !var.title.is_empty() {
+        table.put("title", var.title.as_str());
+    }
+    table.float("min", var.min)?;
+    table.float("max", var.max)?;
+    table.float("value", var.value)?;
+    if var.error > 0.0 {
+        table.float("error", var.error)?;
+    }
+    match &var.bins {
+        Some(RooBinning::Uniform { nbins, .. }) => table.put("bins", *nbins),
+        Some(RooBinning::Variable { edges }) => table.floats("edges", edges)?,
+        Some(RooBinning::Unsupported(_)) | None => {}
+    }
+    put_named_ranges(&mut table, var, graph)?;
+    Ok(table)
+}
+
+fn write_parameter(var: &RooVarDef, is_poi: bool) -> Result<TableWriter, String> {
+    let mut table = new_table();
+    table.put("name", var.name.as_str());
+    if !var.title.is_empty() {
+        table.put("title", var.title.as_str());
+    }
+    table.float("initial", var.value)?;
+    if var.constant {
+        table.put("const", true);
+    }
+    if is_poi {
+        table.put("poi", true);
+    }
+    if var.min > UNBOUNDED_MIN * 0.5 || var.max < UNBOUNDED_MAX * 0.5 {
+        let bound = |v: f64| {
+            json_f64(v).map_err(|_| "cannot encode NaN bound in declarative TOML".to_string())
+        };
+        table.put("bounds", vec![bound(var.min)?, bound(var.max)?]);
+    }
+    if var.error > 0.0 {
+        table.float("error", var.error)?;
+    }
+    Ok(table)
+}
+
+fn write_toml_key(out: &mut String, key: &str) {
+    let is_bare = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !key.is_empty() && key.bytes().all(is_bare) {
+        out.push_str(key);
     } else {
-        format_toml_string(k)
+        write_toml_string(out, key);
     }
 }
 
-fn format_toml_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_toml_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -405,102 +309,106 @@ fn format_toml_string(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
     }
     out.push('"');
-    out
 }
 
-fn format_toml_inline_value(v: &toml::Value) -> String {
-    match v {
-        toml::Value::String(s) => format_toml_string(s),
-        toml::Value::Integer(n) => n.to_string(),
-        toml::Value::Float(f) => {
-            if f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{f:.1}")
-            } else {
-                format!("{f}")
+/// The entries of a table in alphabetical order.
+fn sorted_entries(table: &JsonMap<String, JsonValue>) -> BTreeMap<&String, &JsonValue> {
+    table.iter().collect()
+}
+
+fn write_toml_value(out: &mut String, value: &JsonValue) {
+    match value {
+        // Exported tables hold no null, for which TOML has no notation.
+        JsonValue::Null => {}
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => {
+            let _ = match n.as_f64().filter(|_| n.is_f64()) {
+                Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => write!(out, "{f:.1}"),
+                Some(f) => write!(out, "{f}"),
+                None => write!(out, "{n}"),
+            };
+        }
+        JsonValue::String(s) => write_toml_string(out, s),
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_toml_value(out, item);
             }
+            out.push(']');
         }
-        toml::Value::Boolean(b) => b.to_string(),
-        toml::Value::Datetime(dt) => format_toml_string(&dt.to_string()),
-        toml::Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(format_toml_inline_value).collect();
-            format!("[{}]", parts.join(", "))
-        }
-        toml::Value::Table(tbl) => {
-            let parts: Vec<String> = tbl
-                .iter()
-                .map(|(k, val)| {
-                    format!("{} = {}", format_toml_key(k), format_toml_inline_value(val))
-                })
-                .collect();
-            format!("{{ {} }}", parts.join(", "))
+        JsonValue::Object(table) => {
+            out.push_str("{ ");
+            for (i, (key, item)) in sorted_entries(table).into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_toml_entry(out, key, item);
+            }
+            out.push_str(" }");
         }
     }
 }
 
-fn format_toml_document(root: &toml::map::Map<String, toml::Value>) -> String {
-    use std::fmt::Write as _;
+fn write_toml_entry(out: &mut String, key: &str, value: &JsonValue) {
+    write_toml_key(out, key);
+    out.push_str(" = ");
+    write_toml_value(out, value);
+}
+
+/// Write a `[key]` (`brackets` = `("[", "]")`) or `[[key]]` section.
+fn write_toml_section(
+    out: &mut String,
+    key: &str,
+    brackets: (&str, &str),
+    table: &JsonMap<String, JsonValue>,
+) {
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(brackets.0);
+    write_toml_key(out, key);
+    out.push_str(brackets.1);
+    out.push('\n');
+    for (key, value) in sorted_entries(table) {
+        write_toml_entry(out, key, value);
+        out.push('\n');
+    }
+}
+
+/// Plain values first, then `[table]` sections, then `[[array of tables]]` sections.
+fn format_toml_document(root: &JsonMap<String, JsonValue>) -> String {
     let mut out = String::new();
-    // 1. Scalar / non-table-array keys at top level.
-    for (k, v) in root {
-        let is_section = match v {
-            toml::Value::Table(_) => true,
-            toml::Value::Array(arr) => {
-                !arr.is_empty() && arr.iter().all(|item| matches!(item, toml::Value::Table(_)))
-            }
-            _ => false,
-        };
-        if !is_section {
-            let _ = writeln!(
-                out,
-                "{} = {}",
-                format_toml_key(k),
-                format_toml_inline_value(v)
-            );
+    let root = sorted_entries(root);
+    let is_table_array = |value: &JsonValue| {
+        value
+            .as_array()
+            .is_some_and(|items| !items.is_empty() && items.iter().all(JsonValue::is_object))
+    };
+    for (key, value) in &root {
+        if !value.is_object() && !is_table_array(value) {
+            write_toml_entry(&mut out, key, value);
+            out.push('\n');
         }
     }
-    // 2. Top-level tables (`[workspace]`, `[named_sets]`, ...).
-    for (k, v) in root {
-        if let toml::Value::Table(tbl) = v {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            let _ = writeln!(out, "[{}]", format_toml_key(k));
-            for (tk, tv) in tbl {
-                let _ = writeln!(
-                    out,
-                    "{} = {}",
-                    format_toml_key(tk),
-                    format_toml_inline_value(tv)
-                );
-            }
+    for (key, value) in &root {
+        if let JsonValue::Object(table) = value {
+            write_toml_section(&mut out, key, ("[", "]"), table);
         }
     }
-    // 3. Arrays of tables (`[[observable]]`, `[[parameter]]`, `[[pdf]]`, ...).
-    for (k, v) in root {
-        if let toml::Value::Array(arr) = v {
-            if !arr.is_empty() && arr.iter().all(|item| matches!(item, toml::Value::Table(_))) {
-                for item in arr {
-                    if let toml::Value::Table(tbl) = item {
-                        if !out.is_empty() {
-                            out.push('\n');
-                        }
-                        let _ = writeln!(out, "[[{}]]", format_toml_key(k));
-                        for (tk, tv) in tbl {
-                            let _ = writeln!(
-                                out,
-                                "{} = {}",
-                                format_toml_key(tk),
-                                format_toml_inline_value(tv)
-                            );
-                        }
-                    }
+    for (key, value) in &root {
+        if is_table_array(value) {
+            for table in value.as_array().into_iter().flatten() {
+                if let JsonValue::Object(table) = table {
+                    write_toml_section(&mut out, key, ("[[", "]]"), table);
                 }
             }
         }
@@ -1433,1007 +1341,6 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
     let pdf_kind = PdfKind::from_toml_kind(&raw_kind)
         .ok_or_else(|| format!("pdf '{name}': unsupported pdf kind '{raw_kind}'"))?;
     read_pdf(pdf_kind, Dialect::Toml, name, obj, true, graph)
-}
-
-// =============================================================================
-// Schema-Driven Declarative TOML Export (`#[deny(clippy::wildcard_enum_match_arm)]`)
-// =============================================================================
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn export_decl_func(
-    name: &str,
-    fdef: &RooFuncDef,
-) -> Result<toml::map::Map<String, toml::Value>, String> {
-    let mut o = toml::map::Map::new();
-    o.insert("name".to_string(), toml::Value::String(name.to_string()));
-    o.insert(
-        "kind".to_string(),
-        toml::Value::String(FuncKind::of_def(fdef).spec().toml_kind.to_string()),
-    );
-    match fdef {
-        RooFuncDef::Const(v) => {
-            o.insert("value".to_string(), toml_f64(*v)?);
-        }
-        RooFuncDef::Formula {
-            expression,
-            dependents,
-        } => {
-            o.insert(
-                "expression".to_string(),
-                toml::Value::String(expression.clone()),
-            );
-            o.insert("dependents".to_string(), toml_string_vec(dependents));
-        }
-        RooFuncDef::Product(factors) => {
-            o.insert("factors".to_string(), toml_string_vec(factors));
-        }
-        RooFuncDef::Addition(terms) => {
-            o.insert("terms".to_string(), toml_string_vec(terms));
-        }
-        RooFuncDef::LinearVar { var, slope, offset } => {
-            o.insert("var".to_string(), toml::Value::String(var.clone()));
-            o.insert("slope".to_string(), toml::Value::String(slope.clone()));
-            o.insert("offset".to_string(), toml::Value::String(offset.clone()));
-        }
-        RooFuncDef::RecursiveFraction(items) => {
-            o.insert("coeffs".to_string(), toml_string_vec(items));
-        }
-        RooFuncDef::ProcessNormalization {
-            nominal,
-            sym_log_kappas,
-            asym_log_kappas,
-            other_factors,
-        } => {
-            o.insert("nominal".to_string(), toml_f64(*nominal)?);
-            let mut syms = Vec::with_capacity(sym_log_kappas.len());
-            for (p, lk) in sym_log_kappas {
-                syms.push(toml::Value::Array(vec![
-                    toml::Value::String(p.clone()),
-                    toml_f64(*lk)?,
-                ]));
-            }
-            if !syms.is_empty() {
-                o.insert("sym_log_kappas".to_string(), toml::Value::Array(syms));
-            }
-            let mut asyms = Vec::with_capacity(asym_log_kappas.len());
-            for (p, lo, hi) in asym_log_kappas {
-                asyms.push(toml::Value::Array(vec![
-                    toml::Value::String(p.clone()),
-                    toml_f64(*lo)?,
-                    toml_f64(*hi)?,
-                ]));
-            }
-            if !asyms.is_empty() {
-                o.insert("asym_log_kappas".to_string(), toml::Value::Array(asyms));
-            }
-            if !other_factors.is_empty() {
-                o.insert("other_factors".to_string(), toml_string_vec(other_factors));
-            }
-        }
-        RooFuncDef::AsymPow {
-            kappa_low,
-            kappa_high,
-            theta,
-        } => {
-            o.insert(
-                "kappa_low".to_string(),
-                toml::Value::String(kappa_low.clone()),
-            );
-            o.insert(
-                "kappa_high".to_string(),
-                toml::Value::String(kappa_high.clone()),
-            );
-            o.insert("theta".to_string(), toml::Value::String(theta.clone()));
-        }
-        RooFuncDef::Spline1D {
-            x,
-            xs,
-            ys,
-            interp_type,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("xs".to_string(), toml_f64_vec(xs)?);
-            o.insert("ys".to_string(), toml_f64_vec(ys)?);
-            if !interp_type.is_empty() {
-                o.insert(
-                    "interp_type".to_string(),
-                    toml::Value::String(interp_type.clone()),
-                );
-            }
-        }
-        RooFuncDef::HistFunc {
-            observables,
-            data_hist,
-            interpolation_order,
-            cdf_boundaries,
-        } => {
-            o.insert("observables".to_string(), toml_string_vec(observables));
-            o.insert(
-                "data_hist".to_string(),
-                toml::Value::String(data_hist.clone()),
-            );
-            o.insert(
-                "interpolation_order".to_string(),
-                toml::Value::Integer(*interpolation_order as i64),
-            );
-            o.insert(
-                "cdf_boundaries".to_string(),
-                toml::Value::Boolean(*cdf_boundaries),
-            );
-        }
-        RooFuncDef::CmsHistFunc {
-            x,
-            bin_edges,
-            bin_widths,
-            nominal,
-            bin_errors,
-            vmorphs,
-            vmorph_templates,
-            vtype,
-            vsmooth_par,
-            divide_by_width,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), toml_f64_vec(bin_widths)?);
-            o.insert("nominal".to_string(), toml_f64_vec(nominal)?);
-            o.insert("bin_errors".to_string(), toml_f64_vec(bin_errors)?);
-            o.insert("vmorphs".to_string(), toml_string_vec(vmorphs));
-            if !vmorph_templates.is_empty() {
-                let mut pairs = Vec::with_capacity(vmorph_templates.len());
-                for (down, up) in vmorph_templates {
-                    pairs.push(toml::Value::Array(vec![
-                        toml_f64_vec(down)?,
-                        toml_f64_vec(up)?,
-                    ]));
-                }
-                o.insert("vmorph_templates".to_string(), toml::Value::Array(pairs));
-            }
-            o.insert("vtype".to_string(), toml::Value::Integer(*vtype as i64));
-            o.insert("vsmooth_par".to_string(), toml_f64(*vsmooth_par)?);
-            o.insert(
-                "divide_by_width".to_string(),
-                toml::Value::Boolean(*divide_by_width),
-            );
-        }
-        RooFuncDef::CmsHistFuncWrapper { x, func, err, idx } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("func".to_string(), toml::Value::String(func.clone()));
-            o.insert("err".to_string(), toml::Value::String(err.clone()));
-            o.insert("idx".to_string(), toml::Value::Integer(*idx as i64));
-        }
-        RooFuncDef::CmsHistErrorPropagator {
-            x,
-            funcs,
-            coeffs,
-            binpars,
-            bintypes,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("funcs".to_string(), toml_string_vec(funcs));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-            o.insert("binpars".to_string(), toml_string_vec(binpars));
-            let bt = bintypes
-                .iter()
-                .map(|row| {
-                    toml::Value::Array(
-                        row.iter()
-                            .map(|&u| toml::Value::Integer(u as i64))
-                            .collect(),
-                    )
-                })
-                .collect();
-            o.insert("bintypes".to_string(), toml::Value::Array(bt));
-        }
-        RooFuncDef::CmsHistSum {
-            x,
-            bin_edges,
-            bin_widths,
-            morphpars,
-            coeffpars,
-            binpars,
-            n_procs,
-            n_morphs,
-            storage,
-            process_fields,
-            vmorph_fields,
-            bin_errors,
-            vtype,
-            vsmooth_par,
-            bintypes,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), toml_f64_vec(bin_widths)?);
-            o.insert("morphpars".to_string(), toml_string_vec(morphpars));
-            o.insert("coeffpars".to_string(), toml_string_vec(coeffpars));
-            o.insert("binpars".to_string(), toml_string_vec(binpars));
-            o.insert("n_procs".to_string(), toml::Value::Integer(*n_procs as i64));
-            o.insert(
-                "n_morphs".to_string(),
-                toml::Value::Integer(*n_morphs as i64),
-            );
-            let mut st_arr = Vec::with_capacity(storage.len());
-            for row in storage {
-                st_arr.push(toml_f64_vec(row)?);
-            }
-            o.insert("storage".to_string(), toml::Value::Array(st_arr));
-            o.insert(
-                "process_fields".to_string(),
-                toml::Value::Array(
-                    process_fields
-                        .iter()
-                        .map(|&v| toml::Value::Integer(v as i64))
-                        .collect(),
-                ),
-            );
-            o.insert(
-                "vmorph_fields".to_string(),
-                toml::Value::Array(
-                    vmorph_fields
-                        .iter()
-                        .map(|&v| toml::Value::Integer(v as i64))
-                        .collect(),
-                ),
-            );
-            if !bin_errors.is_empty() {
-                let mut be_arr = Vec::with_capacity(bin_errors.len());
-                for row in bin_errors {
-                    be_arr.push(toml_f64_vec(row)?);
-                }
-                o.insert("bin_errors".to_string(), toml::Value::Array(be_arr));
-            }
-            o.insert(
-                "vtype".to_string(),
-                toml::Value::Array(
-                    vtype
-                        .iter()
-                        .map(|&v| toml::Value::Integer(v as i64))
-                        .collect(),
-                ),
-            );
-            o.insert("vsmooth_par".to_string(), toml_f64_vec(vsmooth_par)?);
-            if !bintypes.is_empty() {
-                let bt = bintypes
-                    .iter()
-                    .map(|row| {
-                        toml::Value::Array(
-                            row.iter()
-                                .map(|&u| toml::Value::Integer(u as i64))
-                                .collect(),
-                        )
-                    })
-                    .collect();
-                o.insert("bintypes".to_string(), toml::Value::Array(bt));
-            }
-        }
-        RooFuncDef::CmsHistHorizontalMorph {
-            x,
-            bin_edges,
-            bin_widths,
-            bin_errors,
-            hmorph,
-            hpoints,
-            templates,
-            vmorphs,
-            vmorph_templates,
-            htype,
-            mtype,
-            vtype,
-            vsmooth_par,
-            divide_by_width,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
-            o.insert("bin_widths".to_string(), toml_f64_vec(bin_widths)?);
-            o.insert("bin_errors".to_string(), toml_f64_vec(bin_errors)?);
-            o.insert("hmorph".to_string(), toml::Value::String(hmorph.clone()));
-            o.insert("hpoints".to_string(), toml_f64_vec(hpoints)?);
-            let mut t_arr = Vec::with_capacity(templates.len());
-            for row in templates {
-                t_arr.push(toml_f64_vec(row)?);
-            }
-            o.insert("templates".to_string(), toml::Value::Array(t_arr));
-            if !vmorphs.is_empty() {
-                o.insert("vmorphs".to_string(), toml_string_vec(vmorphs));
-            }
-            if !vmorph_templates.is_empty() {
-                let mut hps = Vec::with_capacity(vmorph_templates.len());
-                for hp in vmorph_templates {
-                    let mut pairs = Vec::with_capacity(hp.len());
-                    for (dn, up) in hp {
-                        pairs.push(toml::Value::Array(vec![
-                            toml_f64_vec(dn)?,
-                            toml_f64_vec(up)?,
-                        ]));
-                    }
-                    hps.push(toml::Value::Array(pairs));
-                }
-                o.insert("vmorph_templates".to_string(), toml::Value::Array(hps));
-            }
-            o.insert("htype".to_string(), toml::Value::Integer(*htype as i64));
-            o.insert("mtype".to_string(), toml::Value::Integer(*mtype as i64));
-            o.insert("vtype".to_string(), toml::Value::Integer(*vtype as i64));
-            o.insert("vsmooth_par".to_string(), toml_f64(*vsmooth_par)?);
-            o.insert(
-                "divide_by_width".to_string(),
-                toml::Value::Boolean(*divide_by_width),
-            );
-        }
-        RooFuncDef::Unsupported {
-            class_name,
-            servers,
-        } => {
-            o.insert(
-                "class_name".to_string(),
-                toml::Value::String(class_name.clone()),
-            );
-            o.insert("servers".to_string(), toml_string_vec(servers));
-        }
-    }
-    Ok(o)
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn export_decl_pdf(
-    name: &str,
-    pdef: &RooPdfDef,
-) -> Result<toml::map::Map<String, toml::Value>, String> {
-    let mut o = toml::map::Map::new();
-    o.insert("name".to_string(), toml::Value::String(name.to_string()));
-    o.insert(
-        "kind".to_string(),
-        toml::Value::String(PdfKind::of_def(pdef).spec().toml_kind.to_string()),
-    );
-    match pdef {
-        RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("sigma".to_string(), toml::Value::String(sigma.clone()));
-        }
-        RooPdfDef::CrystalBall {
-            x,
-            mean,
-            sigma,
-            alpha,
-            n,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("sigma".to_string(), toml::Value::String(sigma.clone()));
-            o.insert("alpha".to_string(), toml::Value::String(alpha.clone()));
-            o.insert("n".to_string(), toml::Value::String(n.clone()));
-        }
-        RooPdfDef::DoubleCrystalBall {
-            x,
-            mean,
-            sigma,
-            sigma_r,
-            alpha_l,
-            n_l,
-            alpha_r,
-            n_r,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("sigma".to_string(), toml::Value::String(sigma.clone()));
-            if let Some(sr) = sigma_r {
-                o.insert("sigma_r".to_string(), toml::Value::String(sr.clone()));
-            }
-            o.insert("alpha_l".to_string(), toml::Value::String(alpha_l.clone()));
-            o.insert("n_l".to_string(), toml::Value::String(n_l.clone()));
-            o.insert("alpha_r".to_string(), toml::Value::String(alpha_r.clone()));
-            o.insert("n_r".to_string(), toml::Value::String(n_r.clone()));
-        }
-        RooPdfDef::Voigtian {
-            x,
-            mean,
-            width,
-            sigma,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("width".to_string(), toml::Value::String(width.clone()));
-            o.insert("sigma".to_string(), toml::Value::String(sigma.clone()));
-        }
-        RooPdfDef::BreitWigner { x, mean, width } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("width".to_string(), toml::Value::String(width.clone()));
-        }
-        RooPdfDef::Argus { x, m0, c, p } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("m0".to_string(), toml::Value::String(m0.clone()));
-            o.insert("c".to_string(), toml::Value::String(c.clone()));
-            o.insert("p".to_string(), toml::Value::String(p.clone()));
-        }
-        RooPdfDef::Exponential { x, lambda, negate } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("lambda".to_string(), toml::Value::String(lambda.clone()));
-            if *negate {
-                o.insert("negate".to_string(), toml::Value::Boolean(true));
-            }
-        }
-        RooPdfDef::SumExp { x, terms } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            let arr: Vec<toml::Value> = terms
-                .iter()
-                .map(|(c, l)| {
-                    toml::Value::Array(vec![
-                        toml::Value::String(c.clone()),
-                        toml::Value::String(l.clone()),
-                    ])
-                })
-                .collect();
-            o.insert("terms".to_string(), toml::Value::Array(arr));
-        }
-        RooPdfDef::PowerLaw { x, exponent } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert(
-                "exponent".to_string(),
-                toml::Value::String(exponent.clone()),
-            );
-        }
-        RooPdfDef::Laurent { x, terms } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            let mut arr = Vec::with_capacity(terms.len());
-            for (c, p) in terms {
-                arr.push(toml::Value::Array(vec![
-                    toml::Value::String(c.clone()),
-                    toml_f64(*p)?,
-                ]));
-            }
-            o.insert("terms".to_string(), toml::Value::Array(arr));
-        }
-        RooPdfDef::Dijet { x, sqrt_s, params } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("sqrt_s".to_string(), toml_f64(*sqrt_s)?);
-            o.insert("params".to_string(), toml_string_vec(params));
-        }
-        RooPdfDef::Bernstein {
-            x,
-            coeffs,
-            xmin,
-            xmax,
-            squared,
-            implicit_c0,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-            if let Some(lo) = xmin {
-                o.insert("xmin".to_string(), toml_f64(*lo)?);
-            }
-            if let Some(hi) = xmax {
-                o.insert("xmax".to_string(), toml_f64(*hi)?);
-            }
-            if *squared {
-                o.insert("squared".to_string(), toml::Value::Boolean(true));
-            }
-            if *implicit_c0 {
-                o.insert("implicit_c0".to_string(), toml::Value::Boolean(true));
-            }
-        }
-        RooPdfDef::Chebychev { x, coeffs } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-        }
-        RooPdfDef::Polynomial {
-            x,
-            coeffs,
-            lowest_order,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-            o.insert(
-                "lowest_order".to_string(),
-                toml::Value::Integer(*lowest_order as i64),
-            );
-        }
-        RooPdfDef::GenericPdf {
-            formula,
-            dependents,
-        } => {
-            o.insert("formula".to_string(), toml::Value::String(formula.clone()));
-            o.insert("dependents".to_string(), toml_string_vec(dependents));
-        }
-        RooPdfDef::HistPdf {
-            observables,
-            data_hist,
-            interpolation_order,
-        } => {
-            o.insert("observables".to_string(), toml_string_vec(observables));
-            o.insert(
-                "data_hist".to_string(),
-                toml::Value::String(data_hist.clone()),
-            );
-            o.insert(
-                "interpolation_order".to_string(),
-                toml::Value::Integer(*interpolation_order as i64),
-            );
-        }
-        RooPdfDef::ParametricShapeBinPdf {
-            pdf,
-            observable,
-            bin_edges,
-        } => {
-            o.insert("pdf".to_string(), toml::Value::String(pdf.clone()));
-            o.insert(
-                "observable".to_string(),
-                toml::Value::String(observable.clone()),
-            );
-            o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
-        }
-        RooPdfDef::AddPdf {
-            pdfs,
-            coeffs,
-            recursive,
-            extended,
-            ref_coef_range_name,
-        } => {
-            o.insert("pdfs".to_string(), toml_string_vec(pdfs));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-            o.insert("recursive".to_string(), toml::Value::Boolean(*recursive));
-            o.insert("extended".to_string(), toml::Value::Boolean(*extended));
-            if let Some(rn) = ref_coef_range_name {
-                o.insert(
-                    "ref_coef_range_name".to_string(),
-                    toml::Value::String(rn.clone()),
-                );
-            }
-        }
-        RooPdfDef::ExtendPdf {
-            pdf,
-            norm,
-            range_name,
-        } => {
-            o.insert("pdf".to_string(), toml::Value::String(pdf.clone()));
-            o.insert("norm".to_string(), toml::Value::String(norm.clone()));
-            if let Some(rn) = range_name {
-                o.insert("range_name".to_string(), toml::Value::String(rn.clone()));
-            }
-        }
-        RooPdfDef::ProdPdf {
-            pdfs,
-            conditional_obs,
-        } => {
-            o.insert("pdfs".to_string(), toml_string_vec(pdfs));
-            if !conditional_obs.is_empty() {
-                let mut cmap = toml::map::Map::new();
-                for (p, obs) in conditional_obs {
-                    cmap.insert(p.clone(), toml_string_vec(obs));
-                }
-                o.insert("conditional_obs".to_string(), toml::Value::Table(cmap));
-            }
-        }
-        RooPdfDef::Simultaneous {
-            index_cat,
-            channel_pdfs,
-        } => {
-            o.insert(
-                "index_cat".to_string(),
-                toml::Value::String(index_cat.clone()),
-            );
-            let mut ch_map = toml::map::Map::new();
-            for (lbl, p) in channel_pdfs {
-                ch_map.insert(lbl.clone(), toml::Value::String(p.clone()));
-            }
-            o.insert("channels".to_string(), toml::Value::Table(ch_map));
-        }
-        RooPdfDef::MultiPdf {
-            cat,
-            pdfs,
-            correction,
-            per_pdf_corrections,
-        } => {
-            o.insert("cat".to_string(), toml::Value::String(cat.clone()));
-            o.insert("pdfs".to_string(), toml_string_vec(pdfs));
-            o.insert("correction".to_string(), toml_f64(*correction)?);
-            if !per_pdf_corrections.is_empty() {
-                o.insert(
-                    "per_pdf_corrections".to_string(),
-                    toml_f64_vec(per_pdf_corrections)?,
-                );
-            }
-        }
-        RooPdfDef::BifurGauss {
-            x,
-            mean,
-            sigma_l,
-            sigma_r,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert("sigma_l".to_string(), toml::Value::String(sigma_l.clone()));
-            o.insert("sigma_r".to_string(), toml::Value::String(sigma_r.clone()));
-        }
-        RooPdfDef::Uniform { observables } => {
-            o.insert("observables".to_string(), toml_string_vec(observables));
-        }
-        RooPdfDef::Gamma { x, gamma, beta, mu } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("gamma".to_string(), toml::Value::String(gamma.clone()));
-            o.insert("beta".to_string(), toml::Value::String(beta.clone()));
-            o.insert("mu".to_string(), toml::Value::String(mu.clone()));
-        }
-        RooPdfDef::Poisson {
-            x,
-            mean,
-            no_rounding,
-            protect_negative,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mean".to_string(), toml::Value::String(mean.clone()));
-            o.insert(
-                "no_rounding".to_string(),
-                toml::Value::Boolean(*no_rounding),
-            );
-            o.insert(
-                "protect_negative".to_string(),
-                toml::Value::Boolean(*protect_negative),
-            );
-        }
-        RooPdfDef::ParametricHist {
-            x,
-            pars,
-            bin_edges,
-            morph_coeffs,
-            smooth_region,
-            morph_diffs,
-            morph_sums,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("pars".to_string(), toml_string_vec(pars));
-            if !bin_edges.is_empty() {
-                o.insert("bin_edges".to_string(), toml_f64_vec(bin_edges)?);
-            }
-            if !morph_coeffs.is_empty() {
-                o.insert("morph_coeffs".to_string(), toml_string_vec(morph_coeffs));
-                o.insert("smooth_region".to_string(), toml_f64(*smooth_region)?);
-            }
-            if !morph_diffs.is_empty() {
-                let mut rows = Vec::with_capacity(morph_diffs.len());
-                for r in morph_diffs {
-                    rows.push(toml_f64_vec(r)?);
-                }
-                o.insert("morph_diffs".to_string(), toml::Value::Array(rows));
-            }
-            if !morph_sums.is_empty() {
-                let mut rows = Vec::with_capacity(morph_sums.len());
-                for r in morph_sums {
-                    rows.push(toml_f64_vec(r)?);
-                }
-                o.insert("morph_sums".to_string(), toml::Value::Array(rows));
-            }
-        }
-        RooPdfDef::RealSumPdf {
-            funcs,
-            coeffs,
-            extended,
-            do_floor,
-        } => {
-            o.insert("funcs".to_string(), toml_string_vec(funcs));
-            o.insert("coeffs".to_string(), toml_string_vec(coeffs));
-            o.insert("extended".to_string(), toml::Value::Boolean(*extended));
-            o.insert("do_floor".to_string(), toml::Value::Boolean(*do_floor));
-        }
-        RooPdfDef::FftConv {
-            x,
-            pdf1,
-            pdf2,
-            buffer_fraction,
-            buffer_strategy,
-            n_bins,
-            shift1,
-            shift2,
-            cache_obs,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("pdf1".to_string(), toml::Value::String(pdf1.clone()));
-            o.insert("pdf2".to_string(), toml::Value::String(pdf2.clone()));
-            o.insert("buffer_fraction".to_string(), toml_f64(*buffer_fraction)?);
-            if *buffer_strategy != 0 {
-                o.insert(
-                    "buffer_strategy".to_string(),
-                    toml::Value::Integer(*buffer_strategy as i64),
-                );
-            }
-            if let Some(nb) = n_bins {
-                o.insert("n_bins".to_string(), toml::Value::Integer(*nb as i64));
-            }
-            if *shift1 != 0.0 {
-                o.insert("shift1".to_string(), toml_f64(*shift1)?);
-            }
-            if *shift2 != 0.0 {
-                o.insert("shift2".to_string(), toml_f64(*shift2)?);
-            }
-            if !cache_obs.is_empty() {
-                o.insert("cache_obs".to_string(), toml_string_vec(cache_obs));
-            }
-        }
-        RooPdfDef::FastVerticalInterpHistPdf2D {
-            x,
-            y,
-            coefs,
-            funcs,
-            smooth_region,
-            smooth_algo,
-            conditional,
-            inline_x_edges,
-            inline_y_edges,
-            inline_nominal,
-            inline_morph_diffs,
-            inline_morph_sums,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("y".to_string(), toml::Value::String(y.clone()));
-            o.insert("coefs".to_string(), toml_string_vec(coefs));
-            if !funcs.is_empty() {
-                o.insert("funcs".to_string(), toml_string_vec(funcs));
-            }
-            o.insert("smooth_region".to_string(), toml_f64(*smooth_region)?);
-            o.insert(
-                "smooth_algo".to_string(),
-                toml::Value::Integer(*smooth_algo as i64),
-            );
-            o.insert(
-                "conditional".to_string(),
-                toml::Value::Boolean(*conditional),
-            );
-            if !inline_nominal.is_empty() {
-                o.insert("x_edges".to_string(), toml_f64_vec(inline_x_edges)?);
-                o.insert("y_edges".to_string(), toml_f64_vec(inline_y_edges)?);
-                o.insert("nominal".to_string(), toml_f64_vec(inline_nominal)?);
-                let mut diffs = Vec::with_capacity(inline_morph_diffs.len());
-                for d in inline_morph_diffs {
-                    diffs.push(toml_f64_vec(d)?);
-                }
-                let mut sums = Vec::with_capacity(inline_morph_sums.len());
-                for s in inline_morph_sums {
-                    sums.push(toml_f64_vec(s)?);
-                }
-                o.insert("morph_diffs".to_string(), toml::Value::Array(diffs));
-                o.insert("morph_sums".to_string(), toml::Value::Array(sums));
-            }
-        }
-        RooPdfDef::ModZ {
-            x,
-            a,
-            b,
-            c,
-            m,
-            w,
-            bern_coeffs,
-            xmin,
-            xmax,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("a".to_string(), toml::Value::String(a.clone()));
-            if let Some(bv) = b {
-                o.insert("b".to_string(), toml::Value::String(bv.clone()));
-            }
-            if let Some(cv) = c {
-                o.insert("c".to_string(), toml::Value::String(cv.clone()));
-            }
-            if let Some(mv) = m {
-                o.insert("m".to_string(), toml::Value::String(mv.clone()));
-            }
-            if let Some(wv) = w {
-                o.insert("w".to_string(), toml::Value::String(wv.clone()));
-            }
-            if !bern_coeffs.is_empty() {
-                o.insert("bern_coeffs".to_string(), toml_string_vec(bern_coeffs));
-            }
-            if let Some(lo) = xmin {
-                o.insert("xmin".to_string(), toml_f64(*lo)?);
-            }
-            if let Some(hi) = xmax {
-                o.insert("xmax".to_string(), toml_f64(*hi)?);
-            }
-        }
-        RooPdfDef::SumTwoExp {
-            x,
-            a1,
-            a2,
-            f,
-            m,
-            offset,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("a1".to_string(), toml::Value::String(a1.clone()));
-            o.insert("a2".to_string(), toml::Value::String(a2.clone()));
-            o.insert("f".to_string(), toml::Value::String(f.clone()));
-            if let Some(mv) = m {
-                o.insert("m".to_string(), toml::Value::String(mv.clone()));
-            }
-            o.insert("offset".to_string(), toml::Value::Boolean(*offset));
-        }
-        RooPdfDef::Lognormal {
-            x,
-            m0,
-            k,
-            use_standard_parametrization,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("m0".to_string(), toml::Value::String(m0.clone()));
-            o.insert("k".to_string(), toml::Value::String(k.clone()));
-            if *use_standard_parametrization {
-                o.insert(
-                    "use_standard_parametrization".to_string(),
-                    toml::Value::Boolean(true),
-                );
-            }
-        }
-        RooPdfDef::Novosibirsk {
-            x,
-            peak,
-            width,
-            tail,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("peak".to_string(), toml::Value::String(peak.clone()));
-            o.insert("width".to_string(), toml::Value::String(width.clone()));
-            o.insert("tail".to_string(), toml::Value::String(tail.clone()));
-        }
-        RooPdfDef::Johnson {
-            x,
-            mu,
-            lambda,
-            gamma,
-            delta,
-            mass_threshold,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("mu".to_string(), toml::Value::String(mu.clone()));
-            o.insert("lambda".to_string(), toml::Value::String(lambda.clone()));
-            o.insert("gamma".to_string(), toml::Value::String(gamma.clone()));
-            o.insert("delta".to_string(), toml::Value::String(delta.clone()));
-            if let Some(thr) = mass_threshold {
-                o.insert("mass_threshold".to_string(), toml_f64(*thr)?);
-            }
-        }
-        RooPdfDef::ExpPdf { x, a1, m, offset } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("a1".to_string(), toml::Value::String(a1.clone()));
-            if let Some(mv) = m {
-                o.insert("m".to_string(), toml::Value::String(mv.clone()));
-            }
-            if *offset {
-                o.insert("offset".to_string(), toml::Value::Boolean(true));
-            }
-        }
-        RooPdfDef::PowerLawPdf {
-            x,
-            exponent,
-            m,
-            offset,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert(
-                "exponent".to_string(),
-                toml::Value::String(exponent.clone()),
-            );
-            if let Some(mv) = m {
-                o.insert("m".to_string(), toml::Value::String(mv.clone()));
-            }
-            if *offset {
-                o.insert("offset".to_string(), toml::Value::Boolean(true));
-            }
-        }
-        RooPdfDef::FastVerticalInterpHistPdf {
-            x,
-            coefs,
-            funcs,
-            smooth_region,
-            smooth_algo,
-            inline_edges,
-            inline_nominal,
-            inline_morph_diffs,
-            inline_morph_sums,
-        } => {
-            o.insert("x".to_string(), toml::Value::String(x.clone()));
-            o.insert("coefs".to_string(), toml_string_vec(coefs));
-            if !funcs.is_empty() {
-                o.insert("funcs".to_string(), toml_string_vec(funcs));
-            }
-            o.insert("smooth_region".to_string(), toml_f64(*smooth_region)?);
-            o.insert(
-                "smooth_algo".to_string(),
-                toml::Value::Integer(*smooth_algo as i64),
-            );
-            if !inline_nominal.is_empty() {
-                o.insert("edges".to_string(), toml_f64_vec(inline_edges)?);
-                o.insert("nominal".to_string(), toml_f64_vec(inline_nominal)?);
-                let mut diffs = Vec::with_capacity(inline_morph_diffs.len());
-                for d in inline_morph_diffs {
-                    diffs.push(toml_f64_vec(d)?);
-                }
-                let mut sums = Vec::with_capacity(inline_morph_sums.len());
-                for s in inline_morph_sums {
-                    sums.push(toml_f64_vec(s)?);
-                }
-                o.insert("morph_diffs".to_string(), toml::Value::Array(diffs));
-                o.insert("morph_sums".to_string(), toml::Value::Array(sums));
-            }
-        }
-        RooPdfDef::VerticalInterpPdf {
-            funcs,
-            coefs,
-            quadratic_region,
-            quadratic_algo,
-            pdf_floor,
-            integral_floor,
-        } => {
-            o.insert("funcs".to_string(), toml_string_vec(funcs));
-            o.insert("coefs".to_string(), toml_string_vec(coefs));
-            o.insert("quadratic_region".to_string(), toml_f64(*quadratic_region)?);
-            o.insert(
-                "quadratic_algo".to_string(),
-                toml::Value::Integer(*quadratic_algo as i64),
-            );
-            o.insert("pdf_floor".to_string(), toml_f64(*pdf_floor)?);
-            o.insert("integral_floor".to_string(), toml_f64(*integral_floor)?);
-        }
-        RooPdfDef::MultiVarGaussian {
-            x,
-            mu,
-            cov,
-            precision,
-        } => {
-            o.insert("x".to_string(), toml_string_vec(x));
-            o.insert("mu".to_string(), toml_string_vec(mu));
-            if !cov.is_empty() {
-                o.insert("cov".to_string(), toml_f64_vec(cov)?);
-            }
-            if !precision.is_empty() {
-                o.insert("precision".to_string(), toml_f64_vec(precision)?);
-            }
-        }
-        RooPdfDef::Unsupported {
-            class_name,
-            servers,
-        } => {
-            o.insert(
-                "class_name".to_string(),
-                toml::Value::String(class_name.clone()),
-            );
-            o.insert("servers".to_string(), toml_string_vec(servers));
-        }
-    }
-    Ok(o)
-}
-
-fn toml_f64(v: f64) -> Result<toml::Value, String> {
-    if v.is_finite() {
-        Ok(toml::Value::Float(v))
-    } else {
-        Err(format!(
-            "cannot encode non-finite float {v} in declarative TOML"
-        ))
-    }
-}
-
-fn toml_bound(v: f64) -> Result<toml::Value, String> {
-    if v.is_finite() {
-        Ok(toml::Value::Float(v))
-    } else if v == f64::INFINITY {
-        Ok(toml::Value::String("inf".to_string()))
-    } else if v == f64::NEG_INFINITY {
-        Ok(toml::Value::String("-inf".to_string()))
-    } else {
-        Err("cannot encode NaN bound in declarative TOML".to_string())
-    }
-}
-
-fn toml_f64_vec(xs: &[f64]) -> Result<toml::Value, String> {
-    let mut out = Vec::with_capacity(xs.len());
-    for &x in xs {
-        out.push(toml_f64(x)?);
-    }
-    Ok(toml::Value::Array(out))
-}
-
-fn toml_string_vec(xs: &[String]) -> toml::Value {
-    toml::Value::Array(xs.iter().map(|s| toml::Value::String(s.clone())).collect())
 }
 
 // =============================================================================
