@@ -8,11 +8,11 @@
 pub mod compile;
 pub mod declarative;
 pub mod graph;
+mod root_header;
 pub mod streamer;
 
 use std::path::Path;
 
-use hep_root::cursor::Cursor;
 use hep_root::file::{latest_cycles, RootFile};
 use hep_root::source::{ByteSource, LocalFile};
 use hep_root::streamer_info::StreamerInfo;
@@ -32,7 +32,7 @@ pub use graph::{
     RooBinning, RooCatDef, RooDataHistDef, RooDataSetDef, RooFormulaDef, RooFuncDef,
     RooModelConfigDef, RooPdfDef, RooVarDef, RooWorkspaceGraph,
 };
-use streamer::{on_deep_stack, BoundedFile, Infos, Reader};
+use streamer::{on_deep_stack, BoundedFile, Infos, Input, Reader};
 pub use streamer::{
     root_header_alloc_cap_bytes, validate_root_file_header, MAX_DECODED_GRAPH_BUDGET,
     MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
@@ -363,7 +363,7 @@ pub(crate) fn read_rooworkspace_from_file_typed<S: ByteSource + Sync>(
 
     on_deep_stack(|| {
         let index = Infos::new(&infos);
-        let mut cursor = Cursor::new(&bytes, origin);
+        let mut cursor = Input::new(&bytes, origin);
         let mut reader = Reader::new(&index, bytes.len());
         let top = reader.read_top(&mut cursor, "RooWorkspace")?;
         let ws_obj = reader.object(top)?;
@@ -382,7 +382,7 @@ pub(crate) fn parse_rooworkspace_bytes(
 ) -> Result<RooWorkspaceGraph, String> {
     on_deep_stack(|| {
         let index = Infos::new(infos);
-        let mut cursor = Cursor::new(bytes, origin);
+        let mut cursor = Input::new(bytes, origin);
         let mut reader = Reader::new(&index, bytes.len());
         let top = reader.read_top(&mut cursor, "RooWorkspace")?;
         let ws_obj = reader.object(top)?;

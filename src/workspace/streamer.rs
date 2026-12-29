@@ -19,13 +19,19 @@
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, RangeInclusive};
 use std::sync::Arc;
 
 use hep_root::cursor::{
-    Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG, STREAMED_MEMBER_WISE,
+    Cursor, Version, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG, STREAMED_MEMBER_WISE,
 };
 use hep_root::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
+
+pub(crate) use super::root_header::BoundedFile;
+pub use super::root_header::{
+    root_header_alloc_cap_bytes, validate_root_file_header, validate_root_file_header_with_cap,
+    MAX_ROOT_HEADER_ALLOC_BYTES, ROOT_MAX_OBJECT_BYTES,
+};
 
 /// Result alias for binary streamer decoding.
 pub type DecodeResult<T> = Result<T, String>;
@@ -63,6 +69,77 @@ pub fn on_deep_stack<T: Send>(f: impl FnOnce() -> DecodeResult<T> + Send) -> Dec
             Err(_) => Err("RooWorkspace reader thread panicked unexpectedly".into()),
         }
     })
+}
+
+/// A [`Cursor`] whose errors are the texts of this module.
+pub(crate) struct Input<'a>(Cursor<'a>);
+
+/// The reads of [`Cursor`] that can fail.
+macro_rules! checked_reads {
+    ($($read:ident -> $type:ty),+ $(,)?) => {
+        $(
+            fn $read(&mut self) -> DecodeResult<$type> {
+                self.0.$read().map_err(|e| e.to_string())
+            }
+        )+
+    };
+}
+
+impl<'a> Input<'a> {
+    /// `origin` is the displacement of the first byte, which object references count from.
+    pub(crate) fn new(bytes: &'a [u8], origin: u64) -> Self {
+        Self(Cursor::new(bytes, origin))
+    }
+
+    checked_reads!(
+        u8 -> u8, u16 -> u16, i16 -> i16, u32 -> u32, i32 -> i32, u64 -> u64, i64 -> i64,
+        f32 -> f32, f64 -> f64, string -> String, cstring -> String, version -> Version,
+    );
+
+    fn bytes(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
+        self.0.bytes(n).map_err(|e| e.to_string())
+    }
+
+    fn bool(&mut self) -> DecodeResult<bool> {
+        Ok(self.u8()? != 0)
+    }
+
+    /// `n` numbers of 8 bytes; the caller has checked that they fit.
+    fn f64s(&mut self, n: usize) -> DecodeResult<Vec<f64>> {
+        let (numbers, _) = self.bytes(n * 8)?.as_chunks();
+        Ok(numbers.iter().map(|b| f64::from_be_bytes(*b)).collect())
+    }
+
+    /// `n` numbers of 4 bytes; the caller has checked that they fit.
+    fn f32s(&mut self, n: usize) -> DecodeResult<Vec<f64>> {
+        let (numbers, _) = self.bytes(n * 4)?.as_chunks();
+        Ok(numbers
+            .iter()
+            .map(|b| f32::from_be_bytes(*b) as f64)
+            .collect())
+    }
+
+    fn skip(&mut self, n: usize) -> DecodeResult<()> {
+        self.0.skip(n).map_err(|e| e.to_string())
+    }
+
+    /// Fails unless `n` items of at least `size` bytes each fit in the rest of the buffer.
+    fn check_room(&self, n: usize, size: usize, what: &str, items: &str) -> DecodeResult<()> {
+        let remaining = self.0.remaining();
+        if n > remaining / size {
+            return Err(format!(
+                "{what}: {n} {items} exceed remaining {remaining} bytes"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Deref for Input<'a> {
+    type Target = Cursor<'a>;
+    fn deref(&self) -> &Cursor<'a> {
+        &self.0
+    }
 }
 
 /// Shared interned class/member name.
@@ -186,6 +263,11 @@ impl Object {
         self
     }
 
+    fn with_base(mut self, base: Object) -> Self {
+        self.bases.push(base);
+        self
+    }
+
     /// Look up member `name` on this object, falling back depth-first through base classes.
     pub fn get(&self, name: &str) -> Option<&Value> {
         self.members
@@ -239,6 +321,20 @@ impl Object {
             _ => None,
         }
     }
+
+    pub(crate) fn get_array(&self, name: &str) -> Option<&[Value]> {
+        match self.get(name) {
+            Some(Value::Array(items)) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn get_doubles(&self, name: &str) -> Option<&[f64]> {
+        match self.get(name) {
+            Some(Value::Doubles(values)) => Some(values),
+            _ => None,
+        }
+    }
 }
 
 /// Pre-parsed streamer element with cached normalized names and container type AST.
@@ -250,9 +346,25 @@ struct Element {
     ty: Option<CppType>,
 }
 
+impl Element {
+    /// The length of a counted array: the value of the member that counts it.
+    fn counted_length(&self, counters: &Counters) -> DecodeResult<usize> {
+        let what = &self.what;
+        let counter = self.e.counter.as_ref();
+        let counter = counter.map(|k| k.name.as_str()).unwrap_or_default();
+        let (_, n) = counters
+            .iter()
+            .rev()
+            .find(|(name, _)| name == counter)
+            .ok_or_else(|| format!("{what}: missing counter {counter}"))?;
+        usize::try_from(*n).map_err(|_| format!("{what}: negative counter {n}"))
+    }
+}
+
 struct Info {
     class: Name,
     version: i32,
+    checksum: u32,
     elements: Vec<Element>,
 }
 
@@ -281,7 +393,7 @@ impl Info {
                                 if !is_map(*kind)
                                     && args.len() == 1
                                     && matches!(args[0], CppType::Class(_))
-                                    && is_scalar_basic_type(ctype)
+                                    && BASIC_TYPES.iter().any(|(code, _)| *code == ctype)
                                 {
                                     args[0] = CppType::Basic(ctype);
                                 }
@@ -303,17 +415,24 @@ impl Info {
         Info {
             class,
             version: info.version,
+            checksum: info.checksum,
             elements,
         }
     }
 }
 
+/// The `TStreamerInfo`s of one class, as indices into [`Infos::list`].
+#[derive(Default)]
+struct ClassInfos {
+    by_version: HashMap<i32, usize>,
+    by_checksum: HashMap<u32, usize>,
+    has_nonzero_version: bool,
+}
+
 /// Indexed `TStreamerInfo` table for one ROOT file.
 pub struct Infos {
     list: Vec<Info>,
-    by_version: HashMap<Name, HashMap<i32, usize>>,
-    by_checksum: HashMap<Name, HashMap<u32, usize>>,
-    nonzero: HashMap<Name, bool>,
+    classes: HashMap<Name, ClassInfos>,
 }
 
 impl Infos {
@@ -324,52 +443,25 @@ impl Infos {
     }
 
     pub(crate) fn new(list: &[StreamerInfo]) -> Self {
-        let mut by_version: HashMap<Name, HashMap<i32, usize>> = HashMap::new();
-        let mut by_checksum: HashMap<Name, HashMap<u32, usize>> = HashMap::new();
-        let mut nonzero = HashMap::new();
-        let parsed: Vec<Info> = list
-            .iter()
-            .enumerate()
-            .map(|(i, raw)| {
-                let info = Info::from_streamer(raw);
-                by_version
-                    .entry(info.class.clone())
-                    .or_default()
-                    .entry(info.version)
-                    .or_insert(i);
-                by_checksum
-                    .entry(info.class.clone())
-                    .or_default()
-                    .entry(raw.checksum)
-                    .or_insert(i);
-                *nonzero.entry(info.class.clone()).or_insert(false) |= info.version != 0;
-                info
-            })
-            .collect();
-        Self {
-            list: parsed,
-            by_version,
-            by_checksum,
-            nonzero,
+        let mut classes: HashMap<Name, ClassInfos> = HashMap::new();
+        let list: Vec<Info> = list.iter().map(Info::from_streamer).collect();
+        for (i, info) in list.iter().enumerate() {
+            let class = classes.entry(info.class.clone()).or_default();
+            class.by_version.entry(info.version).or_insert(i);
+            class.by_checksum.entry(info.checksum).or_insert(i);
+            class.has_nonzero_version |= info.version != 0;
         }
+        Self { list, classes }
     }
 
     fn at_version(&self, class: &str, version: i32) -> Option<&Info> {
-        self.by_version
-            .get(class)
-            .and_then(|m| m.get(&version))
-            .map(|&i| &self.list[i])
+        let index = self.classes.get(class)?.by_version.get(&version)?;
+        Some(&self.list[*index])
     }
 
     fn at_checksum(&self, class: &str, checksum: u32) -> Option<&Info> {
-        self.by_checksum
-            .get(class)
-            .and_then(|m| m.get(&checksum))
-            .map(|&i| &self.list[i])
-    }
-
-    fn has_info(&self, class: &str) -> bool {
-        self.nonzero.contains_key(class)
+        let index = self.classes.get(class)?.by_checksum.get(&checksum)?;
+        Some(&self.list[*index])
     }
 }
 
@@ -403,48 +495,52 @@ enum CppType {
     Stl { kind: i32, args: Vec<CppType> },
 }
 
+/// Codes and names of the basic types; the first name is the one used in synthesized type names.
+const BASIC_TYPES: &[(i32, &[&str])] = &[
+    (types::BOOL, &["bool", "Bool_t"]),
+    (types::CHAR, &["char", "Char_t"]),
+    (types::UCHAR, &["unsigned char", "UChar_t"]),
+    (types::SHORT, &["short", "Short_t"]),
+    (types::USHORT, &["unsigned short", "UShort_t"]),
+    (types::INT, &["int", "Int_t"]),
+    (types::UINT, &["unsigned int", "unsigned", "UInt_t"]),
+    (types::LONG, &["long", "Long_t"]),
+    (types::ULONG, &["unsigned long", "ULong_t"]),
+    (types::LONG64, &["Long64_t", "long long"]),
+    (types::ULONG64, &["ULong64_t", "unsigned long long"]),
+    (types::FLOAT, &["float", "Float_t"]),
+    (types::DOUBLE, &["double", "Double_t"]),
+    (types::DOUBLE32, &["Double32_t"]),
+    (types::FLOAT16, &["Float16_t"]),
+];
+
 fn basic_code(name: &str) -> Option<i32> {
-    use types::*;
-    Some(match name {
-        "bool" | "Bool_t" => BOOL,
-        "char" | "Char_t" => CHAR,
-        "unsigned char" | "UChar_t" => UCHAR,
-        "short" | "Short_t" => SHORT,
-        "unsigned short" | "UShort_t" => USHORT,
-        "int" | "Int_t" => INT,
-        "unsigned int" | "unsigned" | "UInt_t" => UINT,
-        "long" | "Long_t" => LONG,
-        "unsigned long" | "ULong_t" => ULONG,
-        "long long" | "Long64_t" => LONG64,
-        "unsigned long long" | "ULong64_t" => ULONG64,
-        "float" | "Float_t" => FLOAT,
-        "double" | "Double_t" => DOUBLE,
-        "Double32_t" => DOUBLE32,
-        "Float16_t" => FLOAT16,
-        _ => return None,
-    })
+    let (code, _) = BASIC_TYPES
+        .iter()
+        .find(|(_, names)| names.contains(&name))?;
+    Some(*code)
 }
 
 fn basic_name(code: i32) -> &'static str {
-    use types::*;
-    match code {
-        BOOL => "bool",
-        CHAR => "char",
-        UCHAR => "unsigned char",
-        SHORT => "short",
-        USHORT => "unsigned short",
-        INT => "int",
-        UINT => "unsigned int",
-        LONG => "long",
-        ULONG => "unsigned long",
-        LONG64 => "Long64_t",
-        ULONG64 => "ULong64_t",
-        FLOAT => "float",
-        DOUBLE32 => "Double32_t",
-        FLOAT16 => "Float16_t",
-        _ => "double",
-    }
+    BASIC_TYPES
+        .iter()
+        .find(|(basic, _)| *basic == code)
+        .map_or("double", |(_, names)| names[0])
 }
+
+const STL_CONTAINERS: &[(i32, &str)] = &[
+    (stl::VECTOR, "vector"),
+    (stl::LIST, "list"),
+    (stl::DEQUE, "deque"),
+    (stl::MAP, "map"),
+    (stl::MULTIMAP, "multimap"),
+    (stl::SET, "set"),
+    (stl::MULTISET, "multiset"),
+    (stl::UNORDERED_SET, "unordered_set"),
+    (stl::UNORDERED_MULTISET, "unordered_multiset"),
+    (stl::UNORDERED_MAP, "unordered_map"),
+    (stl::UNORDERED_MULTIMAP, "unordered_multimap"),
+];
 
 fn template_args(name: &str) -> Option<(&str, Vec<&str>)> {
     let open = name.find('<')?;
@@ -471,22 +567,9 @@ fn template_args(name: &str) -> Option<(&str, Vec<&str>)> {
 }
 
 fn stl_kind(name: &str) -> Option<i32> {
-    let open = name.find('<')?;
-    let outer = &name[..open];
-    Some(match outer {
-        "vector" => stl::VECTOR,
-        "list" => stl::LIST,
-        "deque" => stl::DEQUE,
-        "map" => stl::MAP,
-        "multimap" => stl::MULTIMAP,
-        "set" => stl::SET,
-        "multiset" => stl::MULTISET,
-        "unordered_set" => stl::UNORDERED_SET,
-        "unordered_multiset" => stl::UNORDERED_MULTISET,
-        "unordered_map" => stl::UNORDERED_MAP,
-        "unordered_multimap" => stl::UNORDERED_MULTIMAP,
-        _ => return None,
-    })
+    let (outer, _) = name.split_once('<')?;
+    let (kind, _) = STL_CONTAINERS.iter().find(|(_, stl)| *stl == outer)?;
+    Some(*kind)
 }
 
 fn is_map(kind: i32) -> bool {
@@ -542,42 +625,30 @@ fn parse_normalised(name: &str, depth: usize) -> DecodeResult<CppType> {
     Ok(CppType::Class(name.to_string()))
 }
 
-fn value_class(kind: i32, args: &[CppType]) -> Option<String> {
-    fn type_name(t: &CppType) -> String {
-        match t {
+impl CppType {
+    fn name(&self) -> String {
+        match self {
             CppType::Basic(code) => basic_name(*code).to_string(),
             CppType::StdString => "string".into(),
             CppType::TString => "TString".into(),
-            CppType::Pointer(c) => format!("{c}*"),
-            CppType::Class(c) => c.clone(),
+            CppType::Pointer(class) => format!("{class}*"),
+            CppType::Class(class) => class.clone(),
             CppType::Stl { kind, args } => {
-                let outer = match *kind {
-                    stl::VECTOR => "vector",
-                    stl::LIST => "list",
-                    stl::DEQUE => "deque",
-                    stl::MAP => "map",
-                    stl::MULTIMAP => "multimap",
-                    stl::SET => "set",
-                    stl::MULTISET => "multiset",
-                    stl::UNORDERED_SET => "unordered_set",
-                    stl::UNORDERED_MULTISET => "unordered_multiset",
-                    stl::UNORDERED_MAP => "unordered_map",
-                    _ => "unordered_multimap",
-                };
-                let joined = args.iter().map(type_name).collect::<Vec<_>>().join(",");
-                format!("{outer}<{joined}>")
+                let outer = STL_CONTAINERS.iter().find(|(stl, _)| stl == kind);
+                let outer = outer.map_or("", |(_, name)| name);
+                let args: Vec<String> = args.iter().map(CppType::name).collect();
+                format!("{outer}<{}>", args.join(","))
             }
         }
     }
-    if is_map(kind) {
-        let first = args.first()?;
-        let second = args.get(1)?;
-        Some(format!("pair<{},{}>", type_name(first), type_name(second)))
-    } else {
-        match args.first()? {
-            CppType::Class(c) => Some(c.clone()),
-            _ => None,
-        }
+}
+
+/// Class of the elements of a container, if they are objects.
+fn value_class(kind: i32, args: &[CppType]) -> Option<String> {
+    match args {
+        [key, value, ..] if is_map(kind) => Some(format!("pair<{},{}>", key.name(), value.name())),
+        [CppType::Class(class), ..] if !is_map(kind) => Some(class.clone()),
+        _ => None,
     }
 }
 
@@ -702,7 +773,7 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn charge(&mut self, c: &Cursor, bytes: usize) -> DecodeResult<()> {
+    fn charge(&mut self, c: &Input, bytes: usize) -> DecodeResult<()> {
         match self.budget.checked_sub(bytes) {
             Some(left) => {
                 self.budget = left;
@@ -715,11 +786,11 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn charge_n(&mut self, c: &Cursor, n: usize, size: usize) -> DecodeResult<()> {
+    fn charge_n(&mut self, c: &Input, n: usize, size: usize) -> DecodeResult<()> {
         self.charge(c, n.saturating_mul(size))
     }
 
-    fn enter(&mut self, c: &Cursor) -> DecodeResult<()> {
+    fn enter(&mut self, c: &Input) -> DecodeResult<()> {
         self.depth += 1;
         if self.depth > DEEPEST {
             return Err(format!(
@@ -731,8 +802,8 @@ impl<'i> Reader<'i> {
     }
 
     /// Read the top-level object of a `TKey` buffer, registering displacement `1`
-    /// (matching ROOT `TKey`'s `MapObject`) so internal self-references resolve.
-    pub(crate) fn read_top(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<usize> {
+    /// (matching ROOT `TKey`'s `MapObject`) so internal self-references resolve. Returns its index.
+    pub(crate) fn read_top(&mut self, c: &mut Input, class: &str) -> DecodeResult<usize> {
         let index = self.objects.len();
         self.objects.push(None);
         self.tags.insert(1, index);
@@ -755,6 +826,17 @@ impl<'i> Reader<'i> {
             .ok_or_else(|| format!("object pointer #{index} is unresolved"))
     }
 
+    /// The object that member `field` of `o` holds or points to; `None` if it is missing or null.
+    pub(crate) fn member<'a>(
+        &'a self,
+        o: &'a Object,
+        field: &str,
+        what: &str,
+    ) -> DecodeResult<Option<&'a Object>> {
+        o.get(field)
+            .map_or(Ok(None), |value| self.pointee(value, what))
+    }
+
     /// Resolve a `Value::Pointer`, `Value::Object`, or `Value::Null`.
     pub fn pointee<'a>(&'a self, value: &'a Value, what: &str) -> DecodeResult<Option<&'a Object>> {
         match value {
@@ -772,9 +854,9 @@ impl<'i> Reader<'i> {
     }
 
     /// Decode a ROOT object pointer (`TBufferFile::ReadObjectAny`).
-    pub(crate) fn pointer(&mut self, c: &mut Cursor) -> DecodeResult<Value> {
+    pub(crate) fn pointer(&mut self, c: &mut Input) -> DecodeResult<Value> {
         let beginning = c.displacement();
-        let first = c.u32().map_err(|e| e.to_string())?;
+        let first = c.u32()?;
         if first == 0 {
             return Ok(Value::Null);
         }
@@ -810,9 +892,9 @@ impl<'i> Reader<'i> {
                 )
             })?;
         let tag_pos = c.displacement();
-        let tag = c.u32().map_err(|e| e.to_string())?;
+        let tag = c.u32()?;
         let class = if tag == NEW_CLASS_TAG {
-            let raw_name = c.cstring().map_err(|e| e.to_string())?;
+            let raw_name = c.cstring()?;
             if raw_name.len() > LONGEST_TYPE_NAME {
                 return Err(format!(
                     "class name exceeds {LONGEST_TYPE_NAME} bytes ({} bytes)",
@@ -857,7 +939,7 @@ impl<'i> Reader<'i> {
     }
 
     /// Decode an object of `class` (including its version header if applicable).
-    pub(crate) fn class(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
+    pub(crate) fn class(&mut self, c: &mut Input, class: &str) -> DecodeResult<Object> {
         self.charge(c, 2 * OBJECT_BYTES + 4 * MEMBER_BYTES)?;
         self.enter(c)?;
         let result = self.dispatch(c, class);
@@ -865,14 +947,11 @@ impl<'i> Reader<'i> {
         result
     }
 
-    fn dispatch(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
+    fn dispatch(&mut self, c: &mut Input, class: &str) -> DecodeResult<Object> {
         match class {
             "TObject" => self.read_tobject(c),
             "TNamed" => self.read_tnamed(c),
-            "TString" => Ok(Object::new("TString", 0).with(
-                "fString",
-                Value::Str(c.string().map_err(|e| e.to_string())?),
-            )),
+            "TString" => Ok(Object::new("TString", 0).with("fString", Value::Str(c.string()?))),
             "TList" | "THashList" => self.read_tlist(c, class),
             "TObjArray" => self.read_tobjarray(c),
             "TRefArray" => self.read_trefarray(c),
@@ -888,7 +967,7 @@ impl<'i> Reader<'i> {
             "RooWorkspace::CodeRepo" => self.read_code_repo(c),
             "RooAbsBinning" => self.read_roo_abs_binning(c),
             "RooBinning" => self.read_roo_binning(c),
-            "RooMappedCategory::Entry" if !self.infos.has_info(class) => {
+            "RooMappedCategory::Entry" if !self.infos.classes.contains_key(class) => {
                 self.read_mapped_cat_entry(c)
             }
             "TBasket" => self.read_tbasket(c),
@@ -896,29 +975,27 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn read_class_buffer(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
+    fn read_class_buffer(&mut self, c: &mut Input, class: &str) -> DecodeResult<Object> {
         let (version, checksum, end) = self.read_version(c, class)?;
         self.read_members(c, class, version, checksum, end)
     }
 
     fn read_version(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         class: &str,
     ) -> DecodeResult<(i32, Option<u32>, usize)> {
         let (version_u16, end) = counted_version(c, class)?;
         let version = version_u16 as i16 as i32;
-        let checksum = if version <= 0 && self.infos.nonzero.get(class).copied().unwrap_or(true) {
-            Some(c.u32().map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
+        let has_checksum = version <= 0
+            && (self.infos.classes.get(class)).is_none_or(|class| class.has_nonzero_version);
+        let checksum = has_checksum.then(|| c.u32()).transpose()?;
         Ok((version, checksum, end))
     }
 
     fn read_members(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         class: &str,
         version: i32,
         checksum: Option<u32>,
@@ -949,7 +1026,7 @@ impl<'i> Reader<'i> {
 
     fn read_elements(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         info: &Info,
         object: &mut Object,
         counters: &mut Counters,
@@ -985,7 +1062,7 @@ impl<'i> Reader<'i> {
 
     fn read_member(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         el: &Element,
         t: i32,
         counters: &Counters,
@@ -1008,20 +1085,8 @@ impl<'i> Reader<'i> {
                 self.read_basics(c, t - OFFSET_L, n, &el.name, &e.title)
             }
             _ if OFFSET_P < t && t < OFFSET_P + 20 => {
-                let cname = e
-                    .counter
-                    .as_ref()
-                    .map(|k| k.name.as_str())
-                    .unwrap_or_default();
-                let count_val = counters
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == cname)
-                    .map(|(_, n)| *n)
-                    .ok_or_else(|| format!("{}: missing counter {cname}", el.what))?;
-                let n = usize::try_from(count_val)
-                    .map_err(|_| format!("{}: negative counter {count_val}", el.what))?;
-                if c.u8().map_err(|err| err.to_string())? == 0 {
+                let n = el.counted_length(counters)?;
+                if c.u8()? == 0 {
                     return Ok(Value::Null);
                 }
                 self.read_basics(c, t - OFFSET_P, n, &el.name, &e.title)
@@ -1030,7 +1095,7 @@ impl<'i> Reader<'i> {
                 Ok(Value::Object(Box::new(self.class(c, &el.class)?)))
             }
             OBJECT_POINTER | ANY_POINTER => self.pointer(c),
-            TSTRING => Ok(Value::Str(c.string().map_err(|err| err.to_string())?)),
+            TSTRING => Ok(Value::Str(c.string()?)),
             TOBJECT => Ok(Value::Object(Box::new(self.read_tobject(c)?))),
             TNAMED => Ok(Value::Object(Box::new(self.read_tnamed(c)?))),
             _ if t == e.type_code
@@ -1060,32 +1125,32 @@ impl<'i> Reader<'i> {
 
     fn read_basic(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         code: i32,
         name: &str,
         title: &str,
     ) -> DecodeResult<Value> {
         use types::*;
         Ok(match code {
-            CHAR => Value::Int(c.u8().map_err(|e| e.to_string())? as i8 as i64),
-            SHORT => Value::Int(c.i16().map_err(|e| e.to_string())? as i64),
-            INT | COUNTER => Value::Int(c.i32().map_err(|e| e.to_string())? as i64),
-            LONG | LONG64 => Value::Int(c.i64().map_err(|e| e.to_string())?),
-            UCHAR => Value::UInt(c.u8().map_err(|e| e.to_string())? as u64),
-            USHORT => Value::UInt(c.u16().map_err(|e| e.to_string())? as u64),
-            UINT => Value::UInt(c.u32().map_err(|e| e.to_string())? as u64),
+            CHAR => Value::Int(c.u8()? as i8 as i64),
+            SHORT => Value::Int(c.i16()? as i64),
+            INT | COUNTER => Value::Int(c.i32()? as i64),
+            LONG | LONG64 => Value::Int(c.i64()?),
+            UCHAR => Value::UInt(c.u8()? as u64),
+            USHORT => Value::UInt(c.u16()? as u64),
+            UINT => Value::UInt(c.u32()? as u64),
             BITS => {
-                let bits = c.u32().map_err(|e| e.to_string())?;
+                let bits = c.u32()?;
                 const IS_REFERENCED: u32 = 1 << 4;
                 if bits & IS_REFERENCED != 0 {
-                    let _ = c.u16().map_err(|e| e.to_string())?;
+                    let _ = c.u16()?;
                 }
                 Value::UInt(bits as u64)
             }
-            ULONG | ULONG64 => Value::UInt(c.u64().map_err(|e| e.to_string())?),
-            BOOL => Value::Bool(c.u8().map_err(|e| e.to_string())? != 0),
-            FLOAT => Value::Float(c.f32().map_err(|e| e.to_string())? as f64),
-            DOUBLE => Value::Float(c.f64().map_err(|e| e.to_string())?),
+            ULONG | ULONG64 => Value::UInt(c.u64()?),
+            BOOL => Value::Bool(c.bool()?),
+            FLOAT => Value::Float(c.f32()? as f64),
+            DOUBLE => Value::Float(c.f64()?),
             DOUBLE32 | FLOAT16 => {
                 if title.trim_start().starts_with('[') {
                     return Err(format!(
@@ -1094,12 +1159,12 @@ impl<'i> Reader<'i> {
                         title.trim()
                     ));
                 }
-                Value::Float(c.f32().map_err(|e| e.to_string())? as f64)
+                Value::Float(c.f32()? as f64)
             }
             CHAR_STAR => {
-                let n = c.i32().map_err(|e| e.to_string())?;
+                let n = c.i32()?;
                 let n = usize::try_from(n).unwrap_or(0);
-                let bytes = c.bytes(n).map_err(|e| e.to_string())?;
+                let bytes = c.bytes(n)?;
                 Value::Str(String::from_utf8_lossy(bytes).into_owned())
             }
             _ => return Err(format!("{name}: unsupported basic type code {code}")),
@@ -1108,7 +1173,7 @@ impl<'i> Reader<'i> {
 
     fn read_basics(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         code: i32,
         n: usize,
         name: &str,
@@ -1129,9 +1194,7 @@ impl<'i> Reader<'i> {
                 title.trim()
             ));
         }
-        if n.checked_mul(width)
-            .is_none_or(|bytes| bytes > c.remaining())
-        {
+        if n > c.remaining() / width {
             return Err(format!(
                 "{name}: array of {n} x {width} bytes exceeds remaining {} bytes",
                 c.remaining()
@@ -1140,19 +1203,11 @@ impl<'i> Reader<'i> {
         match code {
             DOUBLE => {
                 self.charge_n(c, n, 8)?;
-                let mut out = Vec::with_capacity(n);
-                for _ in 0..n {
-                    out.push(c.f64().map_err(|e| e.to_string())?);
-                }
-                Ok(Value::Doubles(out))
+                Ok(Value::Doubles(c.f64s(n)?))
             }
             FLOAT | DOUBLE32 | FLOAT16 => {
                 self.charge_n(c, n, 8)?;
-                let mut out = Vec::with_capacity(n);
-                for _ in 0..n {
-                    out.push(c.f32().map_err(|e| e.to_string())? as f64);
-                }
-                Ok(Value::Doubles(out))
+                Ok(Value::Doubles(c.f32s(n)?))
             }
             _ => {
                 self.charge_n(c, n, VALUE_BYTES)?;
@@ -1165,7 +1220,7 @@ impl<'i> Reader<'i> {
         }
     }
 
-    fn read_stl_member(&mut self, c: &mut Cursor, el: &Element) -> DecodeResult<Value> {
+    fn read_stl_member(&mut self, c: &mut Input, el: &Element) -> DecodeResult<Value> {
         let (stl_type, _) = el.e.stl.unwrap_or((0, 0));
         let ty = match &el.ty {
             Some(t) => t,
@@ -1178,7 +1233,7 @@ impl<'i> Reader<'i> {
         };
         if stl_type == types::STL_STRING || *ty == CppType::StdString {
             let (_, end) = counted_version(c, &el.name)?;
-            let s = c.string().map_err(|e| e.to_string())?;
+            let s = c.string()?;
             exact(c, end, &el.what, 0)?;
             return Ok(Value::Str(s));
         }
@@ -1193,7 +1248,7 @@ impl<'i> Reader<'i> {
 
     fn read_container(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         kind: i32,
         args: &[CppType],
         what: &str,
@@ -1206,232 +1261,211 @@ impl<'i> Reader<'i> {
 
     fn read_container_inner(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         kind: i32,
         args: &[CppType],
         what: &str,
     ) -> DecodeResult<Value> {
         let (version, end) = counted_version(c, what)?;
-        let val = if version & STREAMED_MEMBER_WISE != 0 {
-            let class_raw = value_class(kind, args)
-                .ok_or_else(|| format!("{what}: cannot determine member-wise value class"))?;
-            let class = normalise(&class_raw);
-            let v = c.i16().map_err(|e| e.to_string())? as i32;
-            let checksum = if v <= 0 {
-                Some(c.u32().map_err(|e| e.to_string())?)
-            } else {
-                None
-            };
-            let n = read_count(c, what)?;
-            if n == 0 {
-                exact(c, end, what, version & !STREAMED_MEMBER_WISE)?;
-                return Ok(Value::Array(Vec::new()));
-            }
-            let found = match checksum {
-                Some(sum) => self.infos.at_checksum(&class, sum),
-                None => self.infos.at_version(&class, v),
-            };
-            let synthesized;
-            let info = match found {
-                Some(info) => info,
-                None => {
-                    synthesized = synth_pair_info(kind, args).ok_or_else(|| match checksum {
-                        Some(sum) => format!(
-                            "{what}: missing TStreamerInfo for member-wise {class} checksum {sum:#x}"
-                        ),
-                        None => format!(
-                            "{what}: missing TStreamerInfo for member-wise {class} version {v}"
-                        ),
-                    })?;
-                    &synthesized
-                }
-            };
-            if let Some(bad) = info
-                .elements
-                .iter()
-                .find(|el| is_fixed_array(el.e.type_code) && el.e.array_length <= 0)
-            {
-                return Err(format!(
-                    "{}: fixed array of length {}",
-                    bad.what, bad.e.array_length
-                ));
-            }
-            if info.elements.is_empty() {
-                return Err(format!(
-                    "{what}: member-wise container of {class} has no members"
-                ));
-            }
-            if n > c.remaining() {
-                return Err(format!(
-                    "{what}: {n} member-wise elements exceed remaining {} bytes",
-                    c.remaining()
-                ));
-            }
-            self.charge_n(
-                c,
-                n,
-                OBJECT_BYTES + VALUE_BYTES + info.elements.len().saturating_mul(MEMBER_BYTES),
-            )?;
-            let mut objs: Vec<Object> = (0..n)
-                .map(|_| Object::new(info.class.clone(), info.version))
-                .collect();
-            let counters = Counters::new();
-            for el in &info.elements {
-                if el.e.kind == ElementKind::Base {
-                    match el.e.type_code {
-                        types::TOBJECT => {
-                            for obj in &mut objs {
-                                obj.bases.push(self.read_tobject(c)?);
-                            }
-                        }
-                        types::TNAMED => {
-                            for obj in &mut objs {
-                                obj.bases.push(self.read_tnamed(c)?);
-                            }
-                        }
-                        types::BASE => {
-                            // Member-wise base class: ROOT writes each element's base class in
-                            // sequence if non-empty, or a single versioned loop via its streamer info.
-                            let base_ver = el.e.base_version.unwrap_or(1);
-                            if let Some(base_info) = self.infos.at_version(&el.class, base_ver) {
-                                if base_info.elements.is_empty() {
-                                    // Empty base class (e.g. RooPrintable): ROOT writes no payload
-                                    // bytes in member-wise mode (or a 6-byte version header if any).
-                                    continue;
-                                }
-                            }
-                            for obj in &mut objs {
-                                obj.bases.push(self.class(c, &el.class)?);
-                            }
-                        }
-                        other => {
-                            return Err(format!(
-                                "{what}: member-wise base {} of unsupported type {other}",
-                                el.name
-                            ));
-                        }
-                    }
-                    continue;
-                }
-                if el.e.type_code == types::STL {
-                    let (sv, member_end) = counted_version(c, &el.what)?;
-                    if sv & STREAMED_MEMBER_WISE != 0 {
-                        return Err(format!(
-                            "{what}: nested member-wise STL {} unsupported",
-                            el.what
-                        ));
-                    }
-                    let is_str = el.e.stl.is_some_and(|(k, _)| k == types::STL_STRING);
-                    for obj in &mut objs {
-                        let v = match &el.ty {
-                            _ if is_str => Value::Str(c.string().map_err(|e| e.to_string())?),
-                            Some(CppType::StdString) => {
-                                Value::Str(c.string().map_err(|e| e.to_string())?)
-                            }
-                            Some(CppType::Stl { kind, args }) => {
-                                self.read_elements_of(c, *kind, args, &el.what)?
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "{what}: unsupported member-wise STL member {} ({})",
-                                    el.what, el.e.type_name
-                                ));
-                            }
-                        };
-                        obj.members.push((el.name.clone(), v));
-                    }
-                    exact(c, member_end, &el.what, sv)?;
-                    continue;
-                }
-                for obj in &mut objs {
-                    let v = self.read_member(c, el, el.e.type_code, &counters)?;
-                    obj.members.push((el.name.clone(), v));
-                }
-            }
-            Value::Array(
-                objs.into_iter()
-                    .map(|o| Value::Object(Box::new(o)))
-                    .collect(),
-            )
+        let value = if version & STREAMED_MEMBER_WISE != 0 {
+            self.read_member_wise(c, kind, args, what)?
         } else {
             self.read_elements_of(c, kind, args, what)?
         };
         exact(c, end, what, version & !STREAMED_MEMBER_WISE)?;
-        Ok(val)
+        Ok(value)
+    }
+
+    /// A container of objects written member by member: all first members, then all second members, and so on.
+    fn read_member_wise(
+        &mut self,
+        c: &mut Input,
+        kind: i32,
+        args: &[CppType],
+        what: &str,
+    ) -> DecodeResult<Value> {
+        let class = value_class(kind, args)
+            .ok_or_else(|| format!("{what}: cannot determine member-wise value class"))?;
+        let class = normalise(&class);
+        let version = c.i16()? as i32;
+        let checksum = (version <= 0).then(|| c.u32()).transpose()?;
+        let n = read_count(c, what)?;
+        if n == 0 {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let found = match checksum {
+            Some(sum) => self.infos.at_checksum(&class, sum),
+            None => self.infos.at_version(&class, version),
+        };
+        let synthesized;
+        let info = match found {
+            Some(info) => info,
+            None => {
+                synthesized = synth_pair_info(kind, args).ok_or_else(|| {
+                    let which = match checksum {
+                        Some(sum) => format!("checksum {sum:#x}"),
+                        None => format!("version {version}"),
+                    };
+                    format!("{what}: missing TStreamerInfo for member-wise {class} {which}")
+                })?;
+                &synthesized
+            }
+        };
+        if let Some(bad) = info
+            .elements
+            .iter()
+            .find(|el| is_fixed_array(el.e.type_code) && el.e.array_length <= 0)
+        {
+            return Err(format!(
+                "{}: fixed array of length {}",
+                bad.what, bad.e.array_length
+            ));
+        }
+        if info.elements.is_empty() {
+            return Err(format!(
+                "{what}: member-wise container of {class} has no members"
+            ));
+        }
+        c.check_room(n, 1, what, "member-wise elements")?;
+        let members = info.elements.len().saturating_mul(MEMBER_BYTES);
+        self.charge_n(c, n, OBJECT_BYTES + VALUE_BYTES + members)?;
+        let mut objs = vec![Object::new(info.class.clone(), info.version); n];
+        for el in &info.elements {
+            if el.e.kind == ElementKind::Base {
+                self.read_member_wise_base(c, el, &mut objs, what)?;
+            } else if el.e.type_code == types::STL {
+                self.read_member_wise_stl(c, el, &mut objs, what)?;
+            } else {
+                for obj in &mut objs {
+                    let value = self.read_member(c, el, el.e.type_code, &Counters::new())?;
+                    obj.members.push((el.name.clone(), value));
+                }
+            }
+        }
+        let objs = objs.into_iter().map(|o| Value::Object(Box::new(o)));
+        Ok(Value::Array(objs.collect()))
+    }
+
+    fn read_member_wise_base(
+        &mut self,
+        c: &mut Input,
+        el: &Element,
+        objs: &mut [Object],
+        what: &str,
+    ) -> DecodeResult<()> {
+        if el.e.type_code == types::BASE {
+            // ROOT writes each element's base class in sequence. For an empty base class (e.g. RooPrintable) it
+            // writes no payload bytes in member-wise mode.
+            let version = el.e.base_version.unwrap_or(1);
+            let info = self.infos.at_version(&el.class, version);
+            if info.is_some_and(|info| info.elements.is_empty()) {
+                return Ok(());
+            }
+        }
+        for obj in objs {
+            let base = match el.e.type_code {
+                types::TOBJECT => self.read_tobject(c)?,
+                types::TNAMED => self.read_tnamed(c)?,
+                types::BASE => self.class(c, &el.class)?,
+                other => {
+                    return Err(format!(
+                        "{what}: member-wise base {} of unsupported type {other}",
+                        el.name
+                    ));
+                }
+            };
+            obj.bases.push(base);
+        }
+        Ok(())
+    }
+
+    fn read_member_wise_stl(
+        &mut self,
+        c: &mut Input,
+        el: &Element,
+        objs: &mut [Object],
+        what: &str,
+    ) -> DecodeResult<()> {
+        let (version, end) = counted_version(c, &el.what)?;
+        if version & STREAMED_MEMBER_WISE != 0 {
+            return Err(format!(
+                "{what}: nested member-wise STL {} unsupported",
+                el.what
+            ));
+        }
+        let is_string = el.e.stl.is_some_and(|(kind, _)| kind == types::STL_STRING);
+        for obj in objs {
+            let value = match &el.ty {
+                _ if is_string => Value::Str(c.string()?),
+                Some(CppType::StdString) => Value::Str(c.string()?),
+                Some(CppType::Stl { kind, args }) => {
+                    self.read_elements_of(c, *kind, args, &el.what)?
+                }
+                _ => {
+                    return Err(format!(
+                        "{what}: unsupported member-wise STL member {} ({})",
+                        el.what, el.e.type_name
+                    ));
+                }
+            };
+            obj.members.push((el.name.clone(), value));
+        }
+        exact(c, end, &el.what, version)
     }
 
     fn read_elements_of(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         kind: i32,
         args: &[CppType],
         what: &str,
     ) -> DecodeResult<Value> {
         let n = read_count(c, what)?;
-        if is_map(kind) {
-            if n > c.remaining() / 2 {
-                return Err(format!(
-                    "{what}: {n} map pairs exceed remaining {} bytes",
-                    c.remaining()
-                ));
-            }
-            self.charge_n(c, n, OBJECT_BYTES + VALUE_BYTES + 2 * MEMBER_BYTES)?;
-            let pair_cls = Name::from(value_class(kind, args).unwrap_or_default());
-            let mut out = Vec::with_capacity(n);
-            let k_ty = args
-                .first()
-                .ok_or_else(|| format!("{what}: missing map key type"))?;
-            let v_ty = args
-                .get(1)
-                .ok_or_else(|| format!("{what}: missing map value type"))?;
-            for _ in 0..n {
-                let first = self.read_element(c, k_ty, what)?;
-                let second = self.read_element(c, v_ty, what)?;
-                out.push(Value::Object(Box::new(
-                    Object::new(pair_cls.clone(), 0)
-                        .with("first", first)
-                        .with("second", second),
-                )));
-            }
-            return Ok(Value::Array(out));
-        }
-        let elem_ty = args
-            .first()
-            .ok_or_else(|| format!("{what}: missing sequence element type"))?;
-        match elem_ty {
-            CppType::Basic(code) => self.read_basics(c, *code, n, what, ""),
-            other => {
-                if n > c.remaining() {
-                    return Err(format!(
-                        "{what}: {n} elements exceed remaining {} bytes",
-                        c.remaining()
-                    ));
-                }
-                self.charge_n(c, n, VALUE_BYTES)?;
+        match args {
+            [key, value, ..] if is_map(kind) => {
+                c.check_room(n, 2, what, "map pairs")?;
+                self.charge_n(c, n, OBJECT_BYTES + VALUE_BYTES + 2 * MEMBER_BYTES)?;
+                let class = Name::from(value_class(kind, args).unwrap_or_default());
                 let mut out = Vec::with_capacity(n);
                 for _ in 0..n {
-                    out.push(self.read_element(c, other, what)?);
+                    let pair = Object::new(class.clone(), 0)
+                        .with("first", self.read_element(c, key, what)?)
+                        .with("second", self.read_element(c, value, what)?);
+                    out.push(Value::Object(Box::new(pair)));
                 }
                 Ok(Value::Array(out))
             }
+            [CppType::Basic(code), ..] => self.read_basics(c, *code, n, what, ""),
+            [element, ..] => {
+                c.check_room(n, 1, what, "elements")?;
+                self.charge_n(c, n, VALUE_BYTES)?;
+                let mut out = Vec::with_capacity(n);
+                for _ in 0..n {
+                    out.push(self.read_element(c, element, what)?);
+                }
+                Ok(Value::Array(out))
+            }
+            [] => Err(format!("{what}: missing sequence element type")),
         }
     }
 
-    fn read_element(&mut self, c: &mut Cursor, t: &CppType, what: &str) -> DecodeResult<Value> {
+    fn read_element(&mut self, c: &mut Input, t: &CppType, what: &str) -> DecodeResult<Value> {
         match t {
             CppType::Basic(code) => self.read_basic(c, *code, what, ""),
-            CppType::StdString | CppType::TString => {
-                Ok(Value::Str(c.string().map_err(|e| e.to_string())?))
-            }
+            CppType::StdString | CppType::TString => Ok(Value::Str(c.string()?)),
             CppType::Pointer(_) => self.pointer(c),
-            CppType::Class(cls) => {
-                if !self.infos.has_info(cls)
-                    && !is_builtin_streamer_class(cls)
-                    && cls.contains("::")
-                {
-                    Ok(Value::Int(c.i32().map_err(|e| e.to_string())? as i64))
+            CppType::Class(class) => {
+                // A nested type without a streamer info is an enum, unless this reader knows it.
+                let is_enum = class.contains("::")
+                    && !self.infos.classes.contains_key(class.as_str())
+                    && !matches!(
+                        class.as_str(),
+                        "RooWorkspace::CodeRepo" | "RooMappedCategory::Entry"
+                    );
+                if is_enum {
+                    Ok(Value::Int(c.i32()? as i64))
                 } else {
-                    Ok(Value::Object(Box::new(self.class(c, cls)?)))
+                    Ok(Value::Object(Box::new(self.class(c, class)?)))
                 }
             }
             CppType::Stl { kind, args } => {
@@ -1445,31 +1479,14 @@ impl<'i> Reader<'i> {
 
     fn read_stream_loop(
         &mut self,
-        c: &mut Cursor,
+        c: &mut Input,
         el: &Element,
         counters: &Counters,
     ) -> DecodeResult<Value> {
         let what = &el.what;
         let (version, end) = counted_version(c, what)?;
-        let cname =
-            el.e.counter
-                .as_ref()
-                .map(|k| k.name.as_str())
-                .unwrap_or_default();
-        let count_val = counters
-            .iter()
-            .rev()
-            .find(|(k, _)| k == cname)
-            .map(|(_, n)| *n)
-            .ok_or_else(|| format!("{what}: missing counter {cname}"))?;
-        let n = usize::try_from(count_val)
-            .map_err(|_| format!("{what}: negative counter {count_val}"))?;
-        if n > c.remaining() {
-            return Err(format!(
-                "{what}: {n} streamed objects exceed remaining {} bytes",
-                c.remaining()
-            ));
-        }
+        let n = el.counted_length(counters)?;
+        c.check_room(n, 1, what, "streamed objects")?;
         self.charge_n(c, n, VALUE_BYTES)?;
         let is_ptr = el.e.type_name.contains("**");
         let mut out = Vec::with_capacity(n);
@@ -1488,66 +1505,71 @@ impl<'i> Reader<'i> {
     // Hand-written ROOT & RooFit custom streamers
     // -------------------------------------------------------------------------
 
-    fn read_tobject(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let _ver = c.u16().map_err(|e| e.to_string())?;
-        let uid = c.u32().map_err(|e| e.to_string())?;
-        let bits = c.u32().map_err(|e| e.to_string())?;
+    fn read_tobject(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let _ver = c.u16()?;
+        let uid = c.u32()?;
+        let bits = c.u32()?;
         const IS_REFERENCED: u32 = 1 << 4;
         if bits & IS_REFERENCED != 0 {
-            let _pid = c.u16().map_err(|e| e.to_string())?;
+            let _pid = c.u16()?;
         }
         Ok(Object::new("TObject", 1)
             .with("fUniqueID", Value::UInt(uid as u64))
             .with("fBits", Value::UInt(bits as u64)))
     }
 
-    fn read_tnamed(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "TNamed")?;
-        if version != 1 {
-            return Err(format!("unsupported TNamed version {version}"));
-        }
-        let mut obj = Object::new("TNamed", 1);
-        obj.bases.push(self.read_tobject(c)?);
-        let name = c.string().map_err(|e| e.to_string())?;
-        let title = c.string().map_err(|e| e.to_string())?;
+    fn read_tnamed(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "TNamed", 1..=1)?;
+        let obj = Object::new("TNamed", 1)
+            .with_base(self.read_tobject(c)?)
+            .with("fName", Value::Str(c.string()?))
+            .with("fTitle", Value::Str(c.string()?));
         exact(c, end, "TNamed", version)?;
-        Ok(obj
-            .with("fName", Value::Str(name))
-            .with("fTitle", Value::Str(title)))
+        Ok(obj)
     }
 
-    fn read_tlist(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, class)?;
-        if !(1..=5).contains(&version) {
-            return Err(format!("unsupported {class} version {version}"));
+    /// `n` object pointers of `size` or more bytes each.
+    fn read_pointers(
+        &mut self,
+        c: &mut Input,
+        n: usize,
+        size: usize,
+        class: &str,
+        items: &str,
+    ) -> DecodeResult<Value> {
+        c.check_room(n, size, class, items)?;
+        self.charge_n(c, n, VALUE_BYTES)?;
+        let mut objects = Vec::with_capacity(n);
+        for _ in 0..n {
+            objects.push(self.pointer(c)?);
         }
+        Ok(Value::Array(objects))
+    }
+
+    fn read_tlist(&mut self, c: &mut Input, class: &str) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, class, 1..=5)?;
         let mut obj = Object::new(class, version as i32);
         if version > 2 {
             obj.bases.push(self.read_tobject(c)?);
         }
         let name = if version > 1 {
-            c.string().map_err(|e| e.to_string())?
+            c.string()?
         } else {
             String::new()
         };
         let n = read_count(c, class)?;
-        if n > c.remaining() {
-            return Err(format!(
-                "{class}: {n} items exceed remaining {} bytes",
-                c.remaining()
-            ));
-        }
+        c.check_room(n, 1, class, "items")?;
         self.charge_n(c, n, 2 * VALUE_BYTES)?;
         let mut objects = Vec::with_capacity(n);
         let mut options = Vec::new();
         for _ in 0..n {
             objects.push(self.pointer(c)?);
             if version > 3 {
-                let mut len = c.u8().map_err(|e| e.to_string())? as usize;
+                let mut len = c.u8()? as usize;
                 if len == 255 && version > 4 {
-                    len = c.u32().map_err(|e| e.to_string())? as usize;
+                    len = c.u32()? as usize;
                 }
-                let raw = c.bytes(len).map_err(|e| e.to_string())?;
+                let raw = c.bytes(len)?;
                 options.push(Value::Str(String::from_utf8_lossy(raw).into_owned()));
             }
         }
@@ -1558,155 +1580,79 @@ impl<'i> Reader<'i> {
             .with("options", Value::Array(options)))
     }
 
-    fn read_tobjarray(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "TObjArray")?;
-        if !(1..=3).contains(&version) {
-            return Err(format!("unsupported TObjArray version {version}"));
-        }
+    fn read_tobjarray(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "TObjArray", 1..=3)?;
         let mut obj = Object::new("TObjArray", version as i32);
         if version > 2 {
             obj.bases.push(self.read_tobject(c)?);
         }
         let name = if version > 1 {
-            c.string().map_err(|e| e.to_string())?
+            c.string()?
         } else {
             String::new()
         };
         let n = read_count(c, "TObjArray")?;
-        let lower_bound = c.i32().map_err(|e| e.to_string())?;
-        if n > c.remaining() {
-            return Err(format!(
-                "TObjArray: {n} items exceed remaining {} bytes",
-                c.remaining()
-            ));
-        }
-        self.charge_n(c, n, VALUE_BYTES)?;
-        let mut objects = Vec::with_capacity(n);
-        for _ in 0..n {
-            objects.push(self.pointer(c)?);
-        }
+        let obj = obj
+            .with("fName", Value::Str(name))
+            .with("fLowerBound", Value::Int(c.i32()? as i64))
+            .with(
+                "objects",
+                self.read_pointers(c, n, 1, "TObjArray", "items")?,
+            );
         exact(c, end, "TObjArray", version)?;
-        Ok(obj
-            .with("fName", Value::Str(name))
-            .with("fLowerBound", Value::Int(lower_bound as i64))
-            .with("objects", Value::Array(objects)))
+        Ok(obj)
     }
 
-    fn read_trefarray(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "TRefArray")?;
-        if version != 1 {
-            return Err(format!("unsupported TRefArray version {version}"));
-        }
-        let mut obj = Object::new("TRefArray", 1);
-        obj.bases.push(self.read_tobject(c)?);
-        let name = c.string().map_err(|e| e.to_string())?;
+    fn read_trefarray(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "TRefArray", 1..=1)?;
+        let obj = Object::new("TRefArray", 1)
+            .with_base(self.read_tobject(c)?)
+            .with("fName", Value::Str(c.string()?));
         let n = read_count(c, "TRefArray")?;
-        let lower_bound = c.i32().map_err(|e| e.to_string())?;
-        let pid = c.u16().map_err(|e| e.to_string())?;
-        if n > c.remaining() / 4 {
-            return Err(format!(
-                "TRefArray: {n} uids exceed remaining {} bytes",
-                c.remaining()
-            ));
-        }
-        self.charge_n(c, n, VALUE_BYTES)?;
-        let mut uids = Vec::with_capacity(n);
-        for _ in 0..n {
-            uids.push(Value::UInt(c.u32().map_err(|e| e.to_string())? as u64));
-        }
+        let obj = obj
+            .with("fLowerBound", Value::Int(c.i32()? as i64))
+            .with("pid", Value::UInt(c.u16()? as u64));
+        c.check_room(n, 4, "TRefArray", "uids")?;
+        let uids = self.read_basics(c, types::UINT, n, "TRefArray", "")?;
         exact(c, end, "TRefArray", version)?;
-        Ok(obj
-            .with("fName", Value::Str(name))
-            .with("fLowerBound", Value::Int(lower_bound as i64))
-            .with("pid", Value::UInt(pid as u64))
-            .with("uids", Value::Array(uids)))
+        Ok(obj.with("uids", uids))
     }
 
-    fn read_tref(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let mut obj = Object::new("TRef", 1);
-        let base = self.read_tobject(c)?;
+    fn read_tref(&mut self, c: &mut Input) -> DecodeResult<Object> {
         const HAS_UUID: u64 = 1 << 7;
+        let base = self.read_tobject(c)?;
         let has_uuid = matches!(base.get("fBits"), Some(Value::UInt(bits)) if bits & HAS_UUID != 0);
-        obj.bases.push(base);
-        if has_uuid {
-            let uuid = c.string().map_err(|e| e.to_string())?;
-            Ok(obj.with("uuid", Value::Str(uuid)))
+        let obj = Object::new("TRef", 1).with_base(base);
+        Ok(if has_uuid {
+            obj.with("uuid", Value::Str(c.string()?))
         } else {
-            let pid = c.u16().map_err(|e| e.to_string())?;
-            Ok(obj.with("pid", Value::UInt(pid as u64)))
-        }
+            obj.with("pid", Value::UInt(c.u16()? as u64))
+        })
     }
 
-    fn read_tarray(&mut self, c: &mut Cursor, class: &str) -> DecodeResult<Object> {
+    fn read_tarray(&mut self, c: &mut Input, class: &str) -> DecodeResult<Object> {
         let n = read_count(c, class)?;
-        let width: usize = match class {
-            "TArrayC" => 1,
-            "TArrayS" => 2,
-            "TArrayI" | "TArrayF" => 4,
-            _ => 8,
+        let (code, width) = match class {
+            "TArrayC" => (types::CHAR, 1),
+            "TArrayS" => (types::SHORT, 2),
+            "TArrayI" => (types::INT, 4),
+            "TArrayF" => (types::FLOAT, 4),
+            "TArrayD" => (types::DOUBLE, 8),
+            _ => (types::LONG64, 8),
         };
-        if n.checked_mul(width).is_none_or(|b| b > c.remaining()) {
+        if n > c.remaining() / width {
             return Err(format!(
                 "{class}: {n} x {width} bytes exceed remaining {} bytes",
                 c.remaining()
             ));
         }
-        let array = match class {
-            "TArrayD" => {
-                self.charge_n(c, n, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(c.f64().map_err(|e| e.to_string())?);
-                }
-                Value::Doubles(v)
-            }
-            "TArrayF" => {
-                self.charge_n(c, n, 8)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(c.f32().map_err(|e| e.to_string())? as f64);
-                }
-                Value::Doubles(v)
-            }
-            "TArrayC" => {
-                self.charge_n(c, n, VALUE_BYTES)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(Value::Int(c.u8().map_err(|e| e.to_string())? as i8 as i64));
-                }
-                Value::Array(v)
-            }
-            "TArrayS" => {
-                self.charge_n(c, n, VALUE_BYTES)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(Value::Int(c.i16().map_err(|e| e.to_string())? as i64));
-                }
-                Value::Array(v)
-            }
-            "TArrayI" => {
-                self.charge_n(c, n, VALUE_BYTES)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(Value::Int(c.i32().map_err(|e| e.to_string())? as i64));
-                }
-                Value::Array(v)
-            }
-            _ => {
-                self.charge_n(c, n, VALUE_BYTES)?;
-                let mut v = Vec::with_capacity(n);
-                for _ in 0..n {
-                    v.push(Value::Int(c.i64().map_err(|e| e.to_string())?));
-                }
-                Value::Array(v)
-            }
-        };
+        let array = self.read_basics(c, code, n, class, "")?;
         Ok(Object::new(class, 1)
             .with("fN", Value::Int(n as i64))
             .with("fArray", array))
     }
 
-    fn read_matrix_sym_f64(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
+    fn read_matrix_sym_f64(&mut self, c: &mut Input) -> DecodeResult<Object> {
         let base = self.read_class_buffer(c, "TMatrixTBase<double>")?;
         let get_dim = |name: &str| base.get_i64(name).and_then(|v| usize::try_from(v).ok());
         let (Some(rows), Some(cols)) = (get_dim("fNrows"), get_dim("fNcols")) else {
@@ -1734,83 +1680,54 @@ impl<'i> Reader<'i> {
         let mut elements = vec![0.0; total];
         for i in 0..rows {
             for j in i..cols {
-                let v = c.f64().map_err(|e| e.to_string())?;
+                let v = c.f64()?;
                 elements[i * cols + j] = v;
                 elements[j * cols + i] = v;
             }
         }
-        let mut obj = Object::new("TMatrixTSym<double>", base.version);
-        obj.bases.push(base);
-        Ok(obj.with("fElements", Value::Doubles(elements)))
+        Ok(Object::new("TMatrixTSym<double>", base.version)
+            .with_base(base)
+            .with("fElements", Value::Doubles(elements)))
     }
 
-    fn read_roo_real_var(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "RooRealVar")?;
-        if !(1..=10).contains(&version) {
-            return Err(format!("unsupported RooRealVar version {version}"));
-        }
-        let mut obj = Object::new("RooRealVar", version as i32);
-        obj.bases.push(self.class(c, "RooAbsRealLValue")?);
+    fn read_roo_real_var(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "RooRealVar", 1..=10)?;
+        let mut obj =
+            Object::new("RooRealVar", version as i32).with_base(self.class(c, "RooAbsRealLValue")?);
         if version == 1 {
-            obj.members.push((
-                "fitMin".into(),
-                Value::Float(c.f64().map_err(|e| e.to_string())?),
-            ));
-            obj.members.push((
-                "fitMax".into(),
-                Value::Float(c.f64().map_err(|e| e.to_string())?),
-            ));
-            obj.members.push((
-                "fitBins".into(),
-                Value::Int(c.i32().map_err(|e| e.to_string())? as i64),
-            ));
+            obj = obj
+                .with("fitMin", Value::Float(c.f64()?))
+                .with("fitMax", Value::Float(c.f64()?))
+                .with("fitBins", Value::Int(c.i32()? as i64));
         }
         for field in ["_error", "_asymErrLo", "_asymErrHi"] {
-            obj.members.push((
-                field.into(),
-                Value::Float(c.f64().map_err(|e| e.to_string())?),
-            ));
+            obj = obj.with(field, Value::Float(c.f64()?));
         }
         if version >= 2 {
-            let binning = self.pointer(c)?;
-            obj.members.push(("_binning".into(), binning));
+            obj = obj.with("_binning", self.pointer(c)?);
         }
         if version == 3 {
-            let shared = self.pointer(c)?;
-            obj.members.push(("_sharedProp".into(), shared));
+            obj = obj.with("_sharedProp", self.pointer(c)?);
         } else if version >= 4 {
             let shared = self.class(c, "RooRealVarSharedProperties")?;
-            obj.members
-                .push(("_sharedProp".into(), Value::Object(Box::new(shared))));
+            obj = obj.with("_sharedProp", Value::Object(Box::new(shared)));
         }
         exact(c, end, "RooRealVar", version)?;
         Ok(obj)
     }
 
-    fn read_roo_linked_list(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let header = c.version().map_err(|e| e.to_string())?;
+    fn read_roo_linked_list(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let header = c.version()?;
         let version = header.version;
         if !(1..=3).contains(&version) {
             return Err(format!("unsupported RooLinkedList version {version}"));
         }
-        let mut obj = Object::new("RooLinkedList", version as i32);
-        obj.bases.push(self.read_tobject(c)?);
+        let mut obj = Object::new("RooLinkedList", version as i32).with_base(self.read_tobject(c)?);
         let n = read_count(c, "RooLinkedList")?;
-        if n > c.remaining() / 4 {
-            return Err(format!(
-                "RooLinkedList: {n} pointers exceed remaining {} bytes",
-                c.remaining()
-            ));
-        }
-        self.charge_n(c, n, VALUE_BYTES)?;
-        let mut objects = Vec::with_capacity(n);
-        for _ in 0..n {
-            objects.push(self.pointer(c)?);
-        }
-        obj.members.push(("objects".into(), Value::Array(objects)));
+        let objects = self.read_pointers(c, n, 4, "RooLinkedList", "pointers")?;
+        obj = obj.with("objects", objects);
         if version > 1 {
-            let name = c.string().map_err(|e| e.to_string())?;
-            obj.members.push(("_name".into(), Value::Str(name)));
+            obj = obj.with("_name", Value::Str(c.string()?));
         }
         if let Some(end) = header.end {
             exact(c, end, "RooLinkedList", version)?;
@@ -1818,170 +1735,130 @@ impl<'i> Reader<'i> {
         Ok(obj)
     }
 
-    fn read_roo_ref_array(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "RooRefArray")?;
-        if version != 1 {
-            return Err(format!("unsupported RooRefArray version {version}"));
-        }
-        let mut obj = Object::new("RooRefArray", 1);
-        obj.bases.push(self.read_trefarray(c)?);
+    fn read_roo_ref_array(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "RooRefArray", 1..=1)?;
+        let obj = Object::new("RooRefArray", 1).with_base(self.read_trefarray(c)?);
         exact(c, end, "RooRefArray", version)?;
         Ok(obj)
     }
 
-    fn read_roo_category(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
+    fn read_roo_category(&mut self, c: &mut Input) -> DecodeResult<Object> {
         let (version, checksum, end) = self.read_version(c, "RooCategory")?;
         match version {
             1 | 2 => {
-                let mut obj = Object::new("RooCategory", version);
-                obj.bases.push(self.class(c, "RooAbsCategoryLValue")?);
+                let obj = Object::new("RooCategory", version)
+                    .with_base(self.class(c, "RooAbsCategoryLValue")?);
                 let shared = if version == 1 {
                     self.pointer(c)?
                 } else {
                     Value::Object(Box::new(self.class(c, "RooCategorySharedProperties")?))
                 };
-                obj.members.push(("_sharedProp".into(), shared));
                 exact(c, end, "RooCategory", version as u16)?;
-                Ok(obj)
+                Ok(obj.with("_sharedProp", shared))
             }
             3 => self.read_members(c, "RooCategory", version, checksum, end),
             _ => Err(format!("unsupported RooCategory version {version}")),
         }
     }
 
-    fn read_code_repo(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
+    fn read_code_repo(&mut self, c: &mut Input) -> DecodeResult<Object> {
         let class = "RooWorkspace::CodeRepo";
-        let (version, end) = counted_version(c, class)?;
-        if !(1..=2).contains(&version) {
-            return Err(format!("unsupported {class} version {version}"));
-        }
+        let (version, end) = supported_version(c, class, 1..=2)?;
         let mut obj = Object::new(class, version as i32);
-        let sections: &[(&str, usize)] = if version == 2 {
-            &[("classes", 3), ("relations", 2), ("headers", 2)]
-        } else {
-            &[("classes", 3), ("relations", 2)]
-        };
-        for &(sec_name, extra_strings) in sections {
+        let sections = [("classes", 3), ("relations", 2), ("headers", 2)];
+        // Version 1 has no headers.
+        for (section, extra_strings) in sections.into_iter().take(1 + version as usize) {
             let n = read_count(c, class)?;
-            if n > c.remaining() {
-                return Err(format!(
-                    "{class}: {n} {sec_name} exceed remaining {} bytes",
-                    c.remaining()
-                ));
-            }
+            c.check_room(n, 1, class, section)?;
             self.charge_n(c, n, VALUE_BYTES)?;
             let mut names = Vec::with_capacity(n);
             for _ in 0..n {
-                names.push(Value::Str(c.string().map_err(|e| e.to_string())?));
+                names.push(Value::Str(c.string()?));
                 for _ in 0..extra_strings {
-                    let _ = c.string().map_err(|e| e.to_string())?;
+                    c.string()?;
                 }
             }
-            obj.members.push((sec_name.into(), Value::Array(names)));
+            obj = obj.with(section, Value::Array(names));
         }
         exact(c, end, class, version)?;
         Ok(obj)
     }
 
-    fn read_roo_abs_binning(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let (version, end) = counted_version(c, "RooAbsBinning")?;
-        if !(1..=2).contains(&version) {
-            return Err(format!("unsupported RooAbsBinning version {version}"));
-        }
-        let mut obj = Object::new("RooAbsBinning", version as i32);
-        obj.bases.push(if version == 1 {
-            self.read_tobject(c)?
-        } else {
-            self.read_tnamed(c)?
-        });
-        obj.bases.push(self.class(c, "RooPrintable")?);
+    fn read_roo_abs_binning(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let (version, end) = supported_version(c, "RooAbsBinning", 1..=2)?;
+        let obj = Object::new("RooAbsBinning", version as i32)
+            .with_base(if version == 1 {
+                self.read_tobject(c)?
+            } else {
+                self.read_tnamed(c)?
+            })
+            .with_base(self.class(c, "RooPrintable")?);
         exact(c, end, "RooAbsBinning", version)?;
         Ok(obj)
     }
 
-    fn read_roo_binning(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
+    fn read_roo_binning(&mut self, c: &mut Input) -> DecodeResult<Object> {
         let (version, checksum, end) = self.read_version(c, "RooBinning")?;
         if version != 1 {
             return self.read_members(c, "RooBinning", version, checksum, end);
         }
-        let mut obj = Object::new("RooBinning", 1);
-        obj.bases.push(self.class(c, "RooAbsBinning")?);
-        obj.members.push((
-            "_xlo".into(),
-            Value::Float(c.f64().map_err(|e| e.to_string())?),
-        ));
-        obj.members.push((
-            "_xhi".into(),
-            Value::Float(c.f64().map_err(|e| e.to_string())?),
-        ));
-        obj.members.push((
-            "_ownBoundLo".into(),
-            Value::Bool(c.u8().map_err(|e| e.to_string())? != 0),
-        ));
-        obj.members.push((
-            "_ownBoundHi".into(),
-            Value::Bool(c.u8().map_err(|e| e.to_string())? != 0),
-        ));
-        obj.members.push((
-            "_nbins".into(),
-            Value::Int(c.i32().map_err(|e| e.to_string())? as i64),
-        ));
-        let bounds = self.class(c, "TList")?;
-        obj.members
-            .push(("_boundaries".into(), Value::Object(Box::new(bounds))));
+        let obj = Object::new("RooBinning", 1)
+            .with_base(self.class(c, "RooAbsBinning")?)
+            .with("_xlo", Value::Float(c.f64()?))
+            .with("_xhi", Value::Float(c.f64()?))
+            .with("_ownBoundLo", Value::Bool(c.bool()?))
+            .with("_ownBoundHi", Value::Bool(c.bool()?))
+            .with("_nbins", Value::Int(c.i32()? as i64))
+            .with(
+                "_boundaries",
+                Value::Object(Box::new(self.class(c, "TList")?)),
+            );
         exact(c, end, "RooBinning", 1)?;
         Ok(obj)
     }
 
-    fn read_mapped_cat_entry(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
+    fn read_mapped_cat_entry(&mut self, c: &mut Input) -> DecodeResult<Object> {
         let class = "RooMappedCategory::Entry";
-        let (version, end) = counted_version(c, class)?;
-        if version != 1 {
-            return Err(format!("unsupported {class} version {version}"));
-        }
-        let mut obj = Object::new(class, 1);
-        obj.members.push((
-            "_expr".into(),
-            Value::Str(c.string().map_err(|e| e.to_string())?),
-        ));
-        obj.members.push((
-            "_cat".into(),
-            Value::Object(Box::new(self.class(c, "RooCatType")?)),
-        ));
+        let (version, end) = supported_version(c, class, 1..=1)?;
+        let obj = Object::new(class, 1)
+            .with("_expr", Value::Str(c.string()?))
+            .with(
+                "_cat",
+                Value::Object(Box::new(self.class(c, "RooCatType")?)),
+            );
         exact(c, end, class, version)?;
         Ok(obj)
     }
 
-    fn read_tbasket(&mut self, c: &mut Cursor) -> DecodeResult<Object> {
-        let _nbytes = c.i32().map_err(|e| e.to_string())?;
-        let key_version = c.i16().map_err(|e| e.to_string())?;
-        let _objlen = c.i32().map_err(|e| e.to_string())?;
-        let _datime = c.u32().map_err(|e| e.to_string())?;
-        let keylen = c.i16().map_err(|e| e.to_string())?;
-        let _cycle = c.i16().map_err(|e| e.to_string())?;
-        c.skip(if key_version > 1000 { 16 } else { 8 })
-            .map_err(|e| e.to_string())?;
+    fn read_tbasket(&mut self, c: &mut Input) -> DecodeResult<Object> {
+        let _nbytes = c.i32()?;
+        let key_version = c.i16()?;
+        let _objlen = c.i32()?;
+        let _datime = c.u32()?;
+        let keylen = c.i16()?;
+        let _cycle = c.i16()?;
+        c.skip(if key_version > 1000 { 16 } else { 8 })?;
         for _ in 0..3 {
-            let _ = c.string().map_err(|e| e.to_string())?;
+            c.string()?;
         }
-        let version = c.u16().map_err(|e| e.to_string())?;
-        let _buffer_size = c.i32().map_err(|e| e.to_string())?;
-        if c.i32().map_err(|e| e.to_string())? < 0 {
-            let _ = c.u8().map_err(|e| e.to_string())?;
+        let version = c.u16()?;
+        let _buffer_size = c.i32()?;
+        if c.i32()? < 0 {
+            let _ = c.u8()?;
         }
-        let nev_buf = c.i32().map_err(|e| e.to_string())?;
-        let last = c.i32().map_err(|e| e.to_string())?;
-        let mut flag = c.u8().map_err(|e| e.to_string())? as i8 as i32;
+        let nev_buf = c.i32()?;
+        let last = c.i32()?;
+        let mut flag = c.u8()? as i8 as i32;
         let generate_offsets = flag >= 80;
         if generate_offsets {
             flag -= 80;
         }
-        let skip_i32_arr = |c: &mut Cursor| -> DecodeResult<()> {
+        let skip_i32_arr = |c: &mut Input| -> DecodeResult<()> {
             let n = read_count(c, "TBasket offsets")?;
             let bytes = n
                 .checked_mul(4)
                 .ok_or_else(|| "TBasket offset array overflow".to_string())?;
-            c.skip(bytes).map_err(|e| e.to_string())
+            c.skip(bytes)
         };
         if !generate_offsets && flag != 0 && flag % 10 != 2 {
             if nev_buf != 0 {
@@ -1998,7 +1875,7 @@ impl<'i> Reader<'i> {
             } else {
                 read_count(c, "TBasket buffer")?
             };
-            let raw = c.bytes(n).map_err(|e| e.to_string())?;
+            let raw = c.bytes(n)?;
             let start = usize::try_from(keylen).unwrap_or(0).min(raw.len());
             let slice = &raw[start..];
             self.charge(c, slice.len())?;
@@ -2012,15 +1889,28 @@ impl<'i> Reader<'i> {
     }
 }
 
-fn counted_version(c: &mut Cursor, what: &str) -> DecodeResult<(u16, usize)> {
-    let header = c.version().map_err(|e| e.to_string())?;
+fn counted_version(c: &mut Input, what: &str) -> DecodeResult<(u16, usize)> {
+    let header = c.version()?;
     let end = header
         .end
         .ok_or_else(|| format!("{what}: missing byte count in version header"))?;
     Ok((header.version, end))
 }
 
-fn exact(c: &mut Cursor, end: usize, what: &str, version: u16) -> DecodeResult<()> {
+/// Like [`counted_version`], for a class of which only some versions can be read.
+fn supported_version(
+    c: &mut Input,
+    class: &str,
+    supported: RangeInclusive<u16>,
+) -> DecodeResult<(u16, usize)> {
+    let (version, end) = counted_version(c, class)?;
+    if !supported.contains(&version) {
+        return Err(format!("unsupported {class} version {version}"));
+    }
+    Ok((version, end))
+}
+
+fn exact(c: &Input, end: usize, what: &str, version: u16) -> DecodeResult<()> {
     if c.pos() < end {
         return Err(format!(
             "{what} version {version}: {} unread bytes before byte-count end",
@@ -2036,65 +1926,13 @@ fn exact(c: &mut Cursor, end: usize, what: &str, version: u16) -> DecodeResult<(
     Ok(())
 }
 
-fn read_count(c: &mut Cursor, what: &str) -> DecodeResult<usize> {
-    let n = c.i32().map_err(|e| e.to_string())?;
+fn read_count(c: &mut Input, what: &str) -> DecodeResult<usize> {
+    let n = c.i32()?;
     usize::try_from(n).map_err(|_| format!("{what}: negative count {n}"))
 }
 
 fn is_fixed_array(t: i32) -> bool {
     types::OFFSET_L < t && t < types::OFFSET_P
-}
-
-fn is_scalar_basic_type(code: i32) -> bool {
-    use types::*;
-    matches!(
-        code,
-        CHAR | SHORT
-            | INT
-            | LONG
-            | FLOAT
-            | DOUBLE
-            | DOUBLE32
-            | UCHAR
-            | USHORT
-            | UINT
-            | ULONG
-            | LONG64
-            | ULONG64
-            | BOOL
-            | FLOAT16
-    )
-}
-
-fn is_builtin_streamer_class(class: &str) -> bool {
-    matches!(
-        class,
-        "TObject"
-            | "TNamed"
-            | "TString"
-            | "TList"
-            | "THashList"
-            | "TObjArray"
-            | "TRefArray"
-            | "TRef"
-            | "TArrayC"
-            | "TArrayS"
-            | "TArrayI"
-            | "TArrayL"
-            | "TArrayL64"
-            | "TArrayF"
-            | "TArrayD"
-            | "TMatrixTSym<double>"
-            | "RooRealVar"
-            | "RooLinkedList"
-            | "RooRefArray"
-            | "RooCategory"
-            | "RooWorkspace::CodeRepo"
-            | "RooAbsBinning"
-            | "RooBinning"
-            | "RooMappedCategory::Entry"
-            | "TBasket"
-    )
 }
 
 fn collect_counters(base: &Object, counters: &mut Counters) {
@@ -2106,596 +1944,6 @@ fn collect_counters(base: &Object, counters: &mut Counters) {
             counters.push((name.clone(), *n));
         }
     }
-}
-
-/// Hard per-record allocation ceiling enforced before `hep_root` allocates any ROOT header,
-/// Default per-key / per-read allocation cap (256 MiB) for a `TFile` header block,
-/// directory key list, `TStreamerInfo` block, `TKey` payload, or `TTree` basket buffer (`EXT-35`, `WS-15`).
-/// Override at runtime with `HEP_COMBINE_MAX_ROOT_ALLOC_BYTES` (clamped to [`ROOT_MAX_OBJECT_BYTES`]).
-pub const MAX_ROOT_HEADER_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
-
-/// ROOT's own hard 1 GiB (`TBufferFile` / `TKey`) single-object serialization limit (`WS-15`).
-/// Byte counts above this threshold cannot originate from any valid ROOT file and are treated as
-/// header corruption rather than an allocation-cap rejection.
-pub const ROOT_MAX_OBJECT_BYTES: u64 = 1024 * 1024 * 1024;
-
-/// Active configurable per-key/per-read allocation cap (`WS-15`).
-/// Reads `HEP_COMBINE_MAX_ROOT_ALLOC_BYTES` if set to a valid positive integer, clamped to
-/// `[1 MiB, ROOT_MAX_OBJECT_BYTES]`; otherwise returns [`MAX_ROOT_HEADER_ALLOC_BYTES`].
-pub fn root_header_alloc_cap_bytes() -> u64 {
-    std::env::var("HEP_COMBINE_MAX_ROOT_ALLOC_BYTES")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .filter(|&v| v >= 1024 * 1024)
-        .map_or(MAX_ROOT_HEADER_ALLOC_BYTES, |v| {
-            v.min(ROOT_MAX_OBJECT_BYTES)
-        })
-}
-
-/// Bounded `hep_root::source::ByteSource` wrapper around [`hep_root::source::LocalFile`] that
-/// validates every file header, directory, key list, and coalesced read range against the real
-/// file length and [`root_header_alloc_cap_bytes`] BEFORE any buffer is allocated
-/// (`EXT-35`, `WS-15`; acts as configurable defense-in-depth alongside `hep-root 0.8`'s built-in
-/// hostile-input bounds).
-pub(crate) struct BoundedFile {
-    inner: hep_root::source::LocalFile,
-    alloc_cap: u64,
-}
-
-impl BoundedFile {
-    /// Validate the ROOT binary header/directory/key-list byte counts and open `path`.
-    pub fn open(path: &std::path::Path) -> Result<Self, String> {
-        let alloc_cap = root_header_alloc_cap_bytes();
-        validate_root_file_header_with_cap(path, alloc_cap)?;
-        let inner = hep_root::source::LocalFile::open(path)
-            .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
-        Ok(Self { inner, alloc_cap })
-    }
-}
-
-impl hep_root::source::ByteSource for BoundedFile {
-    fn len(&self) -> u64 {
-        self.inner.len()
-    }
-
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> hep_root::error::Result<()> {
-        let len = buf.len() as u64;
-        let end = offset.checked_add(len).ok_or_else(|| {
-            hep_root::error::Error::format(
-                offset,
-                "corrupted ROOT header: read offset + length overflow",
-            )
-        })?;
-        if end > self.inner.len() {
-            return Err(hep_root::error::Error::format(
-                offset,
-                format!(
-                    "corrupted ROOT header: read [{offset}..{end}) exceeds file size ({} bytes)",
-                    self.inner.len()
-                ),
-            ));
-        }
-        if len > self.alloc_cap {
-            return Err(hep_root::error::Error::format(
-                offset,
-                format!(
-                    "ROOT allocation cap exceeded: read request of {len} bytes exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
-                    self.alloc_cap
-                ),
-            ));
-        }
-        self.inner.read_at(offset, buf)
-    }
-
-    fn describe(&self) -> String {
-        self.inner.describe()
-    }
-
-    fn read_ranges(&self, ranges: &[(u64, usize)]) -> hep_root::error::Result<Vec<Vec<u8>>> {
-        let file_len = self.inner.len();
-        let mut total_bytes = 0u64;
-        for &(offset, len) in ranges {
-            let len_u64 = len as u64;
-            let end = offset.checked_add(len_u64).ok_or_else(|| {
-                hep_root::error::Error::format(
-                    offset,
-                    "corrupted ROOT header: range offset + length overflow",
-                )
-            })?;
-            if end > file_len {
-                return Err(hep_root::error::Error::format(
-                    offset,
-                    format!(
-                        "corrupted ROOT header: range [{offset}..{end}) exceeds file size ({file_len} bytes)"
-                    ),
-                ));
-            }
-            if len_u64 > self.alloc_cap {
-                return Err(hep_root::error::Error::format(
-                    offset,
-                    format!(
-                        "ROOT allocation cap exceeded: range read of {len_u64} bytes exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
-                        self.alloc_cap
-                    ),
-                ));
-            }
-            total_bytes = total_bytes.saturating_add(len_u64);
-            if total_bytes > self.alloc_cap {
-                return Err(hep_root::error::Error::format(
-                    offset,
-                    format!(
-                        "ROOT allocation cap exceeded: cumulative range read ({total_bytes} bytes) exceeds configured {}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)",
-                        self.alloc_cap
-                    ),
-                ));
-            }
-        }
-        let mut out = Vec::with_capacity(ranges.len());
-        for &(offset, len) in ranges {
-            let mut buf = vec![0u8; len];
-            self.inner.read_at(offset, &mut buf)?;
-            out.push(buf);
-        }
-        Ok(out)
-    }
-}
-
-/// Pure-Rust pre-open ROOT binary header validator (`EXT-35`, `WS-15`).
-///
-/// Parses the ROOT file header (`magic == b"root"`, `fVersion`, `fBEGIN`, `fEND`, `fSeekInfo`,
-/// `fNbytesInfo`), the top `TDirectory` header at `fBEGIN + fNbytesName` (`fNbytesKeys`,
-/// `fSeekKeys`), the `TStreamerInfo` key header at `fSeekInfo`, and every key in the top-level
-/// (and uncompressed subdirectory) key lists before `hep_root::RootFile::open` is called.
-/// Distinguishes genuine header corruption (negative counts, spans exceeding file size, or
-/// objects exceeding ROOT's 1 GiB `TBuffer` limit) from exceeding the configurable allocation cap
-/// (`HEP_COMBINE_MAX_ROOT_ALLOC_BYTES`, default 256 MiB).
-pub fn validate_root_file_header(path: &std::path::Path) -> Result<(), String> {
-    validate_root_file_header_with_cap(path, root_header_alloc_cap_bytes())
-}
-
-/// Validate a ROOT binary file header against an explicit per-key/per-read allocation cap `alloc_cap`.
-pub fn validate_root_file_header_with_cap(
-    path: &std::path::Path,
-    alloc_cap: u64,
-) -> Result<(), String> {
-    use std::collections::HashSet;
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("failed to open ROOT file {}: {e}", path.display()))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| format!("failed to stat ROOT file {}: {e}", path.display()))?
-        .len();
-
-    if file_len < 64 {
-        return Err(format!(
-            "corrupted ROOT header: file {} is only {file_len} bytes (< 64-byte ROOT header minimum)",
-            path.display()
-        ));
-    }
-
-    let read_exact_at = |f: &mut std::fs::File,
-                         offset: u64,
-                         len: usize|
-     -> Result<Vec<u8>, String> {
-        let len_u64 = len as u64;
-        let end = offset.checked_add(len_u64).ok_or_else(|| {
-            format!("corrupted ROOT header: offset {offset} + len {len_u64} overflows u64")
-        })?;
-        if end > file_len {
-            return Err(format!(
-                    "corrupted ROOT header: span [{offset}..{end}) exceeds file size ({file_len} bytes)"
-                ));
-        }
-        if len_u64 > alloc_cap {
-            return Err(format!(
-                    "ROOT allocation cap exceeded: refusing to read {len_u64} bytes (> configured {alloc_cap}-byte limit; set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)"
-                ));
-        }
-        f.seek(SeekFrom::Start(offset))
-            .map_err(|e| format!("corrupted ROOT header: seek to {offset} failed: {e}"))?;
-        let mut buf = vec![0u8; len];
-        f.read_exact(&mut buf).map_err(|e| {
-            format!("corrupted ROOT header: failed to read {len} bytes at {offset}: {e}")
-        })?;
-        Ok(buf)
-    };
-
-    let read_u8 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u8, String> {
-        let v = *b
-            .get(*pos)
-            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
-        *pos += 1;
-        Ok(v)
-    };
-    let read_u16 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u16, String> {
-        let s = b
-            .get(*pos..*pos + 2)
-            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
-        *pos += 2;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
-    };
-    let read_u32 = |b: &[u8], pos: &mut usize, what: &str| -> Result<u32, String> {
-        let s = b
-            .get(*pos..*pos + 4)
-            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
-        *pos += 4;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    };
-    let read_i32 = |b: &[u8], pos: &mut usize, what: &str| -> Result<i32, String> {
-        Ok(read_u32(b, pos, what)? as i32)
-    };
-    let read_i64 = |b: &[u8], pos: &mut usize, what: &str| -> Result<i64, String> {
-        let s = b
-            .get(*pos..*pos + 8)
-            .ok_or_else(|| format!("corrupted ROOT header: truncated while reading {what}"))?;
-        *pos += 8;
-        Ok(i64::from_be_bytes([
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        ]))
-    };
-    let read_tstring = |b: &[u8], pos: &mut usize, what: &str| -> Result<String, String> {
-        let tag = read_u8(b, pos, what)? as usize;
-        let len = if tag == 255 {
-            let n = read_i32(b, pos, what)?;
-            if n < 0 || (n as usize) > LONGEST_TYPE_NAME {
-                return Err(format!(
-                    "corrupted ROOT header: invalid string length {n} for {what}"
-                ));
-            }
-            n as usize
-        } else {
-            tag
-        };
-        let bytes = b
-            .get(*pos..*pos + len)
-            .ok_or_else(|| format!("corrupted ROOT header: truncated string {what}"))?;
-        *pos += len;
-        Ok(String::from_utf8_lossy(bytes).into_owned())
-    };
-
-    let check_byte_count = |raw_u32: u32,
-                            field: &str,
-                            check_vs_file: bool|
-     -> Result<u64, String> {
-        let signed = raw_u32 as i32;
-        if signed < 0 {
-            return Err(format!(
-                "corrupted ROOT header: {field} is negative ({signed}, raw u32 {raw_u32})"
-            ));
-        }
-        let n = raw_u32 as u64;
-        if check_vs_file && n > file_len {
-            return Err(format!(
-                "corrupted ROOT header: {field} ({n} bytes) exceeds file size ({file_len} bytes)"
-            ));
-        }
-        if n > ROOT_MAX_OBJECT_BYTES {
-            return Err(format!(
-                "corrupted ROOT header: {field} ({n} bytes) exceeds ROOT 1 GiB single-object limit ({ROOT_MAX_OBJECT_BYTES})"
-            ));
-        }
-        if n > alloc_cap {
-            return Err(format!(
-                "ROOT allocation cap exceeded: {field} ({n} bytes) exceeds configured {alloc_cap}-byte limit (set HEP_COMBINE_MAX_ROOT_ALLOC_BYTES to increase)"
-            ));
-        }
-        Ok(n)
-    };
-
-    let check_nonneg_offset = |val: i64, field: &str| -> Result<u64, String> {
-        if val < 0 {
-            return Err(format!(
-                "corrupted ROOT header: {field} is negative ({val})"
-            ));
-        }
-        let u = val as u64;
-        if u > file_len {
-            return Err(format!(
-                "corrupted ROOT header: {field} ({u}) exceeds file size ({file_len} bytes)"
-            ));
-        }
-        Ok(u)
-    };
-
-    let check_span = |offset: u64,
-                      len: u64,
-                      off_name: &str,
-                      len_name: &str|
-     -> Result<(), String> {
-        let end = offset.checked_add(len).ok_or_else(|| {
-            format!(
-                "corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) overflows u64"
-            )
-        })?;
-        if end > file_len {
-            return Err(format!(
-                "corrupted ROOT header: {off_name} ({offset}) + {len_name} ({len}) = {end} exceeds file size ({file_len} bytes)"
-            ));
-        }
-        Ok(())
-    };
-
-    struct RawKey {
-        nbytes: u64,
-        obj_len: u64,
-        key_len: u16,
-        seek_key: u64,
-        class_name: String,
-    }
-
-    let parse_raw_key = |b: &[u8], pos: &mut usize, ctx: &str| -> Result<RawKey, String> {
-        let raw_nbytes = read_u32(b, pos, &format!("{ctx}.fNbytes"))?;
-        let nbytes = check_byte_count(raw_nbytes, &format!("{ctx}.fNbytes"), true)?;
-        let version = read_u16(b, pos, &format!("{ctx}.fVersion"))?;
-        let raw_obj_len = read_u32(b, pos, &format!("{ctx}.fObjlen"))?;
-        let obj_len = check_byte_count(raw_obj_len, &format!("{ctx}.fObjlen"), false)?;
-        let _datime = read_u32(b, pos, &format!("{ctx}.fDatime"))?;
-        let key_len = read_u16(b, pos, &format!("{ctx}.fKeylen"))?;
-        let _cycle = read_u16(b, pos, &format!("{ctx}.fCycle"))?;
-        let (seek_key_i64, seek_pdir_i64) = if version > 1000 {
-            (
-                read_i64(b, pos, &format!("{ctx}.fSeekKey"))?,
-                read_i64(b, pos, &format!("{ctx}.fSeekPdir"))?,
-            )
-        } else {
-            (
-                read_i32(b, pos, &format!("{ctx}.fSeekKey"))? as i64,
-                read_i32(b, pos, &format!("{ctx}.fSeekPdir"))? as i64,
-            )
-        };
-        let seek_key = check_nonneg_offset(seek_key_i64, &format!("{ctx}.fSeekKey"))?;
-        let _seek_pdir = check_nonneg_offset(seek_pdir_i64, &format!("{ctx}.fSeekPdir"))?;
-        let class_name = read_tstring(b, pos, &format!("{ctx}.fClassName"))?;
-        let _name = read_tstring(b, pos, &format!("{ctx}.fName"))?;
-        let _title = read_tstring(b, pos, &format!("{ctx}.fTitle"))?;
-        if nbytes > 0 && (key_len as u64) > nbytes {
-            return Err(format!(
-                "corrupted ROOT header: {ctx}.fKeylen ({key_len}) exceeds fNbytes ({nbytes})"
-            ));
-        }
-        Ok(RawKey {
-            nbytes,
-            obj_len,
-            key_len,
-            seek_key,
-            class_name,
-        })
-    };
-
-    // 1. Parse and validate the TFile header.
-    let first_len = file_len.min(2048) as usize;
-    let head = read_exact_at(&mut file, 0, first_len)?;
-    if &head[0..4] != b"root" {
-        return Err(format!(
-            "corrupted ROOT header: {} is not a ROOT file (missing 'root' magic)",
-            path.display()
-        ));
-    }
-    let mut pos = 4usize;
-    let version_i32 = read_i32(&head, &mut pos, "fVersion")?;
-    if version_i32 <= 0 {
-        return Err(format!(
-            "corrupted ROOT header: invalid fVersion ({version_i32})"
-        ));
-    }
-    let large = (version_i32 as u32) >= 1_000_000;
-    let begin_i32 = read_i32(&head, &mut pos, "fBEGIN")?;
-    if begin_i32 < 32 {
-        return Err(format!(
-            "corrupted ROOT header: invalid fBEGIN ({begin_i32})"
-        ));
-    }
-    let begin = check_nonneg_offset(begin_i32 as i64, "fBEGIN")?;
-    let (end_raw, seek_free_raw) = if large {
-        (
-            read_i64(&head, &mut pos, "fEND")?,
-            read_i64(&head, &mut pos, "fSeekFree")?,
-        )
-    } else {
-        (
-            read_i32(&head, &mut pos, "fEND")? as i64,
-            read_i32(&head, &mut pos, "fSeekFree")? as i64,
-        )
-    };
-    let end = check_nonneg_offset(end_raw, "fEND")?;
-    if end < begin {
-        return Err(format!(
-            "corrupted ROOT header: fEND ({end}) < fBEGIN ({begin})"
-        ));
-    }
-    let seek_free = check_nonneg_offset(seek_free_raw, "fSeekFree")?;
-    let nbytes_free = check_byte_count(
-        read_u32(&head, &mut pos, "fNbytesFree")?,
-        "fNbytesFree",
-        true,
-    )?;
-    if nbytes_free > 0 && seek_free > 0 {
-        check_span(seek_free, nbytes_free, "fSeekFree", "fNbytesFree")?;
-    }
-    let nfree = read_i32(&head, &mut pos, "fNfree")?;
-    if nfree < 0 {
-        return Err(format!("corrupted ROOT header: negative fNfree ({nfree})"));
-    }
-    let nbytes_name = check_byte_count(
-        read_u32(&head, &mut pos, "fNbytesName")?,
-        "fNbytesName",
-        true,
-    )?;
-    check_span(begin, nbytes_name, "fBEGIN", "fNbytesName")?;
-    let _units = read_u8(&head, &mut pos, "fUnits")?;
-    let compress = read_i32(&head, &mut pos, "fCompress")?;
-    if compress < 0 {
-        return Err(format!(
-            "corrupted ROOT header: negative fCompress ({compress})"
-        ));
-    }
-    let seek_info_raw = if large {
-        read_i64(&head, &mut pos, "fSeekInfo")?
-    } else {
-        read_i32(&head, &mut pos, "fSeekInfo")? as i64
-    };
-    let seek_info = check_nonneg_offset(seek_info_raw, "fSeekInfo")?;
-    let nbytes_info = check_byte_count(
-        read_u32(&head, &mut pos, "fNbytesInfo")?,
-        "fNbytesInfo",
-        true,
-    )?;
-    if nbytes_info > 0 {
-        if seek_info == 0 {
-            return Err(format!(
-                "corrupted ROOT header: fNbytesInfo ({nbytes_info}) > 0 with fSeekInfo == 0"
-            ));
-        }
-        check_span(seek_info, nbytes_info, "fSeekInfo", "fNbytesInfo")?;
-        // Peek the TStreamerInfo TKey header at fSeekInfo to guard decompression obj_len too.
-        let peek_len = (nbytes_info as usize).min(256);
-        let info_head = read_exact_at(&mut file, seek_info, peek_len)?;
-        let mut ipos = 0usize;
-        let info_key = parse_raw_key(&info_head, &mut ipos, "TStreamerInfo")?;
-        if info_key.nbytes > 0 {
-            check_span(
-                seek_info,
-                info_key.nbytes,
-                "fSeekInfo",
-                "TStreamerInfo.fNbytes",
-            )?;
-        }
-    }
-
-    // 2. Parse and validate the top TDirectory header at fBEGIN + fNbytesName, then recursively
-    //    check its key list and any uncompressed subdirectory key lists (depth <= 8).
-    let dir_start = begin
-        .checked_add(nbytes_name)
-        .ok_or_else(|| "corrupted ROOT header: fBEGIN + fNbytesName overflow".to_string())?;
-    let mut visited_dirs: HashSet<u64> = HashSet::new();
-    let mut pending_dirs: Vec<(u64, usize)> = vec![(dir_start, 0)];
-
-    while let Some((d_off, depth)) = pending_dirs.pop() {
-        if depth > 8 || !visited_dirs.insert(d_off) {
-            continue;
-        }
-        if d_off >= file_len {
-            return Err(format!(
-                "corrupted ROOT header: TDirectory offset ({d_off}) exceeds file size ({file_len} bytes)"
-            ));
-        }
-        let d_len = (file_len - d_off).min(64) as usize;
-        if d_len < 22 {
-            return Err(format!(
-                "corrupted ROOT header: truncated TDirectory at {d_off} ({d_len} bytes left)"
-            ));
-        }
-        let dir_bytes = read_exact_at(&mut file, d_off, d_len)?;
-        let mut dpos = 0usize;
-        let dir_ver = read_u16(&dir_bytes, &mut dpos, "TDirectory.fVersion")?;
-        let _dc = read_u32(&dir_bytes, &mut dpos, "TDirectory.fDatimeC")?;
-        let _dm = read_u32(&dir_bytes, &mut dpos, "TDirectory.fDatimeM")?;
-        let nbytes_keys = check_byte_count(
-            read_u32(&dir_bytes, &mut dpos, "TDirectory.fNbytesKeys")?,
-            "fNbytesKeys",
-            true,
-        )?;
-        let _dir_nbytes_name = check_byte_count(
-            read_u32(&dir_bytes, &mut dpos, "TDirectory.fNbytesName")?,
-            "TDirectory.fNbytesName",
-            true,
-        )?;
-        let (seek_dir_raw, seek_parent_raw, seek_keys_raw) = if dir_ver > 1000 {
-            (
-                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekDir")?,
-                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekParent")?,
-                read_i64(&dir_bytes, &mut dpos, "TDirectory.fSeekKeys")?,
-            )
-        } else {
-            (
-                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekDir")? as i64,
-                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekParent")? as i64,
-                read_i32(&dir_bytes, &mut dpos, "TDirectory.fSeekKeys")? as i64,
-            )
-        };
-        let _seek_dir = check_nonneg_offset(seek_dir_raw, "fSeekDir")?;
-        let _seek_parent = check_nonneg_offset(seek_parent_raw, "fSeekParent")?;
-        let seek_keys = check_nonneg_offset(seek_keys_raw, "fSeekKeys")?;
-
-        if nbytes_keys == 0 {
-            continue;
-        }
-        if seek_keys == 0 {
-            return Err(format!(
-                "corrupted ROOT header: fNbytesKeys ({nbytes_keys}) > 0 with fSeekKeys == 0"
-            ));
-        }
-        check_span(seek_keys, nbytes_keys, "fSeekKeys", "fNbytesKeys")?;
-
-        // 3. Validate the key list at fSeekKeys and every top-level TKey fNbytes / fObjlen / fSeekKey.
-        let list_bytes = read_exact_at(&mut file, seek_keys, nbytes_keys as usize)?;
-        let mut lpos = 0usize;
-        let list_key = parse_raw_key(&list_bytes, &mut lpos, "KeyList")?;
-        if list_key.nbytes > 0 {
-            check_span(seek_keys, list_key.nbytes, "fSeekKeys", "KeyList.fNbytes")?;
-        }
-        let body_start = list_key.key_len as usize;
-        if body_start + 4 > list_bytes.len() {
-            return Err(format!(
-                "corrupted ROOT header: key list body start ({body_start}) exceeds fNbytesKeys ({nbytes_keys})"
-            ));
-        }
-        let mut kpos = body_start;
-        let n_keys_i32 = read_i32(&list_bytes, &mut kpos, "KeyList.nKeys")?;
-        if n_keys_i32 < 0 {
-            return Err(format!(
-                "corrupted ROOT header: negative key list count ({n_keys_i32})"
-            ));
-        }
-        let n_keys = n_keys_i32 as usize;
-        let remaining = list_bytes.len().saturating_sub(kpos);
-        // Minimum serialized TKey header is 29 bytes (26 fixed + 3 single-byte string lengths).
-        if n_keys.saturating_mul(20) > remaining {
-            return Err(format!(
-                "corrupted ROOT header: key count ({n_keys}) impossible for {remaining} remaining bytes in key list"
-            ));
-        }
-
-        for ki in 0..n_keys {
-            let ctx = format!("TKey[{ki}]");
-            let key = parse_raw_key(&list_bytes, &mut kpos, &ctx)?;
-            if key.nbytes == 0 {
-                return Err(format!("corrupted ROOT header: {ctx}.fNbytes is zero"));
-            }
-            check_span(
-                key.seek_key,
-                key.nbytes,
-                &format!("{ctx}.fSeekKey"),
-                &format!("{ctx}.fNbytes"),
-            )?;
-            // Also verify the on-disk TKey header at key.seek_key is bounded.
-            let peek_len = (key.nbytes as usize).min(256);
-            let on_disk_bytes = read_exact_at(&mut file, key.seek_key, peek_len)?;
-            let mut opos = 0usize;
-            let on_disk = parse_raw_key(&on_disk_bytes, &mut opos, &format!("{ctx}@disk"))?;
-            if on_disk.nbytes > 0 {
-                check_span(
-                    key.seek_key,
-                    on_disk.nbytes,
-                    &format!("{ctx}.fSeekKey"),
-                    &format!("{ctx}@disk.fNbytes"),
-                )?;
-            }
-            // If this key is an uncompressed subdirectory, validate its directory record & keys too.
-            if key.class_name.starts_with("TDirectory")
-                && key.nbytes >= (key.key_len as u64).saturating_add(key.obj_len)
-                && key.obj_len >= 22
-            {
-                if let Some(sub_off) = key.seek_key.checked_add(key.key_len as u64) {
-                    pending_dirs.push((sub_off, depth + 1));
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]
