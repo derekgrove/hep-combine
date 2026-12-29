@@ -210,3 +210,29 @@ fn points_without_a_likelihood_are_excluded() {
         }
     }
 }
+
+/// Combine holds the POIs that `-P` leaves out where they are; with `--floatOtherPOIs 1` it fits them, and counts them
+/// among the degrees of freedom (quirk Q012). The scans of a workspace fitted them always, and never counted them.
+#[test]
+fn a_workspace_scan_holds_the_pois_it_does_not_scan() {
+    let scratch = Scratch::with(&[("ws.toml", PEAK_WORKSPACE)]);
+    let scan = |options: &str| {
+        scratch.succeeds(&format!(
+            "combine -M MultiDimFit ws.toml --algo grid --points 4 --redefineSignalPOIs r,nbkg --setParameterRanges r=0,2 -P r {options}"
+        ));
+        let r = scratch.limit_branch("MultiDimFit", "r");
+        let delta_nll = scratch.limit_branch("MultiDimFit", "deltaNLL");
+        let quantile = scratch.limit_branch("MultiDimFit", "quantileExpected");
+        (r, delta_nll, quantile)
+    };
+    let held = scan("");
+    assert_eq!(held, scan("--freezeParameters nbkg"));
+    let (floating_r, floating_nll, quantile) = scan("--floatOtherPOIs 1");
+    assert_ne!(held.0[0], floating_r[0]);
+    for (&delta_nll, &quantile) in floating_nll.iter().zip(&quantile).skip(1) {
+        assert_same(quantile, p_value_of_two(delta_nll));
+    }
+    let (_, exact_nll, exact_quantile) = scan("--floatOtherPOIs 1 --quirks safe");
+    assert_eq!(exact_nll, floating_nll);
+    assert!(exact_quantile[1] < quantile[1]);
+}

@@ -1064,6 +1064,8 @@ struct WorkspaceScan<'a> {
     /// The scanned POIs, and which parameters of the model they are.
     names: Vec<String>,
     indices: Vec<usize>,
+    /// The degrees of freedom of the p-values.
+    ndof: usize,
     columns: WorkspaceColumns,
     best: WorkspaceFit,
     /// The NLL `deltaNLL` is measured from: the initial fit's, or that of a deeper point of a grid.
@@ -1079,7 +1081,7 @@ impl WorkspaceScan<'_> {
 
     /// The p-value of a point; 0 where its fit has no NLL.
     fn quantile(&self, delta_nll: f64) -> f32 {
-        multidim::chi2_pvalue(2.0 * delta_nll, self.names.len()) as f32
+        multidim::chi2_pvalue(2.0 * delta_nll, self.ndof) as f32
     }
 
     fn push(&mut self, pois: Vec<f64>, delta_nll: f64, quantile: f32, at: &WorkspaceFit) {
@@ -1349,7 +1351,7 @@ impl WorkspaceScan<'_> {
                 self.rows.push(ScanRow {
                     pois: pt.poi_values.clone(),
                     delta_nll: pt.delta_nll,
-                    quantile: pt.quantile_expected as f32,
+                    quantile: self.quantile(pt.delta_nll),
                     combo: dm.default_combo(),
                     extras: Vec::new(),
                 });
@@ -1446,6 +1448,20 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
         return Err("MultiDimFit: no active POIs found in workspace".into());
     }
     let columns = WorkspaceColumns::new(dm, o, &indices)?;
+    // Combine holds the POIs that are not scanned or, with `--floatOtherPOIs 1`, counts them as degrees of freedom
+    // of the p-values (quirk Q012)
+    let mut others = dm.base.pois.clone();
+    others.retain(|k| !indices.contains(k) && !dm.base.constant.contains(k));
+    let mut ndof = indices.len();
+    let mut held = None;
+    if o.float_other_pois {
+        if o.quirks.is_strict() {
+            ndof += others.len();
+        }
+    } else if !others.is_empty() {
+        held.insert(dm.clone()).base.constant.extend(others);
+    }
+    let dm = held.as_ref().unwrap_or(dm);
     let fitter = WorkspaceFitter::new(dm)?;
     let nll0 = if o.rtd.remove_constant_zero_point {
         0.0
@@ -1469,6 +1485,7 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
         fitter: &fitter,
         o,
         indices,
+        ndof,
         columns,
         best,
     };
