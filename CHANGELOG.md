@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [2.3.1] - 2026-12-29
+
 No breaking changes to the public API, CLI, or statistical methods. Large modules have been split by
 responsibility with duplicated logic consolidated.
 
@@ -89,7 +93,7 @@ Invalid inputs that previously produced silent wrong or NaN likelihoods are now 
 
 Measured against 2.3.0 with `bench_scale` (best of 25 runs, same machine) and as retired instructions on analysis cards:
 
-| | 2.3.0 | now |
+| | 2.3.0 | 2.3.1 |
 |---|---:|---:|
 | `scale_500bin`: load | 7.5 ms | 5.5 ms |
 | `scale_500bin`: fit | 11.4 ms | 10.4 ms |
