@@ -900,12 +900,10 @@ struct Evaluator<'a> {
 impl<'a> Evaluator<'a> {
     fn new(model: &'a Model, params: &'a [f64]) -> Self {
         let jacobian = model.sparse_yield_jacobian(params);
-        let sensitivity =
-            |b: usize| model.bb_bin_sensitivity(b, jacobian.nu_b[b], jacobian.t_b[b], false);
         Evaluator {
             model,
             params,
-            bb: (0..model.bins.len()).map(sensitivity).collect(),
+            bb: jacobian.mc_stat(model),
             jacobian,
         }
     }

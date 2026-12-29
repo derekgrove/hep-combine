@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 
 use super::yields::{yields_detailed, BinYields, YieldExtras, Yields};
 use crate::model::Model;
+use crate::stats::quantile_sorted;
 
 /// Parameter draws of the linear-propagation check ([`LinearityCheck`]): each bin's draw-based error is then
 /// known to 1 / sqrt(2 N) = 2.2%.
@@ -49,12 +50,7 @@ fn is_comparable(bin: &BinYields) -> bool {
 
 fn median(mut values: Vec<f64>) -> f64 {
     values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[middle]
-    } else {
-        0.5 * (values[middle - 1] + values[middle])
-    }
+    quantile_sorted(&values, 0.5)
 }
 
 impl LinearityCheck {

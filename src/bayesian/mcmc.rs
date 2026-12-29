@@ -2,9 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::convergence::{
-    mean_and_std, pooled, quantile_ess, quantile_sorted, split_rhat_and_ess, tail_ess,
-};
+use super::convergence::{mean_and_std, pooled, quantile_ess, split_rhat_and_ess, tail_ess};
 use super::posterior::{credible_interval, Peak};
 use super::prior::Prior;
 use super::sampler::{Chain, Mass, Sampler};
@@ -13,6 +11,7 @@ use super::{check_prior, free_nuisances, IntervalKind, McmcOptions, McmcResult, 
 use crate::fit::hessian_fg;
 use crate::lbfgs;
 use crate::model::Model;
+use crate::stats::quantile_sorted;
 
 fn check_options(opts: &McmcOptions) -> Result<(), String> {
     check_prior(opts.cl, opts.r_min, opts.r_max, opts.prior)?;

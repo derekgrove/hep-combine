@@ -21,6 +21,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::model::Model;
+use crate::stats::quantile_sorted;
 
 mod convergence;
 mod marginal;
@@ -40,7 +41,7 @@ pub use prior::jeffreys_fisher_info;
 pub use simple::bayesian_simple;
 pub use toy_mc::bayesian_toy_mc;
 
-use convergence::{mean_and_std, pooled, quantile_sorted};
+use convergence::{mean_and_std, pooled};
 use posterior::Summary;
 
 /// Prior density $\pi(\mu)$ placed on the Parameter of Interest (POI) $\mu \in [r_{\min}, r_{\max}]$.

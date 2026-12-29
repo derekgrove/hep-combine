@@ -1,6 +1,7 @@
 //! How well Markov chains have mixed: split-R-hat and effective sample sizes (Vehtari et al. 2021, `TOY-22`).
 
 use crate::likelihood::norm_ppf;
+use crate::stats::quantile_sorted;
 
 /// The longest lag of the autocorrelations.
 const MAX_LAG: usize = 500;
@@ -20,17 +21,6 @@ pub(super) fn pooled(chains: &[Vec<f64>]) -> Vec<f64> {
     let mut pooled = chains.concat();
     pooled.sort_by(f64::total_cmp);
     pooled
-}
-
-/// The quantile of sorted values, interpolated between them.
-pub(super) fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
-    let Some(last) = sorted.len().checked_sub(1) else {
-        return f64::NAN;
-    };
-    let position = p.clamp(0.0, 1.0) * last as f64;
-    let (lo, hi) = (position.floor() as usize, position.ceil() as usize);
-    let above = position - lo as f64;
-    sorted[lo] * (1.0 - above) + sorted[hi] * above
 }
 
 /// Both halves of every chain, all as long as those of the shortest one; nothing for halves of less than 2 draws.

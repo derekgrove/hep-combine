@@ -508,3 +508,14 @@ pub fn significance(
         null_signal: 0.0,
     })
 }
+
+/// The quantile of sorted values, interpolated between them.
+pub(crate) fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return f64::NAN;
+    };
+    let position = p.clamp(0.0, 1.0) * last as f64;
+    let (lo, hi) = (position.floor() as usize, position.ceil() as usize);
+    let above = position - lo as f64;
+    sorted[lo] * (1.0 - above) + sorted[hi] * above
+}

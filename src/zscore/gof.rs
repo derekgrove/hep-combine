@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use crate::pyfmt::g;
+use crate::stats::quantile_sorted;
 
 /// Empirical quantiles of a Goodness-of-Fit toy test-statistic distribution.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -352,16 +353,4 @@ fn format_mass_key(mass: f64) -> String {
     } else {
         format!("{mass}")
     }
-}
-
-fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
-    let n = sorted.len();
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = q.clamp(0.0, 1.0) * (n - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = pos.ceil() as usize;
-    let frac = pos - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }

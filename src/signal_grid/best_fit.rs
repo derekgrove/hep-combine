@@ -5,7 +5,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::fit::{fit, hesse_typed, minimize_typed, Metric, MinimizeResult};
 use crate::krylov::{hinv_solve, poi_covariance_matrix_free};
 use crate::likelihood::{improves, ProfileCache, ProfileFit};
-use crate::model::Model;
+use crate::model::{KinkKind, Model};
 use crate::pyfmt::g;
 
 /// The profile along r of the dataset of `model`, and a note if its likelihood has two minima.
@@ -312,7 +312,9 @@ pub(super) fn poi_error(profile: &ProfileCache<'_, Model>) -> Result<f64, Option
         });
     }
 
-    if model.exotic_constraints.is_empty() {
+    // (at a kink of the likelihood, exact second derivatives are those of one side of it)
+    let mut kinks = model.kink_report(point, 1e-5).into_iter();
+    if model.exotic_constraints.is_empty() && kinks.all(|kink| kink.kind == KinkKind::ActiveBound) {
         let mut held = model.constant.clone();
         held.extend(held_at_bounds(model, point, &gradient));
         if let Ok(covariance) = poi_covariance_matrix_free(model, point, &held, &[poi], 1e-10) {
