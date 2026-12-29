@@ -209,8 +209,8 @@ pub fn generate_batch_script(
     for task in 0..total_jobs {
         let (point, job) = (task / cfg.jobs_per_point, task % cfg.jobs_per_point);
         let seed = cfg.base_seed.wrapping_add(task as u64);
-        let r = cfg.r_values[point];
-        manifest += &format!("{r:.8} {seed} {out}/{name}_r{point:03}_j{job:03}_s{seed}.json\n");
+        let r = signal_strength_text(cfg.r_values[point]);
+        manifest += &format!("{r} {seed} {out}/{name}_r{point:03}_j{job:03}_s{seed}.json\n");
     }
 
     let worker = format!("run_{name}.sh");
@@ -315,6 +315,18 @@ pub fn generate_batch_script(
         merge_command,
         total_jobs,
     })
+}
+
+/// `r` with 8 decimals, or with all its digits if it is so small that these are not enough: a job of a small `r` must
+/// not test 0 instead.
+fn signal_strength_text(r: f64) -> String {
+    let text = format!("{r:.8}");
+    let is_close = |shown: f64| (shown - r).abs() <= 1e-6 * r.abs();
+    if text.parse().is_ok_and(is_close) {
+        text
+    } else {
+        r.to_string()
+    }
 }
 
 fn sanitize_job_name(raw: &str) -> String {

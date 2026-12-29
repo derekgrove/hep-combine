@@ -8,9 +8,10 @@ use hep_combine::toys::feldman_cousins::{
     FeldmanCousinsOptions, FeldmanCousinsRefineOptions,
 };
 use hep_combine::toys::hybrid_new::{
-    eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_importance, hybrid_new_limit,
-    hybrid_new_significance, limit_accuracy, limit_from_grid, load_grid, merge_grids, save_grid,
-    BatchBackend, HybridNewGrid, HybridNewOptions, HybridRule, HypoTestPoint,
+    eval_hypo_test, eval_hypo_test_crn, eval_hypo_test_importance, generate_batch_script,
+    hybrid_new_limit, hybrid_new_significance, limit_accuracy, limit_from_grid, load_grid,
+    merge_grids, save_grid, BatchBackend, BatchConfig, HybridNewGrid, HybridNewOptions, HybridRule,
+    HypoTestPoint,
 };
 use hep_combine::toys::lee::{
     count_upcrossings, global_significance, lee_from_toy_scans, LeeInput,
@@ -638,6 +639,55 @@ fn a_global_significance_is_never_above_the_local_one() {
             );
             assert!(result.trial_factor >= 1.0);
         }
+    }
+}
+
+#[test]
+fn the_jobs_of_a_campaign_test_all_points_with_seeds_of_their_own() {
+    let config = BatchConfig {
+        r_values: vec![0.5, 2.5e-9, 1e6],
+        jobs_per_point: 2,
+        base_seed: u64::MAX,
+        job_name: "a b/../c;d".into(),
+        ..BatchConfig::default()
+    };
+    for backend in [BatchBackend::Condor, BatchBackend::Slurm] {
+        let bundle = generate_batch_script(backend, &config).expect("a campaign");
+        let jobs: Vec<Vec<&str>> = (bundle.manifest.lines())
+            .map(|line| line.split(' ').collect())
+            .collect();
+        assert_eq!((jobs.len(), bundle.total_jobs), (6, 6));
+        for (k, job) in jobs.iter().enumerate() {
+            assert_eq!(job[0].parse(), Ok(config.r_values[k / 2]), "{job:?}");
+            let seed = u64::MAX.wrapping_add(k as u64).to_string();
+            assert_eq!(job[1], seed);
+            assert!(job[2].starts_with("hybrid_grids/a_b____c_d_r"), "{job:?}");
+        }
+        assert!(bundle.worker_filename.starts_with("run_a_b____c_d"));
+    }
+    for wrong in [
+        BatchConfig {
+            r_values: vec![],
+            ..config.clone()
+        },
+        BatchConfig {
+            r_values: vec![f64::NAN],
+            ..config.clone()
+        },
+        BatchConfig {
+            toys_per_job: 0,
+            ..config.clone()
+        },
+        BatchConfig {
+            jobs_per_point: 0,
+            ..config.clone()
+        },
+        BatchConfig {
+            cl: 1.0,
+            ..config.clone()
+        },
+    ] {
+        assert!(generate_batch_script(BatchBackend::Slurm, &wrong).is_err());
     }
 }
 
