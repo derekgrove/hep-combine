@@ -289,6 +289,11 @@ impl Chebychev {
         let half = 0.5 * (self.x_max - self.x_min);
         let ua = (lo - mid) / half;
         let ub = (hi - mid) / half;
+        // Constant term: int_{lo}^{hi} 1 dx = half * (ub - ua)
+        let constant = half * (ub - ua);
+        if self.coeffs.is_empty() {
+            return Ok(constant);
+        }
 
         // Exact antiderivatives, from T_0..=T_{d+1} at ua and ub:
         // int T_1(u) du = 0.5 * u^2
@@ -306,8 +311,6 @@ impl Chebychev {
             };
             (coeff, integral)
         });
-        // Constant term: int_{lo}^{hi} 1 dx = half * (ub - ua)
-        let constant = half * (ub - ua);
         Ok(linear_sum(constant, terms, cond_x, params, grad_out))
     }
 }
