@@ -15,9 +15,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
-use crate::datacard::{matches as glob_matches, Datacard, Effect, Gamma, LogNormal, ShapeSyst};
+use super::nuisance_edit::extend_new;
+use super::table::{
+    fmt_kappas, fmt_num, has, kmax, process_ids, renumber, standard_process_ids, Row,
+};
+use crate::datacard::{matches, Datacard, Effect};
 
 // ============================================================================
 // 1. Datacard Uncertainty & Background Pruning (`pruneUncerts.py` superset)
@@ -99,6 +103,11 @@ impl PruneOptions {
         self
     }
 
+    fn is_forced_out(&self, name: &str) -> bool {
+        self.force_drop_systematics.iter().any(|n| n == name)
+            && !self.keep_systematics.iter().any(|n| n == name)
+    }
+
     /// Set exact systematic names unconditionally dropped (unless listed in `keep_systematics`).
     pub fn with_force_drop_systematics(mut self, force_drop_systematics: Vec<String>) -> Self {
         self.force_drop_systematics = force_drop_systematics;
@@ -151,10 +160,8 @@ pub struct PruneReport {
 impl PruneReport {
     /// Human-readable multi-line summary of all pruning actions and updated card dimensions.
     pub fn summary(&self) -> String {
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "PruneReport: dropped {} lnN entries, {} systematics, {} cells ({} processes)",
+        let mut out = format!(
+            "PruneReport: dropped {} lnN entries, {} systematics, {} cells ({} processes)\n",
             self.dropped_entries.len(),
             self.dropped_systematics.len(),
             self.dropped_cells.len(),
@@ -170,57 +177,16 @@ impl PruneReport {
             self.kmax_before,
             self.kmax_after,
         );
-        if !self.dropped_systematics.is_empty() {
-            let _ = writeln!(
-                out,
-                "  dropped systematics: {}",
-                self.dropped_systematics.join(", ")
-            );
-        }
-        if !self.dropped_processes.is_empty() {
-            let _ = writeln!(
-                out,
-                "  dropped processes: {}",
-                self.dropped_processes.join(", ")
-            );
+        for (what, names) in [
+            ("systematics", &self.dropped_systematics),
+            ("processes", &self.dropped_processes),
+        ] {
+            if !names.is_empty() {
+                let _ = writeln!(out, "  dropped {what}: {}", names.join(", "));
+            }
         }
         out
     }
-}
-
-fn card_kmax(card: &Datacard) -> usize {
-    card.lognormals.len()
-        + card.gammas.len()
-        + card.shape_systs.len()
-        + card.params.len()
-        + card.constrs.len()
-}
-
-fn aligned_process_ids(cells: &[(String, String)], signals: &HashSet<String>) -> Vec<i64> {
-    let mut sig_names: Vec<&str> = Vec::new();
-    let mut bkg_names: Vec<&str> = Vec::new();
-    for (_, proc_name) in cells {
-        if signals.contains(proc_name) {
-            if !sig_names.contains(&proc_name.as_str()) {
-                sig_names.push(proc_name.as_str());
-            }
-        } else if !bkg_names.contains(&proc_name.as_str()) {
-            bkg_names.push(proc_name.as_str());
-        }
-    }
-    let n_sig = sig_names.len() as i64;
-    cells
-        .iter()
-        .map(|(_, proc_name)| {
-            if let Some(idx) = sig_names.iter().position(|&s| s == proc_name) {
-                (idx as i64) - n_sig + 1
-            } else if let Some(idx) = bkg_names.iter().position(|&b| b == proc_name) {
-                (idx as i64) + 1
-            } else {
-                1
-            }
-        })
-        .collect()
 }
 
 /// Prune negligible uncertainties and (optionally) zero-rate background processes from `card`.
@@ -241,357 +207,212 @@ fn aligned_process_ids(cells: &[(String, String)], signals: &HashSet<String>) ->
 /// The returned [`Datacard`] is directly consumable by [`crate::Model::new`] and round-trips
 /// cleanly through [`crate::cards::format_datacard`] and [`crate::datacard::parse`].
 pub fn prune_uncertainties(card: &Datacard, opts: &PruneOptions) -> (Datacard, PruneReport) {
-    let kmax_before = card_kmax(card);
-    let procs_before: Vec<String> = card.processes().into_iter().map(String::from).collect();
-    let jmax_before = procs_before.len().saturating_sub(1);
-    let n_cells_before = card.cells.len();
-
+    let jmax = |card: &Datacard| card.processes().len().saturating_sub(1);
     let mut out = card.clone();
-    let mut dropped_cells: Vec<(String, String)> = Vec::new();
-    let mut dropped_processes: Vec<String> = Vec::new();
-    let mut dropped_entries: Vec<PrunedEntry> = Vec::new();
-    let mut dropped_systematics: Vec<String> = Vec::new();
 
-    // -------------------------------------------------------------------------
-    // Step 1: Optionally drop zero-rate (or <= min_rate) background cells
-    // -------------------------------------------------------------------------
-    if opts.drop_zero_rate_backgrounds && opts.min_rate.is_finite() {
-        // Protect cells that carry any gmN, shape systematic, rateParam, or formula rateParam
-        // (`EXT-34`): e.g. a `gmN 0` cell has nominal card rate 0 by construction (`alpha * 0`),
-        // yet its yield `alpha * n` floats with a Gamma-constrained control-region count!
-        let mut protected_cell = vec![false; card.cells.len()];
-        for gm in &card.gammas {
-            for &(c, _) in &gm.alphas {
-                if c < protected_cell.len() {
-                    protected_cell[c] = true;
-                }
-            }
-        }
-        for sh in &card.shape_systs {
-            for &(c, _) in &sh.scales {
-                if c < protected_cell.len() {
-                    protected_cell[c] = true;
-                }
-            }
-        }
-        for (i, (bin, proc_name)) in card.cells.iter().enumerate() {
-            if protected_cell[i] {
-                continue;
-            }
-            let has_rate_param = card.rate_params.iter().any(|rp| {
-                rp.targets
-                    .iter()
-                    .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-            });
-            let has_formula = card.formulas.iter().any(|fm| {
-                fm.targets
-                    .iter()
-                    .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-            });
-            if has_rate_param || has_formula {
-                protected_cell[i] = true;
-            }
-        }
-
-        let mut remaining_per_bin: HashMap<&str, usize> = HashMap::new();
-        for (bin, _) in &card.cells {
-            *remaining_per_bin.entry(bin.as_str()).or_insert(0) += 1;
-        }
-
-        let mut old_to_new: Vec<Option<usize>> = vec![None; card.cells.len()];
-        let mut new_cells: Vec<(String, String)> = Vec::with_capacity(card.cells.len());
-        let mut new_rates: Vec<f64> = Vec::with_capacity(card.rates.len());
-        let mut new_pids: Vec<i64> = Vec::with_capacity(card.process_ids.len());
-
-        for (i, (bin, proc_name)) in card.cells.iter().enumerate() {
-            let rate = card.rates.get(i).copied().unwrap_or(0.0);
-            let is_signal = card.signals.contains(proc_name);
-            let bin_rem = remaining_per_bin.get(bin.as_str()).copied().unwrap_or(0);
-            let should_drop = !is_signal
-                && !protected_cell[i]
-                && rate.is_finite()
-                && rate >= 0.0
-                && rate <= opts.min_rate
-                && bin_rem > 1;
-            if should_drop {
-                if let Some(cnt) = remaining_per_bin.get_mut(bin.as_str()) {
-                    *cnt = cnt.saturating_sub(1);
-                }
-                dropped_cells.push((bin.clone(), proc_name.clone()));
-            } else {
-                let new_idx = new_cells.len();
-                old_to_new[i] = Some(new_idx);
-                new_cells.push((bin.clone(), proc_name.clone()));
-                new_rates.push(rate);
-                if let Some(&pid) = card.process_ids.get(i) {
-                    new_pids.push(pid);
-                }
-            }
-        }
-
-        if !dropped_cells.is_empty() {
-            out.cells = new_cells;
-            out.rates = new_rates;
-
-            // Identify completely eliminated processes (in original first-seen order).
-            let surviving_procs: HashSet<&str> =
-                out.cells.iter().map(|(_, p)| p.as_str()).collect();
-            for p in &procs_before {
-                if !surviving_procs.contains(p.as_str()) {
-                    dropped_processes.push(p.clone());
-                }
-            }
-
-            // Recompute clean aligned process IDs if any process was dropped or original IDs were absent.
-            if !dropped_processes.is_empty() || new_pids.len() != out.cells.len() {
-                out.process_ids = aligned_process_ids(&out.cells, &out.signals);
-            } else {
-                out.process_ids = new_pids;
-            }
-
-            // Remap cell indices in all per-cell systematic containers.
-            for ln in &mut out.lognormals {
-                ln.effects = ln
-                    .effects
-                    .iter()
-                    .filter_map(|e| {
-                        old_to_new
-                            .get(e.cell)
-                            .copied()
-                            .flatten()
-                            .map(|new_cell| Effect {
-                                cell: new_cell,
-                                kappa_down: e.kappa_down,
-                                kappa_up: e.kappa_up,
-                            })
-                    })
-                    .collect();
-            }
-            for gm in &mut out.gammas {
-                gm.alphas = gm
-                    .alphas
-                    .iter()
-                    .filter_map(|&(c, alpha)| {
-                        old_to_new.get(c).copied().flatten().map(|nc| (nc, alpha))
-                    })
-                    .collect();
-            }
-            for sh in &mut out.shape_systs {
-                sh.scales = sh
-                    .scales
-                    .iter()
-                    .filter_map(|&(c, sc)| old_to_new.get(c).copied().flatten().map(|nc| (nc, sc)))
-                    .collect();
-            }
-            let mut new_opt_asym = HashMap::new();
-            for ((sname, old_c), val) in &out.shape_opt_asym {
-                if let Some(new_c) = old_to_new.get(*old_c).copied().flatten() {
-                    new_opt_asym.insert((sname.clone(), new_c), *val);
-                }
-            }
-            out.shape_opt_asym = new_opt_asym;
-
-            // Clean per-cell shape metadata for dropped `(bin, proc)` pairs.
-            let dropped_bp: HashSet<(&str, &str)> = dropped_cells
-                .iter()
-                .map(|(b, p)| (b.as_str(), p.as_str()))
-                .collect();
-            out.shape_rename_map
-                .retain(|(_, b, p), _| !dropped_bp.contains(&(b.as_str(), p.as_str())));
-            out.flipped_shapes
-                .retain(|(_, b, p)| !dropped_bp.contains(&(b.as_str(), p.as_str())));
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 2: Prune small `lnN` entries and forced-drop systematics
-    // -------------------------------------------------------------------------
-    let keep_set: HashSet<&str> = opts.keep_systematics.iter().map(String::as_str).collect();
-    let force_drop_set: HashSet<&str> = opts
-        .force_drop_systematics
-        .iter()
-        .map(String::as_str)
-        .filter(|name| !keep_set.contains(*name))
-        .collect();
-    let min_eff = if opts.min_lnn_effect.is_finite() && opts.min_lnn_effect > 0.0 {
-        opts.min_lnn_effect
+    let dropped_cells = if opts.drop_zero_rate_backgrounds && opts.min_rate.is_finite() {
+        drop_small_backgrounds(&mut out, opts.min_rate)
     } else {
-        0.0
+        Vec::new()
     };
+    let left: HashSet<&str> = out.processes().into_iter().collect();
+    let dropped_processes = card
+        .processes()
+        .into_iter()
+        .filter(|process| !left.contains(process))
+        .map(String::from)
+        .collect();
+    let dropped_entries = drop_small_effects(&mut out, opts);
 
-    for ln in &mut out.lognormals {
-        let protected = keep_set.contains(ln.name.as_str());
-        let forced = force_drop_set.contains(ln.name.as_str());
-        let check_threshold = !protected && min_eff > 0.0 && (!ln.flat || opts.prune_flat_lnu);
-
-        if forced || check_threshold {
-            let mut kept_effects = Vec::with_capacity(ln.effects.len());
-            for e in &ln.effects {
-                let max_dev = (e.kappa_up - 1.0).abs().max((e.kappa_down - 1.0).abs());
-                let drop_this = forced || (max_dev.is_finite() && max_dev < min_eff);
-                if drop_this {
-                    let (bin, proc_name) = out
-                        .cells
-                        .get(e.cell)
-                        .cloned()
-                        .unwrap_or_else(|| (String::new(), String::new()));
-                    dropped_entries.push(PrunedEntry {
-                        systematic: ln.name.clone(),
-                        bin,
-                        process: proc_name,
-                        kappa_down: e.kappa_down,
-                        kappa_up: e.kappa_up,
-                        max_deviation: max_dev,
-                    });
-                } else {
-                    kept_effects.push(*e);
-                }
-            }
-            ln.effects = kept_effects;
-        }
-    }
-
-    if !force_drop_set.is_empty() {
-        for gm in &mut out.gammas {
-            if force_drop_set.contains(gm.name.as_str()) {
-                gm.alphas.clear();
-            }
-        }
-        for sh in &mut out.shape_systs {
-            if force_drop_set.contains(sh.name.as_str()) {
-                sh.scales.clear();
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Step 3: Remove completely empty systematic rows and sync card metadata
-    // -------------------------------------------------------------------------
-    let mut removed_names: HashSet<String> = HashSet::new();
-    let record_removed =
-        |name: &str, removed_names: &mut HashSet<String>, dropped_systematics: &mut Vec<String>| {
-            if removed_names.insert(name.to_string()) {
-                dropped_systematics.push(name.to_string());
-            }
-        };
-
-    if opts.drop_empty_systematics || !force_drop_set.is_empty() {
-        let mut kept_lnn: Vec<LogNormal> = Vec::with_capacity(out.lognormals.len());
-        for ln in out.lognormals {
-            let drop_row = ln.effects.is_empty()
-                && (opts.drop_empty_systematics || force_drop_set.contains(ln.name.as_str()));
-            if drop_row {
-                record_removed(&ln.name, &mut removed_names, &mut dropped_systematics);
-            } else {
-                kept_lnn.push(ln);
-            }
-        }
-        out.lognormals = kept_lnn;
-
-        let mut kept_gammas: Vec<Gamma> = Vec::with_capacity(out.gammas.len());
-        for gm in out.gammas {
-            let drop_row = gm.alphas.is_empty()
-                && (opts.drop_empty_systematics || force_drop_set.contains(gm.name.as_str()));
-            if drop_row {
-                record_removed(&gm.name, &mut removed_names, &mut dropped_systematics);
-            } else {
-                kept_gammas.push(gm);
-            }
-        }
-        out.gammas = kept_gammas;
-
-        let mut kept_shapes: Vec<ShapeSyst> = Vec::with_capacity(out.shape_systs.len());
-        for sh in out.shape_systs {
-            let drop_row = sh.scales.is_empty()
-                && (opts.drop_empty_systematics || force_drop_set.contains(sh.name.as_str()));
-            if drop_row {
-                record_removed(&sh.name, &mut removed_names, &mut dropped_systematics);
-            } else {
-                kept_shapes.push(sh);
-            }
-        }
-        out.shape_systs = kept_shapes;
-    }
-
-    if !removed_names.is_empty() {
-        // Only strip metadata for systematic names that no longer appear anywhere else.
-        let mut still_active_syst: HashSet<String> = HashSet::new();
-        for ln in &out.lognormals {
-            still_active_syst.insert(ln.name.clone());
-        }
-        for gm in &out.gammas {
-            still_active_syst.insert(gm.name.clone());
-        }
-        for sh in &out.shape_systs {
-            still_active_syst.insert(sh.name.clone());
-        }
-        for p in &out.params {
-            still_active_syst.insert(p.name.clone());
-        }
-
-        let gone: HashSet<String> = removed_names
-            .into_iter()
-            .filter(|n| !still_active_syst.contains(n))
-            .collect();
-
-        if !gone.is_empty() {
-            let mut new_systs = Vec::with_capacity(out.systematics.len());
-            let mut new_kinds = Vec::with_capacity(out.first_kinds.len());
-            for (idx, sname) in out.systematics.iter().enumerate() {
-                if !gone.contains(sname) {
-                    new_systs.push(sname.clone());
-                    if let Some(kind) = out.first_kinds.get(idx) {
-                        new_kinds.push(kind.clone());
-                    }
-                }
-            }
-            out.systematics = new_systs;
-            out.first_kinds = new_kinds;
-
-            // Prune removed names from nuisance groups and drop empty groups.
-            for (_, members) in &mut out.groups {
-                members.retain(|m| !gone.contains(m));
-            }
-            out.groups.retain(|(_, members)| !members.is_empty());
-
-            out.nofloat.retain(|n| !gone.contains(n));
-            out.frozen_nuisances.retain(|n| !gone.contains(n));
-            out.shape_opt_asym.retain(|(s, _), _| !gone.contains(s));
-            out.shape_rename_map
-                .retain(|(s, _, _), _| !gone.contains(s));
-            out.flipped_shapes.retain(|(s, _, _)| !gone.contains(s));
-
-            let still_param: HashSet<String> = out
-                .rate_params
-                .iter()
-                .map(|r| r.name.clone())
-                .chain(out.ext_args.iter().map(|(n, _, _)| n.clone()))
-                .chain(out.formulas.iter().map(|f| f.name.clone()))
-                .chain(out.params.iter().map(|p| p.name.clone()))
-                .collect();
-            out.constants
-                .retain(|c| !gone.contains(c) || still_param.contains(c));
-        }
-    }
-
-    let kmax_after = card_kmax(&out);
-    let jmax_after = out.processes().len().saturating_sub(1);
-    let n_cells_after = out.cells.len();
+    let mut dropped_systematics: Vec<String> = Vec::new();
+    let is_dropped = |name: &str| opts.drop_empty_systematics || opts.is_forced_out(name);
+    drop_empty_rows(&mut out.lognormals, is_dropped, &mut dropped_systematics);
+    drop_empty_rows(&mut out.gammas, is_dropped, &mut dropped_systematics);
+    drop_empty_rows(&mut out.shape_systs, is_dropped, &mut dropped_systematics);
+    forget_systematics(&mut out, &dropped_systematics);
 
     let report = PruneReport {
         dropped_entries,
         dropped_systematics,
         dropped_cells,
         dropped_processes,
-        kmax_before,
-        kmax_after,
-        jmax_before,
-        jmax_after,
-        n_cells_before,
-        n_cells_after,
+        kmax_before: kmax(card),
+        kmax_after: kmax(&out),
+        jmax_before: jmax(card),
+        jmax_after: jmax(&out),
+        n_cells_before: card.cells.len(),
+        n_cells_after: out.cells.len(),
     };
-
     (out, report)
+}
+
+/// Drop the background cells with a rate from 0 to `max_rate`, but never the last cell of a channel.
+fn drop_small_backgrounds(card: &mut Datacard, max_rate: f64) -> Vec<(String, String)> {
+    // The rate of these cells says nothing about their yield: a `gmN 0` cell has rate 0, yet its yield floats with
+    // the Gamma-constrained count of the control region (`EXT-34`).
+    let gamma_cells = card.gammas.iter().flat_map(|row| &row.alphas);
+    let shape_cells = card.shape_systs.iter().flat_map(|row| &row.scales);
+    let floating: HashSet<usize> = gamma_cells.chain(shape_cells).map(|(c, _)| *c).collect();
+
+    let mut cells_left: HashMap<&str, usize> = HashMap::new();
+    for (bin, _) in &card.cells {
+        *cells_left.entry(bin).or_default() += 1;
+    }
+    let rate = |i: usize| card.rates.get(i).copied().unwrap_or(0.0);
+    let mut dropped = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
+    let mut new_cells: Vec<Option<usize>> = Vec::with_capacity(card.cells.len());
+    for (i, cell) in card.cells.iter().enumerate() {
+        let left = cells_left.entry(&cell.0).or_default();
+        if (0.0..=max_rate).contains(&rate(i))
+            && *left > 1
+            && !card.signals.contains(&cell.1)
+            && !floating.contains(&i)
+            && rate_params_of(card, cell).next().is_none()
+        {
+            *left -= 1;
+            dropped.push(cell.clone());
+            new_cells.push(None);
+        } else {
+            new_cells.push(Some(kept.len()));
+            kept.push(i);
+        }
+    }
+    if dropped.is_empty() {
+        return dropped;
+    }
+
+    let processes_before = card.processes().len();
+    card.rates = kept.iter().map(|&i| rate(i)).collect();
+    let old_ids = kept
+        .iter()
+        .filter_map(|&i| card.process_ids.get(i).copied());
+    card.process_ids = old_ids.collect();
+    card.cells = kept.iter().map(|&i| card.cells[i].clone()).collect();
+    if card.processes().len() < processes_before || card.process_ids.len() != card.cells.len() {
+        card.process_ids = standard_process_ids(&card.cells, &card.signals);
+    }
+
+    let new_cell = |cell: usize| new_cells.get(cell).copied().flatten();
+    for row in &mut card.lognormals {
+        row.effects = renumber(&row.effects, new_cell);
+    }
+    for row in &mut card.gammas {
+        row.alphas = renumber(&row.alphas, new_cell);
+    }
+    for row in &mut card.shape_systs {
+        row.scales = renumber(&row.scales, new_cell);
+    }
+    card.shape_opt_asym = std::mem::take(&mut card.shape_opt_asym)
+        .into_iter()
+        .filter_map(|((name, cell), kappas)| Some(((name, new_cell(cell)?), kappas)))
+        .collect();
+    let is_kept =
+        |bin: &String, process: &String| !dropped.iter().any(|(b, p)| b == bin && p == process);
+    card.shape_rename_map.retain(|(_, b, p), _| is_kept(b, p));
+    card.flipped_shapes.retain(|(_, b, p)| is_kept(b, p));
+    dropped
+}
+
+/// Names of the `rateParam`s, numeric and formula, that act on a cell.
+fn rate_params_of<'a>(
+    card: &'a Datacard,
+    (bin, process): &'a (String, String),
+) -> impl Iterator<Item = &'a String> {
+    let numeric = card.rate_params.iter().map(|rp| (&rp.name, &rp.targets));
+    let formulas = card.formulas.iter().map(|f| (&f.name, &f.targets));
+    numeric
+        .chain(formulas)
+        .filter(move |(_, targets)| {
+            let mut targets = targets.iter();
+            targets.any(|(b, p)| matches(b, bin) && matches(p, process))
+        })
+        .map(|(name, _)| name)
+}
+
+/// Remove the `lnN` effects below the threshold and every entry of the systematics to drop.
+fn drop_small_effects(card: &mut Datacard, opts: &PruneOptions) -> Vec<PrunedEntry> {
+    let mut dropped = Vec::new();
+    for row in &mut card.lognormals {
+        let is_forced = opts.is_forced_out(&row.name);
+        let has_threshold = opts.min_lnn_effect.is_finite()
+            && (!row.flat || opts.prune_flat_lnu)
+            && !opts.keep_systematics.contains(&row.name);
+        let size = |e: &Effect| (e.kappa_up - 1.0).abs().max((e.kappa_down - 1.0).abs());
+        for e in row.effects.extract_if(.., |e| {
+            is_forced || (has_threshold && size(e) < opts.min_lnn_effect)
+        }) {
+            let (bin, process) = card.cells.get(e.cell).cloned().unwrap_or_default();
+            dropped.push(PrunedEntry {
+                systematic: row.name.clone(),
+                bin,
+                process,
+                kappa_down: e.kappa_down,
+                kappa_up: e.kappa_up,
+                max_deviation: size(&e),
+            });
+        }
+    }
+    for row in &mut card.gammas {
+        if opts.is_forced_out(&row.name) {
+            row.alphas.clear();
+        }
+    }
+    for row in &mut card.shape_systs {
+        if opts.is_forced_out(&row.name) {
+            row.scales.clear();
+        }
+    }
+    dropped
+}
+
+/// Remove the rows without entries that `is_dropped` by name, and add their names to `dropped`.
+fn drop_empty_rows<R: Row>(
+    rows: &mut Vec<R>,
+    is_dropped: impl Fn(&str) -> bool,
+    dropped: &mut Vec<String>,
+) {
+    for row in rows.extract_if(.., |row| row.entries().is_empty() && is_dropped(row.name())) {
+        extend_new(dropped, [row.name().to_string()]);
+    }
+}
+
+/// Remove dropped systematics from every list of names, unless another line still defines them.
+fn forget_systematics(card: &mut Datacard, dropped: &[String]) {
+    let is_active = |name: &str| {
+        has(&card.lognormals, name)
+            || has(&card.gammas, name)
+            || has(&card.shape_systs, name)
+            || card.params.iter().any(|p| p.name == name)
+    };
+    let gone: HashSet<&String> = dropped.iter().filter(|name| !is_active(name)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut names = card.systematics.iter();
+    card.first_kinds
+        .retain(|_| names.next().is_none_or(|name| !gone.contains(name)));
+    card.systematics.retain(|name| !gone.contains(name));
+    for (_, members) in &mut card.groups {
+        members.retain(|m| !gone.contains(m));
+    }
+    card.groups.retain(|(_, members)| !members.is_empty());
+    card.nofloat.retain(|n| !gone.contains(n));
+    card.frozen_nuisances.retain(|n| !gone.contains(n));
+    card.shape_opt_asym
+        .retain(|(name, _), _| !gone.contains(name));
+    card.shape_rename_map
+        .retain(|(name, ..), _| !gone.contains(name));
+    card.flipped_shapes
+        .retain(|(name, ..)| !gone.contains(name));
+
+    let is_parameter = |name: &String| {
+        card.rate_params.iter().any(|r| r.name == *name)
+            || card.formulas.iter().any(|f| f.name == *name)
+            || card.ext_args.iter().any(|(n, ..)| n == name)
+    };
+    card.constants
+        .retain(|name| !gone.contains(name) || is_parameter(name));
 }
 
 // ============================================================================
@@ -779,14 +600,43 @@ fn validate_hist_inputs(edges: &[f64], counts: &[f64], sumw2: &[f64]) -> Result<
     Ok(())
 }
 
+/// A run of original bins, `start` to `end` (excluded), merged into one.
 #[derive(Debug, Clone, Copy)]
-struct WorkingBin {
-    edge_lo: f64,
-    edge_hi: f64,
+struct MergedBin {
     count: f64,
     sumw2: f64,
-    orig_start: usize,
-    orig_end: usize,
+    start: usize,
+    end: usize,
+}
+
+impl MergedBin {
+    fn with(&self, next: &MergedBin) -> MergedBin {
+        MergedBin {
+            count: self.count + next.count,
+            sumw2: self.sumw2 + next.sumw2,
+            start: self.start,
+            end: next.end,
+        }
+    }
+
+    fn rel_err(&self) -> f64 {
+        safe_rel_err(self.count, self.sumw2)
+    }
+}
+
+fn rebinned(edges: &[f64], bins: &[MergedBin]) -> RebinnedHistogram {
+    let mut new_edges = vec![edges[0]];
+    new_edges.extend(bins.iter().map(|b| edges[b.end]));
+    let numbered = bins.iter().enumerate();
+    RebinnedHistogram {
+        edges: new_edges,
+        counts: bins.iter().map(|b| b.count).collect(),
+        sumw2: bins.iter().map(|b| b.sumw2).collect(),
+        merge_map: numbered
+            .flat_map(|(i, b)| std::iter::repeat_n(i, b.end - b.start))
+            .collect(),
+        groups: bins.iter().map(|b| (b.start, b.end)).collect(),
+    }
 }
 
 /// Iteratively merge adjacent bins of a histogram until every bin satisfies `count >= opts.min_yield`
@@ -819,124 +669,48 @@ pub fn auto_rebin_histogram(
         return Err("auto_rebin_histogram: min_bins must be >= 1".into());
     }
 
-    let n_orig = counts.len();
-    let mut bins: Vec<WorkingBin> = (0..n_orig)
-        .map(|i| WorkingBin {
-            edge_lo: edges[i],
-            edge_hi: edges[i + 1],
+    let mut bins: Vec<MergedBin> = (0..counts.len())
+        .map(|i| MergedBin {
             count: counts[i],
             sumw2: sumw2[i],
-            orig_start: i,
-            orig_end: i + 1,
+            start: i,
+            end: i + 1,
         })
         .collect();
-
     while bins.len() > opts.min_bins {
-        let Some(left_idx) = pick_merge_left_index(&bins, opts) else {
+        let Some(left) = pick_merge_left_index(&bins, opts) else {
             break;
         };
-        let right = bins.remove(left_idx + 1);
-        if let Some(left) = bins.get_mut(left_idx) {
-            left.edge_hi = right.edge_hi;
-            left.count += right.count;
-            left.sumw2 += right.sumw2;
-            left.orig_end = right.orig_end;
-        }
+        let right = bins.remove(left + 1);
+        bins[left] = bins[left].with(&right);
     }
-
-    let mut out_edges = Vec::with_capacity(bins.len() + 1);
-    if let Some(first) = bins.first() {
-        out_edges.push(first.edge_lo);
-    }
-    for b in &bins {
-        out_edges.push(b.edge_hi);
-    }
-    let out_counts: Vec<f64> = bins.iter().map(|b| b.count).collect();
-    let out_sumw2: Vec<f64> = bins.iter().map(|b| b.sumw2).collect();
-    let groups: Vec<(usize, usize)> = bins.iter().map(|b| (b.orig_start, b.orig_end)).collect();
-
-    let mut merge_map = vec![0usize; n_orig];
-    for (new_idx, &(start, end)) in groups.iter().enumerate() {
-        for slot in merge_map.iter_mut().take(end).skip(start) {
-            *slot = new_idx;
-        }
-    }
-
-    Ok(RebinnedHistogram {
-        edges: out_edges,
-        counts: out_counts,
-        sumw2: out_sumw2,
-        merge_map,
-        groups,
-    })
+    Ok(rebinned(edges, &bins))
 }
 
 /// Choose `left_idx` such that `bins[left_idx]` and `bins[left_idx + 1]` should be merged next,
 /// or `None` if all bins already pass `opts` (or `bins.len() < 2`).
-fn pick_merge_left_index(bins: &[WorkingBin], opts: &AutoRebinOptions) -> Option<usize> {
-    let n = bins.len();
-    if n < 2 {
-        return None;
-    }
+fn pick_merge_left_index(bins: &[MergedBin], opts: &AutoRebinOptions) -> Option<usize> {
+    let last_left = bins.len().checked_sub(2)?;
+    let mut failing = (0..bins.len()).filter(|&i| !bin_passes(bins[i].count, bins[i].sumw2, opts));
     match opts.direction {
-        MergeDirection::HighToLow => {
-            let failing = (0..n)
-                .rev()
-                .find(|&i| !bin_passes(bins[i].count, bins[i].sumw2, opts))?;
-            Some(if failing > 0 { failing - 1 } else { 0 })
-        }
-        MergeDirection::LowToHigh => {
-            let failing = (0..n).find(|&i| !bin_passes(bins[i].count, bins[i].sumw2, opts))?;
-            Some(if failing + 1 < n { failing } else { n - 2 })
-        }
+        MergeDirection::HighToLow => failing.next_back().map(|i| i.saturating_sub(1)),
+        MergeDirection::LowToHigh => failing.next().map(|i| i.min(last_left)),
         MergeDirection::LowestContentFirst => {
-            let mut best_fail: Option<usize> = None;
-            for i in 0..n {
-                if bin_passes(bins[i].count, bins[i].sumw2, opts) {
-                    continue;
-                }
-                best_fail = match best_fail {
-                    None => Some(i),
-                    Some(prev) => {
-                        let c_cmp = bins[i].count.total_cmp(&bins[prev].count);
-                        let better = match c_cmp {
-                            std::cmp::Ordering::Less => true,
-                            std::cmp::Ordering::Greater => false,
-                            std::cmp::Ordering::Equal => {
-                                let err_i = safe_rel_err(bins[i].count, bins[i].sumw2);
-                                let err_p = safe_rel_err(bins[prev].count, bins[prev].sumw2);
-                                err_i > err_p || (err_i == err_p && i > prev)
-                            }
-                        };
-                        if better {
-                            Some(i)
-                        } else {
-                            Some(prev)
-                        }
-                    }
-                };
+            // The lowest content first; of equal ones the largest error, then the last bin.
+            let i = failing.min_by(|&a, &b| {
+                let by_content = bins[a].count.total_cmp(&bins[b].count);
+                let by_error = bins[b].rel_err().total_cmp(&bins[a].rel_err());
+                by_content.then(by_error).then(b.cmp(&a))
+            })?;
+            if i == 0 || i > last_left {
+                return Some(i.min(last_left));
             }
-            let i = best_fail?;
-            if i == 0 {
-                return Some(0);
-            }
-            if i + 1 >= n {
-                return Some(n - 2);
-            }
-            // Compare merging with left neighbor (i - 1, i) vs right neighbor (i, i + 1).
-            let c_left = bins[i - 1].count + bins[i].count;
-            let s2_left = bins[i - 1].sumw2 + bins[i].sumw2;
-            let err_left = safe_rel_err(c_left, s2_left);
-
-            let c_right = bins[i].count + bins[i + 1].count;
-            let s2_right = bins[i].sumw2 + bins[i + 1].sumw2;
-            let err_right = safe_rel_err(c_right, s2_right);
-
-            if err_right < err_left || (err_right == err_left && c_right > c_left) {
-                Some(i)
-            } else {
-                Some(i - 1)
-            }
+            let with_left = bins[i - 1].with(&bins[i]);
+            let with_right = bins[i].with(&bins[i + 1]);
+            let (left_err, right_err) = (with_left.rel_err(), with_right.rel_err());
+            let right_is_better = right_err < left_err
+                || (right_err == left_err && with_right.count > with_left.count);
+            Some(if right_is_better { i } else { i - 1 })
         }
     }
 }
@@ -961,52 +735,36 @@ pub fn apply_rebin_map(
         ));
     }
 
-    let first_target = merge_map.first().copied().unwrap_or(1);
-    if first_target != 0 {
+    if merge_map[0] != 0 {
         return Err(format!(
-            "merge_map must start at bin index 0, got {first_target}"
+            "merge_map must start at bin index 0, got {}",
+            merge_map[0]
         ));
     }
 
-    let mut groups: Vec<(usize, usize)> = Vec::new();
-    let mut cur_bin = 0usize;
-    let mut group_start = 0usize;
-    for (orig_idx, &target) in merge_map.iter().enumerate() {
-        if target == cur_bin {
-            continue;
-        }
-        if target == cur_bin + 1 {
-            groups.push((group_start, orig_idx));
-            cur_bin = target;
-            group_start = orig_idx;
-        } else {
+    let mut starts = vec![0];
+    for i in 1..merge_map.len() {
+        let (before, target) = (merge_map[i - 1], merge_map[i]);
+        if target == before + 1 {
+            starts.push(i);
+        } else if target != before {
             return Err(format!(
-                "merge_map must be contiguous and non-decreasing without gaps (at index {orig_idx}: jumped from {cur_bin} to {target})"
+                "merge_map must be contiguous and non-decreasing without gaps (at index {i}: jumped from {before} to {target})"
             ));
         }
     }
-    groups.push((group_start, merge_map.len()));
-
-    let n_new = groups.len();
-    let mut out_edges = Vec::with_capacity(n_new + 1);
-    let mut out_counts = Vec::with_capacity(n_new);
-    let mut out_sumw2 = Vec::with_capacity(n_new);
-    out_edges.push(edges[0]);
-    for &(start, end) in &groups {
-        out_edges.push(edges[end]);
-        let c_sum: f64 = counts[start..end].iter().sum();
-        let s2_sum: f64 = sumw2[start..end].iter().sum();
-        out_counts.push(c_sum);
-        out_sumw2.push(s2_sum);
-    }
-
-    Ok(RebinnedHistogram {
-        edges: out_edges,
-        counts: out_counts,
-        sumw2: out_sumw2,
-        merge_map: merge_map.to_vec(),
-        groups,
-    })
+    let ends = starts.iter().skip(1).copied().chain([merge_map.len()]);
+    let bins: Vec<MergedBin> = starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| MergedBin {
+            count: counts[start..end].iter().sum(),
+            sumw2: sumw2[start..end].iter().sum(),
+            start,
+            end,
+        })
+        .collect();
+    Ok(rebinned(edges, &bins))
 }
 
 // ============================================================================
@@ -1055,311 +813,194 @@ pub struct DatacardRecord {
     pub systematics: BTreeMap<String, DatacardSystEntry>,
 }
 
-/// Format a finite floating-point number with full shortest round-trip precision (`CARD-17`),
-/// matching JSON precision and avoiding truncation of small values `< 5e-7` to `"0"`.
-fn fmt_compact(v: f64) -> String {
-    if !v.is_finite() {
-        return "null".into();
-    }
-    if v == 0.0 {
-        return "0".into();
-    }
-    let av = v.abs();
-    if !(1e-4..1e12).contains(&av) {
-        format!("{v:e}")
+/// A number with full shortest round-trip precision (`CARD-17`), or `null` as JSON writes one that is not finite.
+fn fmt_compact(x: f64) -> String {
+    if x.is_finite() {
+        fmt_num(x)
     } else {
-        format!("{v}")
-    }
-}
-
-fn is_symmetric_lnn(kd: f64, ku: f64) -> bool {
-    ku > 0.0 && (kd * ku - 1.0).abs() <= 1e-12 * ku.max(1.0)
-}
-
-fn format_lnn_display(kd: f64, ku: f64) -> String {
-    if is_symmetric_lnn(kd, ku) {
-        fmt_compact(ku)
-    } else {
-        format!("{}/{}", fmt_compact(kd), fmt_compact(ku))
+        "null".into()
     }
 }
 
 /// Convert a [`Datacard`] into tidy one-row-per-`(channel, process)` [`DatacardRecord`] entries.
 pub fn card_to_records(card: &Datacard) -> Vec<DatacardRecord> {
-    let obs_by_bin: HashMap<&str, f64> = card
+    let observations: HashMap<&String, f64> = card
         .bins
         .iter()
-        .zip(&card.observation)
-        .map(|(b, &o)| (b.as_str(), o))
+        .zip(card.observation.iter().copied())
+        .collect();
+    let mut records: Vec<DatacardRecord> = card
+        .cells
+        .iter()
+        .zip(process_ids(card))
+        .enumerate()
+        .map(|(i, (cell, process_id))| {
+            let (channel, process) = cell;
+            let mut rate_params = Vec::new();
+            extend_new(&mut rate_params, rate_params_of(card, cell).cloned());
+            // The last matching line counts, and a negative threshold turns `autoMCStats` off.
+            let mut auto_mc_stats = card.auto_mc_stats.iter().rev();
+            let auto_mc_stats = auto_mc_stats.find(|a| matches(&a.channel, channel));
+            DatacardRecord {
+                channel: channel.clone(),
+                process: process.clone(),
+                process_id,
+                is_signal: card.signals.contains(process),
+                rate: card.rates.get(i).copied().unwrap_or(0.0),
+                observation: observations.get(channel).copied().unwrap_or(0.0),
+                rate_params,
+                auto_mc_stats: auto_mc_stats.is_some_and(|a| a.threshold >= 0.0),
+                systematics: BTreeMap::new(),
+            }
+        })
         .collect();
 
-    let pids: Vec<i64> = if card.process_ids.len() == card.cells.len() {
-        card.process_ids.clone()
-    } else {
-        aligned_process_ids(&card.cells, &card.signals)
+    let mut add = |cell: usize, name: &str, entry: DatacardSystEntry| {
+        if let Some(record) = records.get_mut(cell) {
+            record.systematics.insert(name.to_string(), entry);
+        }
     };
-
-    // Pre-index systematic entries by cell index for O(cells + effects) construction.
-    let mut cell_systs: Vec<BTreeMap<String, DatacardSystEntry>> =
-        vec![BTreeMap::new(); card.cells.len()];
-
-    for ln in &card.lognormals {
-        let kind = if ln.flat { "lnU" } else { "lnN" };
-        for e in &ln.effects {
-            if let Some(map) = cell_systs.get_mut(e.cell) {
-                map.insert(
-                    ln.name.clone(),
-                    DatacardSystEntry {
-                        kind: kind.to_string(),
-                        display: format_lnn_display(e.kappa_down, e.kappa_up),
-                        kappa_down: Some(e.kappa_down),
-                        kappa_up: Some(e.kappa_up),
-                        scale: None,
-                        gm_n: None,
-                        alpha: None,
-                    },
-                );
-            }
+    let entry = |kind: &str, display: String| DatacardSystEntry {
+        kind: kind.to_string(),
+        display,
+        kappa_down: None,
+        kappa_up: None,
+        scale: None,
+        gm_n: None,
+        alpha: None,
+    };
+    for row in &card.lognormals {
+        let kind = if row.flat { "lnU" } else { "lnN" };
+        for e in &row.effects {
+            let lognormal = DatacardSystEntry {
+                kappa_down: Some(e.kappa_down),
+                kappa_up: Some(e.kappa_up),
+                ..entry(kind, fmt_kappas(e.kappa_down, e.kappa_up))
+            };
+            add(e.cell, &row.name, lognormal);
         }
     }
-
-    for gm in &card.gammas {
-        for &(cell, alpha) in &gm.alphas {
-            if let Some(map) = cell_systs.get_mut(cell) {
-                map.insert(
-                    gm.name.clone(),
-                    DatacardSystEntry {
-                        kind: "gmN".to_string(),
-                        display: format!("gmN({}):{}", gm.n.round() as i64, fmt_compact(alpha)),
-                        kappa_down: None,
-                        kappa_up: None,
-                        scale: None,
-                        gm_n: Some(gm.n),
-                        alpha: Some(alpha),
-                    },
-                );
-            }
+    for row in &card.gammas {
+        for &(cell, alpha) in &row.alphas {
+            let display = format!("gmN({}):{}", row.n.round() as i64, fmt_compact(alpha));
+            let gamma = DatacardSystEntry {
+                gm_n: Some(row.n),
+                alpha: Some(alpha),
+                ..entry("gmN", display)
+            };
+            add(cell, &row.name, gamma);
         }
     }
-
-    for sh in &card.shape_systs {
-        for &(cell, scale) in &sh.scales {
-            if let Some(map) = cell_systs.get_mut(cell) {
-                let asym = card.shape_opt_asym.get(&(sh.name.clone(), cell)).copied();
-                let display = match asym {
-                    Some((kd, ku)) => format!("{}:{}", sh.kind, format_lnn_display(kd, ku)),
-                    None => format!("{}:{}", sh.kind, fmt_compact(scale)),
-                };
-                map.insert(
-                    sh.name.clone(),
-                    DatacardSystEntry {
-                        kind: sh.kind.clone(),
-                        display,
-                        kappa_down: asym.map(|(kd, _)| kd),
-                        kappa_up: asym.map(|(_, ku)| ku),
-                        scale: Some(scale),
-                        gm_n: None,
-                        alpha: None,
-                    },
-                );
-            }
+    for row in &card.shape_systs {
+        for &(cell, scale) in &row.scales {
+            let kappas = card.shape_opt_asym.get(&(row.name.clone(), cell));
+            let value = match kappas {
+                Some(&(down, up)) => fmt_kappas(down, up),
+                None => fmt_compact(scale),
+            };
+            let shape = DatacardSystEntry {
+                kappa_down: kappas.map(|(down, _)| *down),
+                kappa_up: kappas.map(|(_, up)| *up),
+                scale: Some(scale),
+                ..entry(&row.kind, format!("{}:{value}", row.kind))
+            };
+            add(cell, &row.name, shape);
         }
     }
-
-    let mut records = Vec::with_capacity(card.cells.len());
-    for (idx, (bin, proc_name)) in card.cells.iter().enumerate() {
-        let rate = card.rates.get(idx).copied().unwrap_or(0.0);
-        let observation = obs_by_bin.get(bin.as_str()).copied().unwrap_or(0.0);
-        let process_id = pids.get(idx).copied().unwrap_or(0);
-        let is_signal = card.signals.contains(proc_name);
-
-        let mut rate_params = Vec::new();
-        for rp in &card.rate_params {
-            if rp
-                .targets
-                .iter()
-                .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-                && !rate_params.contains(&rp.name)
-            {
-                rate_params.push(rp.name.clone());
-            }
-        }
-        for f in &card.formulas {
-            if f.targets
-                .iter()
-                .any(|(bp, pp)| glob_matches(bp, bin) && glob_matches(pp, proc_name))
-                && !rate_params.contains(&f.name)
-            {
-                rate_params.push(f.name.clone());
-            }
-        }
-
-        let auto_mc_stats = card
-            .auto_mc_stats
-            .iter()
-            .filter(|a| glob_matches(&a.channel, bin))
-            .next_back()
-            .is_some_and(|a| a.threshold >= 0.0);
-
-        let systematics = cell_systs.get(idx).cloned().unwrap_or_default();
-
-        records.push(DatacardRecord {
-            channel: bin.clone(),
-            process: proc_name.clone(),
-            process_id,
-            is_signal,
-            rate,
-            observation,
-            rate_params,
-            auto_mc_stats,
-            systematics,
-        });
-    }
-
     records
 }
 
 fn csv_escape(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
-        let mut out = String::with_capacity(field.len() + 2);
-        out.push('"');
-        for ch in field.chars() {
-            if ch == '"' {
-                out.push('"');
-            }
-            out.push(ch);
-        }
-        out.push('"');
-        out
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_string()
     }
 }
 
-fn ordered_systematic_columns(card: &Datacard) -> Vec<String> {
-    let mut cols = Vec::new();
+/// The names of all rows of the systematics table, in the order of `card.systematics`.
+fn systematic_columns(card: &Datacard) -> Vec<&String> {
+    let lognormals = card.lognormals.iter().map(|row| &row.name);
+    let gammas = card.gammas.iter().map(|row| &row.name);
+    let shapes = card.shape_systs.iter().map(|row| &row.name);
     let mut seen = HashSet::new();
-    for s in &card.systematics {
-        let is_cell_syst = card.lognormals.iter().any(|l| &l.name == s)
-            || card.gammas.iter().any(|g| &g.name == s)
-            || card.shape_systs.iter().any(|sh| &sh.name == s);
-        if is_cell_syst && seen.insert(s.clone()) {
-            cols.push(s.clone());
-        }
+    let mut names: Vec<&String> = lognormals.chain(gammas).chain(shapes).collect();
+    names.retain(|name| seen.insert(*name));
+    let mut places: HashMap<&String, usize> = HashMap::new();
+    for (i, name) in card.systematics.iter().enumerate() {
+        places.entry(name).or_insert(i);
     }
-    for l in &card.lognormals {
-        if seen.insert(l.name.clone()) {
-            cols.push(l.name.clone());
-        }
-    }
-    for g in &card.gammas {
-        if seen.insert(g.name.clone()) {
-            cols.push(g.name.clone());
-        }
-    }
-    for sh in &card.shape_systs {
-        if seen.insert(sh.name.clone()) {
-            cols.push(sh.name.clone());
-        }
-    }
-    cols
+    names.sort_by_key(|name| places.get(name).copied().unwrap_or(usize::MAX));
+    names
 }
 
 /// Export a [`Datacard`] as tidy RFC 4180 CSV with one row per `(channel, process)` cell.
 ///
 /// Columns: `channel,process,process_id,is_signal,rate,observation,<syst_1>,...,rate_params,auto_mc_stats`.
 pub fn card_to_csv(card: &Datacard) -> String {
-    let records = card_to_records(card);
-    let syst_cols = ordered_systematic_columns(card);
-
-    let mut out = String::new();
-    let mut header = vec![
-        "channel".to_string(),
-        "process".to_string(),
-        "process_id".to_string(),
-        "is_signal".to_string(),
-        "rate".to_string(),
-        "observation".to_string(),
-    ];
-    header.extend(syst_cols.iter().cloned());
-    header.push("rate_params".to_string());
-    header.push("auto_mc_stats".to_string());
-
-    let escaped_header: Vec<String> = header.iter().map(|h| csv_escape(h)).collect();
-    let _ = writeln!(out, "{}", escaped_header.join(","));
-
-    for rec in &records {
-        let mut row = Vec::with_capacity(header.len());
-        row.push(csv_escape(&rec.channel));
-        row.push(csv_escape(&rec.process));
-        row.push(rec.process_id.to_string());
-        row.push(if rec.is_signal { "true" } else { "false" }.to_string());
-        row.push(fmt_compact(rec.rate));
-        row.push(fmt_compact(rec.observation));
-        for sname in &syst_cols {
-            match rec.systematics.get(sname) {
-                Some(entry) => row.push(csv_escape(&entry.display)),
-                None => row.push("-".to_string()),
-            }
-        }
-        row.push(csv_escape(&rec.rate_params.join(";")));
-        row.push(if rec.auto_mc_stats { "true" } else { "false" }.to_string());
-        let _ = writeln!(out, "{}", row.join(","));
+    let systematics = systematic_columns(card);
+    let mut header = vec!["channel,process,process_id,is_signal,rate,observation".to_string()];
+    header.extend(systematics.iter().map(|name| csv_escape(name)));
+    header.push("rate_params,auto_mc_stats\n".to_string());
+    let mut out = header.join(",");
+    for record in card_to_records(card) {
+        let mut row = vec![
+            csv_escape(&record.channel),
+            csv_escape(&record.process),
+            record.process_id.to_string(),
+            record.is_signal.to_string(),
+            fmt_compact(record.rate),
+            fmt_compact(record.observation),
+        ];
+        row.extend(systematics.iter().map(|name| {
+            let entry = record.systematics.get(*name);
+            entry.map_or("-".to_string(), |entry| csv_escape(&entry.display))
+        }));
+        row.push(csv_escape(&record.rate_params.join(";")));
+        row.push(record.auto_mc_stats.to_string());
+        out += &row.join(",");
+        out.push('\n');
     }
-
     out
-}
-
-fn opt_json_num(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
-    }
 }
 
 /// Export a [`Datacard`] as a pretty-printed RFC 8259 JSON array of tidy records
 /// (one JSON object per `(channel, process)` cell, directly consumable by `pandas.DataFrame.from_records`).
 pub fn card_to_records_json(card: &Datacard) -> String {
-    let records = card_to_records(card);
-    let json_rows: Vec<Value> = records
-        .iter()
-        .map(|rec| {
-            let mut syst_map = Map::new();
-            for (name, entry) in &rec.systematics {
-                let mut obj = Map::new();
-                obj.insert("kind".into(), json!(entry.kind));
-                obj.insert("display".into(), json!(entry.display));
-                if let Some(kd) = entry.kappa_down {
-                    obj.insert("kappa_down".into(), opt_json_num(kd));
-                }
-                if let Some(ku) = entry.kappa_up {
-                    obj.insert("kappa_up".into(), opt_json_num(ku));
-                }
-                if let Some(sc) = entry.scale {
-                    obj.insert("scale".into(), opt_json_num(sc));
-                }
-                if let Some(n) = entry.gm_n {
-                    obj.insert("gm_n".into(), opt_json_num(n));
-                }
-                if let Some(alpha) = entry.alpha {
-                    obj.insert("alpha".into(), opt_json_num(alpha));
-                }
-                syst_map.insert(name.clone(), Value::Object(obj));
+    let entry_json = |entry: &DatacardSystEntry| {
+        let mut object = json!({"kind": entry.kind, "display": entry.display});
+        for (key, value) in [
+            ("kappa_down", entry.kappa_down),
+            ("kappa_up", entry.kappa_up),
+            ("scale", entry.scale),
+            ("gm_n", entry.gm_n),
+            ("alpha", entry.alpha),
+        ] {
+            if let Some(value) = value {
+                object[key] = json!(value);
             }
+        }
+        object
+    };
+    let rows: Vec<Value> = card_to_records(card)
+        .iter()
+        .map(|record| {
+            let systematics = record.systematics.iter();
+            let systematics: serde_json::Map<String, Value> = systematics
+                .map(|(name, entry)| (name.clone(), entry_json(entry)))
+                .collect();
             json!({
-                "channel": rec.channel,
-                "process": rec.process,
-                "process_id": rec.process_id,
-                "is_signal": rec.is_signal,
-                "rate": opt_json_num(rec.rate),
-                "observation": opt_json_num(rec.observation),
-                "rate_params": rec.rate_params,
-                "auto_mc_stats": rec.auto_mc_stats,
-                "systematics": Value::Object(syst_map),
+                "channel": record.channel,
+                "process": record.process,
+                "process_id": record.process_id,
+                "is_signal": record.is_signal,
+                "rate": record.rate,
+                "observation": record.observation,
+                "rate_params": record.rate_params,
+                "auto_mc_stats": record.auto_mc_stats,
+                "systematics": systematics,
             })
         })
         .collect();
-
-    serde_json::to_string_pretty(&Value::Array(json_rows)).unwrap_or_else(|_| "[]".to_string())
+    serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
 }
