@@ -15,6 +15,7 @@ use crate::workspace::graph::{
     RooVarDef, RooWorkspaceGraph,
 };
 
+use super::node_args::{func_args, pdf_args, ArgKind};
 use super::read_nodes::{parse_hs3_axis_names, read_function, read_pdf};
 use super::schema::{resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind, PdfKind, HS3_VERSION};
 use super::toml_io::{
@@ -1244,223 +1245,6 @@ pub(super) fn parse_hs3_binned_object(
 // Exponential Negation Helper Canonicalization (`PAR-02`)
 // =============================================================================
 
-#[deny(clippy::wildcard_enum_match_arm)]
-fn func_references_name(fdef: &RooFuncDef, target: &str) -> bool {
-    match fdef {
-        RooFuncDef::Const(_) | RooFuncDef::Unsupported { .. } => false,
-        RooFuncDef::Formula { dependents, .. }
-        | RooFuncDef::Product(dependents)
-        | RooFuncDef::Addition(dependents)
-        | RooFuncDef::RecursiveFraction(dependents) => dependents.iter().any(|s| s == target),
-        RooFuncDef::LinearVar { var, slope, offset } => {
-            var == target || slope == target || offset == target
-        }
-        RooFuncDef::ProcessNormalization {
-            sym_log_kappas,
-            asym_log_kappas,
-            other_factors,
-            ..
-        } => {
-            sym_log_kappas.iter().any(|(p, _)| p == target)
-                || asym_log_kappas.iter().any(|(p, _, _)| p == target)
-                || other_factors.iter().any(|p| p == target)
-        }
-        RooFuncDef::AsymPow {
-            kappa_low,
-            kappa_high,
-            theta,
-        } => kappa_low == target || kappa_high == target || theta == target,
-        RooFuncDef::Spline1D { x, .. } => x == target,
-        RooFuncDef::HistFunc { observables, .. } => observables.iter().any(|s| s == target),
-        RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
-            x == target || vmorphs.iter().any(|s| s == target)
-        }
-        RooFuncDef::CmsHistFuncWrapper { x, func, err, .. } => {
-            x == target || func == target || err == target
-        }
-        RooFuncDef::CmsHistErrorPropagator {
-            x,
-            funcs,
-            coeffs,
-            binpars,
-            ..
-        } => {
-            x == target
-                || funcs.iter().any(|s| s == target)
-                || coeffs.iter().any(|s| s == target)
-                || binpars.iter().any(|s| s == target)
-        }
-        RooFuncDef::CmsHistSum {
-            x,
-            morphpars,
-            coeffpars,
-            binpars,
-            ..
-        } => {
-            x == target
-                || morphpars.iter().any(|s| s == target)
-                || coeffpars.iter().any(|s| s == target)
-                || binpars.iter().any(|s| s == target)
-        }
-        RooFuncDef::CmsHistHorizontalMorph {
-            x, hmorph, vmorphs, ..
-        } => x == target || hmorph == target || vmorphs.iter().any(|s| s == target),
-    }
-}
-
-#[deny(clippy::wildcard_enum_match_arm)]
-fn pdf_references_real_name(pdef: &RooPdfDef, target: &str) -> bool {
-    match pdef {
-        RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
-            x == target || mean == target || sigma == target
-        }
-        RooPdfDef::CrystalBall {
-            x,
-            mean,
-            sigma,
-            alpha,
-            n,
-        } => x == target || mean == target || sigma == target || alpha == target || n == target,
-        RooPdfDef::DoubleCrystalBall {
-            x,
-            mean,
-            sigma,
-            sigma_r,
-            alpha_l,
-            n_l,
-            alpha_r,
-            n_r,
-        } => {
-            x == target
-                || mean == target
-                || sigma == target
-                || sigma_r.as_deref() == Some(target)
-                || alpha_l == target
-                || n_l == target
-                || alpha_r == target
-                || n_r == target
-        }
-        RooPdfDef::Voigtian {
-            x,
-            mean,
-            width,
-            sigma,
-        } => x == target || mean == target || width == target || sigma == target,
-        RooPdfDef::BreitWigner { x, mean, width } => {
-            x == target || mean == target || width == target
-        }
-        RooPdfDef::Argus { x, m0, c, p } => {
-            x == target || m0 == target || c == target || p == target
-        }
-        RooPdfDef::Exponential { x, lambda, .. } => x == target || lambda == target,
-        RooPdfDef::SumExp { x, terms } => {
-            x == target || terms.iter().any(|(c, l)| c == target || l == target)
-        }
-        RooPdfDef::PowerLaw { x, exponent } => x == target || exponent == target,
-        RooPdfDef::Laurent { x, terms } => x == target || terms.iter().any(|(c, _)| c == target),
-        RooPdfDef::Dijet { x, params, .. } => x == target || params.iter().any(|p| p == target),
-        RooPdfDef::Bernstein { x, coeffs, .. }
-        | RooPdfDef::Chebychev { x, coeffs }
-        | RooPdfDef::Polynomial { x, coeffs, .. } => {
-            x == target || coeffs.iter().any(|c| c == target)
-        }
-        RooPdfDef::GenericPdf { dependents, .. } => dependents.iter().any(|d| d == target),
-        RooPdfDef::HistPdf { observables, .. } => observables.iter().any(|o| o == target),
-        RooPdfDef::ParametricShapeBinPdf { observable, .. } => observable == target,
-        RooPdfDef::AddPdf { coeffs, .. } => coeffs.iter().any(|c| c == target),
-        RooPdfDef::ExtendPdf { norm, .. } => norm == target,
-        RooPdfDef::ProdPdf { .. }
-        | RooPdfDef::Simultaneous { .. }
-        | RooPdfDef::MultiPdf { .. }
-        | RooPdfDef::Unsupported { .. } => false,
-        RooPdfDef::BifurGauss {
-            x,
-            mean,
-            sigma_l,
-            sigma_r,
-        } => x == target || mean == target || sigma_l == target || sigma_r == target,
-        RooPdfDef::Uniform { observables } => observables.iter().any(|o| o == target),
-        RooPdfDef::Gamma { x, gamma, beta, mu } => {
-            x == target || gamma == target || beta == target || mu == target
-        }
-        RooPdfDef::Poisson { x, mean, .. } => x == target || mean == target,
-        RooPdfDef::ParametricHist {
-            x,
-            pars,
-            morph_coeffs,
-            ..
-        } => {
-            x == target
-                || pars.iter().any(|p| p == target)
-                || morph_coeffs.iter().any(|m| m == target)
-        }
-        RooPdfDef::RealSumPdf { funcs, coeffs, .. } => {
-            funcs.iter().any(|f| f == target) || coeffs.iter().any(|c| c == target)
-        }
-        RooPdfDef::FftConv { x, cache_obs, .. } => {
-            x == target || cache_obs.iter().any(|c| c == target)
-        }
-        RooPdfDef::FastVerticalInterpHistPdf2D { x, y, coefs, .. } => {
-            x == target || y == target || coefs.iter().any(|c| c == target)
-        }
-        RooPdfDef::ModZ {
-            x,
-            a,
-            b,
-            c,
-            m,
-            w,
-            bern_coeffs,
-            ..
-        } => {
-            x == target
-                || a == target
-                || b.as_deref() == Some(target)
-                || c.as_deref() == Some(target)
-                || m.as_deref() == Some(target)
-                || w.as_deref() == Some(target)
-                || bern_coeffs.iter().any(|bc| bc == target)
-        }
-        RooPdfDef::SumTwoExp {
-            x, a1, a2, f, m, ..
-        } => {
-            x == target
-                || a1 == target
-                || a2 == target
-                || f == target
-                || m.as_deref() == Some(target)
-        }
-        RooPdfDef::Lognormal { x, m0, k, .. } => x == target || m0 == target || k == target,
-        RooPdfDef::Novosibirsk {
-            x,
-            peak,
-            width,
-            tail,
-        } => x == target || peak == target || width == target || tail == target,
-        RooPdfDef::Johnson {
-            x,
-            mu,
-            lambda,
-            gamma,
-            delta,
-            ..
-        } => x == target || mu == target || lambda == target || gamma == target || delta == target,
-        RooPdfDef::ExpPdf { x, a1, m, .. } => {
-            x == target || a1 == target || m.as_deref() == Some(target)
-        }
-        RooPdfDef::PowerLawPdf { x, exponent, m, .. } => {
-            x == target || exponent == target || m.as_deref() == Some(target)
-        }
-        RooPdfDef::FastVerticalInterpHistPdf { x, coefs, .. } => {
-            x == target || coefs.iter().any(|c| c == target)
-        }
-        RooPdfDef::VerticalInterpPdf { coefs, .. } => coefs.iter().any(|c| c == target),
-        RooPdfDef::MultiVarGaussian { x, mu, .. } => {
-            x.iter().any(|s| s == target) || mu.iter().any(|s| s == target)
-        }
-    }
-}
-
 /// Canonicalize single-use synthetic `__hs3_neg_*` negation formulas emitted by `export_hs3_json`
 /// for `RooPdfDef::Exponential { negate: false }` back into `negate: false` so HS3 round-trips
 /// preserve exact graph structure while keeping exported JSON 100% standard `exp(-c * x)`.
@@ -1473,7 +1257,7 @@ fn unwrap_hs3_neg_exponential_helpers(graph: &mut RooWorkspaceGraph) {
             ..
         } = pdef
         {
-            if lambda.starts_with("__hs3_neg_") {
+            if lambda.starts_with("__hs3_neg_") && !graph.variables.contains_key(lambda) {
                 if let Some(RooFuncDef::Formula {
                     expression,
                     dependents,
@@ -1490,33 +1274,34 @@ fn unwrap_hs3_neg_exponential_helpers(graph: &mut RooWorkspaceGraph) {
         return;
     }
 
-    let is_referenced_elsewhere =
-        |helper: &str, owner_pdf: &str, graph: &RooWorkspaceGraph| -> bool {
-            if graph.variables.contains_key(helper) {
-                return true;
-            }
-            for (fname, fdef) in &graph.functions {
-                if fname != helper && func_references_name(fdef, helper) {
-                    return true;
-                }
-            }
-            for (pname, pdef) in &graph.pdfs {
-                if pname != owner_pdf && pdf_references_real_name(pdef, helper) {
-                    return true;
-                }
-            }
-            for members in graph.named_sets.values() {
-                if members.iter().any(|m| m == helper) {
-                    return true;
-                }
-            }
-            false
-        };
+    // A helper stays when anything but itself and the PDF it was written for refers to it.
+    let mut use_counts: HashMap<&str, usize> = HashMap::new();
+    let function_args = graph.functions.values().flat_map(func_args);
+    let pdf_real_args = graph
+        .pdfs
+        .values()
+        .flat_map(pdf_args)
+        .filter(|arg| arg.kind != ArgKind::Pdf);
+    let set_members = graph.named_sets.values().flatten().map(String::as_str);
+    for name in function_args
+        .chain(pdf_real_args)
+        .map(|arg| arg.name)
+        .chain(set_members)
+    {
+        *use_counts.entry(name).or_default() += 1;
+    }
+    candidates.retain(|(pname, helper, orig)| {
+        let own_uses = usize::from(orig == helper)
+            + graph.pdfs.get(pname).map_or(0, |pdef| {
+                pdf_args(pdef)
+                    .iter()
+                    .filter(|arg| arg.name == helper)
+                    .count()
+            });
+        use_counts.get(helper.as_str()) == Some(&own_uses)
+    });
 
     for (pname, helper, orig) in candidates {
-        if is_referenced_elsewhere(&helper, &pname, graph) {
-            continue;
-        }
         if let Some(RooPdfDef::Exponential { lambda, negate, .. }) = graph.pdfs.get_mut(&pname) {
             *lambda = orig;
             *negate = false;

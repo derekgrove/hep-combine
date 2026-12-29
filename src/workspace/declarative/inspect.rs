@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 
 use crate::workspace::graph::{RooBinning, RooFuncDef, RooPdfDef, RooWorkspaceGraph};
 
-use super::schema::{pdf_children, FuncKind, PdfKind};
+use super::node_args::{pdf_args, pdf_children};
+use super::schema::{FuncKind, PdfKind};
 use super::{UNBOUNDED_MAX, UNBOUNDED_MIN};
 
 /// Render a clean, multi-section terminal summary of a [`RooWorkspaceGraph`]:
@@ -392,16 +393,23 @@ fn write_pdf_tree(
 pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
     let tag = PdfKind::of_def(pdef).spec().display_name;
     match pdef {
-        RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
-            format!("{tag}(x={x}, mean={mean}, sigma={sigma})")
+        // Kinds with nothing but references, each shown under its field name.
+        RooPdfDef::Gaussian { .. }
+        | RooPdfDef::Landau { .. }
+        | RooPdfDef::CrystalBall { .. }
+        | RooPdfDef::Voigtian { .. }
+        | RooPdfDef::BreitWigner { .. }
+        | RooPdfDef::Argus { .. }
+        | RooPdfDef::PowerLaw { .. }
+        | RooPdfDef::Gamma { .. }
+        | RooPdfDef::Novosibirsk { .. }
+        | RooPdfDef::Johnson { .. } => {
+            let args: Vec<String> = pdf_args(pdef)
+                .iter()
+                .map(|arg| format!("{}={}", arg.label, arg.name))
+                .collect();
+            format!("{tag}({})", args.join(", "))
         }
-        RooPdfDef::CrystalBall {
-            x,
-            mean,
-            sigma,
-            alpha,
-            n,
-        } => format!("{tag}(x={x}, mean={mean}, sigma={sigma}, alpha={alpha}, n={n})"),
         RooPdfDef::DoubleCrystalBall {
             x,
             mean,
@@ -419,16 +427,6 @@ pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
                 "{tag}(x={x}, mean={mean}, sigma={sigma}, aL={alpha_l}, nL={n_l}, aR={alpha_r}, nR={n_r})"
             ),
         },
-        RooPdfDef::Voigtian {
-            x,
-            mean,
-            width,
-            sigma,
-        } => format!("{tag}(x={x}, mean={mean}, width={width}, sigma={sigma})"),
-        RooPdfDef::BreitWigner { x, mean, width } => {
-            format!("{tag}(x={x}, mean={mean}, width={width})")
-        }
-        RooPdfDef::Argus { x, m0, c, p } => format!("{tag}(x={x}, m0={m0}, c={c}, p={p})"),
         RooPdfDef::Exponential { x, lambda, negate } => {
             if *negate {
                 format!("{tag}(x={x}, lambda=-{lambda})")
@@ -437,7 +435,6 @@ pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
             }
         }
         RooPdfDef::SumExp { x, terms } => format!("{tag}(x={x}, {} terms)", terms.len()),
-        RooPdfDef::PowerLaw { x, exponent } => format!("{tag}(x={x}, exponent={exponent})"),
         RooPdfDef::Laurent { x, terms } => format!("{tag}(x={x}, {} terms)", terms.len()),
         RooPdfDef::Dijet { x, sqrt_s, params } => {
             format!("{tag}(x={x}, sqrt_s={sqrt_s}, params=[{}])", params.join(", "))
@@ -555,9 +552,6 @@ pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
         RooPdfDef::Uniform { observables } => {
             format!("{tag}(x=[{}])", observables.join(", "))
         }
-        RooPdfDef::Gamma { x, gamma, beta, mu } => {
-            format!("{tag}(x={x}, gamma={gamma}, beta={beta}, mu={mu})")
-        }
         RooPdfDef::Poisson {
             x,
             mean,
@@ -636,20 +630,6 @@ pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
             k,
             use_standard_parametrization,
         } => format!("{tag}(x={x}, m0={m0}, k={k}, std={use_standard_parametrization})"),
-        RooPdfDef::Novosibirsk {
-            x,
-            peak,
-            width,
-            tail,
-        } => format!("{tag}(x={x}, peak={peak}, width={width}, tail={tail})"),
-        RooPdfDef::Johnson {
-            x,
-            mu,
-            lambda,
-            gamma,
-            delta,
-            ..
-        } => format!("{tag}(x={x}, mu={mu}, lambda={lambda}, gamma={gamma}, delta={delta})"),
         RooPdfDef::ExpPdf {
             x, a1, m, offset, ..
         } => format!("{tag}(x={x}, a1={a1}, m={m:?}, offset={offset})"),

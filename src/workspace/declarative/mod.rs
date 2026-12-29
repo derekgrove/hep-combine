@@ -14,6 +14,7 @@ pub mod schema;
 
 mod hs3_io;
 mod inspect;
+mod node_args;
 mod read_nodes;
 mod toml_io;
 mod validate;

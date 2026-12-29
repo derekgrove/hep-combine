@@ -4,10 +4,12 @@
 //! on every `RooPdfDef` and `RooFuncDef` match (`ARCH-08`, `PAR-14`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 
 use crate::workspace::graph::{RooBinning, RooFuncDef, RooPdfDef, RooWorkspaceGraph};
 
-use super::schema::pdf_children;
+use super::node_args::{func_args, pdf_args, pdf_children, ArgKind, NodeArg};
+use super::schema::FuncKind;
 use super::{validate_strictly_increasing, UNBOUNDED_MAX, UNBOUNDED_MIN};
 
 /// Validate all internal variable, category, function, PDF, dataset, `RooDataHist`,
@@ -92,295 +94,36 @@ fn validate_categories(graph: &RooWorkspaceGraph) -> Result<(), String> {
 // 2. Functions & Formulas (`#[deny(clippy::wildcard_enum_match_arm)]`)
 // =============================================================================
 
-#[deny(clippy::wildcard_enum_match_arm)]
+fn is_known(graph: &RooWorkspaceGraph, arg: &NodeArg) -> bool {
+    match arg.kind {
+        ArgKind::Real => is_real_arg(graph, arg.name),
+        ArgKind::RealOrCategory => is_any_arg(graph, arg.name),
+        ArgKind::Pdf => graph.pdfs.contains_key(arg.name),
+    }
+}
+
+/// Bin edges of a node that may also take its binning from elsewhere (empty list).
+fn validate_optional_edges(edges: &[f64], field: fmt::Arguments<'_>) -> Result<(), String> {
+    if edges.is_empty() {
+        return Ok(());
+    }
+    validate_strictly_increasing(edges, field)
+}
+
 fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), String> {
     for (fname, fdef) in &graph.functions {
-        match fdef {
-            RooFuncDef::Const(v) => {
-                if !v.is_finite() {
-                    return Err(format!("function '{fname}': non-finite Const({v})"));
-                }
-            }
-            RooFuncDef::Formula {
-                expression,
-                dependents,
-            } => {
-                if expression.trim().is_empty() {
-                    return Err(format!("formula '{fname}': empty expression"));
-                }
-                for dep in dependents {
-                    if !is_any_arg(graph, dep) {
-                        return Err(format!(
-                            "formula '{fname}': references unknown dependent '{dep}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::Product(args)
-            | RooFuncDef::Addition(args)
-            | RooFuncDef::RecursiveFraction(args) => {
-                for a in args {
-                    if !is_real_arg(graph, a) {
-                        return Err(format!(
-                            "function '{fname}': references unknown variable/function '{a}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::LinearVar { var, slope, offset } => {
-                for (lbl, a) in [("var", var), ("slope", slope), ("offset", offset)] {
-                    if !is_real_arg(graph, a) {
-                        return Err(format!(
-                            "linear function '{fname}': {lbl} references unknown variable/function '{a}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::ProcessNormalization {
-                nominal,
-                sym_log_kappas,
-                asym_log_kappas,
-                other_factors,
-            } => {
-                if !nominal.is_finite() {
-                    return Err(format!("process_norm '{fname}': non-finite nominal"));
-                }
-                for (theta, lk) in sym_log_kappas {
-                    if !is_real_arg(graph, theta) {
-                        return Err(format!(
-                            "process_norm '{fname}': sym_log_kappas references unknown parameter '{theta}'"
-                        ));
-                    }
-                    if !lk.is_finite() {
-                        return Err(format!("process_norm '{fname}': non-finite log_kappa"));
-                    }
-                }
-                for (theta, lo, hi) in asym_log_kappas {
-                    if !is_real_arg(graph, theta) {
-                        return Err(format!(
-                            "process_norm '{fname}': asym_log_kappas references unknown parameter '{theta}'"
-                        ));
-                    }
-                    if !lo.is_finite() || !hi.is_finite() {
-                        return Err(format!("process_norm '{fname}': non-finite asym log_kappa"));
-                    }
-                }
-                for fac in other_factors {
-                    if !is_real_arg(graph, fac) {
-                        return Err(format!(
-                            "process_norm '{fname}': other_factors references unknown variable/function '{fac}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::AsymPow {
-                kappa_low,
-                kappa_high,
-                theta,
-            } => {
-                for (lbl, a) in [
-                    ("kappa_low", kappa_low),
-                    ("kappa_high", kappa_high),
-                    ("theta", theta),
-                ] {
-                    if !is_real_arg(graph, a) {
-                        return Err(format!(
-                            "asym_pow '{fname}': {lbl} references unknown variable/function '{a}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::Spline1D { x, xs, ys, .. } => {
-                if !is_real_arg(graph, x) {
-                    return Err(format!(
-                        "spline_1d '{fname}': x references unknown variable/function '{x}'"
-                    ));
-                }
-                if xs.len() != ys.len() || xs.len() < 2 {
-                    return Err(format!(
-                        "spline_1d '{fname}': need matching knot arrays with >= 2 points (got {} and {})",
-                        xs.len(),
-                        ys.len()
-                    ));
-                }
-                if xs.iter().any(|v| !v.is_finite()) || ys.iter().any(|v| !v.is_finite()) {
-                    return Err(format!("spline_1d '{fname}': non-finite knot value"));
-                }
-            }
-            RooFuncDef::HistFunc {
-                observables,
-                data_hist,
-                ..
-            } => {
-                for obs in observables {
-                    if !is_any_arg(graph, obs) {
-                        return Err(format!("hist_func '{fname}': unknown observable '{obs}'"));
-                    }
-                }
-                if !data_hist.is_empty() && !graph.data_hists.contains_key(data_hist) {
-                    return Err(format!(
-                        "hist_func '{fname}': unknown data_hist '{data_hist}'"
-                    ));
-                }
-            }
-            RooFuncDef::CmsHistFunc { x, vmorphs, .. } => {
-                if !is_real_arg(graph, x) {
-                    return Err(format!("cms_hist_func '{fname}': unknown observable '{x}'"));
-                }
-                for m in vmorphs {
-                    if !is_real_arg(graph, m) {
-                        return Err(format!(
-                            "cms_hist_func '{fname}': unknown vmorph parameter '{m}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::CmsHistFuncWrapper { x, func, err, .. } => {
-                for (lbl, a) in [("x", x), ("func", func), ("err", err)] {
-                    if !is_real_arg(graph, a) {
-                        return Err(format!(
-                            "cms_hist_func_wrapper '{fname}': unknown {lbl} '{a}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::CmsHistErrorPropagator {
-                x,
-                funcs,
-                coeffs,
-                binpars,
-                ..
-            } => {
-                if !is_real_arg(graph, x) {
-                    return Err(format!(
-                        "cms_hist_error_propagator '{fname}': unknown observable '{x}'"
-                    ));
-                }
-                for f in funcs {
-                    if !is_real_arg(graph, f) {
-                        return Err(format!(
-                            "cms_hist_error_propagator '{fname}': unknown func '{f}'"
-                        ));
-                    }
-                }
-                for c in coeffs {
-                    if !is_real_arg(graph, c) {
-                        return Err(format!(
-                            "cms_hist_error_propagator '{fname}': unknown coeff '{c}'"
-                        ));
-                    }
-                }
-                for bp in binpars {
-                    if !is_real_arg(graph, bp) {
-                        return Err(format!(
-                            "cms_hist_error_propagator '{fname}': unknown binpar '{bp}'"
-                        ));
-                    }
-                }
-            }
-            RooFuncDef::CmsHistSum {
-                x,
-                bin_edges,
-                morphpars,
-                coeffpars,
-                binpars,
-                n_procs,
-                n_morphs,
-                process_fields,
-                vmorph_fields,
-                ..
-            } => {
-                if !is_real_arg(graph, x) {
-                    return Err(format!("cms_hist_sum '{fname}': unknown observable '{x}'"));
-                }
-                if !bin_edges.is_empty() {
-                    validate_strictly_increasing(
-                        bin_edges,
-                        format_args!("cms_hist_sum '{fname}'.bin_edges"),
-                    )?;
-                }
-                for mp in morphpars {
-                    if !is_real_arg(graph, mp) {
-                        return Err(format!("cms_hist_sum '{fname}': unknown morphpar '{mp}'"));
-                    }
-                }
-                for cp in coeffpars {
-                    if !is_real_arg(graph, cp) {
-                        return Err(format!("cms_hist_sum '{fname}': unknown coeffpar '{cp}'"));
-                    }
-                }
-                for bp in binpars {
-                    if !is_real_arg(graph, bp) {
-                        return Err(format!("cms_hist_sum '{fname}': unknown binpar '{bp}'"));
-                    }
-                }
-                if !process_fields.is_empty() && process_fields.len() != *n_procs {
-                    return Err(format!(
-                        "cms_hist_sum '{fname}': process_fields length {} != n_procs {}",
-                        process_fields.len(),
-                        n_procs
-                    ));
-                }
-                if !vmorph_fields.is_empty() && vmorph_fields.len() != n_procs * n_morphs {
-                    return Err(format!(
-                        "cms_hist_sum '{fname}': vmorph_fields length {} != n_procs * n_morphs ({})",
-                        vmorph_fields.len(),
-                        n_procs * n_morphs
-                    ));
-                }
-            }
-            RooFuncDef::CmsHistHorizontalMorph {
-                x,
-                bin_edges,
-                hmorph,
-                hpoints,
-                templates,
-                vmorphs,
-                ..
-            } => {
-                if !is_real_arg(graph, x) {
-                    return Err(format!(
-                        "cms_hist_horizontal_morph '{fname}': unknown observable '{x}'"
-                    ));
-                }
-                if !is_real_arg(graph, hmorph) {
-                    return Err(format!(
-                        "cms_hist_horizontal_morph '{fname}': unknown hmorph parameter '{hmorph}'"
-                    ));
-                }
-                for m in vmorphs {
-                    if !is_real_arg(graph, m) {
-                        return Err(format!(
-                            "cms_hist_horizontal_morph '{fname}': unknown vmorph parameter '{m}'"
-                        ));
-                    }
-                }
-                if !bin_edges.is_empty() {
-                    validate_strictly_increasing(
-                        bin_edges,
-                        format_args!("cms_hist_horizontal_morph '{fname}'.bin_edges"),
-                    )?;
-                }
-                if hpoints.len() < 2 {
-                    return Err(format!(
-                        "cms_hist_horizontal_morph '{fname}': requires >= 2 hpoints (got {})",
-                        hpoints.len()
-                    ));
-                }
-                validate_strictly_increasing(
-                    hpoints,
-                    format_args!("cms_hist_horizontal_morph '{fname}'.hpoints"),
-                )?;
-                if templates.len() != hpoints.len() {
-                    return Err(format!(
-                        "cms_hist_horizontal_morph '{fname}': templates length {} != hpoints length {}",
-                        templates.len(),
-                        hpoints.len()
-                    ));
-                }
-            }
-            RooFuncDef::Unsupported { .. } => {}
+        let node = match fdef {
+            RooFuncDef::Const(_)
+            | RooFuncDef::Product(_)
+            | RooFuncDef::Addition(_)
+            | RooFuncDef::RecursiveFraction(_) => "function",
+            RooFuncDef::LinearVar { .. } => "linear function",
+            _ => FuncKind::of_def(fdef).spec().toml_kind,
+        };
+        if let Some(arg) = func_args(fdef).iter().find(|arg| !is_known(graph, arg)) {
+            return Err(format!("{node} '{fname}': {} '{}'", arg.label, arg.name));
         }
+        validate_function_values(node, fname, fdef, graph)?;
     }
     for (fname, form) in &graph.formulas {
         for dep in &form.dependents {
@@ -394,157 +137,219 @@ fn validate_functions_and_formulas(graph: &RooWorkspaceGraph) -> Result<(), Stri
     Ok(())
 }
 
+/// Everything but the references to variables and functions; `node` is how error texts name the kind.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn validate_function_values(
+    node: &str,
+    fname: &str,
+    fdef: &RooFuncDef,
+    graph: &RooWorkspaceGraph,
+) -> Result<(), String> {
+    match fdef {
+        RooFuncDef::Const(v) => {
+            if !v.is_finite() {
+                return Err(format!("{node} '{fname}': non-finite Const({v})"));
+            }
+        }
+        RooFuncDef::Formula { expression, .. } => {
+            if expression.trim().is_empty() {
+                return Err(format!("{node} '{fname}': empty expression"));
+            }
+        }
+        RooFuncDef::ProcessNormalization {
+            nominal,
+            sym_log_kappas,
+            asym_log_kappas,
+            ..
+        } => {
+            if !nominal.is_finite() {
+                return Err(format!("{node} '{fname}': non-finite nominal"));
+            }
+            if sym_log_kappas.iter().any(|(_, lk)| !lk.is_finite()) {
+                return Err(format!("{node} '{fname}': non-finite log_kappa"));
+            }
+            if asym_log_kappas
+                .iter()
+                .any(|(_, lo, hi)| !lo.is_finite() || !hi.is_finite())
+            {
+                return Err(format!("{node} '{fname}': non-finite asym log_kappa"));
+            }
+        }
+        RooFuncDef::Spline1D { xs, ys, .. } => {
+            if xs.len() != ys.len() || xs.len() < 2 {
+                return Err(format!(
+                    "{node} '{fname}': need matching knot arrays with >= 2 points (got {} and {})",
+                    xs.len(),
+                    ys.len()
+                ));
+            }
+            if xs.iter().chain(ys).any(|v| !v.is_finite()) {
+                return Err(format!("{node} '{fname}': non-finite knot value"));
+            }
+        }
+        RooFuncDef::HistFunc { data_hist, .. } => {
+            if !data_hist.is_empty() && !graph.data_hists.contains_key(data_hist) {
+                return Err(format!("{node} '{fname}': unknown data_hist '{data_hist}'"));
+            }
+        }
+        RooFuncDef::CmsHistSum {
+            bin_edges,
+            n_procs,
+            n_morphs,
+            process_fields,
+            vmorph_fields,
+            ..
+        } => {
+            validate_optional_edges(bin_edges, format_args!("{node} '{fname}'.bin_edges"))?;
+            if !process_fields.is_empty() && process_fields.len() != *n_procs {
+                return Err(format!(
+                    "{node} '{fname}': process_fields length {} != n_procs {}",
+                    process_fields.len(),
+                    n_procs
+                ));
+            }
+            if !vmorph_fields.is_empty() && vmorph_fields.len() != n_procs * n_morphs {
+                return Err(format!(
+                    "{node} '{fname}': vmorph_fields length {} != n_procs * n_morphs ({})",
+                    vmorph_fields.len(),
+                    n_procs * n_morphs
+                ));
+            }
+        }
+        RooFuncDef::CmsHistHorizontalMorph {
+            bin_edges,
+            hpoints,
+            templates,
+            ..
+        } => {
+            validate_optional_edges(bin_edges, format_args!("{node} '{fname}'.bin_edges"))?;
+            if hpoints.len() < 2 {
+                return Err(format!(
+                    "{node} '{fname}': requires >= 2 hpoints (got {})",
+                    hpoints.len()
+                ));
+            }
+            validate_strictly_increasing(hpoints, format_args!("{node} '{fname}'.hpoints"))?;
+            if templates.len() != hpoints.len() {
+                return Err(format!(
+                    "{node} '{fname}': templates length {} != hpoints length {}",
+                    templates.len(),
+                    hpoints.len()
+                ));
+            }
+        }
+        RooFuncDef::Product(_)
+        | RooFuncDef::Addition(_)
+        | RooFuncDef::RecursiveFraction(_)
+        | RooFuncDef::LinearVar { .. }
+        | RooFuncDef::AsymPow { .. }
+        | RooFuncDef::CmsHistFunc { .. }
+        | RooFuncDef::CmsHistFuncWrapper { .. }
+        | RooFuncDef::CmsHistErrorPropagator { .. }
+        | RooFuncDef::Unsupported { .. } => {}
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 3. PDFs (`#[deny(clippy::wildcard_enum_match_arm)]`)
 // =============================================================================
 
 fn validate_pdfs(graph: &RooWorkspaceGraph) -> Result<(), String> {
     for (pname, pdef) in &graph.pdfs {
-        validate_single_pdf(pname, pdef, graph)?;
+        validate_pdf_args(pname, pdef, graph)?;
+        validate_pdf_values(pname, pdef, graph)?;
     }
     Ok(())
 }
 
-#[deny(clippy::wildcard_enum_match_arm)]
-fn validate_single_pdf(
+fn validate_pdf_args(
     pname: &str,
     pdef: &RooPdfDef,
     graph: &RooWorkspaceGraph,
 ) -> Result<(), String> {
-    let check_real = |field: &str, target: &str| -> Result<(), String> {
-        if !is_real_arg(graph, target) {
-            return Err(format!(
-                "pdf '{pname}': field '{field}' references unknown variable/function '{target}'"
-            ));
+    // Templates given in the node itself are used instead of the PDFs in `funcs`.
+    let has_inline_templates = matches!(
+        pdef,
+        RooPdfDef::FastVerticalInterpHistPdf { inline_nominal, .. }
+        | RooPdfDef::FastVerticalInterpHistPdf2D { inline_nominal, .. }
+            if !inline_nominal.is_empty()
+    );
+    for arg in pdf_args(pdef) {
+        let is_unused = has_inline_templates && arg.kind == ArgKind::Pdf;
+        if is_unused || is_known(graph, &arg) {
+            continue;
         }
-        Ok(())
-    };
-    let check_pdf = |field: &str, target: &str| -> Result<(), String> {
-        if !graph.pdfs.contains_key(target) {
-            return Err(format!(
-                "pdf '{pname}': field '{field}' references unknown pdf '{target}'"
-            ));
-        }
-        Ok(())
-    };
-
-    match pdef {
-        RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("sigma", sigma)?;
-        }
-        RooPdfDef::CrystalBall {
-            x,
-            mean,
-            sigma,
-            alpha,
-            n,
-        } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("sigma", sigma)?;
-            check_real("alpha", alpha)?;
-            check_real("n", n)?;
-        }
-        RooPdfDef::DoubleCrystalBall {
-            x,
-            mean,
-            sigma,
-            sigma_r,
-            alpha_l,
-            n_l,
-            alpha_r,
-            n_r,
-        } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("sigma", sigma)?;
-            if let Some(sr) = sigma_r {
-                check_real("sigma_r", sr)?;
+        let NodeArg { label, name, kind } = arg;
+        return Err(match kind {
+            ArgKind::Real => format!(
+                "pdf '{pname}': field '{label}' references unknown variable/function '{name}'"
+            ),
+            ArgKind::Pdf => {
+                format!("pdf '{pname}': field '{label}' references unknown pdf '{name}'")
             }
-            check_real("alpha_l", alpha_l)?;
-            check_real("n_l", n_l)?;
-            check_real("alpha_r", alpha_r)?;
-            check_real("n_r", n_r)?;
-        }
-        RooPdfDef::Voigtian {
-            x,
-            mean,
-            width,
-            sigma,
-        } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("width", width)?;
-            check_real("sigma", sigma)?;
-        }
-        RooPdfDef::BreitWigner { x, mean, width } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("width", width)?;
-        }
-        RooPdfDef::Argus { x, m0, c, p } => {
-            check_real("x", x)?;
-            check_real("m0", m0)?;
-            check_real("c", c)?;
-            check_real("p", p)?;
-        }
-        RooPdfDef::Exponential { x, lambda, .. } => {
-            check_real("x", x)?;
-            check_real("lambda", lambda)?;
-        }
-        RooPdfDef::SumExp { x, terms } => {
-            check_real("x", x)?;
+            ArgKind::RealOrCategory if matches!(pdef, RooPdfDef::HistPdf { .. }) => {
+                format!("hist pdf '{pname}': references unknown observable '{name}'")
+            }
+            ArgKind::RealOrCategory => {
+                format!("generic pdf '{pname}': references unknown dependent '{name}'")
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Vertical morphing takes the nominal template and an up/down pair per coefficient.
+fn check_template_count(
+    node: &str,
+    pname: &str,
+    funcs: &[String],
+    coefs: &[String],
+) -> Result<(), String> {
+    let expected = 2 * coefs.len() + 1;
+    if funcs.len() != expected {
+        return Err(format!(
+            "{node} '{pname}': funcs length ({}) != 1 + 2 * coefs ({expected})",
+            funcs.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Everything but the references checked by [`validate_pdf_args`].
+#[deny(clippy::wildcard_enum_match_arm)]
+fn validate_pdf_values(
+    pname: &str,
+    pdef: &RooPdfDef,
+    graph: &RooWorkspaceGraph,
+) -> Result<(), String> {
+    match pdef {
+        RooPdfDef::SumExp { terms, .. } => {
             if terms.is_empty() {
                 return Err(format!("sum_exp pdf '{pname}': empty terms"));
             }
-            for (c, l) in terms {
-                check_real("terms.coeff", c)?;
-                check_real("terms.lambda", l)?;
-            }
         }
-        RooPdfDef::PowerLaw { x, exponent } => {
-            check_real("x", x)?;
-            check_real("exponent", exponent)?;
-        }
-        RooPdfDef::Laurent { x, terms } => {
-            check_real("x", x)?;
+        RooPdfDef::Laurent { terms, .. } => {
             if terms.is_empty() {
                 return Err(format!("laurent pdf '{pname}': empty terms"));
             }
-            for (c, p) in terms {
-                check_real("terms.coeff", c)?;
-                if !p.is_finite() {
-                    return Err(format!("laurent pdf '{pname}': non-finite power {p}"));
-                }
+            if let Some((_, p)) = terms.iter().find(|(_, p)| !p.is_finite()) {
+                return Err(format!("laurent pdf '{pname}': non-finite power {p}"));
             }
         }
-        RooPdfDef::Dijet { x, sqrt_s, params } => {
-            check_real("x", x)?;
+        RooPdfDef::Dijet { sqrt_s, params, .. } => {
             if !sqrt_s.is_finite() || *sqrt_s <= 0.0 {
                 return Err(format!("dijet pdf '{pname}': invalid sqrt_s {sqrt_s}"));
             }
             if params.is_empty() {
                 return Err(format!("dijet pdf '{pname}': empty params"));
             }
-            for p in params {
-                check_real("params", p)?;
-            }
         }
         RooPdfDef::Bernstein {
-            x,
-            coeffs,
-            xmin,
-            xmax,
-            ..
+            coeffs, xmin, xmax, ..
         } => {
-            check_real("x", x)?;
             if coeffs.is_empty() {
                 return Err(format!("bernstein pdf '{pname}': empty coeffs"));
-            }
-            for c in coeffs {
-                check_real("coeffs", c)?;
             }
             if let (Some(lo), Some(hi)) = (xmin, xmax) {
                 if !lo.is_finite() || !hi.is_finite() || lo >= hi {
@@ -554,52 +359,19 @@ fn validate_single_pdf(
                 }
             }
         }
-        RooPdfDef::Chebychev { x, coeffs } | RooPdfDef::Polynomial { x, coeffs, .. } => {
-            check_real("x", x)?;
-            for c in coeffs {
-                check_real("coeffs", c)?;
-            }
-        }
-        RooPdfDef::GenericPdf {
-            formula,
-            dependents,
-        } => {
+        RooPdfDef::GenericPdf { formula, .. } => {
             if formula.trim().is_empty() {
                 return Err(format!("generic pdf '{pname}': empty formula"));
             }
-            for dep in dependents {
-                if !is_any_arg(graph, dep) {
-                    return Err(format!(
-                        "generic pdf '{pname}': references unknown dependent '{dep}'"
-                    ));
-                }
-            }
         }
-        RooPdfDef::HistPdf {
-            observables,
-            data_hist,
-            ..
-        } => {
-            for o in observables {
-                if !is_any_arg(graph, o) {
-                    return Err(format!(
-                        "hist pdf '{pname}': references unknown observable '{o}'"
-                    ));
-                }
-            }
+        RooPdfDef::HistPdf { data_hist, .. } => {
             if !graph.data_hists.contains_key(data_hist) {
                 return Err(format!(
                     "hist pdf '{pname}': references unknown data_hist '{data_hist}'"
                 ));
             }
         }
-        RooPdfDef::ParametricShapeBinPdf {
-            pdf,
-            observable,
-            bin_edges,
-        } => {
-            check_pdf("pdf", pdf)?;
-            check_real("observable", observable)?;
+        RooPdfDef::ParametricShapeBinPdf { bin_edges, .. } => {
             validate_strictly_increasing(
                 bin_edges,
                 format_args!("parametric_shape_bin pdf '{pname}'.bin_edges"),
@@ -613,12 +385,6 @@ fn validate_single_pdf(
         } => {
             if pdfs.is_empty() {
                 return Err(format!("add pdf '{pname}': empty pdf list"));
-            }
-            for p in pdfs {
-                check_pdf("pdfs", p)?;
-            }
-            for c in coeffs {
-                check_real("coeffs", c)?;
             }
             if *extended {
                 if !coeffs.is_empty() && coeffs.len() != pdfs.len() {
@@ -639,29 +405,20 @@ fn validate_single_pdf(
                 ));
             }
         }
-        RooPdfDef::ExtendPdf { pdf, norm, .. } => {
-            check_pdf("pdf", pdf)?;
-            check_real("norm", norm)?;
-        }
         RooPdfDef::ProdPdf {
             pdfs,
             conditional_obs,
         } => {
-            for p in pdfs {
-                check_pdf("pdfs", p)?;
-            }
             for (p, obs) in conditional_obs {
-                if !pdfs.iter().any(|x| x == p) {
+                if !pdfs.contains(p) {
                     return Err(format!(
                         "prod pdf '{pname}': conditional_obs references factor '{p}' not in pdfs"
                     ));
                 }
-                for o in obs {
-                    if !is_any_arg(graph, o) {
-                        return Err(format!(
-                            "prod pdf '{pname}': conditional_obs({p}) references unknown observable '{o}'"
-                        ));
-                    }
+                if let Some(o) = obs.iter().find(|o| !is_any_arg(graph, o)) {
+                    return Err(format!(
+                        "prod pdf '{pname}': conditional_obs({p}) references unknown observable '{o}'"
+                    ));
                 }
             }
         }
@@ -681,7 +438,11 @@ fn validate_single_pdf(
                         "simultaneous pdf '{pname}': duplicate channel '{ch}'"
                     ));
                 }
-                check_pdf(&format!("channels.{ch}"), p)?;
+                if !graph.pdfs.contains_key(p) {
+                    return Err(format!(
+                        "pdf '{pname}': field 'channels.{ch}' references unknown pdf '{p}'"
+                    ));
+                }
             }
         }
         RooPdfDef::MultiPdf {
@@ -708,88 +469,30 @@ fn validate_single_pdf(
                     pdfs.len()
                 ));
             }
-            for p in pdfs {
-                check_pdf("pdfs", p)?;
-            }
-        }
-        RooPdfDef::BifurGauss {
-            x,
-            mean,
-            sigma_l,
-            sigma_r,
-        } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-            check_real("sigma_l", sigma_l)?;
-            check_real("sigma_r", sigma_r)?;
         }
         RooPdfDef::Uniform { observables } => {
             if observables.is_empty() {
                 return Err(format!("uniform pdf '{pname}': empty observables list"));
             }
-            for obs in observables {
-                check_real("observables", obs)?;
-            }
         }
-        RooPdfDef::Gamma { x, gamma, beta, mu } => {
-            check_real("x", x)?;
-            check_real("gamma", gamma)?;
-            check_real("beta", beta)?;
-            check_real("mu", mu)?;
+        RooPdfDef::ParametricHist { bin_edges, .. } => {
+            validate_optional_edges(
+                bin_edges,
+                format_args!("parametric_hist '{pname}'.bin_edges"),
+            )?;
         }
-        RooPdfDef::Poisson { x, mean, .. } => {
-            check_real("x", x)?;
-            check_real("mean", mean)?;
-        }
-        RooPdfDef::ParametricHist {
-            x,
-            pars,
-            bin_edges,
-            morph_coeffs,
-            ..
-        } => {
-            check_real("x", x)?;
-            for p in pars {
-                check_real("pars", p)?;
-            }
-            for m in morph_coeffs {
-                check_real("morph_coeffs", m)?;
-            }
-            if !bin_edges.is_empty() {
-                validate_strictly_increasing(
-                    bin_edges,
-                    format_args!("parametric_hist '{pname}'.bin_edges"),
-                )?;
-            }
-        }
-        RooPdfDef::RealSumPdf { funcs, coeffs, .. } => {
+        RooPdfDef::RealSumPdf { funcs, .. } => {
             if funcs.is_empty() {
                 return Err(format!("real_sum pdf '{pname}': empty funcs list"));
             }
-            for f in funcs {
-                check_real("funcs", f)?;
-            }
-            for c in coeffs {
-                check_real("coeffs", c)?;
-            }
         }
         RooPdfDef::FftConv {
-            x,
-            pdf1,
-            pdf2,
             buffer_fraction,
             n_bins,
             shift1,
             shift2,
-            cache_obs,
             ..
         } => {
-            check_real("x", x)?;
-            check_pdf("pdf1", pdf1)?;
-            check_pdf("pdf2", pdf2)?;
-            for co in cache_obs {
-                check_real("cache_obs", co)?;
-            }
             if !buffer_fraction.is_finite()
                 || *buffer_fraction < 0.0
                 || *buffer_fraction > crate::pdfs::MAX_BUFFER_FRACTION
@@ -808,8 +511,6 @@ fn validate_single_pdf(
             }
         }
         RooPdfDef::FastVerticalInterpHistPdf2D {
-            x,
-            y,
             coefs,
             funcs,
             smooth_region,
@@ -818,130 +519,24 @@ fn validate_single_pdf(
             inline_nominal,
             ..
         } => {
-            check_real("x", x)?;
-            check_real("y", y)?;
-            for c in coefs {
-                check_real("coefs", c)?;
-            }
+            let node = "fast_vertical_interp_hist_2d";
             if !smooth_region.is_finite() {
-                return Err(format!(
-                    "fast_vertical_interp_hist_2d '{pname}': non-finite smooth_region"
-                ));
+                return Err(format!("{node} '{pname}': non-finite smooth_region"));
             }
-            if !inline_nominal.is_empty() {
+            if inline_nominal.is_empty() {
+                check_template_count(node, pname, funcs, coefs)?;
+            } else {
                 validate_strictly_increasing(
                     inline_x_edges,
-                    format_args!("fast_vertical_interp_hist_2d '{pname}'.x_edges"),
+                    format_args!("{node} '{pname}'.x_edges"),
                 )?;
                 validate_strictly_increasing(
                     inline_y_edges,
-                    format_args!("fast_vertical_interp_hist_2d '{pname}'.y_edges"),
+                    format_args!("{node} '{pname}'.y_edges"),
                 )?;
-            } else {
-                if funcs.len() != 2 * coefs.len() + 1 {
-                    return Err(format!(
-                        "fast_vertical_interp_hist_2d '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
-                        funcs.len(),
-                        2 * coefs.len() + 1
-                    ));
-                }
-                for f in funcs {
-                    check_pdf("funcs", f)?;
-                }
-            }
-        }
-        RooPdfDef::ModZ {
-            x,
-            a,
-            b,
-            c,
-            m,
-            w,
-            bern_coeffs,
-            ..
-        } => {
-            check_real("x", x)?;
-            check_real("a", a)?;
-            if let Some(bv) = b {
-                check_real("b", bv)?;
-            }
-            if let Some(cv) = c {
-                check_real("c", cv)?;
-            }
-            if let Some(mv) = m {
-                check_real("m", mv)?;
-            }
-            if let Some(wv) = w {
-                check_real("w", wv)?;
-            }
-            for bc in bern_coeffs {
-                check_real("bern_coeffs", bc)?;
-            }
-        }
-        RooPdfDef::SumTwoExp {
-            x, a1, a2, f, m, ..
-        } => {
-            check_real("x", x)?;
-            check_real("a1", a1)?;
-            check_real("a2", a2)?;
-            check_real("f", f)?;
-            if let Some(mv) = m {
-                check_real("m", mv)?;
-            }
-        }
-        RooPdfDef::Lognormal { x, m0, k, .. } => {
-            check_real("x", x)?;
-            check_real("m0", m0)?;
-            check_real("k", k)?;
-        }
-        RooPdfDef::Novosibirsk {
-            x,
-            peak,
-            width,
-            tail,
-        } => {
-            check_real("x", x)?;
-            check_real("peak", peak)?;
-            check_real("width", width)?;
-            check_real("tail", tail)?;
-        }
-        RooPdfDef::Johnson {
-            x,
-            mu,
-            lambda,
-            gamma,
-            delta,
-            mass_threshold,
-        } => {
-            check_real("x", x)?;
-            check_real("mu", mu)?;
-            check_real("lambda", lambda)?;
-            check_real("gamma", gamma)?;
-            check_real("delta", delta)?;
-            if let Some(thr) = mass_threshold {
-                if !thr.is_finite() {
-                    return Err(format!(
-                        "johnson pdf '{pname}': non-finite mass_threshold {thr}"
-                    ));
-                }
-            }
-        }
-        RooPdfDef::ExpPdf { x, a1, m, .. } => {
-            check_real("x", x)?;
-            check_real("a1", a1)?;
-            if let Some(mv) = m {
-                check_real("m", mv)?;
-            }
-        }
-        RooPdfDef::PowerLawPdf { x, exponent, m, .. } => {
-            check_real("x", x)?;
-            check_real("exponent", exponent)?;
-            if let Some(mv) = m {
-                check_real("m", mv)?;
             }
         }
         RooPdfDef::FastVerticalInterpHistPdf {
-            x,
             coefs,
             funcs,
             smooth_region,
@@ -949,37 +544,20 @@ fn validate_single_pdf(
             inline_nominal,
             ..
         } => {
-            check_real("x", x)?;
-            for c in coefs {
-                check_real("coefs", c)?;
-            }
+            let node = "fast_vertical_interp_hist";
             if !smooth_region.is_finite() {
-                return Err(format!(
-                    "fast_vertical_interp_hist '{pname}': non-finite smooth_region"
-                ));
+                return Err(format!("{node} '{pname}': non-finite smooth_region"));
             }
-            if !inline_nominal.is_empty() {
-                validate_strictly_increasing(
-                    inline_edges,
-                    format_args!("fast_vertical_interp_hist '{pname}'.edges"),
-                )?;
+            if inline_nominal.is_empty() {
+                check_template_count(node, pname, funcs, coefs)?;
+            } else {
+                validate_strictly_increasing(inline_edges, format_args!("{node} '{pname}'.edges"))?;
                 if inline_nominal.len() + 1 != inline_edges.len() {
                     return Err(format!(
-                        "fast_vertical_interp_hist '{pname}': nominal length {} != n_bins {}",
+                        "{node} '{pname}': nominal length {} != n_bins {}",
                         inline_nominal.len(),
                         inline_edges.len().saturating_sub(1)
                     ));
-                }
-            } else {
-                if funcs.len() != 2 * coefs.len() + 1 {
-                    return Err(format!(
-                        "fast_vertical_interp_hist '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
-                        funcs.len(),
-                        2 * coefs.len() + 1
-                    ));
-                }
-                for f in funcs {
-                    check_pdf("funcs", f)?;
                 }
             }
         }
@@ -991,25 +569,20 @@ fn validate_single_pdf(
             integral_floor,
             ..
         } => {
-            for c in coefs {
-                check_real("coefs", c)?;
-            }
-            if funcs.len() != 2 * coefs.len() + 1 {
-                return Err(format!(
-                    "vertical_interp '{pname}': funcs length ({}) != 1 + 2 * coefs ({})",
-                    funcs.len(),
-                    2 * coefs.len() + 1
-                ));
-            }
-            for f in funcs {
-                check_pdf("funcs", f)?;
-            }
+            check_template_count("vertical_interp", pname, funcs, coefs)?;
             if !quadratic_region.is_finite()
                 || !pdf_floor.is_finite()
                 || !integral_floor.is_finite()
             {
                 return Err(format!(
                     "vertical_interp '{pname}': non-finite quadratic_region/floor"
+                ));
+            }
+        }
+        RooPdfDef::Johnson { mass_threshold, .. } => {
+            if let Some(thr) = mass_threshold.filter(|thr| !thr.is_finite()) {
+                return Err(format!(
+                    "johnson pdf '{pname}': non-finite mass_threshold {thr}"
                 ));
             }
         }
@@ -1029,36 +602,45 @@ fn validate_single_pdf(
                     mu.len()
                 ));
             }
-            for xi in x {
-                check_real("x", xi)?;
-            }
-            for mi in mu {
-                check_real("mu", mi)?;
-            }
-            let d2 = x.len() * x.len();
             if cov.is_empty() && precision.is_empty() {
                 return Err(format!(
                     "multivar_gaussian '{pname}': requires non-empty 'cov' or 'precision' matrix"
                 ));
             }
-            if !cov.is_empty() && (cov.len() != d2 || cov.iter().any(|v| !v.is_finite())) {
-                return Err(format!(
-                    "multivar_gaussian '{pname}': cov must have {} finite entries (got {})",
-                    d2,
-                    cov.len()
-                ));
-            }
-            if !precision.is_empty()
-                && (precision.len() != d2 || precision.iter().any(|v| !v.is_finite()))
-            {
-                return Err(format!(
-                    "multivar_gaussian '{pname}': precision must have {} finite entries (got {})",
-                    d2,
-                    precision.len()
-                ));
+            let d2 = x.len() * x.len();
+            for (label, matrix) in [("cov", cov), ("precision", precision)] {
+                if !matrix.is_empty()
+                    && (matrix.len() != d2 || matrix.iter().any(|v| !v.is_finite()))
+                {
+                    return Err(format!(
+                        "multivar_gaussian '{pname}': {label} must have {d2} finite entries (got {})",
+                        matrix.len()
+                    ));
+                }
             }
         }
-        RooPdfDef::Unsupported { .. } => {}
+        RooPdfDef::Gaussian { .. }
+        | RooPdfDef::Landau { .. }
+        | RooPdfDef::CrystalBall { .. }
+        | RooPdfDef::DoubleCrystalBall { .. }
+        | RooPdfDef::Voigtian { .. }
+        | RooPdfDef::BreitWigner { .. }
+        | RooPdfDef::Argus { .. }
+        | RooPdfDef::Exponential { .. }
+        | RooPdfDef::PowerLaw { .. }
+        | RooPdfDef::Chebychev { .. }
+        | RooPdfDef::Polynomial { .. }
+        | RooPdfDef::ExtendPdf { .. }
+        | RooPdfDef::BifurGauss { .. }
+        | RooPdfDef::Gamma { .. }
+        | RooPdfDef::Poisson { .. }
+        | RooPdfDef::ModZ { .. }
+        | RooPdfDef::SumTwoExp { .. }
+        | RooPdfDef::Lognormal { .. }
+        | RooPdfDef::Novosibirsk { .. }
+        | RooPdfDef::ExpPdf { .. }
+        | RooPdfDef::PowerLawPdf { .. }
+        | RooPdfDef::Unsupported { .. } => {}
     }
     Ok(())
 }
@@ -1188,34 +770,15 @@ fn validate_model_configs_and_discrete(graph: &RooWorkspaceGraph) -> Result<(), 
                 ));
             }
         }
-        for obs in &mc.observables {
-            if !is_any_arg(graph, obs) {
+        for (role, names) in [
+            ("observable", &mc.observables),
+            ("POI", &mc.pois),
+            ("nuisance", &mc.nuisances),
+            ("global observable", &mc.global_observables),
+        ] {
+            if let Some(name) = names.iter().find(|name| !is_any_arg(graph, name)) {
                 return Err(format!(
-                    "ModelConfig '{}': references unknown observable '{obs}'",
-                    mc.name
-                ));
-            }
-        }
-        for poi in &mc.pois {
-            if !is_any_arg(graph, poi) {
-                return Err(format!(
-                    "ModelConfig '{}': references unknown POI '{poi}'",
-                    mc.name
-                ));
-            }
-        }
-        for nuis in &mc.nuisances {
-            if !is_any_arg(graph, nuis) {
-                return Err(format!(
-                    "ModelConfig '{}': references unknown nuisance '{nuis}'",
-                    mc.name
-                ));
-            }
-        }
-        for gobs in &mc.global_observables {
-            if !is_any_arg(graph, gobs) {
-                return Err(format!(
-                    "ModelConfig '{}': references unknown global observable '{gobs}'",
+                    "ModelConfig '{}': references unknown {role} '{name}'",
                     mc.name
                 ));
             }

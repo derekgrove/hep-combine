@@ -959,61 +959,6 @@ impl PdfKind {
     }
 }
 
-/// Exhaustive child-node extractor for PDF DAG traversal and acyclicity validation.
-///
-/// Uses `#[deny(clippy::wildcard_enum_match_arm)]` so new composite `RooPdfDef` variants cannot be
-/// silently skipped by reachability or cycle detection.
-#[deny(clippy::wildcard_enum_match_arm)]
-pub(crate) fn pdf_children(pdef: &RooPdfDef) -> Vec<&str> {
-    match pdef {
-        RooPdfDef::AddPdf { pdfs, .. }
-        | RooPdfDef::ProdPdf { pdfs, .. }
-        | RooPdfDef::MultiPdf { pdfs, .. } => pdfs.iter().map(String::as_str).collect(),
-        RooPdfDef::ExtendPdf { pdf, .. } | RooPdfDef::ParametricShapeBinPdf { pdf, .. } => {
-            vec![pdf.as_str()]
-        }
-        RooPdfDef::Simultaneous { channel_pdfs, .. } => {
-            channel_pdfs.iter().map(|(_, p)| p.as_str()).collect()
-        }
-        RooPdfDef::RealSumPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
-        RooPdfDef::FftConv { pdf1, pdf2, .. } => vec![pdf1.as_str(), pdf2.as_str()],
-        RooPdfDef::FastVerticalInterpHistPdf2D { funcs, .. }
-        | RooPdfDef::FastVerticalInterpHistPdf { funcs, .. }
-        | RooPdfDef::VerticalInterpPdf { funcs, .. } => funcs.iter().map(String::as_str).collect(),
-        RooPdfDef::Gaussian { .. }
-        | RooPdfDef::CrystalBall { .. }
-        | RooPdfDef::DoubleCrystalBall { .. }
-        | RooPdfDef::Voigtian { .. }
-        | RooPdfDef::BreitWigner { .. }
-        | RooPdfDef::Landau { .. }
-        | RooPdfDef::Argus { .. }
-        | RooPdfDef::Exponential { .. }
-        | RooPdfDef::SumExp { .. }
-        | RooPdfDef::PowerLaw { .. }
-        | RooPdfDef::Laurent { .. }
-        | RooPdfDef::Dijet { .. }
-        | RooPdfDef::Bernstein { .. }
-        | RooPdfDef::Chebychev { .. }
-        | RooPdfDef::Polynomial { .. }
-        | RooPdfDef::GenericPdf { .. }
-        | RooPdfDef::HistPdf { .. }
-        | RooPdfDef::BifurGauss { .. }
-        | RooPdfDef::Uniform { .. }
-        | RooPdfDef::Gamma { .. }
-        | RooPdfDef::Poisson { .. }
-        | RooPdfDef::ParametricHist { .. }
-        | RooPdfDef::ModZ { .. }
-        | RooPdfDef::SumTwoExp { .. }
-        | RooPdfDef::Lognormal { .. }
-        | RooPdfDef::Novosibirsk { .. }
-        | RooPdfDef::Johnson { .. }
-        | RooPdfDef::ExpPdf { .. }
-        | RooPdfDef::PowerLawPdf { .. }
-        | RooPdfDef::MultiVarGaussian { .. }
-        | RooPdfDef::Unsupported { .. } => Vec::new(),
-    }
-}
-
 // =============================================================================
 // Function Kind & Canonical Schema Table (`RooFuncDef`)
 // =============================================================================
