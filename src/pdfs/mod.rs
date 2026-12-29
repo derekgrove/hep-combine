@@ -19,6 +19,7 @@
 pub mod analytic;
 pub mod combinators;
 pub mod fft_conv;
+mod params;
 pub mod special;
 
 pub use analytic::{
@@ -48,6 +49,7 @@ use crate::morph::{
 use analytic::domain_1d;
 use combinators::ProdFactorGroup;
 use fft_conv::CachedFftEntry;
+use params::{match_analytic_leaf, ParamFields, PdfInput};
 use special::exp_integral_and_deriv;
 
 /// Differentiable 1D interpolation curve backing [`ParamRef::Spline1D`] (`RooSpline1D`).
@@ -1508,46 +1510,33 @@ pub enum Pdf {
     VerticalInterp(VerticalInterpPdf),
 }
 
+/// [`Pdf::any_input`] for a PDF with one observable and no child PDFs.
+fn leaf_any_input<'a, P: ParamFields>(
+    obs_idx: usize,
+    leaf: &'a P,
+    stop: &mut impl FnMut(PdfInput<'a>) -> bool,
+) -> bool {
+    stop(PdfInput::Obs(obs_idx)) || leaf.any_param(&mut |r| stop(PdfInput::Param(r)))
+}
+
 impl Pdf {
     /// Evaluate the unnormalized PDF $g(x; \theta)$ and accumulate $\nabla_\theta g(x; \theta)$
     /// into `grad_out` (pass `&mut []` to skip gradient work).
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        match self {
-            Self::Gaussian(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::CrystalBall(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::DoubleCrystalBall(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Voigtian(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::BreitWigner(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Landau(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Argus(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Exponential(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::SumExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::PowerLaw(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Bernstein(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Chebychev(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Laurent(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Dijet(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::BifurGauss(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Uniform(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Gamma(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Poisson(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Generic(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Hist(p) => p.eval_unnorm(x),
-            Self::Add(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Prod(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::ParametricShapeBin(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::ParametricHist(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::FftConv(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::FastVerticalInterpHist2D(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::ModZ(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::SumTwoExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Lognormal(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Novosibirsk(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::Johnson(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::ExpPdf(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::PowerLawPdf(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-            Self::VerticalInterp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
-        }
+        match_analytic_leaf!(self, p => p.eval_unnorm_and_grad(x, params, grad_out), {
+            Pdf::Uniform(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::Generic(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::Hist(p) => p.eval_unnorm(x),
+            Pdf::Add(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::Prod(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::ParametricShapeBin(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::ParametricHist(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::FftConv(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::FastVerticalInterpHist2D(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::ModZ(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::SumTwoExp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::VerticalInterp(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+        })
     }
 
     /// Evaluate the unnormalized PDF $g(x; \theta)$ without computing gradients.
@@ -1565,44 +1554,22 @@ impl Pdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        match self {
-            Self::Gaussian(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::CrystalBall(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::DoubleCrystalBall(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Voigtian(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::BreitWigner(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Landau(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Argus(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Exponential(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::SumExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::PowerLaw(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Bernstein(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Chebychev(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Laurent(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Dijet(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::BifurGauss(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Uniform(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Gamma(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Poisson(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Generic(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Hist(p) => p.integral(domain),
-            Self::Add(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Prod(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::ParametricShapeBin(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::ParametricHist(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::FftConv(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::FastVerticalInterpHist2D(p) => {
+        match_analytic_leaf!(self, p => p.integral_and_grad_at(cond_x, domain, params, grad_out), {
+            Pdf::Uniform(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::Generic(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::Hist(p) => p.integral(domain),
+            Pdf::Add(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::Prod(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::ParametricShapeBin(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::ParametricHist(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::FftConv(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::FastVerticalInterpHist2D(p) => {
                 p.integral_and_grad_at(cond_x, domain, params, grad_out)
             }
-            Self::ModZ(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::SumTwoExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Lognormal(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Novosibirsk(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::Johnson(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::ExpPdf(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::PowerLawPdf(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-            Self::VerticalInterp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
-        }
+            Pdf::ModZ(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::SumTwoExp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::VerticalInterp(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+        })
     }
 
     /// Compute the normalization integral $Z(\theta) = \int_{\text{domain}} g(x; \theta)\,dx$ and
@@ -2207,54 +2174,44 @@ impl Pdf {
         }
     }
 
+    /// The single observable this PDF integrates over by itself, whatever it is conditioned on;
+    /// `None` for multi-dimensional, generic, and wrapping kinds.
+    pub(crate) fn own_obs(&self) -> Option<usize> {
+        match_analytic_leaf!(self, p => Some(p.obs_idx), {
+            Pdf::Hist(p) => Some(p.obs_idx),
+            Pdf::ParametricHist(p) => Some(p.obs_idx),
+            Pdf::FftConv(p) => Some(p.obs_idx),
+            Pdf::ModZ(p) => Some(p.obs_idx),
+            Pdf::SumTwoExp(p) => Some(p.obs_idx),
+            Pdf::VerticalInterp(p) => Some(p.obs_idx),
+            Pdf::Uniform(_)
+            | Pdf::Generic(_)
+            | Pdf::Add(_)
+            | Pdf::Prod(_)
+            | Pdf::ParametricShapeBin(_)
+            | Pdf::FastVerticalInterpHist2D(_) => None,
+        })
+    }
+
     /// Primary 1D observable index for leaf PDFs.
     fn primary_1d_obs(&self) -> Result<usize, String> {
+        if let Some(obs_idx) = self.own_obs() {
+            return Ok(obs_idx);
+        }
         match self {
-            Self::Gaussian(p) => Ok(p.obs_idx),
-            Self::CrystalBall(p) => Ok(p.obs_idx),
-            Self::DoubleCrystalBall(p) => Ok(p.obs_idx),
-            Self::Voigtian(p) => Ok(p.obs_idx),
-            Self::BreitWigner(p) => Ok(p.obs_idx),
-            Self::Landau(p) => Ok(p.obs_idx),
-            Self::Argus(p) => Ok(p.obs_idx),
-            Self::Exponential(p) => Ok(p.obs_idx),
-            Self::SumExp(p) => Ok(p.obs_idx),
-            Self::PowerLaw(p) => Ok(p.obs_idx),
-            Self::Bernstein(p) => Ok(p.obs_idx),
-            Self::Chebychev(p) => Ok(p.obs_idx),
-            Self::Laurent(p) => Ok(p.obs_idx),
-            Self::Dijet(p) => Ok(p.obs_idx),
-            Self::BifurGauss(p) => Ok(p.obs_idx),
             Self::Uniform(p) => p
                 .obs_indices
                 .first()
                 .copied()
                 .ok_or_else(|| "Uniform has no observable indices".to_string()),
-            Self::Gamma(p) => Ok(p.obs_idx),
-            Self::Poisson(p) => Ok(p.obs_idx),
-            Self::Hist(p) => Ok(p.obs_idx),
-            Self::ParametricHist(p) => Ok(p.obs_idx),
-            Self::FftConv(p) => Ok(p.obs_idx),
-            Self::ModZ(p) => Ok(p.obs_idx),
-            Self::SumTwoExp(p) => Ok(p.obs_idx),
-            Self::Lognormal(p) => Ok(p.obs_idx),
-            Self::Novosibirsk(p) => Ok(p.obs_idx),
-            Self::Johnson(p) => Ok(p.obs_idx),
-            Self::ExpPdf(p) => Ok(p.obs_idx),
-            Self::PowerLawPdf(p) => Ok(p.obs_idx),
-            Self::VerticalInterp(p) => Ok(p.obs_idx),
-            Self::FastVerticalInterpHist2D(_) => Err(
-                "FastVerticalInterpHist2DPdf is 2D and does not have a single primary observable"
-                    .into(),
-            ),
-            Self::Generic(p) => {
-                for b in &p.bindings {
-                    if let GenericArg::Obs(oi) = b {
-                        return Ok(*oi);
-                    }
-                }
-                Err("GenericPdf has no observable binding".into())
-            }
+            Self::Generic(p) => p
+                .bindings
+                .iter()
+                .find_map(|b| match b {
+                    GenericArg::Obs(oi) => Some(*oi),
+                    GenericArg::Param(_) => None,
+                })
+                .ok_or_else(|| "GenericPdf has no observable binding".to_string()),
             Self::ParametricShapeBin(p) => p.validate(),
             Self::Add(p) => p
                 .pdfs
@@ -2262,6 +2219,10 @@ impl Pdf {
                 .ok_or_else(|| "empty AddPdf".to_string())?
                 .primary_1d_obs(),
             Self::Prod(_) => Err("ProdPdf does not have a single primary observable".into()),
+            _ => Err(
+                "FastVerticalInterpHist2DPdf is 2D and does not have a single primary observable"
+                    .into(),
+            ),
         }
     }
 
@@ -2800,62 +2761,21 @@ impl Pdf {
     /// Whether this PDF's normalization integral $Z(\theta)$ is independent of per-event
     /// coordinates `x` and satisfies `eval_norm(x) == eval_unnorm(x) / integral(domain)`.
     pub fn has_constant_norm(&self, domain_len: usize) -> bool {
-        match self {
-            Self::Add(_) | Self::ParametricShapeBin(_) => false,
-            Self::Prod(p) => p
-                .factors
-                .iter()
-                .all(|f| f.conditional_obs.is_none() && f.pdf.has_constant_norm(domain_len)),
-            Self::Generic(p) => p.bindings.iter().all(|b| match b {
+        match_analytic_leaf!(self, p => !p.params_use_obs(), {
+            Pdf::ParametricHist(p) => !p.params_use_obs(),
+            Pdf::ModZ(p) => p.has_constant_norm(),
+            Pdf::Hist(_) | Pdf::Uniform(_) => true,
+            Pdf::Add(_) | Pdf::ParametricShapeBin(_) | Pdf::FftConv(_) | Pdf::SumTwoExp(_) => false,
+            Pdf::Generic(p) => p.bindings.iter().all(|b| match b {
                 GenericArg::Obs(oi) => *oi < domain_len,
                 GenericArg::Param(r) => !r.uses_obs(),
             }),
-            Self::Hist(_) | Self::Uniform(_) => true,
-            Self::ParametricHist(p) => p.bin_yields.iter().all(|r| !r.uses_obs()),
-            Self::Gaussian(p) => !p.mean.uses_obs() && !p.sigma.uses_obs(),
-            Self::BifurGauss(p) => {
-                !p.mean.uses_obs() && !p.sigma_l.uses_obs() && !p.sigma_r.uses_obs()
-            }
-            Self::Gamma(p) => !p.gamma.uses_obs() && !p.beta.uses_obs() && !p.mu.uses_obs(),
-            Self::Poisson(p) => !p.mean.uses_obs(),
-            Self::CrystalBall(p) => {
-                !p.mean.uses_obs() && !p.sigma.uses_obs() && !p.alpha.uses_obs() && !p.n.uses_obs()
-            }
-            Self::DoubleCrystalBall(p) => {
-                !p.mean.uses_obs()
-                    && !p.sigma.uses_obs()
-                    && !p.alpha_l.uses_obs()
-                    && !p.n_l.uses_obs()
-                    && !p.alpha_r.uses_obs()
-                    && !p.n_r.uses_obs()
-            }
-            Self::Voigtian(p) => !p.mean.uses_obs() && !p.width.uses_obs() && !p.sigma.uses_obs(),
-            Self::BreitWigner(p) => !p.mean.uses_obs() && !p.width.uses_obs(),
-            Self::Landau(p) => !p.mpv.uses_obs() && !p.sigma.uses_obs(),
-            Self::Argus(p) => !p.m0.uses_obs() && !p.c.uses_obs() && !p.p.uses_obs(),
-            Self::Exponential(p) => !p.lambda.uses_obs(),
-            Self::SumExp(p) => p.terms.iter().all(|(c, l)| !c.uses_obs() && !l.uses_obs()),
-            Self::PowerLaw(p) => !p.alpha.uses_obs(),
-            Self::Bernstein(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
-            Self::Chebychev(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
-            Self::Laurent(p) => p.coeffs.iter().all(|r| !r.uses_obs()),
-            Self::Dijet(p) => p.params.iter().all(|r| !r.uses_obs()),
-            Self::FftConv(_) | Self::SumTwoExp(_) => false,
-            Self::FastVerticalInterpHist2D(p) => {
-                !p.conditional && p.morph_params.iter().all(|r| !r.uses_obs())
-            }
-            Self::ModZ(p) => p.has_constant_norm(),
-            Self::Lognormal(p) => !p.m0.uses_obs() && !p.k.uses_obs(),
-            Self::Novosibirsk(p) => !p.peak.uses_obs() && !p.width.uses_obs() && !p.tail.uses_obs(),
-            Self::Johnson(p) => {
-                !p.mu.uses_obs()
-                    && !p.lambda.uses_obs()
-                    && !p.gamma.uses_obs()
-                    && !p.delta.uses_obs()
-            }
-            Self::ExpPdf(p) => !p.a1.uses_obs() && !p.offset.uses_obs(),
-            Self::PowerLawPdf(p) => !p.exponent.uses_obs() && !p.offset.uses_obs(),
-            Self::VerticalInterp(p) => {
+            Pdf::Prod(p) => p
+                .factors
+                .iter()
+                .all(|f| f.conditional_obs.is_none() && f.pdf.has_constant_norm(domain_len)),
+            Pdf::FastVerticalInterpHist2D(p) => !p.conditional && !p.morph_params.params_use_obs(),
+            Pdf::VerticalInterp(p) => {
                 p.nominal.has_constant_norm(domain_len)
                     && p.morphs.iter().all(|(th, up, dn)| {
                         !th.uses_obs()
@@ -2863,83 +2783,38 @@ impl Pdf {
                             && dn.has_constant_norm(domain_len)
                     })
             }
-        }
+        })
     }
 
     /// Whether `self.integral_and_grad_at(cond_x, domain, params, ..)` for a domain of length
     /// `domain_len` can depend on per-event conditioning coordinates in `cond_x`
     /// (zero heap allocations).
     pub(crate) fn integral_uses_cond_obs(&self, domain_len: usize) -> bool {
-        match self {
-            Self::Hist(_) | Self::Uniform(_) => false,
-            Self::Gaussian(p) => p.mean.uses_obs() || p.sigma.uses_obs(),
-            Self::CrystalBall(p) => {
-                p.mean.uses_obs() || p.sigma.uses_obs() || p.alpha.uses_obs() || p.n.uses_obs()
-            }
-            Self::DoubleCrystalBall(p) => {
-                p.mean.uses_obs()
-                    || p.sigma.uses_obs()
-                    || p.alpha_l.uses_obs()
-                    || p.n_l.uses_obs()
-                    || p.alpha_r.uses_obs()
-                    || p.n_r.uses_obs()
-            }
-            Self::Voigtian(p) => p.mean.uses_obs() || p.width.uses_obs() || p.sigma.uses_obs(),
-            Self::BreitWigner(p) => p.mean.uses_obs() || p.width.uses_obs(),
-            Self::Landau(p) => p.mpv.uses_obs() || p.sigma.uses_obs(),
-            Self::Argus(p) => p.m0.uses_obs() || p.c.uses_obs() || p.p.uses_obs(),
-            Self::Exponential(p) => p.lambda.uses_obs(),
-            Self::SumExp(p) => p.terms.iter().any(|(c, l)| c.uses_obs() || l.uses_obs()),
-            Self::PowerLaw(p) => p.alpha.uses_obs(),
-            Self::Bernstein(p) => p.coeffs.iter().any(ParamRef::uses_obs),
-            Self::Chebychev(p) => p.coeffs.iter().any(ParamRef::uses_obs),
-            Self::Laurent(p) => p.coeffs.iter().any(ParamRef::uses_obs),
-            Self::Dijet(p) => p.params.iter().any(ParamRef::uses_obs),
-            Self::BifurGauss(p) => {
-                p.mean.uses_obs() || p.sigma_l.uses_obs() || p.sigma_r.uses_obs()
-            }
-            Self::Gamma(p) => p.gamma.uses_obs() || p.beta.uses_obs() || p.mu.uses_obs(),
-            Self::Poisson(p) => p.mean.uses_obs(),
-            Self::Generic(p) => p.bindings.iter().any(|b| match b {
+        match_analytic_leaf!(self, p => p.params_use_obs(), {
+            Pdf::ParametricHist(p) => p.params_use_obs(),
+            Pdf::ModZ(p) => p.params_use_obs(),
+            Pdf::SumTwoExp(p) => p.params_use_obs(),
+            Pdf::Hist(_) | Pdf::Uniform(_) => false,
+            Pdf::Generic(p) => p.bindings.iter().any(|b| match b {
                 GenericArg::Obs(oi) => *oi >= domain_len,
                 GenericArg::Param(r) => r.uses_obs(),
             }),
-            Self::Add(p) => {
-                p.coeffs.iter().any(ParamRef::uses_obs)
+            Pdf::Add(p) => {
+                p.coeffs.params_use_obs()
                     || p.pdfs.iter().any(|c| c.integral_uses_cond_obs(domain_len))
             }
-            Self::Prod(p) => p
-                .factors
-                .iter()
-                .any(|f| f.conditional_obs.is_some() || f.pdf.integral_uses_cond_obs(domain_len)),
-            Self::ParametricShapeBin(p) => p.pdf.integral_uses_cond_obs(domain_len),
-            Self::ParametricHist(p) => p.bin_yields.iter().any(ParamRef::uses_obs),
-            Self::FftConv(p) => {
+            Pdf::Prod(p) => p.factors.iter().any(|f| {
+                f.conditional_obs.is_some() || f.pdf.integral_uses_cond_obs(domain_len)
+            }),
+            Pdf::ParametricShapeBin(p) => p.pdf.integral_uses_cond_obs(domain_len),
+            Pdf::FftConv(p) => {
                 p.physics.has_obs_other_than(p.obs_idx)
                     || p.resolution.has_obs_other_than(p.obs_idx)
                     || p.physics.integral_uses_cond_obs(domain_len)
                     || p.resolution.integral_uses_cond_obs(domain_len)
             }
-            Self::FastVerticalInterpHist2D(p) => {
-                p.conditional || p.morph_params.iter().any(ParamRef::uses_obs)
-            }
-            Self::ModZ(p) => {
-                p.a.uses_obs()
-                    || p.b.uses_obs()
-                    || p.c.uses_obs()
-                    || p.m.uses_obs()
-                    || p.w.uses_obs()
-                    || p.bern_coeffs.iter().any(ParamRef::uses_obs)
-            }
-            Self::SumTwoExp(p) => p.a1.uses_obs() || p.a2.uses_obs() || p.f.uses_obs(),
-            Self::Lognormal(p) => p.m0.uses_obs() || p.k.uses_obs(),
-            Self::Novosibirsk(p) => p.peak.uses_obs() || p.width.uses_obs() || p.tail.uses_obs(),
-            Self::Johnson(p) => {
-                p.mu.uses_obs() || p.lambda.uses_obs() || p.gamma.uses_obs() || p.delta.uses_obs()
-            }
-            Self::ExpPdf(p) => p.a1.uses_obs() || p.offset.uses_obs(),
-            Self::PowerLawPdf(p) => p.exponent.uses_obs() || p.offset.uses_obs(),
-            Self::VerticalInterp(p) => {
+            Pdf::FastVerticalInterpHist2D(p) => p.conditional || p.morph_params.params_use_obs(),
+            Pdf::VerticalInterp(p) => {
                 p.nominal.integral_uses_cond_obs(domain_len)
                     || p.morphs.iter().any(|(th, up, dn)| {
                         th.uses_obs()
@@ -2947,353 +2822,62 @@ impl Pdf {
                             || dn.integral_uses_cond_obs(domain_len)
                     })
             }
-        }
+        })
     }
 
     /// Whether this PDF tree references any observable index other than `target_obs`
     /// (zero heap allocations).
     pub(crate) fn has_obs_other_than(&self, target_obs: usize) -> bool {
-        match self {
-            Self::Gaussian(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.sigma.has_obs_other_than(target_obs)
-            }
-            Self::CrystalBall(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.sigma.has_obs_other_than(target_obs)
-                    || p.alpha.has_obs_other_than(target_obs)
-                    || p.n.has_obs_other_than(target_obs)
-            }
-            Self::DoubleCrystalBall(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.sigma.has_obs_other_than(target_obs)
-                    || p.alpha_l.has_obs_other_than(target_obs)
-                    || p.n_l.has_obs_other_than(target_obs)
-                    || p.alpha_r.has_obs_other_than(target_obs)
-                    || p.n_r.has_obs_other_than(target_obs)
-            }
-            Self::Voigtian(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.width.has_obs_other_than(target_obs)
-                    || p.sigma.has_obs_other_than(target_obs)
-            }
-            Self::BreitWigner(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.width.has_obs_other_than(target_obs)
-            }
-            Self::Landau(p) => {
-                p.obs_idx != target_obs
-                    || p.mpv.has_obs_other_than(target_obs)
-                    || p.sigma.has_obs_other_than(target_obs)
-            }
-            Self::Argus(p) => {
-                p.obs_idx != target_obs
-                    || p.m0.has_obs_other_than(target_obs)
-                    || p.c.has_obs_other_than(target_obs)
-                    || p.p.has_obs_other_than(target_obs)
-            }
-            Self::Exponential(p) => {
-                p.obs_idx != target_obs || p.lambda.has_obs_other_than(target_obs)
-            }
-            Self::SumExp(p) => {
-                p.obs_idx != target_obs
-                    || p.terms.iter().any(|(c, l)| {
-                        c.has_obs_other_than(target_obs) || l.has_obs_other_than(target_obs)
-                    })
-            }
-            Self::PowerLaw(p) => p.obs_idx != target_obs || p.alpha.has_obs_other_than(target_obs),
-            Self::Bernstein(p) => {
-                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::Chebychev(p) => {
-                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::Laurent(p) => {
-                p.obs_idx != target_obs || p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::Dijet(p) => {
-                p.obs_idx != target_obs || p.params.iter().any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::BifurGauss(p) => {
-                p.obs_idx != target_obs
-                    || p.mean.has_obs_other_than(target_obs)
-                    || p.sigma_l.has_obs_other_than(target_obs)
-                    || p.sigma_r.has_obs_other_than(target_obs)
-            }
-            Self::Uniform(p) => p.obs_indices.iter().any(|&o| o != target_obs),
-            Self::Gamma(p) => {
-                p.obs_idx != target_obs
-                    || p.gamma.has_obs_other_than(target_obs)
-                    || p.beta.has_obs_other_than(target_obs)
-                    || p.mu.has_obs_other_than(target_obs)
-            }
-            Self::Poisson(p) => p.obs_idx != target_obs || p.mean.has_obs_other_than(target_obs),
-            Self::Generic(p) => p.bindings.iter().any(|b| match b {
-                GenericArg::Obs(oi) => *oi != target_obs,
-                GenericArg::Param(r) => r.has_obs_other_than(target_obs),
-            }),
-            Self::Hist(p) => p.obs_idx != target_obs,
-            Self::Add(p) => {
-                p.coeffs.iter().any(|r| r.has_obs_other_than(target_obs))
-                    || p.pdfs.iter().any(|c| c.has_obs_other_than(target_obs))
-            }
-            Self::Prod(p) => p
-                .factors
-                .iter()
-                .any(|f| f.pdf.has_obs_other_than(target_obs)),
-            Self::ParametricShapeBin(p) => p.pdf.has_obs_other_than(target_obs),
-            Self::ParametricHist(p) => {
-                p.obs_idx != target_obs
-                    || p.bin_yields
-                        .iter()
-                        .any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::FftConv(p) => {
-                p.obs_idx != target_obs
-                    || p.physics.has_obs_other_than(target_obs)
-                    || p.resolution.has_obs_other_than(target_obs)
-            }
-            Self::FastVerticalInterpHist2D(p) => {
-                p.obs_x != target_obs
-                    || p.obs_y != target_obs
-                    || p.morph_params
-                        .iter()
-                        .any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::ModZ(p) => {
-                p.obs_idx != target_obs
-                    || p.a.has_obs_other_than(target_obs)
-                    || p.b.has_obs_other_than(target_obs)
-                    || p.c.has_obs_other_than(target_obs)
-                    || p.m.has_obs_other_than(target_obs)
-                    || p.w.has_obs_other_than(target_obs)
-                    || p.bern_coeffs
-                        .iter()
-                        .any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::SumTwoExp(p) => {
-                p.obs_idx != target_obs
-                    || p.a1.has_obs_other_than(target_obs)
-                    || p.a2.has_obs_other_than(target_obs)
-                    || p.f.has_obs_other_than(target_obs)
-            }
-            Self::Lognormal(p) => {
-                p.obs_idx != target_obs
-                    || p.m0.has_obs_other_than(target_obs)
-                    || p.k.has_obs_other_than(target_obs)
-            }
-            Self::Novosibirsk(p) => {
-                p.obs_idx != target_obs
-                    || p.peak.has_obs_other_than(target_obs)
-                    || p.width.has_obs_other_than(target_obs)
-                    || p.tail.has_obs_other_than(target_obs)
-            }
-            Self::Johnson(p) => {
-                p.obs_idx != target_obs
-                    || p.mu.has_obs_other_than(target_obs)
-                    || p.lambda.has_obs_other_than(target_obs)
-                    || p.gamma.has_obs_other_than(target_obs)
-                    || p.delta.has_obs_other_than(target_obs)
-            }
-            Self::ExpPdf(p) => {
-                p.obs_idx != target_obs
-                    || p.a1.has_obs_other_than(target_obs)
-                    || p.offset.has_obs_other_than(target_obs)
-            }
-            Self::PowerLawPdf(p) => {
-                p.obs_idx != target_obs
-                    || p.exponent.has_obs_other_than(target_obs)
-                    || p.offset.has_obs_other_than(target_obs)
-            }
-            Self::VerticalInterp(p) => {
-                p.obs_idx != target_obs
-                    || p.nominal.has_obs_other_than(target_obs)
-                    || p.morphs.iter().any(|(th, up, dn)| {
-                        th.has_obs_other_than(target_obs)
-                            || up.has_obs_other_than(target_obs)
-                            || dn.has_obs_other_than(target_obs)
-                    })
-            }
-        }
+        self.any_input(&mut |input| match input {
+            PdfInput::Obs(o) => o != target_obs,
+            PdfInput::ConditionalObs(_) => false,
+            PdfInput::Param(r) => r.has_obs_other_than(target_obs),
+        })
     }
 
     /// Collect all free conditioning observable indices that `self.integral_and_grad_at(cond_x, domain, ..)`
     /// can read from `cond_x` (excluding bound integrated observables).
     pub(crate) fn collect_cond_obs(&self, domain_len: usize, out: &mut Vec<usize>) {
-        match self {
-            Self::Hist(_) | Self::Uniform(_) => {}
-            Self::Gaussian(p) => {
-                p.mean.collect_obs(out);
-                p.sigma.collect_obs(out);
-            }
-            Self::CrystalBall(p) => {
-                p.mean.collect_obs(out);
-                p.sigma.collect_obs(out);
-                p.alpha.collect_obs(out);
-                p.n.collect_obs(out);
-            }
-            Self::DoubleCrystalBall(p) => {
-                p.mean.collect_obs(out);
-                p.sigma.collect_obs(out);
-                p.alpha_l.collect_obs(out);
-                p.n_l.collect_obs(out);
-                p.alpha_r.collect_obs(out);
-                p.n_r.collect_obs(out);
-            }
-            Self::Voigtian(p) => {
-                p.mean.collect_obs(out);
-                p.width.collect_obs(out);
-                p.sigma.collect_obs(out);
-            }
-            Self::BreitWigner(p) => {
-                p.mean.collect_obs(out);
-                p.width.collect_obs(out);
-            }
-            Self::Landau(p) => {
-                p.mpv.collect_obs(out);
-                p.sigma.collect_obs(out);
-            }
-            Self::Argus(p) => {
-                p.m0.collect_obs(out);
-                p.c.collect_obs(out);
-                p.p.collect_obs(out);
-            }
-            Self::Exponential(p) => p.lambda.collect_obs(out),
-            Self::SumExp(p) => {
-                for (c, l) in &p.terms {
-                    c.collect_obs(out);
-                    l.collect_obs(out);
-                }
-            }
-            Self::PowerLaw(p) => p.alpha.collect_obs(out),
-            Self::Bernstein(p) => {
-                for r in &p.coeffs {
-                    r.collect_obs(out);
-                }
-            }
-            Self::Chebychev(p) => {
-                for r in &p.coeffs {
-                    r.collect_obs(out);
-                }
-            }
-            Self::Laurent(p) => {
-                for r in &p.coeffs {
-                    r.collect_obs(out);
-                }
-            }
-            Self::Dijet(p) => {
-                for r in &p.params {
-                    r.collect_obs(out);
-                }
-            }
-            Self::BifurGauss(p) => {
-                p.mean.collect_obs(out);
-                p.sigma_l.collect_obs(out);
-                p.sigma_r.collect_obs(out);
-            }
-            Self::Gamma(p) => {
-                p.gamma.collect_obs(out);
-                p.beta.collect_obs(out);
-                p.mu.collect_obs(out);
-            }
-            Self::Poisson(p) => p.mean.collect_obs(out),
-            Self::Generic(p) => {
+        match_analytic_leaf!(self, p => p.collect_param_obs(out), {
+            Pdf::ParametricHist(p) => p.collect_param_obs(out),
+            Pdf::ModZ(p) => p.collect_param_obs(out),
+            Pdf::SumTwoExp(p) => p.collect_param_obs(out),
+            Pdf::Hist(_) | Pdf::Uniform(_) => {}
+            Pdf::Generic(p) => {
                 for b in &p.bindings {
                     match b {
-                        GenericArg::Obs(oi) => {
-                            if *oi >= domain_len {
-                                out.push(*oi);
-                            }
-                        }
+                        GenericArg::Obs(oi) if *oi >= domain_len => out.push(*oi),
+                        GenericArg::Obs(_) => {}
                         GenericArg::Param(r) => r.collect_obs(out),
                     }
                 }
             }
-            Self::Add(p) => {
-                for c in &p.coeffs {
-                    c.collect_obs(out);
-                }
+            Pdf::Add(p) => {
+                p.coeffs.collect_param_obs(out);
                 for child in &p.pdfs {
                     child.collect_cond_obs(domain_len, out);
                 }
             }
-            Self::Prod(p) => {
+            Pdf::Prod(p) => {
                 for f in &p.factors {
                     f.pdf.collect_cond_obs(domain_len, out);
-                    if let Some(cobs) = &f.conditional_obs {
-                        if let Self::Generic(g) = &f.pdf {
-                            for b in &g.bindings {
-                                if let GenericArg::Obs(oi) = b {
-                                    if !cobs.contains(oi) {
-                                        out.push(*oi);
-                                    }
-                                }
-                            }
-                        }
+                    if let (Some(cobs), Pdf::Generic(g)) = (&f.conditional_obs, &f.pdf) {
+                        out.extend(g.bindings.iter().filter_map(|b| match b {
+                            GenericArg::Obs(oi) if !cobs.contains(oi) => Some(*oi),
+                            _ => None,
+                        }));
                     }
                 }
             }
-            Self::ParametricShapeBin(p) => p.pdf.collect_cond_obs(domain_len, out),
-            Self::ParametricHist(p) => {
-                for r in &p.bin_yields {
-                    r.collect_obs(out);
-                }
-            }
-            Self::FftConv(p) => {
-                out.extend(p.conditioning_obs_indices());
-            }
-            Self::FastVerticalInterpHist2D(p) => {
+            Pdf::ParametricShapeBin(p) => p.pdf.collect_cond_obs(domain_len, out),
+            Pdf::FftConv(p) => out.extend(p.conditioning_obs_indices()),
+            Pdf::FastVerticalInterpHist2D(p) => {
                 if p.conditional {
                     out.push(p.obs_x);
                 }
-                for r in &p.morph_params {
-                    r.collect_obs(out);
-                }
+                p.morph_params.collect_param_obs(out);
             }
-            Self::ModZ(p) => {
-                p.a.collect_obs(out);
-                p.b.collect_obs(out);
-                p.c.collect_obs(out);
-                p.m.collect_obs(out);
-                p.w.collect_obs(out);
-                for r in &p.bern_coeffs {
-                    r.collect_obs(out);
-                }
-            }
-            Self::SumTwoExp(p) => {
-                p.a1.collect_obs(out);
-                p.a2.collect_obs(out);
-                p.f.collect_obs(out);
-            }
-            Self::Lognormal(p) => {
-                p.m0.collect_obs(out);
-                p.k.collect_obs(out);
-            }
-            Self::Novosibirsk(p) => {
-                p.peak.collect_obs(out);
-                p.width.collect_obs(out);
-                p.tail.collect_obs(out);
-            }
-            Self::Johnson(p) => {
-                p.mu.collect_obs(out);
-                p.lambda.collect_obs(out);
-                p.gamma.collect_obs(out);
-                p.delta.collect_obs(out);
-            }
-            Self::ExpPdf(p) => {
-                p.a1.collect_obs(out);
-                p.offset.collect_obs(out);
-            }
-            Self::PowerLawPdf(p) => {
-                p.exponent.collect_obs(out);
-                p.offset.collect_obs(out);
-            }
-            Self::VerticalInterp(p) => {
+            Pdf::VerticalInterp(p) => {
                 p.nominal.collect_cond_obs(domain_len, out);
                 for (th, up, dn) in &p.morphs {
                     th.collect_obs(out);
@@ -3301,116 +2885,77 @@ impl Pdf {
                     dn.collect_cond_obs(domain_len, out);
                 }
             }
-        }
+        })
     }
 
     /// Whether this PDF is a pure analytic leaf whose `eval_norm_and_grad` delegates directly
     /// to `eval_leaf_norm_and_grad` and whose `integral_and_grad_at` evaluates all `ParamRef`s
     /// at fixed `cond_x`.
     fn is_pure_analytic_leaf(&self) -> bool {
-        matches!(
-            self,
-            Self::Gaussian(_)
-                | Self::CrystalBall(_)
-                | Self::DoubleCrystalBall(_)
-                | Self::Voigtian(_)
-                | Self::BreitWigner(_)
-                | Self::Landau(_)
-                | Self::Argus(_)
-                | Self::Exponential(_)
-                | Self::SumExp(_)
-                | Self::PowerLaw(_)
-                | Self::Bernstein(_)
-                | Self::Chebychev(_)
-                | Self::Laurent(_)
-                | Self::Dijet(_)
-                | Self::BifurGauss(_)
-                | Self::Gamma(_)
-                | Self::Poisson(_)
-                | Self::Lognormal(_)
-                | Self::Novosibirsk(_)
-                | Self::Johnson(_)
-                | Self::ExpPdf(_)
-                | Self::PowerLawPdf(_)
-        )
+        match_analytic_leaf!(self, _ => true, { _ => false })
     }
 
+    /// Visit the observables and parameter expressions of the whole tree until `stop` returns
+    /// `true`; returns whether it did (zero heap allocations).
+    fn any_input<'a>(&'a self, stop: &mut impl FnMut(PdfInput<'a>) -> bool) -> bool {
+        match_analytic_leaf!(self, p => leaf_any_input(p.obs_idx, p, stop), {
+            Pdf::ParametricHist(p) => leaf_any_input(p.obs_idx, p, stop),
+            Pdf::ModZ(p) => leaf_any_input(p.obs_idx, p, stop),
+            Pdf::SumTwoExp(p) => leaf_any_input(p.obs_idx, p, stop),
+            Pdf::Hist(p) => stop(PdfInput::Obs(p.obs_idx)),
+            Pdf::Uniform(p) => p.obs_indices.iter().any(|&o| stop(PdfInput::Obs(o))),
+            Pdf::Generic(p) => p.bindings.iter().any(|b| match b {
+                GenericArg::Obs(o) => stop(PdfInput::Obs(*o)),
+                GenericArg::Param(r) => stop(PdfInput::Param(r)),
+            }),
+            Pdf::Add(p) => {
+                p.pdfs.iter().any(|child| child.any_input(stop))
+                    || p.coeffs.any_param(&mut |r| stop(PdfInput::Param(r)))
+            }
+            Pdf::Prod(p) => p.factors.iter().any(|f| {
+                let mut cond_obs = f.conditional_obs.iter().flatten();
+                f.pdf.any_input(stop) || cond_obs.any(|&o| stop(PdfInput::ConditionalObs(o)))
+            }),
+            Pdf::ParametricShapeBin(p) => p.pdf.any_input(stop),
+            Pdf::FftConv(p) => {
+                stop(PdfInput::Obs(p.obs_idx))
+                    || p.physics.any_input(stop)
+                    || p.resolution.any_input(stop)
+            }
+            Pdf::FastVerticalInterpHist2D(p) => {
+                stop(PdfInput::Obs(p.obs_x))
+                    || stop(PdfInput::Obs(p.obs_y))
+                    || p.morph_params.any_param(&mut |r| stop(PdfInput::Param(r)))
+            }
+            Pdf::VerticalInterp(p) => {
+                stop(PdfInput::Obs(p.obs_idx))
+                    || p.nominal.any_input(stop)
+                    || p.morphs.iter().any(|(th, up, dn)| {
+                        stop(PdfInput::Param(th)) || up.any_input(stop) || dn.any_input(stop)
+                    })
+            }
+        })
+    }
+
+    /// Push all global parameter indices referenced by this PDF tree.
     pub(crate) fn collect_params(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Gaussian(p) => p.collect_params(out),
-            Self::CrystalBall(p) => p.collect_params(out),
-            Self::DoubleCrystalBall(p) => p.collect_params(out),
-            Self::Voigtian(p) => p.collect_params(out),
-            Self::BreitWigner(p) => p.collect_params(out),
-            Self::Landau(p) => p.collect_params(out),
-            Self::Argus(p) => p.collect_params(out),
-            Self::Exponential(p) => p.collect_params(out),
-            Self::SumExp(p) => p.collect_params(out),
-            Self::PowerLaw(p) => p.collect_params(out),
-            Self::Bernstein(p) => p.collect_params(out),
-            Self::Chebychev(p) => p.collect_params(out),
-            Self::Laurent(p) => p.collect_params(out),
-            Self::Dijet(p) => p.collect_params(out),
-            Self::BifurGauss(p) => p.collect_params(out),
-            Self::Uniform(_) => {}
-            Self::Gamma(p) => p.collect_params(out),
-            Self::Poisson(p) => p.collect_params(out),
-            Self::Generic(p) => p.collect_params(out),
-            Self::Hist(_) => {}
-            Self::Add(p) => p.collect_params(out),
-            Self::Prod(p) => p.collect_params(out),
-            Self::ParametricShapeBin(p) => p.collect_params(out),
-            Self::ParametricHist(p) => p.collect_params(out),
-            Self::FftConv(p) => p.collect_params(out),
-            Self::FastVerticalInterpHist2D(p) => p.collect_params(out),
-            Self::ModZ(p) => p.collect_params(out),
-            Self::SumTwoExp(p) => p.collect_params(out),
-            Self::Lognormal(p) => p.collect_params(out),
-            Self::Novosibirsk(p) => p.collect_params(out),
-            Self::Johnson(p) => p.collect_params(out),
-            Self::ExpPdf(p) => p.collect_params(out),
-            Self::PowerLawPdf(p) => p.collect_params(out),
-            Self::VerticalInterp(p) => p.collect_params(out),
-        }
+        self.any_input(&mut |input| {
+            if let PdfInput::Param(r) = input {
+                r.collect_params(out);
+            }
+            false
+        });
     }
 
+    /// Push all observable indices referenced by this PDF tree.
     pub(crate) fn collect_obs(&self, out: &mut Vec<usize>) {
-        match self {
-            Self::Gaussian(p) => p.collect_obs(out),
-            Self::CrystalBall(p) => p.collect_obs(out),
-            Self::DoubleCrystalBall(p) => p.collect_obs(out),
-            Self::Voigtian(p) => p.collect_obs(out),
-            Self::BreitWigner(p) => p.collect_obs(out),
-            Self::Landau(p) => p.collect_obs(out),
-            Self::Argus(p) => p.collect_obs(out),
-            Self::Exponential(p) => p.collect_obs(out),
-            Self::SumExp(p) => p.collect_obs(out),
-            Self::PowerLaw(p) => p.collect_obs(out),
-            Self::Bernstein(p) => p.collect_obs(out),
-            Self::Chebychev(p) => p.collect_obs(out),
-            Self::Laurent(p) => p.collect_obs(out),
-            Self::Dijet(p) => p.collect_obs(out),
-            Self::BifurGauss(p) => p.collect_obs(out),
-            Self::Uniform(p) => p.collect_obs(out),
-            Self::Gamma(p) => p.collect_obs(out),
-            Self::Poisson(p) => p.collect_obs(out),
-            Self::Generic(p) => p.collect_obs(out),
-            Self::Hist(p) => out.push(p.obs_idx),
-            Self::Add(p) => p.collect_obs(out),
-            Self::Prod(p) => p.collect_obs(out),
-            Self::ParametricShapeBin(p) => p.collect_obs(out),
-            Self::ParametricHist(p) => p.collect_obs(out),
-            Self::FftConv(p) => p.collect_obs(out),
-            Self::FastVerticalInterpHist2D(p) => p.collect_obs(out),
-            Self::ModZ(p) => p.collect_obs(out),
-            Self::SumTwoExp(p) => p.collect_obs(out),
-            Self::Lognormal(p) => p.collect_obs(out),
-            Self::Novosibirsk(p) => p.collect_obs(out),
-            Self::Johnson(p) => p.collect_obs(out),
-            Self::ExpPdf(p) => p.collect_obs(out),
-            Self::PowerLawPdf(p) => p.collect_obs(out),
-            Self::VerticalInterp(p) => p.collect_obs(out),
-        }
+        self.any_input(&mut |input| {
+            match input {
+                PdfInput::Obs(o) | PdfInput::ConditionalObs(o) => out.push(o),
+                PdfInput::Param(r) => r.collect_obs(out),
+            }
+            false
+        });
     }
 }
 
@@ -3784,55 +3329,17 @@ fn accum_sparse(sparse: &[(usize, f64)], adjoint: f64, grad_out: &mut [f64]) {
 }
 
 /// Whether any `ParamRef` owned by a leaf PDF satisfies `pred` (zero allocations).
-fn any_leaf_pdf_param(pdf: &Pdf, pred: &impl Fn(&ParamRef) -> bool) -> bool {
-    match pdf {
-        Pdf::Gaussian(p) => pred(&p.mean) || pred(&p.sigma),
-        Pdf::CrystalBall(p) => pred(&p.mean) || pred(&p.sigma) || pred(&p.alpha) || pred(&p.n),
-        Pdf::DoubleCrystalBall(p) => {
-            pred(&p.mean)
-                || pred(&p.sigma)
-                || pred(&p.alpha_l)
-                || pred(&p.n_l)
-                || pred(&p.alpha_r)
-                || pred(&p.n_r)
-        }
-        Pdf::Voigtian(p) => pred(&p.mean) || pred(&p.width) || pred(&p.sigma),
-        Pdf::BreitWigner(p) => pred(&p.mean) || pred(&p.width),
-        Pdf::Landau(p) => pred(&p.mpv) || pred(&p.sigma),
-        Pdf::Argus(p) => pred(&p.m0) || pred(&p.c) || pred(&p.p),
-        Pdf::Exponential(p) => pred(&p.lambda),
-        Pdf::SumExp(p) => p.terms.iter().any(|(c, l)| pred(c) || pred(l)),
-        Pdf::PowerLaw(p) => pred(&p.alpha),
-        Pdf::Bernstein(p) => p.coeffs.iter().any(pred),
-        Pdf::Chebychev(p) => p.coeffs.iter().any(pred),
-        Pdf::Laurent(p) => p.coeffs.iter().any(pred),
-        Pdf::Dijet(p) => p.params.iter().any(pred),
-        Pdf::BifurGauss(p) => pred(&p.mean) || pred(&p.sigma_l) || pred(&p.sigma_r),
-        Pdf::Gamma(p) => pred(&p.gamma) || pred(&p.beta) || pred(&p.mu),
-        Pdf::Poisson(p) => pred(&p.mean),
-        Pdf::ParametricHist(p) => p.bin_yields.iter().any(pred),
-        Pdf::Lognormal(p) => pred(&p.m0) || pred(&p.k),
-        Pdf::Novosibirsk(p) => pred(&p.peak) || pred(&p.width) || pred(&p.tail),
-        Pdf::Johnson(p) => pred(&p.mu) || pred(&p.lambda) || pred(&p.gamma) || pred(&p.delta),
-        Pdf::ExpPdf(p) => pred(&p.a1) || pred(&p.offset),
-        Pdf::PowerLawPdf(p) => pred(&p.exponent) || pred(&p.offset),
+fn any_leaf_pdf_param(pdf: &Pdf, pred: &mut impl FnMut(&ParamRef) -> bool) -> bool {
+    match_analytic_leaf!(pdf, p => p.any_param(pred), {
+        Pdf::ParametricHist(p) => p.any_param(pred),
         Pdf::VerticalInterp(p) => {
             any_leaf_pdf_param(&p.nominal, pred)
                 || p.morphs.iter().any(|(th, up, dn)| {
                     pred(th) || any_leaf_pdf_param(up, pred) || any_leaf_pdf_param(dn, pred)
                 })
         }
-        Pdf::Uniform(_)
-        | Pdf::Hist(_)
-        | Pdf::Generic(_)
-        | Pdf::Add(_)
-        | Pdf::Prod(_)
-        | Pdf::ParametricShapeBin(_)
-        | Pdf::FftConv(_)
-        | Pdf::FastVerticalInterpHist2D(_)
-        | Pdf::ModZ(_)
-        | Pdf::SumTwoExp(_) => false,
-    }
+        _ => false,
+    })
 }
 
 /// Clone a leaf PDF replacing every `ParamRef` through `map_ref`.
@@ -3840,166 +3347,29 @@ fn map_leaf_pdf_params<'a>(
     pdf: &'a Pdf,
     map_ref: &mut impl FnMut(&'a ParamRef) -> ParamRef,
 ) -> Option<Pdf> {
-    let mapped = match pdf {
-        Pdf::Gaussian(p) => Pdf::Gaussian(Gaussian {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            sigma: map_ref(&p.sigma),
-        }),
-        Pdf::CrystalBall(p) => Pdf::CrystalBall(CrystalBall {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            sigma: map_ref(&p.sigma),
-            alpha: map_ref(&p.alpha),
-            n: map_ref(&p.n),
-        }),
-        Pdf::DoubleCrystalBall(p) => Pdf::DoubleCrystalBall(DoubleCrystalBall {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            sigma: map_ref(&p.sigma),
-            alpha_l: map_ref(&p.alpha_l),
-            n_l: map_ref(&p.n_l),
-            alpha_r: map_ref(&p.alpha_r),
-            n_r: map_ref(&p.n_r),
-        }),
-        Pdf::Voigtian(p) => Pdf::Voigtian(Voigtian {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            width: map_ref(&p.width),
-            sigma: map_ref(&p.sigma),
-        }),
-        Pdf::BreitWigner(p) => Pdf::BreitWigner(BreitWigner {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            width: map_ref(&p.width),
-        }),
-        Pdf::Landau(p) => Pdf::Landau(Landau {
-            obs_idx: p.obs_idx,
-            mpv: map_ref(&p.mpv),
-            sigma: map_ref(&p.sigma),
-        }),
-        Pdf::Argus(p) => Pdf::Argus(Argus {
-            obs_idx: p.obs_idx,
-            m0: map_ref(&p.m0),
-            c: map_ref(&p.c),
-            p: map_ref(&p.p),
-        }),
-        Pdf::Exponential(p) => Pdf::Exponential(Exponential {
-            obs_idx: p.obs_idx,
-            lambda: map_ref(&p.lambda),
-        }),
-        Pdf::SumExp(p) => Pdf::SumExp(SumExp {
-            obs_idx: p.obs_idx,
-            terms: p
-                .terms
-                .iter()
-                .map(|(c, l)| (map_ref(c), map_ref(l)))
-                .collect(),
-        }),
-        Pdf::PowerLaw(p) => Pdf::PowerLaw(PowerLaw {
-            obs_idx: p.obs_idx,
-            alpha: map_ref(&p.alpha),
-        }),
-        Pdf::Bernstein(p) => Pdf::Bernstein(Bernstein {
-            obs_idx: p.obs_idx,
-            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
-            x_min: p.x_min,
-            x_max: p.x_max,
-            squared_coeffs: p.squared_coeffs,
-        }),
-        Pdf::Chebychev(p) => Pdf::Chebychev(Chebychev {
-            obs_idx: p.obs_idx,
-            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
-            x_min: p.x_min,
-            x_max: p.x_max,
-        }),
-        Pdf::Laurent(p) => Pdf::Laurent(Laurent {
-            obs_idx: p.obs_idx,
-            coeffs: p.coeffs.iter().map(&mut *map_ref).collect(),
-            powers: p.powers.clone(),
-        }),
-        Pdf::Dijet(p) => Pdf::Dijet(Dijet {
-            obs_idx: p.obs_idx,
-            sqrt_s: p.sqrt_s,
-            params: p.params.iter().map(&mut *map_ref).collect(),
-        }),
-        Pdf::BifurGauss(p) => Pdf::BifurGauss(BifurGauss {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            sigma_l: map_ref(&p.sigma_l),
-            sigma_r: map_ref(&p.sigma_r),
-        }),
-        Pdf::Gamma(p) => Pdf::Gamma(Gamma {
-            obs_idx: p.obs_idx,
-            gamma: map_ref(&p.gamma),
-            beta: map_ref(&p.beta),
-            mu: map_ref(&p.mu),
-        }),
-        Pdf::Poisson(p) => Pdf::Poisson(Poisson {
-            obs_idx: p.obs_idx,
-            mean: map_ref(&p.mean),
-            no_rounding: p.no_rounding,
-            protect_negative: p.protect_negative,
-        }),
-        Pdf::ParametricHist(p) => Pdf::ParametricHist(ParametricHistPdf {
-            obs_idx: p.obs_idx,
-            bin_edges: p.bin_edges.clone(),
-            bin_yields: p.bin_yields.iter().map(&mut *map_ref).collect(),
-            min_bin_yield: p.min_bin_yield,
-        }),
-        Pdf::Lognormal(p) => Pdf::Lognormal(Lognormal {
-            obs_idx: p.obs_idx,
-            m0: map_ref(&p.m0),
-            k: map_ref(&p.k),
-            use_standard_parametrization: p.use_standard_parametrization,
-        }),
-        Pdf::Novosibirsk(p) => Pdf::Novosibirsk(Novosibirsk {
-            obs_idx: p.obs_idx,
-            peak: map_ref(&p.peak),
-            width: map_ref(&p.width),
-            tail: map_ref(&p.tail),
-        }),
-        Pdf::Johnson(p) => Pdf::Johnson(Johnson {
-            obs_idx: p.obs_idx,
-            mu: map_ref(&p.mu),
-            lambda: map_ref(&p.lambda),
-            gamma: map_ref(&p.gamma),
-            delta: map_ref(&p.delta),
-            mass_threshold: p.mass_threshold,
-        }),
-        Pdf::ExpPdf(p) => Pdf::ExpPdf(ExpPdf {
-            obs_idx: p.obs_idx,
-            a1: map_ref(&p.a1),
-            offset: map_ref(&p.offset),
-        }),
-        Pdf::PowerLawPdf(p) => Pdf::PowerLawPdf(PowerLawPdf {
-            obs_idx: p.obs_idx,
-            exponent: map_ref(&p.exponent),
-            offset: map_ref(&p.offset),
-        }),
-        Pdf::VerticalInterp(p) => Pdf::VerticalInterp(VerticalInterpPdf {
-            obs_idx: p.obs_idx,
-            nominal: Box::new(
-                map_leaf_pdf_params(&p.nominal, map_ref).unwrap_or_else(|| (*p.nominal).clone()),
-            ),
-            morphs: p
-                .morphs
-                .iter()
-                .map(|(th, up, dn)| {
-                    (
-                        map_ref(th),
-                        map_leaf_pdf_params(up, map_ref).unwrap_or_else(|| up.clone()),
-                        map_leaf_pdf_params(dn, map_ref).unwrap_or_else(|| dn.clone()),
-                    )
-                })
-                .collect(),
-            quadratic_region: p.quadratic_region,
-            quadratic_algo: p.quadratic_algo,
-            pdf_floor: p.pdf_floor,
-        }),
-        _ => return None,
-    };
-    Some(mapped)
+    match_analytic_leaf!(pdf, p => Some(p.map_params(map_ref).into()), {
+        Pdf::ParametricHist(p) => Some(Pdf::ParametricHist(p.map_params(map_ref))),
+        Pdf::VerticalInterp(p) => {
+            let map_child = |child: &'a Pdf, map_ref: &mut _| {
+                map_leaf_pdf_params(child, map_ref).unwrap_or_else(|| child.clone())
+            };
+            Some(Pdf::VerticalInterp(VerticalInterpPdf {
+                obs_idx: p.obs_idx,
+                nominal: Box::new(map_child(&p.nominal, map_ref)),
+                morphs: p
+                    .morphs
+                    .iter()
+                    .map(|(th, up, dn)| {
+                        (map_ref(th), map_child(up, map_ref), map_child(dn, map_ref))
+                    })
+                    .collect(),
+                quadratic_region: p.quadratic_region,
+                quadratic_algo: p.quadratic_algo,
+                pdf_floor: p.pdf_floor,
+            }))
+        }
+        _ => None,
+    })
 }
 
 /// Pre-hoisted constant-norm leaf PDF where compound non-observable `ParamRef`s have been
@@ -4017,7 +3387,7 @@ struct HoistedLeaf {
 
 impl HoistedLeaf {
     fn try_build(pdf: &Pdf, params: &[f64], need_grad: bool) -> Option<Self> {
-        if !any_leaf_pdf_param(pdf, &ParamRef::is_hoistable_compound) {
+        if !any_leaf_pdf_param(pdf, &mut ParamRef::is_hoistable_compound) {
             return None;
         }
         // Guard against any raw out-of-bounds parameter indices colliding with virtual slots.
@@ -4763,7 +4133,7 @@ impl<'a> PreparedPdf<'a> {
             })
         } else if pdf.is_pure_analytic_leaf()
             && !pdf.active_params().iter().any(|&idx| idx >= n_params)
-            && any_leaf_pdf_param(pdf, &|r| {
+            && any_leaf_pdf_param(pdf, &mut |r| {
                 !matches!(
                     r,
                     ParamRef::Const(_) | ParamRef::Param(_) | ParamRef::Obs(_)

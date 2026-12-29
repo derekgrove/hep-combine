@@ -2575,68 +2575,26 @@ impl ProdPdf {
     ///   whether `cobs` listed the normalized observable (RooFit API) or the conditioning variable
     ///   (declarative TOML); for `GenericPdf`, uses `cobs`; for `AddPdf`/`ProdPdf`, recurses.
     fn factor_norm_obs(f: &ProdFactor) -> Vec<usize> {
+        fn sorted(mut obs: Vec<usize>) -> Vec<usize> {
+            obs.sort_unstable();
+            obs.dedup();
+            obs
+        }
         fn cond_norm_obs(pdf: &Pdf, cobs: &[usize]) -> Vec<usize> {
+            if let Some(obs_idx) = pdf.own_obs() {
+                return vec![obs_idx];
+            }
             match pdf {
-                Pdf::Gaussian(p) => vec![p.obs_idx],
-                Pdf::CrystalBall(p) => vec![p.obs_idx],
-                Pdf::DoubleCrystalBall(p) => vec![p.obs_idx],
-                Pdf::Voigtian(p) => vec![p.obs_idx],
-                Pdf::BreitWigner(p) => vec![p.obs_idx],
-                Pdf::Landau(p) => vec![p.obs_idx],
-                Pdf::Argus(p) => vec![p.obs_idx],
-                Pdf::Exponential(p) => vec![p.obs_idx],
-                Pdf::SumExp(p) => vec![p.obs_idx],
-                Pdf::PowerLaw(p) => vec![p.obs_idx],
-                Pdf::Bernstein(p) => vec![p.obs_idx],
-                Pdf::Chebychev(p) => vec![p.obs_idx],
-                Pdf::Laurent(p) => vec![p.obs_idx],
-                Pdf::Dijet(p) => vec![p.obs_idx],
-                Pdf::BifurGauss(p) => vec![p.obs_idx],
-                Pdf::Uniform(p) => {
-                    let mut v = p.obs_indices.clone();
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                }
-                Pdf::Gamma(p) => vec![p.obs_idx],
-                Pdf::Poisson(p) => vec![p.obs_idx],
-                Pdf::Hist(p) => vec![p.obs_idx],
-                Pdf::ParametricHist(p) => vec![p.obs_idx],
-                Pdf::FftConv(p) => vec![p.obs_idx],
-                Pdf::ModZ(p) => vec![p.obs_idx],
-                Pdf::SumTwoExp(p) => vec![p.obs_idx],
-                Pdf::Lognormal(p) => vec![p.obs_idx],
-                Pdf::Novosibirsk(p) => vec![p.obs_idx],
-                Pdf::Johnson(p) => vec![p.obs_idx],
-                Pdf::ExpPdf(p) => vec![p.obs_idx],
-                Pdf::PowerLawPdf(p) => vec![p.obs_idx],
-                Pdf::VerticalInterp(p) => vec![p.obs_idx],
-                Pdf::FastVerticalInterpHist2D(p) => {
-                    if p.conditional {
-                        vec![p.obs_y]
-                    } else {
-                        let mut v = cobs.to_vec();
-                        v.sort_unstable();
-                        v.dedup();
-                        v
-                    }
-                }
+                Pdf::Uniform(p) => sorted(p.obs_indices.clone()),
+                Pdf::FastVerticalInterpHist2D(p) if p.conditional => vec![p.obs_y],
                 Pdf::ParametricShapeBin(p) => cond_norm_obs(&p.pdf, cobs),
-                Pdf::Add(a) => {
-                    let mut v = Vec::new();
-                    for child in &a.pdfs {
-                        v.extend(cond_norm_obs(child, cobs));
-                    }
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                }
-                Pdf::Generic(_) | Pdf::Prod(_) => {
-                    let mut v = cobs.to_vec();
-                    v.sort_unstable();
-                    v.dedup();
-                    v
-                }
+                Pdf::Add(a) => sorted(
+                    a.pdfs
+                        .iter()
+                        .flat_map(|child| cond_norm_obs(child, cobs))
+                        .collect(),
+                ),
+                _ => sorted(cobs.to_vec()),
             }
         }
         match &f.conditional_obs {
