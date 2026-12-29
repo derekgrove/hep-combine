@@ -560,11 +560,13 @@ impl FastVerticalInterpHist2DPdf {
         let no_mass = "FastVerticalInterpHist2DPdf has zero probability mass on domain";
         let cells = WeightedSegments::new(cells, no_mass)?;
         let mut out = vec![vec![0.0_f64; n]; domain.len()];
-        for i in 0..n {
-            let &(xa, xb, ya, yb) = cells.draw(rng);
-            out[self.obs_x][i] = xa + rng.uniform() * (xb - xa);
-            out[self.obs_y][i] = ya + rng.uniform() * (yb - ya);
-        }
+        (out[self.obs_x], out[self.obs_y]) = (0..n)
+            .map(|_| {
+                let &(xa, xb, ya, yb) = cells.draw(rng);
+                let x = xa + rng.uniform() * (xb - xa);
+                (x, ya + rng.uniform() * (yb - ya))
+            })
+            .unzip();
         Ok(out)
     }
 
