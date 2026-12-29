@@ -168,6 +168,53 @@ fn invalid_numbers_in_toml() {
     }
 }
 
+/// A PDF (or function) that is the product of one other.
+fn product(section: &str, name: &str, factor: &str) -> String {
+    format!("[[{section}]]\nname = \"{name}\"\nkind = \"product\"\nfactors = [\"{factor}\"]\n")
+}
+
+#[test]
+fn cyclic_pdfs() {
+    for (length, expected) in [
+        (1, "cycle"),
+        (2, "cycle"),
+        (100, "cycle"),
+        (5000, "too deeply"),
+    ] {
+        let mut text = String::new();
+        for i in 0..length {
+            let factor = format!("p{}", (i + 1) % length);
+            text += &product("pdf", &format!("p{i}"), &factor);
+        }
+        let error = toml_error(&text);
+        assert!(error.contains(expected), "{length}: {error}");
+    }
+}
+
+/// PDFs and functions nested too deeply for recursion are refused, not a stack overflow.
+#[test]
+fn deeply_nested_pdfs_and_functions() {
+    for (section, innermost) in [("pdf", "total"), ("function", "mean")] {
+        // In the order of the names, the outermost or the innermost comes first.
+        for is_outermost_first in [false, true] {
+            let nested = |depth: usize| {
+                let mut text = SIGNAL_ON_BACKGROUND.to_string();
+                let mut last = innermost.to_string();
+                for i in 0..depth {
+                    let number = if is_outermost_first { depth - i } else { i };
+                    let name = format!("n{number:06}");
+                    text += &product(section, &name, &last);
+                    last = name;
+                }
+                text
+            };
+            parse_declarative_toml(&nested(900), None).unwrap();
+            let error = toml_error(&nested(50_000));
+            assert!(error.contains("nested too deeply"), "{error}");
+        }
+    }
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {

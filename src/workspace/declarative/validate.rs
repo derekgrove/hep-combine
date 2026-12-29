@@ -19,7 +19,7 @@ pub fn validate_workspace(graph: &RooWorkspaceGraph) -> Result<(), String> {
     validate_categories(graph)?;
     validate_functions_and_formulas(graph)?;
     validate_pdfs(graph)?;
-    check_pdf_dag_acyclic(&graph.pdfs)?;
+    check_nesting(graph)?;
     validate_datasets(graph)?;
     validate_data_hists(graph)?;
     validate_model_configs_and_discrete(graph)?;
@@ -818,41 +818,74 @@ pub(super) fn reachable_pdfs(root: &str, pdfs: &BTreeMap<String, RooPdfDef>) -> 
     visited
 }
 
-fn check_pdf_dag_acyclic(pdfs: &BTreeMap<String, RooPdfDef>) -> Result<(), String> {
-    // 0 = unvisited, 1 = visiting (on stack), 2 = done
-    let mut state: HashMap<&str, u8> = HashMap::with_capacity(pdfs.len());
-    fn dfs<'a>(
-        node: &'a str,
-        pdfs: &'a BTreeMap<String, RooPdfDef>,
-        state: &mut HashMap<&'a str, u8>,
-        path: &mut Vec<&'a str>,
-    ) -> Result<(), String> {
-        state.insert(node, 1);
-        path.push(node);
-        if let Some(pdef) = pdfs.get(node) {
-            for child in pdf_children(pdef) {
-                match state.get(child).copied().unwrap_or(0) {
-                    1 => {
-                        return Err(format!(
-                            "cycle detected in PDF DAG: {} -> {child}",
-                            path.join(" -> ")
-                        ));
-                    }
-                    0 => dfs(child, pdfs, state, path)?,
-                    _ => {}
-                }
-            }
-        }
-        path.pop();
-        state.insert(node, 2);
-        Ok(())
-    }
+/// How deeply PDFs and functions may be nested. The code that compiles them follows them by recursion.
+const MAX_NESTING: usize = 1000;
 
-    let mut path = Vec::new();
-    for name in pdfs.keys() {
-        if state.get(name.as_str()).copied().unwrap_or(0) == 0 {
-            dfs(name.as_str(), pdfs, &mut state, &mut path)?;
-        }
+fn check_nesting(graph: &RooWorkspaceGraph) -> Result<(), String> {
+    let children = |name: &'_ str| graph.pdfs.get(name).map(pdf_children).unwrap_or_default();
+    let mut pdfs = NestingCheck::new(true, &children);
+    for name in graph.pdfs.keys() {
+        pdfs.depth_of(name)?;
+    }
+    let children = |name: &'_ str| match (graph.functions.get(name), graph.formulas.get(name)) {
+        (Some(function), _) => func_args(function).iter().map(|arg| arg.name).collect(),
+        (None, Some(formula)) => formula.dependents.iter().map(String::as_str).collect(),
+        (None, None) => Vec::new(),
+    };
+    let mut functions = NestingCheck::new(false, &children);
+    for name in graph.functions.keys().chain(graph.formulas.keys()) {
+        functions.depth_of(name)?;
     }
     Ok(())
+}
+
+/// Follows the references of PDFs or functions depth first.
+struct NestingCheck<'a> {
+    /// Cycles of functions are left to the compiler, which ignores those that nothing uses.
+    is_pdf: bool,
+    children: &'a dyn Fn(&'a str) -> Vec<&'a str>,
+    /// The number of nodes in the longest chain that starts at each node.
+    depths: HashMap<&'a str, usize>,
+    /// The chain of nodes that led to the current one.
+    path: Vec<&'a str>,
+}
+
+impl<'a> NestingCheck<'a> {
+    fn new(is_pdf: bool, children: &'a dyn Fn(&'a str) -> Vec<&'a str>) -> Self {
+        Self {
+            is_pdf,
+            children,
+            depths: HashMap::new(),
+            path: Vec::new(),
+        }
+    }
+
+    fn depth_of(&mut self, node: &'a str) -> Result<usize, String> {
+        if let Some(&depth) = self.depths.get(node) {
+            return Ok(depth);
+        }
+        if self.path.contains(&node) {
+            if self.is_pdf {
+                let path = self.path.join(" -> ");
+                return Err(format!("cycle detected in PDF DAG: {path} -> {node}"));
+            }
+            return Ok(0);
+        }
+        let mut depth = 1;
+        self.path.push(node);
+        if self.path.len() <= MAX_NESTING {
+            for child in (self.children)(node) {
+                depth = depth.max(1 + self.depth_of(child)?);
+            }
+        }
+        self.path.pop();
+        if self.path.len() + depth > MAX_NESTING {
+            let kind = if self.is_pdf { "pdf" } else { "function" };
+            return Err(format!(
+                "{kind} '{node}' is nested too deeply (more than {MAX_NESTING} levels)"
+            ));
+        }
+        self.depths.insert(node, depth);
+        Ok(depth)
+    }
 }
