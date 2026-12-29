@@ -50,7 +50,17 @@ use analytic::domain_1d;
 use combinators::ProdFactorGroup;
 use fft_conv::CachedFftEntry;
 use params::{match_analytic_leaf, ParamFields, PdfInput};
-use special::exp_integral_and_deriv;
+use special::{exp_integral_and_deriv, smooth_step_and_theta_deriv};
+
+/// Gradient buffer of `n` zeros, or an empty one (no allocation) when no gradient is wanted.
+#[inline]
+pub(crate) fn zeros_if(want_grad: bool, n: usize) -> Vec<f64> {
+    if want_grad {
+        vec![0.0_f64; n]
+    } else {
+        Vec::new()
+    }
+}
 
 /// Differentiable 1D interpolation curve backing [`ParamRef::Spline1D`] (`RooSpline1D`).
 ///
@@ -306,35 +316,20 @@ pub struct VerticalMorphBin {
 }
 
 impl VerticalMorphBin {
+    /// Bin density before the floor and the scale.
     #[inline]
-    fn smooth_step_and_theta_deriv(theta: f64, smooth_region: f64) -> (f64, f64) {
-        if smooth_region <= 0.0 || theta.abs() >= smooth_region {
-            let sgn = if theta > 0.0 {
-                1.0
-            } else if theta < 0.0 {
-                -1.0
-            } else {
-                0.0
-            };
-            (sgn, sgn)
-        } else {
-            let u = theta / smooth_region;
-            let u2 = u * u;
-            let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
-            let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
-            // d/dtheta [theta * h(theta / s)] = h(u) + u * h'(u).
-            (h, h + u * dh)
-        }
-    }
-
-    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
+    fn raw_at(&self, x: &[f64], params: &[f64]) -> f64 {
         let mut v = self.nominal;
         for (theta_ref, diff, sum) in &self.morphs {
             let th = theta_ref.eval_at(x, params);
-            let (h, _) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
+            let (h, _) = smooth_step_and_theta_deriv(th, self.smooth_region);
             v += 0.5 * th * (diff + h * sum);
         }
-        v.max(self.floor) * self.scale
+        v
+    }
+
+    pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
+        self.raw_at(x, params).max(self.floor) * self.scale
     }
 
     pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
@@ -353,19 +348,14 @@ impl VerticalMorphBin {
         if adjoint == 0.0 || grad_out.is_empty() {
             return;
         }
-        let mut v = self.nominal;
-        for (theta_ref, diff, sum) in &self.morphs {
-            let th = theta_ref.eval_at(x, params);
-            let (h, _) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
-            v += 0.5 * th * (diff + h * sum);
-        }
+        let v = self.raw_at(x, params);
         if !v.is_finite() || v <= self.floor {
             return;
         }
         let adj = adjoint * self.scale;
         for (theta_ref, diff, sum) in &self.morphs {
             let th = theta_ref.eval_at(x, params);
-            let (_, d_th_h) = Self::smooth_step_and_theta_deriv(th, self.smooth_region);
+            let (_, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
             let dv_dth = 0.5 * (diff + d_th_h * sum);
             if dv_dth != 0.0 && dv_dth.is_finite() {
                 theta_ref.accum_grad_at_with_scratch(x, params, adj * dv_dth, grad_out, scratch);
@@ -476,15 +466,20 @@ impl HorizontalMorphTable {
             return Err("HorizontalMorphTable has empty or mismatched templates".into());
         }
         let nb = self.bin_edges.len().saturating_sub(1);
-        let scale_bin = |b: usize| self.bin_scales.get(b).copied().unwrap_or(1.0);
-
-        let (nom_cnt, dnom_cnt_dh) = self.morph_horizontal_single(&self.templates, hval)?;
-        let nom_d: Vec<f64> = (0..nb)
-            .map(|b| nom_cnt.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-            .collect();
-        let dnom_dh: Vec<f64> = (0..nb)
-            .map(|b| dnom_cnt_dh.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-            .collect();
+        // Horizontally morph a template family to `(density, d density / d hval)` per bin.
+        let morph_to_density = |tpls: &[Vec<f64>]| -> Result<(Vec<f64>, Vec<f64>), String> {
+            let (counts, dcounts_dh) = self.morph_horizontal_single(tpls, hval)?;
+            let to_density = |per_bin: &[f64]| -> Vec<f64> {
+                (0..nb)
+                    .map(|b| {
+                        let scale = self.bin_scales.get(b).copied().unwrap_or(1.0);
+                        per_bin.get(b).copied().unwrap_or(0.0) * scale
+                    })
+                    .collect()
+            };
+            Ok((to_density(&counts), to_density(&dcounts_dh)))
+        };
+        let (nom_d, dnom_dh) = morph_to_density(&self.templates)?;
 
         let n_vm = thetas
             .len()
@@ -499,48 +494,28 @@ impl HorizontalMorphTable {
         let mut up_d: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
         let mut dup_dh: Vec<Vec<f64>> = Vec::with_capacity(n_vm);
         for k in 0..n_vm {
-            let dn_tpls: Vec<Vec<f64>> = (0..n_hp)
-                .map(|hp| {
-                    self.vmorph_templates[hp]
-                        .get(k)
-                        .map_or_else(|| self.templates[hp].clone(), |(d, _)| d.clone())
+            let (dn_tpls, up_tpls): (Vec<Vec<f64>>, Vec<Vec<f64>>) = (0..n_hp)
+                .map(|hp| match self.vmorph_templates[hp].get(k) {
+                    Some((dn, up)) => (dn.clone(), up.clone()),
+                    None => (self.templates[hp].clone(), self.templates[hp].clone()),
                 })
-                .collect();
-            let up_tpls: Vec<Vec<f64>> = (0..n_hp)
-                .map(|hp| {
-                    self.vmorph_templates[hp]
-                        .get(k)
-                        .map_or_else(|| self.templates[hp].clone(), |(_, u)| u.clone())
-                })
-                .collect();
-            let (dc, ddc) = self.morph_horizontal_single(&dn_tpls, hval)?;
-            let (uc, duc) = self.morph_horizontal_single(&up_tpls, hval)?;
-            dn_d.push(
-                (0..nb)
-                    .map(|b| dc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-                    .collect(),
-            );
-            ddn_dh.push(
-                (0..nb)
-                    .map(|b| ddc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-                    .collect(),
-            );
-            up_d.push(
-                (0..nb)
-                    .map(|b| uc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-                    .collect(),
-            );
-            dup_dh.push(
-                (0..nb)
-                    .map(|b| duc.get(b).copied().unwrap_or(0.0) * scale_bin(b))
-                    .collect(),
-            );
+                .unzip();
+            let (dn, ddn) = morph_to_density(&dn_tpls)?;
+            let (up, dup) = morph_to_density(&up_tpls)?;
+            dn_d.push(dn);
+            ddn_dh.push(ddn);
+            up_d.push(up);
+            dup_dh.push(dup);
         }
 
         let smooth_pairs: Vec<(f64, f64)> = thetas[..n_vm]
             .iter()
-            .map(|&th| VerticalMorphBin::smooth_step_and_theta_deriv(th, self.vsmooth_par))
+            .map(|&th| smooth_step_and_theta_deriv(th, self.vsmooth_par))
             .collect();
+        let zero_rows = || vec![zeros_if(want_grad, nb); if want_grad { n_vm } else { 0 }];
+        let mut out = vec![0.0_f64; nb];
+        let mut dout_dh = zeros_if(want_grad, nb);
+        let mut dout_dth = zero_rows();
 
         if self.vtype == 1 {
             // LogQuadLinear in density units with sum-of-densities integral conservation
@@ -552,23 +527,11 @@ impl HorizontalMorphTable {
                 0.0
             };
             let mut raw = vec![0.0_f64; nb];
-            let mut draw_dh = if want_grad {
-                vec![0.0_f64; nb]
-            } else {
-                Vec::new()
-            };
-            let mut draw_dth = if want_grad {
-                vec![vec![0.0_f64; nb]; n_vm]
-            } else {
-                Vec::new()
-            };
+            let mut draw_dh = zeros_if(want_grad, nb);
+            let mut draw_dth = zero_rows();
             let mut raw_sum = 0.0_f64;
             let mut draw_sum_dh = 0.0_f64;
-            let mut draw_sum_dth = if want_grad {
-                vec![0.0_f64; n_vm]
-            } else {
-                Vec::new()
-            };
+            let mut draw_sum_dth = zeros_if(want_grad, n_vm);
 
             for b in 0..nb {
                 let n0 = nom_d[b];
@@ -617,17 +580,6 @@ impl HorizontalMorphTable {
             } else {
                 1.0
             };
-            let mut out = vec![0.0_f64; nb];
-            let mut dout_dh = if want_grad {
-                vec![0.0_f64; nb]
-            } else {
-                Vec::new()
-            };
-            let mut dout_dth = if want_grad {
-                vec![vec![0.0_f64; nb]; n_vm]
-            } else {
-                Vec::new()
-            };
             for b in 0..nb {
                 let vb = raw[b] * scale;
                 out[b] = vb;
@@ -640,20 +592,8 @@ impl HorizontalMorphTable {
                     }
                 }
             }
-            Ok((out, dout_dh, dout_dth))
         } else {
             // QuadLinear vertical morphing in density units.
-            let mut out = vec![0.0_f64; nb];
-            let mut dout_dh = if want_grad {
-                vec![0.0_f64; nb]
-            } else {
-                Vec::new()
-            };
-            let mut dout_dth = if want_grad {
-                vec![vec![0.0_f64; nb]; n_vm]
-            } else {
-                Vec::new()
-            };
             for b in 0..nb {
                 let n0 = nom_d[b];
                 let mut v = n0;
@@ -678,8 +618,8 @@ impl HorizontalMorphTable {
                     dout_dh[b] = dv_dh;
                 }
             }
-            Ok((out, dout_dh, dout_dth))
         }
+        Ok((out, dout_dh, dout_dth))
     }
 
     /// Evaluate bin `bin_idx` value in scaled output units.
@@ -1036,24 +976,12 @@ impl ParamRef {
                 {
                     return ratio;
                 }
-                let mut num = 0.0_f64;
-                for dom in num_ranges {
-                    match pdf.integral_and_grad_at(x, dom, params, &mut []) {
-                        Ok(v) if v.is_finite() => num += v,
-                        _ => return f64::NAN,
+                let integral_over = |ranges| sum_of_integrals(pdf, x, ranges, params, &mut []);
+                match (integral_over(num_ranges), integral_over(den_ranges)) {
+                    (Some(num), Some(den)) if den > 0.0 && den.is_finite() && num.is_finite() => {
+                        num / den
                     }
-                }
-                let mut den = 0.0_f64;
-                for dom in den_ranges {
-                    match pdf.integral_and_grad_at(x, dom, params, &mut []) {
-                        Ok(v) if v.is_finite() => den += v,
-                        _ => return f64::NAN,
-                    }
-                }
-                if den <= 0.0 || !den.is_finite() || !num.is_finite() {
-                    f64::NAN
-                } else {
-                    num / den
+                    _ => f64::NAN,
                 }
             }
         }
@@ -1200,29 +1128,15 @@ impl ParamRef {
                 let ng = grad_out.len();
                 let mut g_num = vec![0.0_f64; ng];
                 let mut g_den = vec![0.0_f64; ng];
-                let mut num = 0.0_f64;
-                for dom in num_ranges {
-                    match pdf.integral_and_grad_at(x, dom, params, &mut g_num) {
-                        Ok(v) if v.is_finite() => num += v,
-                        _ => return,
-                    }
-                }
-                let mut den = 0.0_f64;
-                for dom in den_ranges {
-                    match pdf.integral_and_grad_at(x, dom, params, &mut g_den) {
-                        Ok(v) if v.is_finite() => den += v,
-                        _ => return,
-                    }
-                }
+                let Some(num) = sum_of_integrals(pdf, x, num_ranges, params, &mut g_num) else {
+                    return;
+                };
+                let Some(den) = sum_of_integrals(pdf, x, den_ranges, params, &mut g_den) else {
+                    return;
+                };
                 if den > 0.0 && den.is_finite() && num.is_finite() {
                     let inv_den = 1.0 / den;
-                    let ratio = num * inv_den;
-                    for i in 0..ng {
-                        let dg = (g_num[i] - ratio * g_den[i]) * inv_den;
-                        if dg != 0.0 && dg.is_finite() {
-                            grad_out[i] += adjoint * dg;
-                        }
-                    }
+                    accum_ratio_grad(num * inv_den, inv_den, &g_num, &g_den, adjoint, grad_out);
                 }
             }
         }
@@ -1280,6 +1194,42 @@ fn min_range_dims(num_ranges: &[Vec<(f64, f64)>], den_ranges: &[Vec<(f64, f64)>]
         .unwrap_or(0)
 }
 
+/// Sum of the integrals of `pdf` over `ranges`, accumulating their gradients into `grad_out`;
+/// `None` when any of them fails or is not finite.
+fn sum_of_integrals(
+    pdf: &Pdf,
+    x: &[f64],
+    ranges: &[Vec<(f64, f64)>],
+    params: &[f64],
+    grad_out: &mut [f64],
+) -> Option<f64> {
+    let mut total = 0.0_f64;
+    for domain in ranges {
+        match pdf.integral_and_grad_at(x, domain, params, grad_out) {
+            Ok(v) if v.is_finite() => total += v,
+            _ => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Accumulate `adjoint * d(num / den)`, skipping zero and non-finite entries.
+fn accum_ratio_grad(
+    ratio: f64,
+    inv_den: f64,
+    g_num: &[f64],
+    g_den: &[f64],
+    adjoint: f64,
+    grad_out: &mut [f64],
+) {
+    for ((dst, dn), dd) in grad_out.iter_mut().zip(g_num).zip(g_den) {
+        let dg = (dn - ratio * dd) * inv_den;
+        if dg != 0.0 && dg.is_finite() {
+            *dst += adjoint * dg;
+        }
+    }
+}
+
 /// Evaluate `int_{num} p / int_{den} p` (and optional gradient accumulation) for 1D self-normalizing
 /// PDFs (`Add`, `SumTwoExp`, `FftConv`) by normalizing on the bounding hull of `num_ranges` and
 /// `den_ranges` via [`Pdf::range_fraction_and_grad`]. Returns `None` for non-1D, conditional, or
@@ -1331,13 +1281,7 @@ fn pdf_integral_ratio_1d_composite(
     let inv_den = 1.0 / den;
     let ratio = num * inv_den;
     if let Some((adjoint, grad_out)) = grad_accum {
-        let ng = grad_out.len().min(g_num.len()).min(g_den.len());
-        for i in 0..ng {
-            let dg = (g_num[i] - ratio * g_den[i]) * inv_den;
-            if dg != 0.0 && dg.is_finite() {
-                grad_out[i] += adjoint * dg;
-            }
-        }
+        accum_ratio_grad(ratio, inv_den, &g_num, &g_den, adjoint, grad_out);
     }
     Some(ratio)
 }
@@ -1497,16 +1441,8 @@ impl Pdf {
         match self {
             Self::Generic(p) => {
                 let want_grad = !grad_out.is_empty();
-                let mut gx = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
-                let mut gz = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut gx = zeros_if(want_grad, grad_out.len());
+                let mut gz = zeros_if(want_grad, grad_out.len());
                 let val = p.eval_unnorm_and_grad(x, params, &mut gx);
                 let z = p.integral_over_obs_and_grad(cond_obs, x, domain, params, &mut gz)?;
                 if !z.is_finite() || z <= 0.0 {
@@ -1530,11 +1466,7 @@ impl Pdf {
                 let want_grad = !grad_out.is_empty();
                 let mut comp_p = vec![0.0_f64; n];
                 let mut total = 0.0_f64;
-                let mut scratch = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut scratch = zeros_if(want_grad, grad_out.len());
                 for k in 0..n {
                     let wk = weights[k];
                     if want_grad {
@@ -1733,11 +1665,7 @@ impl Pdf {
             Vec::new()
         };
         let mut total_i = 0.0_f64;
-        let mut total_g = if want_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut total_g = zeros_if(want_grad, n_params);
         let mut dom = vec![(0.0, 1.0); oi + 1];
 
         for b in 0..n_bins {
@@ -1834,28 +1762,14 @@ impl Pdf {
 
         let n_params = params.len();
         if merged.is_empty() {
-            return Ok((
-                0.0,
-                if want_grad {
-                    vec![0.0; n_params]
-                } else {
-                    Vec::new()
-                },
-            ));
+            return Ok((0.0, zeros_if(want_grad, n_params)));
         }
         let tol = 1e-12 * (d_hi - d_lo).max(1.0);
         if merged.len() == 1
             && (merged[0].0 - d_lo).abs() <= tol
             && (merged[0].1 - d_hi).abs() <= tol
         {
-            return Ok((
-                1.0,
-                if want_grad {
-                    vec![0.0; n_params]
-                } else {
-                    Vec::new()
-                },
-            ));
+            return Ok((1.0, zeros_if(want_grad, n_params)));
         }
 
         // Exact 1D path via bin_integrals_opt_grad: handles AddPdf, SumTwoExp, FftConv,
@@ -1879,22 +1793,11 @@ impl Pdf {
                 edges.push(p);
             }
             if edges.len() < 2 {
-                return Ok((
-                    1.0,
-                    if want_grad {
-                        vec![0.0; n_params]
-                    } else {
-                        Vec::new()
-                    },
-                ));
+                return Ok((1.0, zeros_if(want_grad, n_params)));
             }
             let (probs, grads) = self.bin_integrals_opt_grad(&edges, params, want_grad)?;
             let mut frac = 0.0_f64;
-            let mut grad = if want_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
+            let mut grad = zeros_if(want_grad, n_params);
             for b in 0..(edges.len() - 1) {
                 let mid = 0.5 * (edges[b] + edges[b + 1]);
                 let active = merged.iter().any(|&(lo, hi)| mid >= lo && mid <= hi);
@@ -1912,11 +1815,7 @@ impl Pdf {
 
         // Multi-dimensional path (domain.len() >= 2): integrate unnormalized density over
         // each U_m = [lo_m, hi_m] x domain[1..] and divide by full-domain integral Z_D.
-        let mut g_full = if want_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut g_full = zeros_if(want_grad, n_params);
         let z_full = self.integral_and_grad(full_domain, params, &mut g_full)?;
         if !z_full.is_finite() || z_full <= 0.0 {
             return Err(format!(
@@ -1924,11 +1823,7 @@ impl Pdf {
             ));
         }
         let mut z_sub = 0.0_f64;
-        let mut g_sub = if want_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut g_sub = zeros_if(want_grad, n_params);
         let mut sub_dom = full_domain.to_vec();
         for &(lo, hi) in &merged {
             sub_dom[0] = (lo, hi);
@@ -3798,11 +3693,7 @@ impl<'a> PreparedPdf<'a> {
             }
             (mu, mg, sigma, sg)
         };
-        let mut z_grad_full = if compute_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut z_grad_full = zeros_if(compute_grad, n_params);
         let z = g.integral_and_grad_at(&[], domain, params, &mut z_grad_full)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!("PDF has non-positive normalization integral {z}"));
@@ -3855,11 +3746,7 @@ impl<'a> PreparedPdf<'a> {
             };
             (lam, lg)
         };
-        let mut z_grad_full = if compute_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut z_grad_full = zeros_if(compute_grad, n_params);
         let z = e.integral_and_grad_at(&[], domain, params, &mut z_grad_full)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!("PDF has non-positive normalization integral {z}"));
@@ -3928,11 +3815,7 @@ impl<'a> PreparedPdf<'a> {
         }
 
         let const_norm = if pdf.has_constant_norm(domain.len()) {
-            let mut z_grad_full = if compute_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
+            let mut z_grad_full = zeros_if(compute_grad, n_params);
             let z = pdf.integral_and_grad(domain, params, &mut z_grad_full)?;
             if !z.is_finite() || z <= 0.0 {
                 return Err(format!("PDF has non-positive normalization integral {z}"));
@@ -3974,11 +3857,7 @@ impl<'a> PreparedPdf<'a> {
         let active = Self::filtered_active(pdf.active_params(), n_params);
         let compute_grad = need_grad && !active.is_empty();
         if pdf.has_constant_norm(domain.len()) {
-            let mut z_grad_full = if compute_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
+            let mut z_grad_full = zeros_if(compute_grad, n_params);
             let z = pdf.integral_and_grad(domain, params, &mut z_grad_full)?;
             if !z.is_finite() || z <= 0.0 {
                 return Err(format!("PDF has non-positive normalization integral {z}"));
@@ -4245,11 +4124,7 @@ impl<'a> PreparedPdf<'a> {
                     }
 
                     let compute_grad = need_grad && !g_active.is_empty();
-                    let mut gz_full = if compute_grad {
-                        vec![0.0_f64; params.len()]
-                    } else {
-                        Vec::new()
-                    };
+                    let mut gz_full = zeros_if(compute_grad, params.len());
                     let z = prod.integrate_group_1d(&g, oi, &[], domain, params, &mut gz_full)?;
                     if !z.is_finite() || z <= 0.0 {
                         return Err(format!(
@@ -4302,11 +4177,7 @@ impl<'a> PreparedPdf<'a> {
             (lo - psb.bin_edges[0]).abs() <= 1e-12 && (hi - psb.bin_edges[nb]).abs() <= 1e-12;
 
         let mut bin_densities = Vec::with_capacity(nb);
-        let mut bin_grads = if compute_grad {
-            vec![0.0_f64; nb * n_act]
-        } else {
-            Vec::new()
-        };
+        let mut bin_grads = zeros_if(compute_grad, nb * n_act);
 
         if full {
             let (probs, grads) =
@@ -4326,23 +4197,11 @@ impl<'a> PreparedPdf<'a> {
         } else {
             // Subrange normalization: precompute all bin integrals & total subrange Z ONCE.
             let mut raw_dens = Vec::with_capacity(nb);
-            let mut raw_d_grad = if compute_grad {
-                vec![0.0_f64; nb * n_act]
-            } else {
-                Vec::new()
-            };
+            let mut raw_d_grad = zeros_if(compute_grad, nb * n_act);
             let mut total_z = 0.0_f64;
-            let mut total_gz = if compute_grad {
-                vec![0.0_f64; n_act]
-            } else {
-                Vec::new()
-            };
+            let mut total_gz = zeros_if(compute_grad, n_act);
             let mut dom = vec![(0.0, 1.0); oi + 1];
-            let mut g_bin = if compute_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
+            let mut g_bin = zeros_if(compute_grad, n_params);
             for b in 0..nb {
                 let e0 = psb.bin_edges[b];
                 let e1 = psb.bin_edges[b + 1];
@@ -4503,11 +4362,7 @@ impl<'a> PreparedPdf<'a> {
             _ => Some((lo, hi)),
         };
         let compute_grad = need_grad && !active.is_empty();
-        let mut gz_full = if compute_grad {
-            vec![0.0_f64; params.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gz_full = zeros_if(compute_grad, params.len());
         let z = mz.integral_and_grad_at(&[], domain, params, &mut gz_full)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!(
@@ -4634,11 +4489,7 @@ impl<'a> PreparedPdf<'a> {
         let mut u_bins = vec![0.0_f64; n_bins];
         let mut above_floor = vec![false; n_bins];
         let mut z = 0.0_f64;
-        let mut gz_full = if compute_grad {
-            vec![0.0_f64; params.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gz_full = zeros_if(compute_grad, params.len());
         for ix in 0..nx {
             let ox = (h2.x_edges[ix + 1].min(x_hi) - h2.x_edges[ix].max(x_lo)).max(0.0);
             let offs = ix * ny;
@@ -6001,11 +5852,7 @@ impl<'a> PreparedPdf<'a> {
         // General single-pass loop for Add, nested Add, Prod, ParametricShapeBin, SumTwoExp, ModZ,
         // FftConv, FastVerticalInterpHist2D, and Dynamic PDFs.
         let mut total_ll = 0.0_f64;
-        let mut ev_grad = if want_grad {
-            vec![0.0_f64; self.params.len()]
-        } else {
-            Vec::new()
-        };
+        let mut ev_grad = zeros_if(want_grad, self.params.len());
         for e in 0..n_events {
             let we = weights.map_or(1.0, |w| w[e]);
             for (c, col) in columns.iter().enumerate() {

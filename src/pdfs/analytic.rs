@@ -8,9 +8,9 @@ use statrs::function::gamma::{digamma, gamma_lr, gamma_ur, ln_gamma};
 use super::special::{
     adaptive_integrate_vec, erf_diff, erf_inv, exp_integral_and_deriv, faddeeva_and_deriv,
     gauss_legendre_32, graded_mesh_edges_params, landau_pdf_and_deriv, landau_pdf_deriv_cdf,
-    QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
+    smooth_step_and_theta_deriv, QuadConfig, INV_SQRT_2, SQRT_2PI, SQRT_PI, SQRT_PI_OVER_2,
 };
-use super::{validate_batch_columns, ParamRef};
+use super::{validate_batch_columns, zeros_if, ParamRef};
 use crate::fit::Rng;
 
 /// Helper to read `domain[obs_idx]` and validate `lo < hi` with finite bounds.
@@ -2927,33 +2927,6 @@ impl Poisson {
 // 19. FastVerticalInterpHist2DPdf (CMS Combine FastVerticalInterpHistPdf2D / 2D2)
 // ============================================================================
 
-/// Smooth $C^2$ vertical-morphing step function $h(\theta; s)$ and derivative
-/// $\frac{d}{d\theta}[\theta\,h(\theta; s)]$ matching CMS Combine
-/// `FastVerticalInterpHistPdfBase::smoothStepFunc`:
-/// $$h(\theta; s) = \begin{cases}
-///   \operatorname{sgn}(\theta), & s \le 0 \text{ or } |\theta| \ge s, \\
-///   \tfrac{1}{8} u (3 u^4 - 10 u^2 + 15), & u = \theta / s,\; |u| < 1.
-/// \end{cases}$$
-#[inline]
-fn fast_interp_smooth_step_and_theta_deriv(theta: f64, smooth_region: f64) -> (f64, f64) {
-    if smooth_region <= 0.0 || theta.abs() >= smooth_region {
-        let sgn = if theta > 0.0 {
-            1.0
-        } else if theta < 0.0 {
-            -1.0
-        } else {
-            0.0
-        };
-        (sgn, sgn)
-    } else {
-        let u = theta / smooth_region;
-        let u2 = u * u;
-        let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
-        let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
-        (h, h + u * dh)
-    }
-}
-
 /// 2D binned vertically-morphed histogram PDF matching CMS Combine
 /// `FastVerticalInterpHistPdf2D` and `FastVerticalInterpHistPdf2D2`.
 ///
@@ -3288,7 +3261,7 @@ impl FastVerticalInterpHist2DPdf {
         let mut out = Vec::with_capacity(self.morph_params.len());
         for p in &self.morph_params {
             let th = p.eval_at(x, params);
-            let (h, d_th_h) = fast_interp_smooth_step_and_theta_deriv(th, self.smooth_region);
+            let (h, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
             out.push((0.5 * th, h, d_th_h));
         }
         out
@@ -3367,7 +3340,7 @@ impl FastVerticalInterpHist2DPdf {
         let factors: &[(f64, f64, f64)] = if nm <= stack_f.len() {
             for (k, p) in self.morph_params.iter().enumerate() {
                 let th = p.eval_at(x, params);
-                let (h, d_th_h) = fast_interp_smooth_step_and_theta_deriv(th, self.smooth_region);
+                let (h, d_th_h) = smooth_step_and_theta_deriv(th, self.smooth_region);
                 stack_f[k] = (0.5 * th, h, d_th_h);
             }
             &stack_f[..nm]
@@ -3436,16 +3409,8 @@ impl FastVerticalInterpHist2DPdf {
             return self.eval_x_slice_norm_and_grad(x, domain, params, grad_out);
         }
         let want_grad = !grad_out.is_empty();
-        let mut gx = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut gz = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gx = zeros_if(want_grad, grad_out.len());
+        let mut gz = zeros_if(want_grad, grad_out.len());
         let val = self.eval_unnorm_and_grad(x, params, &mut gx);
         let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
         if !z.is_finite() || z <= 0.0 {
@@ -3486,16 +3451,8 @@ impl FastVerticalInterpHist2DPdf {
         let offs = ix * ny;
         let factors = self.eval_morph_factors(x, params);
         let want_grad = !grad_out.is_empty();
-        let mut gx = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut gz = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gx = zeros_if(want_grad, grad_out.len());
+        let mut gz = zeros_if(want_grad, grad_out.len());
         let val = self.eval_bin_unnorm_and_accum(offs + iy, x, params, &factors, 1.0, &mut gx);
         let mut z_slice = 0.0_f64;
         for jy in 0..ny {
@@ -4014,11 +3971,7 @@ impl ModZPdf {
                 .iter()
                 .map(|r| r.eval_at(x, params))
                 .collect::<Vec<f64>>();
-            bg_heap = if want_grad {
-                vec![0.0_f64; nb]
-            } else {
-                Vec::new()
-            };
+            bg_heap = zeros_if(want_grad, nb);
             (&bv_heap, &mut bg_heap)
         };
         let (val, [da, db, dc, dm, dw]) =

@@ -1483,6 +1483,34 @@ pub fn landau_cdf(lam: f64) -> f64 {
     landau_pdf_deriv_cdf(lam).2
 }
 
+/// Smooth $C^2$ vertical-morphing step function $h(\theta; s)$ and derivative
+/// $\frac{d}{d\theta}[\theta\,h(\theta; s)]$ matching CMS Combine
+/// `FastVerticalInterpHistPdfBase::smoothStepFunc`:
+/// $$h(\theta; s) = \begin{cases}
+///   \operatorname{sgn}(\theta), & s \le 0 \text{ or } |\theta| \ge s, \\
+///   \tfrac{1}{8} u (3 u^4 - 10 u^2 + 15), & u = \theta / s,\; |u| < 1.
+/// \end{cases}$$
+#[inline]
+pub(crate) fn smooth_step_and_theta_deriv(theta: f64, smooth_region: f64) -> (f64, f64) {
+    if smooth_region <= 0.0 || theta.abs() >= smooth_region {
+        let sgn = if theta > 0.0 {
+            1.0
+        } else if theta < 0.0 {
+            -1.0
+        } else {
+            0.0
+        };
+        (sgn, sgn)
+    } else {
+        let u = theta / smooth_region;
+        let u2 = u * u;
+        let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
+        let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
+        // d/dtheta [theta * h(theta / s)] = h(u) + u * h'(u).
+        (h, h + u * dh)
+    }
+}
+
 #[cfg(test)]
 mod landau_cheb_tests {
     use super::*;

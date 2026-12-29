@@ -12,9 +12,9 @@ use crate::formula::Expr;
 use super::analytic::domain_1d;
 use super::special::{
     adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels, gauss_legendre_32,
-    graded_mesh_edges_params, QuadConfig, QuadError,
+    graded_mesh_edges_params, smooth_step_and_theta_deriv, QuadConfig, QuadError,
 };
-use super::{ParamRef, Pdf};
+use super::{zeros_if, ParamRef, Pdf};
 
 fn quad_error_to_engine(err: QuadError, context: String) -> EngineError {
     match err {
@@ -416,11 +416,7 @@ impl GenericPdf {
                 for (i, &v) in cond_x.iter().enumerate() {
                     x_buf[i] = v;
                 }
-                let mut full_grad = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut full_grad = zeros_if(want_grad, grad_out.len());
                 // Minimum 64 uniform panels + graded AST/probe features and purely relative tolerance
                 // (atol = 0.0) so narrow peaks never slip between nodes and normalization is strictly
                 // invariant under rescaling the formula by any positive constant.
@@ -510,11 +506,7 @@ impl GenericPdf {
                 for (i, &v) in cond_x.iter().enumerate() {
                     x_buf[i] = v;
                 }
-                let mut full_grad = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut full_grad = zeros_if(want_grad, grad_out.len());
                 // Adaptive outer GK15 over o0 (with AST feature grading + 16 uniform base panels)
                 // and adaptive inner GK15 over o1 (with AST + conditional feature grading).
                 // Both use purely relative tolerance (atol = 0.0) for strict scale invariance.
@@ -736,17 +728,9 @@ impl GenericPdf {
         });
 
         let mut raw_i = Vec::with_capacity(n_bins);
-        let mut raw_g = if compute_grad {
-            vec![0.0_f64; n_bins * n_active]
-        } else {
-            Vec::new()
-        };
+        let mut raw_g = zeros_if(compute_grad, n_bins * n_active);
         let mut total_i = 0.0_f64;
-        let mut total_g = if compute_grad {
-            vec![0.0_f64; n_active]
-        } else {
-            Vec::new()
-        };
+        let mut total_g = zeros_if(compute_grad, n_active);
 
         if !any_param_uses_obs {
             let nb = self.bindings.len();
@@ -889,11 +873,7 @@ impl GenericPdf {
         } else {
             // General fallback when a ParamRef inside GenericPdf references the integrated observable.
             let mut x_buf = vec![0.0_f64; oi + 1];
-            let mut full_grad = if compute_grad {
-                vec![0.0_f64; n_params]
-            } else {
-                Vec::new()
-            };
+            let mut full_grad = zeros_if(compute_grad, n_params);
             let n_extra = if compute_grad { n_active } else { 0 };
             let mut mesh_ptr = 0usize;
 
@@ -2224,11 +2204,7 @@ impl AddPdf {
 
         let mut comp_vals = vec![0.0_f64; n];
         let mut total = 0.0_f64;
-        let mut scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut scratch = zeros_if(want_grad, grad_out.len());
         for k in 0..n {
             let wk = raw_weights[k];
             if want_grad {
@@ -2274,11 +2250,7 @@ impl AddPdf {
         let scale_factor = total_yield.unwrap_or(1.0);
         let mut comp_z = vec![0.0_f64; n];
         let mut total = 0.0_f64;
-        let mut scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut scratch = zeros_if(want_grad, grad_out.len());
         for k in 0..n {
             let wk = weights[k] * scale_factor;
             if want_grad {
@@ -2820,11 +2792,7 @@ impl ProdPdf {
         for (i, &v) in cond_x.iter().enumerate() {
             x_buf[i] = v;
         }
-        let mut full_grad = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut full_grad = zeros_if(want_grad, grad_out.len());
 
         // Collect recursive graded features & breakpoints from every factor in the overlapping group
         // so tails beyond ±3σ are resolved accurately.
@@ -2937,11 +2905,7 @@ impl ProdPdf {
         let mut grads = Vec::with_capacity(groups.len());
 
         for g in &groups {
-            let mut g_grad = if want_grad {
-                vec![0.0_f64; grad_out.len()]
-            } else {
-                Vec::new()
-            };
+            let mut g_grad = zeros_if(want_grad, grad_out.len());
             let z_g = if g.factor_indices.len() == 1 {
                 let f = &self.factors[g.factor_indices[0]];
                 if f.conditional_obs.is_none() {
@@ -3000,11 +2964,7 @@ impl ProdPdf {
             let mut vals = Vec::with_capacity(self.factors.len());
             let mut grads = Vec::with_capacity(self.factors.len());
             for f in &self.factors {
-                let mut g = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut g = zeros_if(want_grad, grad_out.len());
                 let p = match &f.conditional_obs {
                     None => f.pdf.eval_norm_and_grad(x, domain, params, &mut g)?,
                     Some(cobs) => f
@@ -3027,11 +2987,7 @@ impl ProdPdf {
         let mut grads = Vec::with_capacity(groups.len());
 
         for g in &groups {
-            let mut p_grad = if want_grad {
-                vec![0.0_f64; grad_out.len()]
-            } else {
-                Vec::new()
-            };
+            let mut p_grad = zeros_if(want_grad, grad_out.len());
             let p_g = if g.factor_indices.len() == 1 {
                 let f = &self.factors[g.factor_indices[0]];
                 match &f.conditional_obs {
@@ -3052,16 +3008,8 @@ impl ProdPdf {
                     ));
                 }
                 let oi = g.norm_obs[0];
-                let mut g_x = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
-                let mut g_z = if want_grad {
-                    vec![0.0_f64; grad_out.len()]
-                } else {
-                    Vec::new()
-                };
+                let mut g_x = zeros_if(want_grad, grad_out.len());
+                let mut g_z = zeros_if(want_grad, grad_out.len());
                 let val = self.eval_group_unnorm_and_grad(g, x, domain, params, &mut g_x)?;
                 let z = self.integrate_group_1d(g, oi, x, domain, params, &mut g_z)?;
                 if !z.is_finite() || z <= 0.0 {
@@ -3337,11 +3285,7 @@ impl ParametricShapeBinPdf {
         let mut dom = vec![(0.0, 1.0); oi + 1];
         dom[oi] = (e0, e1);
         let want_grad = !grad_out.is_empty();
-        let mut g_bin = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut g_bin = zeros_if(want_grad, grad_out.len());
         let ib = self.pdf.integral_and_grad_at(x, &dom, params, &mut g_bin)?;
         if want_grad {
             let inv_w = 1.0 / width;
@@ -3383,11 +3327,7 @@ impl ParametricShapeBinPdf {
         }
         let want_grad = !grad_out.is_empty();
         let mut total = 0.0_f64;
-        let mut g_bin = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut g_bin = zeros_if(want_grad, grad_out.len());
         for b in 0..nb {
             let e0 = self.bin_edges[b];
             let e1 = self.bin_edges[b + 1];
@@ -3449,16 +3389,8 @@ impl ParametricShapeBinPdf {
 
         // Subrange normalization fallback: eval_unnorm / integral(domain)
         let want_grad = !grad_out.is_empty();
-        let mut gx = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut gz = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gx = zeros_if(want_grad, grad_out.len());
+        let mut gz = zeros_if(want_grad, grad_out.len());
         let val = self.try_eval_unnorm_and_grad(x, params, &mut gx)?;
         let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
         if !z.is_finite() || z <= 0.0 {
@@ -3777,16 +3709,8 @@ impl ParametricHistPdf {
     ) -> Result<f64, String> {
         self.validate()?;
         let want_grad = !grad_out.is_empty();
-        let mut gx = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
-        let mut gz = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut gx = zeros_if(want_grad, grad_out.len());
+        let mut gz = zeros_if(want_grad, grad_out.len());
         let val = self.eval_unnorm_and_grad(x, params, &mut gx);
         let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
         if !z.is_finite() || z <= 0.0 {
@@ -3870,11 +3794,7 @@ impl ParametricHistPdf {
 
         // Subrange fallback.
         let want_grad = !grad_out.is_empty();
-        let mut z_grad = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut z_grad = zeros_if(want_grad, grad_out.len());
         let z = self.integral_and_grad_at(&[], domain, params, &mut z_grad)?;
         if !z.is_finite() || z <= 0.0 {
             return Err(format!("ParametricHistPdf has non-positive integral {z}"));
@@ -3883,11 +3803,7 @@ impl ParametricHistPdf {
         let mut total_ll = 0.0_f64;
         let mut sum_w = 0.0_f64;
         let mut x_buf = vec![0.0_f64; columns.len()];
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut g_scratch = zeros_if(want_grad, grad_out.len());
         for e in 0..n_events {
             let we = weights.map_or(1.0, |w| w[e]);
             for (c, ccol) in columns.iter().enumerate() {
@@ -4101,35 +4017,18 @@ impl VerticalInterpPdf {
 
     #[inline]
     fn smooth_step_and_deriv(theta: f64, region: f64, algo: i32) -> (f64, f64) {
-        if region <= 0.0 || theta.abs() >= region {
-            let sgn = if theta > 0.0 {
-                1.0
-            } else if theta < 0.0 {
-                -1.0
-            } else {
-                0.0
-            };
-            (sgn, sgn)
-        } else if algo == 0 {
+        if algo == 0 && region > 0.0 && theta.abs() < region {
             let u = theta / region;
             (u, 2.0 * u)
         } else {
-            let u = theta / region;
-            let u2 = u * u;
-            let h = 0.125 * u * (u2 * (3.0 * u2 - 10.0) + 15.0);
-            let dh = 0.125 * (15.0 * u2 * u2 - 30.0 * u2 + 15.0);
-            (h, h + u * dh)
+            smooth_step_and_theta_deriv(theta, region)
         }
     }
 
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
         let want_grad = !grad_out.is_empty();
         let ng = grad_out.len();
-        let mut g0 = if want_grad {
-            vec![0.0_f64; ng]
-        } else {
-            Vec::new()
-        };
+        let mut g0 = zeros_if(want_grad, ng);
         let f0 = self.nominal.eval_unnorm_and_grad(x, params, &mut g0);
         if !f0.is_finite() {
             return self.pdf_floor;
@@ -4156,21 +4055,9 @@ impl VerticalInterpPdf {
             }
             let mut log_val = f0.ln();
             let mut dlog_df0 = 1.0 / f0;
-            let mut local_g = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
-            let mut gu = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
-            let mut gd = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
+            let mut local_g = zeros_if(want_grad, ng);
+            let mut gu = zeros_if(want_grad, ng);
+            let mut gd = zeros_if(want_grad, ng);
             for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
                 let th = theta_ref.eval_at(x, params);
                 if !th.is_finite() {
@@ -4249,21 +4136,9 @@ impl VerticalInterpPdf {
         } else {
             let mut val = f0;
             let mut df_df0 = 1.0_f64;
-            let mut local_g = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
-            let mut gu = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
-            let mut gd = if want_grad {
-                vec![0.0_f64; ng]
-            } else {
-                Vec::new()
-            };
+            let mut local_g = zeros_if(want_grad, ng);
+            let mut gu = zeros_if(want_grad, ng);
+            let mut gd = zeros_if(want_grad, ng);
             for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
                 let th = theta_ref.eval_at(x, params);
                 if want_grad {

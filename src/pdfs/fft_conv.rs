@@ -14,7 +14,7 @@ use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use super::analytic::domain_1d;
-use super::{validate_batch_columns, Pdf, PreparedPdf, PreparedScratch};
+use super::{validate_batch_columns, zeros_if, Pdf, PreparedPdf, PreparedScratch};
 use crate::fit::Rng;
 
 /// Default power-of-2 FFT grid size matching fast, high-accuracy 1D convolution.
@@ -1160,11 +1160,7 @@ impl FftConvPdf {
             Vec::new()
         };
 
-        let mut g_scratch = if want_grad {
-            vec![0.0_f64; n_params]
-        } else {
-            Vec::new()
-        };
+        let mut g_scratch = zeros_if(want_grad, n_params);
 
         // 1. Sample physics PDF (and its active derivatives in one pass) on t_j = a_buf + j * dx - shift1.
         let mut f_buf = vec![Complex::default(); n];
@@ -1524,11 +1520,7 @@ impl FftConvPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let want_grad = !grad_out.is_empty();
-        let mut dg = if want_grad {
-            vec![0.0_f64; grad_out.len()]
-        } else {
-            Vec::new()
-        };
+        let mut dg = zeros_if(want_grad, grad_out.len());
         let p = self.density_and_grad(x, domain, params, &mut dg)?;
         if !p.is_finite() || p <= 0.0 {
             return Err(format!(
