@@ -215,6 +215,36 @@ fn deeply_nested_pdfs_and_functions() {
     }
 }
 
+/// A count in a document does not decide how much memory is allocated.
+#[test]
+fn huge_counts() {
+    let hist_sum = r#"
+        [[function]]
+        name = "h"
+        kind = "cms_hist_sum"
+        x = "mass"
+        bin_edges = [100.0, 180.0]
+        storage = [[1.0]]
+    "#;
+    let data_hist = r#"
+        [[data_hist]]
+        name = "h"
+        observables = ["mass"]
+        counts = [1.0]
+    "#;
+    for (entry, counts) in [
+        (hist_sum, "n_procs = 9223372036854775807"),
+        (hist_sum, "n_procs = 1\nn_morphs = 9223372036854775807"),
+        (data_hist, "nbins = 9223372036854775807"),
+    ] {
+        let error = toml_error(&[SIGNAL_ON_BACKGROUND, entry, counts].concat());
+        assert!(
+            error.contains("'h'") && error.contains("exceeds"),
+            "{counts}: {error}"
+        );
+    }
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {

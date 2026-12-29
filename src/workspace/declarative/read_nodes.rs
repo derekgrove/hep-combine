@@ -9,7 +9,9 @@ use std::fmt;
 
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
-use crate::workspace::graph::{RooCatDef, RooFormulaDef, RooFuncDef, RooPdfDef, RooWorkspaceGraph};
+use crate::workspace::graph::{
+    RooCatDef, RooFormulaDef, RooFuncDef, RooPdfDef, RooWorkspaceGraph, MAX_MORPH_PARAMS,
+};
 
 use super::hs3_io::parse_hs3_binned_object;
 use super::schema::{Dialect, FuncKind, NodeKeys, PdfKind};
@@ -495,7 +497,7 @@ fn parse_function(kind: FuncKind, mut node: NodeReader<'_>) -> Result<RooFuncDef
                 .optional("vmorph_fields", parse_i32_list)?
                 .unwrap_or_default();
             let n_procs = node
-                .optional("n_procs", parse_usize)?
+                .optional("n_procs", parse_count)?
                 .unwrap_or_else(|| process_fields.len().max(coeffpars.len()));
             RooFuncDef::CmsHistSum {
                 x,
@@ -503,7 +505,7 @@ fn parse_function(kind: FuncKind, mut node: NodeReader<'_>) -> Result<RooFuncDef
                 bin_widths,
                 n_procs,
                 n_morphs: node
-                    .optional("n_morphs", parse_usize)?
+                    .optional("n_morphs", parse_count)?
                     .unwrap_or(morphpars.len()),
                 morphpars,
                 coeffpars,
@@ -1312,6 +1314,17 @@ fn parse_u32_rows(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<Vec<u3
             u32::try_from(n).map_err(|_| format!("{ctx}={n} out of u32 range"))
         })
     })
+}
+
+/// A count that sizes lists, limited like those of ROOT workspaces.
+fn parse_count(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<usize, String> {
+    let n = parse_usize(val, ctx)?;
+    if n > MAX_MORPH_PARAMS {
+        return Err(format!(
+            "{ctx}: count {n} exceeds maximum allowed limit {MAX_MORPH_PARAMS}"
+        ));
+    }
+    Ok(n)
 }
 
 fn parse_i32_list(val: &JsonValue, ctx: fmt::Arguments<'_>) -> Result<Vec<i32>, String> {

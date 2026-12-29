@@ -930,7 +930,9 @@ pub(super) fn parse_hs3_binned_object(
             if lo >= hi {
                 return Err(format!("{ctx}: min ({lo}) must be < max ({hi})"));
             }
-            RooBinning::Uniform { nbins, lo, hi }.edges()
+            RooBinning::Uniform { nbins, lo, hi }
+                .checked_edges()
+                .map_err(|e| format!("{ctx}: {e}"))?
         } else {
             return Err(format!(
                 "{ctx} ('{obs}') requires 'edges' or 'nbins'/'min'/'max'"

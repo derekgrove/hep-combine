@@ -1799,7 +1799,10 @@ fn parse_decl_data_hist(
         if lo >= hi {
             return Err(format!("{entry}: min ({lo}) must be < max ({hi})"));
         }
-        vec![RooBinning::Uniform { nbins, lo, hi }.edges()]
+        let binning = RooBinning::Uniform { nbins, lo, hi };
+        vec![binning
+            .checked_edges()
+            .map_err(|e| format!("{entry}: {e}"))?]
     } else {
         let mut inherited = Vec::with_capacity(observables.len());
         for obs in &observables {
