@@ -334,7 +334,7 @@ impl FermiWindow {
         if clip_lo.is_finite() && clip_hi.is_finite() {
             clip_lo + (clip_hi - clip_lo) * rng.uniform()
         } else {
-            self.sample(rng).clamp(clip_lo, clip_hi)
+            clamp_into(self.sample(rng), (clip_lo, clip_hi))
         }
     }
 
@@ -483,6 +483,17 @@ impl Tangent {
     }
 }
 
+/// `v` moved into `[lo, hi]`. A range with `lo > hi` or a NaN end, such as the overlap of a constraint's support with a
+/// user range outside it, gives `hi`, `lo` or `v` where [`f64::clamp`] would panic.
+fn clamp_into(v: f64, (lo, hi): (f64, f64)) -> f64 {
+    let raised = if v < lo { lo } else { v };
+    if raised > hi {
+        hi
+    } else {
+        raised
+    }
+}
+
 /// Exact log-concave piecewise-exponential tangent-envelope rejection sampler for Combine's `gmM`
 /// frequentist global observable $g = \text{gm\_In} \in [\mathrm{lo}, \mathrm{hi}]$ with exact
 /// RooGamma density $f(g \mid x, \theta) \propto \lambda^{g - 1} / \Gamma(g)$, $\lambda = x / \theta$.
@@ -491,7 +502,7 @@ impl Tangent {
 /// every tangent line is a mathematically guaranteed global upper envelope on $[\mathrm{lo}, \mathrm{hi}]$.
 fn sample_gmm_gobs(lambda: f64, lo: f64, hi: f64, rng: &mut Rng) -> f64 {
     if !(lo.is_finite() && hi.is_finite() && hi > lo && lo > 0.0) {
-        return (lambda + 1.0).clamp(lo, hi);
+        return clamp_into(lambda + 1.0, (lo, hi));
     }
     if !(lambda > 0.0 && lambda.is_finite()) {
         return lo;
@@ -900,13 +911,13 @@ impl ExoticConstraint {
                 if !(scale_theta > 0.0 && scale_theta.is_finite() && param_val.is_finite()) {
                     return None;
                 }
-                Some((param_val / scale_theta + 1.0).clamp(gobs_bounds.0, gobs_bounds.1))
+                Some(clamp_into(param_val / scale_theta + 1.0, gobs_bounds))
             }
             ExoticConstraint::TruncatedGauss { .. } | ExoticConstraint::FermiDirac { .. } => {
                 if !param_val.is_finite() {
                     return None;
                 }
-                Some(param_val.clamp(gobs_bounds.0, gobs_bounds.1))
+                Some(clamp_into(param_val, gobs_bounds))
             }
             ExoticConstraint::Uniform { .. } | ExoticConstraint::DoubleFermiDirac { .. } => None,
         }
@@ -918,17 +929,18 @@ impl ExoticConstraint {
         match *self {
             ExoticConstraint::GammaMult { scale_theta, .. } => {
                 let mode = ((gobs - 1.0) * scale_theta).max(1e-12);
-                mode.clamp(param_bounds.0.max(1e-12), param_bounds.1)
+                clamp_into(mode, (param_bounds.0.max(1e-12), param_bounds.1))
             }
             ExoticConstraint::TruncatedGauss { lo, hi, .. } => {
-                gobs.clamp(lo.max(param_bounds.0), hi.min(param_bounds.1))
+                clamp_into(gobs, (lo.max(param_bounds.0), hi.min(param_bounds.1)))
             }
-            ExoticConstraint::FermiDirac { .. } => gobs.clamp(param_bounds.0, param_bounds.1),
-            ExoticConstraint::Uniform { lo, hi, .. } => {
-                (0.5 * (lo + hi)).clamp(lo.max(param_bounds.0), hi.min(param_bounds.1))
-            }
+            ExoticConstraint::FermiDirac { .. } => clamp_into(gobs, param_bounds),
+            ExoticConstraint::Uniform { lo, hi, .. } => clamp_into(
+                0.5 * (lo + hi),
+                (lo.max(param_bounds.0), hi.min(param_bounds.1)),
+            ),
             ExoticConstraint::DoubleFermiDirac { lo, hi, .. } => {
-                (0.5 * (lo + hi)).clamp(param_bounds.0, param_bounds.1)
+                clamp_into(0.5 * (lo + hi), param_bounds)
             }
         }
     }
@@ -1089,7 +1101,7 @@ impl ExoticConstraint {
                 let eff_lo = if g_lo.is_finite() { g_lo } else { lo };
                 let eff_hi = if g_hi.is_finite() { g_hi } else { hi };
                 if !eff_lo.is_finite() || !eff_hi.is_finite() || eff_hi <= eff_lo {
-                    return Some(param_val.clamp(eff_lo, eff_hi));
+                    return Some(clamp_into(param_val, (eff_lo, eff_hi)));
                 }
                 let a = (eff_lo - param_val) / sigma;
                 let b = (eff_hi - param_val) / sigma;

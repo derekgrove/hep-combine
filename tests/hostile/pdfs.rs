@@ -1,5 +1,6 @@
 //! Densities, their integrals and derivatives, morphing and formulas.
 
+use hep_combine::exotic_pdfs::ExoticConstraint;
 use hep_combine::fit::Rng;
 use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
@@ -120,5 +121,52 @@ fn ranges_of_tiny_and_huge_counts_end() {
     for n in [1e34, 1e100] {
         let (lo, hi) = poisson_observable_range(n, GMN_TAIL);
         assert!(lo <= n && n <= hi, "{n:e}: [{lo:e}, {hi:e}]");
+    }
+}
+
+fn exotics() -> Vec<ExoticConstraint> {
+    let name = || "k".to_string();
+    vec![
+        ExoticConstraint::from_gmm_delta("k", 0, 0.2).unwrap(),
+        ExoticConstraint::TruncatedGauss {
+            name: name(),
+            param_idx: 0,
+            mean: 1.0,
+            sigma: 0.3,
+            lo: 0.0,
+            hi: 2.0,
+        },
+        ExoticConstraint::Uniform {
+            name: name(),
+            param_idx: 0,
+            lo: 0.0,
+            hi: 2.0,
+        },
+        ExoticConstraint::from_combine_dfd("k", 0, 0.0, 10.0).unwrap(),
+        ExoticConstraint::DoubleFermiDirac {
+            name: name(),
+            param_idx: 0,
+            lo: 0.0,
+            hi: 2.0,
+            width: 0.1,
+        },
+    ]
+}
+
+#[test]
+fn constraints_accept_a_user_range_outside_their_support() {
+    // As `--setParameterRanges k=5,6` gives a saturated goodness of fit, and the same below the support.
+    for range in [(5.0, 6.0), (-6.0, -5.0), (6.0, 5.0)] {
+        for constraint in exotics() {
+            let kind = constraint.kind_str();
+            let best = constraint.saturated_param_for_gobs(1.0, range);
+            assert!(best.is_finite(), "{kind} on {range:?}: {best}");
+            if let Some(asimov) = constraint.asimov_gobs_for_param(1.0, range) {
+                assert!(asimov.is_finite(), "{kind} on {range:?}: {asimov}");
+            }
+            if let Some(drawn) = constraint.sample_gobs(1.0, range, &mut Rng::new(7)) {
+                assert!(drawn.is_finite(), "{kind} on {range:?}: {drawn}");
+            }
+        }
     }
 }
