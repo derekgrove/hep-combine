@@ -1074,7 +1074,7 @@ impl VerticalInterpPdf {
         let mut gd = vec![0.0_f64; ng];
         for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
             let th = theta_ref.eval_at(x, params);
-            if multiplicative && !th.is_finite() {
+            if !th.is_finite() {
                 return None;
             }
             gu.fill(0.0);

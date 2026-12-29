@@ -4,6 +4,14 @@ use hep_combine::fit::Rng;
 use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
 
+fn gaussian(obs_idx: usize, mean: ParamRef, sigma: ParamRef) -> Pdf {
+    Pdf::Gaussian(Gaussian {
+        obs_idx,
+        mean,
+        sigma,
+    })
+}
+
 #[test]
 fn landau_of_nan_is_nan_and_infinite_arguments_saturate() {
     let (pdf, deriv, cdf) = landau_pdf_deriv_cdf(f64::NAN);
@@ -77,4 +85,29 @@ fn histogram_of_yields_that_follow_another_observable_cannot_be_sampled_alone() 
         .sample(&[(0.0, 2.0), (0.0, 5.0)], &[], 4, &mut Rng::new(3))
         .unwrap_err();
     assert!(error.contains("got 2 observables"), "{error}");
+}
+
+#[test]
+fn vertical_interpolation_of_a_nan_nuisance_is_the_floor_not_the_nominal_shape() {
+    let shape = |mean| gaussian(0, ParamRef::Const(mean), ParamRef::Const(1.0));
+    for quadratic_algo in [-1, 0, 1, 2, 6, 100, 101, 102] {
+        let pdf = Pdf::VerticalInterp(VerticalInterpPdf {
+            obs_idx: 0,
+            nominal: Box::new(shape(5.0)),
+            morphs: vec![(ParamRef::Param(0), shape(5.5), shape(4.5))],
+            quadratic_region: 1.0,
+            quadratic_algo,
+            pdf_floor: 1e-9,
+        });
+        assert!(pdf.eval_unnorm(&[5.0], &[0.3]) > 0.5);
+        for theta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut grad = [0.0];
+            let floor = pdf.eval_unnorm_and_grad(&[5.0], &[theta], &mut grad);
+            assert_eq!(
+                (floor, grad),
+                (1e-9, [0.0]),
+                "algorithm {quadratic_algo}, theta {theta}"
+            );
+        }
+    }
 }
