@@ -372,7 +372,11 @@ impl Header {
         if cells.iter().collect::<HashSet<_>>().len() != cells.len() {
             return refuse("a (bin, process) pair appears twice".into());
         }
-        let known: HashSet<&String> = bins.iter().collect();
+        // The cells of a bin that is there twice would all go to one of the two
+        let mut known: HashSet<&String> = HashSet::new();
+        if let Some(bin) = bins.iter().find(|&bin| !known.insert(bin)) {
+            return refuse(format!("channel {bin} appears twice on the bin line"));
+        }
         if let Some((bin, _)) = cells.iter().find(|(bin, _)| !known.contains(bin)) {
             return refuse(format!("bin {bin} of the rate block has no observation"));
         }

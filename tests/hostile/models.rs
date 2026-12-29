@@ -248,6 +248,23 @@ fn built(text: &str) -> Model {
 }
 
 #[test]
+fn channels_with_one_name_are_refused() {
+    // The cells of `a` went to one of the two, and the other had an observation without a prediction
+    let text = two_channel_card("1 5 2 10", "").replace("bin a b\n", "bin a a\n");
+    let text = text.replace("bin a a b b", "bin a a a a");
+    let text = text.replace("process sig bkg sig bkg", "process sig bkg sig2 bkg2");
+    let error = card_error(&text);
+    assert!(error.contains("channel a appears twice"), "{error}");
+
+    let repeated = two_channel_card("1 5 2 10", "").replace("bin a a b b", "bin a a b a");
+    let error = card_error(&repeated);
+    assert!(
+        error.contains("(bin, process) pair appears twice"),
+        "{error}"
+    );
+}
+
+#[test]
 fn header_counts_at_the_integer_limit_are_compared() {
     let max = usize::MAX;
     for (key, message) in [
