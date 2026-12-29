@@ -58,7 +58,7 @@ impl<'a> Prior<'a> {
             PriorKind::LogUniform => (-mu.ln(), -1.0 / mu),
             PriorKind::Gaussian { mean, sigma } => {
                 let pull = (mu - mean) / sigma;
-                (-0.5 * pull * pull, -pull / sigma)
+                (-0.5 * pull * pull, -(mu - mean) / (sigma * sigma))
             }
             PriorKind::Jeffreys => {
                 let table = self.table.get_or_init(|| self.jeffreys_table());

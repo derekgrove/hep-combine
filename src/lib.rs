@@ -65,6 +65,7 @@ pub mod lbfgs;
 pub mod likelihood;
 #[doc(hidden)]
 pub mod lint;
+mod matrix;
 #[doc(hidden)]
 pub mod model;
 #[doc(hidden)]

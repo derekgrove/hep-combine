@@ -18,6 +18,7 @@ struct Piece {
     /// The position on the piece, from 0 to 1.
     t: f64,
     values: [f64; 2],
+    /// The slopes with respect to `t`.
     slopes: [f64; 2],
 }
 
@@ -26,16 +27,18 @@ impl Piece {
         let (t, t2) = (self.t, self.t * self.t);
         let t3 = t2 * t;
         (2.0 * t3 - 3.0 * t2 + 1.0) * self.values[0]
-            + (t3 - 2.0 * t2 + t) * self.width * self.slopes[0]
-            + (3.0 * t2 - 2.0 * t3) * self.values[1]
-            + (t3 - t2) * self.width * self.slopes[1]
+            + (t3 - 2.0 * t2 + t) * self.slopes[0]
+            + (-2.0 * t3 + 3.0 * t2) * self.values[1]
+            + (t3 - t2) * self.slopes[1]
     }
 
     fn slope(&self) -> f64 {
         let (t, t2) = (self.t, self.t * self.t);
-        6.0 * (t2 - t) * (self.values[0] - self.values[1]) / self.width
+        let along_t = (6.0 * t2 - 6.0 * t) * self.values[0]
             + (3.0 * t2 - 4.0 * t + 1.0) * self.slopes[0]
-            + (3.0 * t2 - 2.0 * t) * self.slopes[1]
+            + (-6.0 * t2 + 6.0 * t) * self.values[1]
+            + (3.0 * t2 - 2.0 * t) * self.slopes[1];
+        along_t / self.width
     }
 }
 
@@ -77,7 +80,7 @@ impl Spline {
             width,
             t: (x - self.xs[i]) / width,
             values: [self.ys[i], self.ys[i + 1]],
-            slopes: [self.slopes[i], self.slopes[i + 1]],
+            slopes: [self.slopes[i] * width, self.slopes[i + 1] * width],
         }
     }
 

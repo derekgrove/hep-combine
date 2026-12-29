@@ -67,16 +67,40 @@ impl Map {
                 }
             }
             Map::Between(lo, hi) => {
-                let fraction = 1.0 / (1.0 + (-u).exp());
+                let fraction = logistic(u);
                 Mapped {
                     value: lo + (hi - lo) * fraction,
                     slope: (hi - lo) * fraction * (1.0 - fraction),
-                    ln_slope: (hi - lo).ln() - u.abs() - 2.0 * (-u.abs()).exp().ln_1p(),
+                    ln_slope: (hi - lo).ln() - softplus(-u) - softplus(u),
                     ln_slope_change: 1.0 - 2.0 * fraction,
                 }
             }
         }
     }
+}
+
+/// `1 / (1 + e^-u)`
+fn logistic(u: f64) -> f64 {
+    if u >= 0.0 {
+        1.0 / (1.0 + (-u).exp())
+    } else {
+        u.exp() / (1.0 + u.exp())
+    }
+}
+
+/// `ln(1 + e^u)`
+fn softplus(u: f64) -> f64 {
+    u.max(0.0) + (-u.abs()).exp().ln_1p()
+}
+
+/// The model at a point of a chain, before its likelihood.
+struct Place {
+    /// All parameters of the model.
+    point: Vec<f64>,
+    mapped: Vec<Mapped>,
+    ln_prior: f64,
+    prior_slope: f64,
+    ln_jacobian: f64,
 }
 
 /// A point of a chain.
@@ -133,27 +157,31 @@ impl<'a> Target<'a> {
         self.maps.iter().zip(u).map(|(map, &u)| map.at(u).value)
     }
 
-    /// The point at `u`: all parameters of the model, the sampled ones with their derivatives, `-ln` of the prior times
-    /// the Jacobian, and the slope of the prior.
-    fn place(&self, u: &[f64]) -> (Vec<f64>, Vec<Mapped>, f64, f64) {
+    fn place(&self, u: &[f64]) -> Place {
         let mapped: Vec<Mapped> = self.maps.iter().zip(u).map(|(map, &u)| map.at(u)).collect();
         let mut point = self.point.clone();
         for (&k, mapped) in self.parameters.iter().zip(&mapped) {
             point[k] = mapped.value;
         }
         let (ln_prior, prior_slope) = self.prior.ln_and_slope(mapped[0].value);
-        let ln_jacobian: f64 = mapped.iter().map(|mapped| mapped.ln_slope).sum();
-        (point, mapped, -ln_prior - ln_jacobian, prior_slope)
+        let ln_jacobian = mapped.iter().map(|mapped| mapped.ln_slope).sum();
+        Place {
+            point,
+            mapped,
+            ln_prior,
+            prior_slope,
+            ln_jacobian,
+        }
     }
 
     /// `-ln` of the density at `u`; infinite where it is not finite.
     pub fn potential(&self, u: &[f64], scratch: &mut NllScratch) -> f64 {
-        let (point, _, others, _) = self.place(u);
-        let potential = if others.is_finite() {
-            self.model.nll_with_scratch(&point, scratch) + others
-        } else {
-            others
-        };
+        let place = self.place(u);
+        if !(place.ln_prior.is_finite() && place.ln_jacobian.is_finite()) {
+            return f64::INFINITY;
+        }
+        let nll = self.model.nll_with_scratch(&place.point, scratch);
+        let potential = nll - place.ln_prior - place.ln_jacobian;
         if potential.is_finite() {
             potential
         } else {
@@ -162,27 +190,26 @@ impl<'a> Target<'a> {
     }
 
     /// [`Self::potential`] and its gradient; zeros where they are not finite.
+    ///
+    /// A trajectory amplifies rounding errors: in another order of the operations here and in the sampler, the same seed
+    /// gives another chain.
     pub fn potential_and_gradient(&self, u: &[f64], scratch: &mut NllScratch) -> (f64, Vec<f64>) {
-        let (point, mapped, others, prior_slope) = self.place(u);
-        let (nll, mut slopes) = if others.is_finite() {
-            self.model.nll_and_grad_with_scratch(&point, scratch)
-        } else {
-            (f64::INFINITY, vec![0.0; point.len()])
-        };
-        slopes[self.parameters[0]] -= prior_slope;
-        let slope_in_u =
+        let nowhere = || (f64::INFINITY, vec![0.0; u.len()]);
+        let place = self.place(u);
+        if !(place.ln_prior.is_finite() && place.ln_jacobian.is_finite()) {
+            return nowhere();
+        }
+        let (nll, mut slopes) = self.model.nll_and_grad_with_scratch(&place.point, scratch);
+        slopes[self.parameters[0]] -= place.prior_slope;
+        let of_coordinate =
             |(&k, mapped): (&usize, &Mapped)| slopes[k] * mapped.slope - mapped.ln_slope_change;
-        let gradient: Vec<f64> = self
-            .parameters
-            .iter()
-            .zip(&mapped)
-            .map(slope_in_u)
-            .collect();
-        let potential = nll + others;
+        let parameters = self.parameters.iter().zip(&place.mapped);
+        let gradient: Vec<f64> = parameters.map(of_coordinate).collect();
+        let potential = nll - place.ln_prior - place.ln_jacobian;
         if potential.is_finite() && gradient.iter().all(|slope| slope.is_finite()) {
             (potential, gradient)
         } else {
-            (f64::INFINITY, vec![0.0; u.len()])
+            nowhere()
         }
     }
 

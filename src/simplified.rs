@@ -32,6 +32,7 @@ use serde_json::{json, Map, Value};
 use crate::diagnostics::{full_covariance, jacobian, prior_covariance};
 use crate::fit::{hessian_fg, FitResult, HessianMethod, Rng};
 use crate::lbfgs;
+use crate::matrix::columns;
 use crate::model::{Constraint, Model};
 use crate::physics_model::spec_file::first_of;
 use crate::pyfmt::g;
@@ -1446,8 +1447,8 @@ impl GaussianPrior {
             GaussianPrior::FullRank { .. } => Cow::Borrowed(nuis),
             GaussianPrior::Whitened { factor } => {
                 let mut theta = vec![0.0; factor.nrows()];
-                for (column, z) in factor.column_iter().zip(nuis) {
-                    for (sum, element) in theta.iter_mut().zip(column.iter()) {
+                for (column, z) in columns(factor).zip(nuis) {
+                    for (sum, element) in theta.iter_mut().zip(column) {
                         *sum += element * z;
                     }
                 }
@@ -1477,7 +1478,7 @@ impl GaussianPrior {
             }
             GaussianPrior::Whitened { factor } => {
                 let mut grad = Vec::with_capacity(nuis.len() + 1);
-                for (c, column) in factor.column_iter().enumerate() {
+                for (c, column) in columns(factor).enumerate() {
                     let diff = nuis[c] - gobs[c];
                     nll += 0.5 * diff * diff;
                     let mut back = 0.0;

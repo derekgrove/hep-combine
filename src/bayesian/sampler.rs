@@ -5,58 +5,74 @@ use nalgebra::{DMatrix, DVector};
 use super::target::{State, Target};
 use super::{McmcOptions, ProposalKind};
 use crate::fit::Rng;
+use crate::matrix::columns;
 use crate::model::NllScratch;
 use crate::toys::derive_toy_seed;
 
 /// The mass matrix `M` of the trajectories: the Hessian at the maximum, with its eigenvalues within limits. The steps
 /// of the random walk have the covariance `M^-1`.
 pub(super) struct Mass {
-    /// `M = root * root^T`
-    root: DMatrix<f64>,
-    /// `M^-1 = inverse_root * inverse_root^T`
-    inverse_root: DMatrix<f64>,
+    /// The eigenvectors of `M`.
+    axes: DMatrix<f64>,
+    eigenvalues: DVector<f64>,
 }
 
 impl Mass {
     pub fn new(hessian: &DMatrix<f64>) -> Self {
         let n = hessian.nrows();
-        let identity = DMatrix::identity(n, n);
-        if !hessian.iter().all(|x| x.is_finite()) {
-            return Mass {
-                root: identity.clone(),
-                inverse_root: identity,
-            };
-        }
-        let eigen = hessian.clone().symmetric_eigen();
-        let largest = eigen.eigenvalues.iter().copied().fold(0.0, f64::max);
-        if largest <= 1e-8 {
-            return Mass {
-                root: identity.clone(),
-                inverse_root: identity,
-            };
-        }
-        let lowest = (largest * 1e-4).max(1e-3);
-        let widths = eigen.eigenvalues.map(|x| x.max(lowest).sqrt());
-        let scaled = |factors: DVector<f64>| {
-            let mut vectors = eigen.eigenvectors.clone();
-            for (mut vector, factor) in vectors.column_iter_mut().zip(&factors) {
-                vector *= *factor;
+        let is_finite = hessian.iter().all(|x| x.is_finite());
+        let eigen = is_finite.then(|| hessian.clone().symmetric_eigen());
+        let largest = |values: &DVector<f64>| values.iter().copied().fold(0.0, f64::max);
+        match eigen.filter(|eigen| largest(&eigen.eigenvalues) > 1e-8) {
+            Some(eigen) => {
+                let lowest = (largest(&eigen.eigenvalues) * 1e-4).max(1e-3);
+                Mass {
+                    axes: eigen.eigenvectors,
+                    eigenvalues: eigen.eigenvalues.map(|x| x.max(lowest)),
+                }
             }
-            vectors
-        };
-        Mass {
-            inverse_root: scaled(widths.map(|width| 1.0 / width)),
-            root: scaled(widths),
+            None => Mass {
+                axes: DMatrix::identity(n, n),
+                eigenvalues: DVector::repeat(n, 1.0),
+            },
         }
     }
 
-    fn normals(&self, rng: &mut Rng) -> DVector<f64> {
-        DVector::from_fn(self.root.ncols(), |_, _| rng.normal(0.0, 1.0))
+    /// A random vector of width `width(eigenvalue)` along each axis.
+    fn random(&self, rng: &mut Rng, width: impl Fn(f64) -> f64) -> DVector<f64> {
+        &self.axes * self.eigenvalues.map(|x| width(x) * rng.normal(0.0, 1.0))
     }
 
-    /// A random step with covariance `M^-1`.
+    /// Random momenta, with covariance `M`.
+    fn random_momenta(&self, rng: &mut Rng) -> DVector<f64> {
+        self.random(rng, f64::sqrt)
+    }
+
+    /// A random step, with covariance `M^-1`.
     fn random_step(&self, rng: &mut Rng) -> DVector<f64> {
-        &self.inverse_root * self.normals(rng)
+        self.random(rng, |x| 1.0 / x.sqrt())
+    }
+
+    /// The parts of the momenta along each axis, with the inverse of the eigenvalue there.
+    fn along_axes<'a>(
+        &'a self,
+        momenta: &'a DVector<f64>,
+    ) -> impl Iterator<Item = (f64, f64)> + 'a {
+        let part = move |axis: &[f64]| axis.iter().zip(momenta).map(|(a, p)| a * p).sum();
+        let inverses = self.eigenvalues.iter().map(|x| 1.0 / x);
+        columns(&self.axes).map(part).zip(inverses)
+    }
+
+    /// `M^-1 p`
+    fn velocities(&self, momenta: &DVector<f64>) -> DVector<f64> {
+        let parts = self.along_axes(momenta).map(|(p, inverse)| p * inverse);
+        &self.axes * DVector::from_iterator(momenta.len(), parts)
+    }
+
+    /// `p^T M^-1 p / 2`
+    fn kinetic_energy(&self, momenta: &DVector<f64>) -> f64 {
+        let parts = self.along_axes(momenta);
+        0.5 * parts.map(|(p, inverse)| p * p * inverse).sum::<f64>()
     }
 }
 
@@ -128,10 +144,8 @@ impl Walker<'_> {
             acceptance: 0.0,
             diverged: true,
         };
-        // the inverse root of the mass matrix times the momenta, with half of their square as the kinetic energy
-        let whiten = |momenta: &DVector<f64>| mass.inverse_root.tr_mul(momenta);
-        let mut momenta = &mass.root * mass.normals(&mut self.rng);
-        let energy = from.potential + 0.5 * whiten(&momenta).norm_squared();
+        let mut momenta = mass.random_momenta(&mut self.rng);
+        let energy = from.potential + mass.kinetic_energy(&momenta);
         let kick = |momenta: &mut DVector<f64>, gradient: &[f64], time: f64| {
             for (momentum, slope) in momenta.iter_mut().zip(gradient) {
                 *momentum -= time * slope;
@@ -141,8 +155,7 @@ impl Walker<'_> {
         let mut state = from.clone();
         kick(&mut momenta, &state.gradient, 0.5 * step_size);
         for step in 1..=n_steps {
-            let velocities = &mass.inverse_root * whiten(&momenta);
-            for (u, velocity) in state.u.iter_mut().zip(&velocities) {
+            for (u, velocity) in state.u.iter_mut().zip(&mass.velocities(&momenta)) {
                 *u += step_size * velocity;
             }
             let Some(next) = self.target.state(state.u, &mut self.scratch) else {
@@ -152,7 +165,7 @@ impl Walker<'_> {
             let time = if step == n_steps { 0.5 } else { 1.0 };
             kick(&mut momenta, &state.gradient, time * step_size);
         }
-        let gain = state.potential + 0.5 * whiten(&momenta).norm_squared() - energy;
+        let gain = state.potential + mass.kinetic_energy(&momenta) - energy;
         if !gain.is_finite() || gain.abs() > 1000.0 {
             return diverged;
         }

@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::fit::Rng;
+use crate::matrix::columns;
 use crate::model::{BbBinSens, Model};
 
 /// A value and its uncertainty.
@@ -977,11 +978,10 @@ impl<'a> Draws<'a> {
         let mut rng = Rng::new(stream);
         let normal: Vec<f64> = self.free.iter().map(|_| rng.normal(0.0, 1.0)).collect();
         let mut deviation = vec![0.0; self.free.len()];
-        for (column, z) in self.factor.column_iter().zip(&normal) {
-            deviation
-                .iter_mut()
-                .zip(column.iter())
-                .for_each(|(sum, f)| *sum += f * z);
+        for (column, z) in columns(&self.factor).zip(&normal) {
+            for (sum, f) in deviation.iter_mut().zip(column) {
+                *sum += f * z;
+            }
         }
         let mut point = params.to_vec();
         let mut set = |k: usize, value: f64| {
