@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 
 use super::marginal::Marginal;
-use super::posterior::{summarize, Peak, Precision};
+use super::posterior::{summarize, Peak};
 use super::prior::Prior;
 use super::spline::Spline;
 use super::{check_prior, free_nuisances, BayesianOptions, BayesianResult};
@@ -48,11 +48,7 @@ pub fn bayesian_simple(
             spline.value(r)
         }
     };
-    let precision = Precision {
-        tolerance: opts.tolerance.min(1e-8),
-        max_panels: 32,
-    };
-    let summary = summarize(&grid, &at_grid, &ln_likelihood, &prior, precision, opts)?;
+    let summary = summarize(&grid, &at_grid, &ln_likelihood, &prior, opts)?;
 
     log(&format!(
         "BayesianSimple ({}, {}): [{:.5}, {:.5}] @ {:.1}% CL (mean = {:.5}, std = {:.5})",

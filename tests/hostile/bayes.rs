@@ -160,6 +160,30 @@ fn all_methods_agree_with_awkward_nuisance_parameters() {
 }
 
 #[test]
+fn a_million_events_give_a_narrow_posterior_at_the_best_fit() {
+    // The other channel only has a parameter of its own, which makes the methods integrate.
+    let other = "scale rateParam b b 1 [0,10]";
+    for observed in [300_003.0, 1_000_010.0, 4e6] {
+        let model = counting(&[("a", observed, 1e6, 1e-4), ("b", 0.0, 1e-9, 1.0)], other);
+        let best = observed / 1e6;
+        let error = observed.sqrt() / 1e6;
+        for r_max in [5.0, 10.0, 20.0, 60.0] {
+            let opts = BayesianOptions {
+                r_max,
+                ..BayesianOptions::default()
+            };
+            let toys = bayesian_toy_mc(&model, &opts, &quiet).unwrap();
+            for result in [simple(&model, &opts), toys] {
+                let what = format!("{observed} events, r < {r_max}");
+                assert_near(result.posterior_median, best, 1e-5, &what);
+                assert_near(result.posterior_std, error, 1e-3, &what);
+                assert_near(result.upper, best + 1.644_854 * error, 1e-5, &what);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_posterior_that_vanishes_is_an_error_or_a_warning() {
     // Events, but no expected ones anywhere in the range.
     let mut model = counting(&[("a", 5.0, 3.0, 1e-9)], "");

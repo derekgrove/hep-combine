@@ -46,7 +46,9 @@ impl Peak {
     }
 
     /// Points for a posterior on the range of `prior`: some evenly over all of it, some within six errors of the peak,
-    /// and more near the lower end for a prior that is steep there.
+    /// and more near the lower end for a prior that is steep there. If the peak is narrow, there are more at growing
+    /// distances from it: a spline through a likelihood that falls by thousands from one point to the next can
+    /// overshoot by more than the height of the peak.
     pub fn grid(&self, prior: &Prior, points: usize) -> Vec<f64> {
         let (lo, hi) = prior.range;
         let evenly = |from: f64, to: f64, n: usize| {
@@ -57,6 +59,13 @@ impl Peak {
         let below = (self.poi - 6.0 * self.sigma).max(lo);
         let above = (self.poi + 6.0 * self.sigma).min(hi);
         grid.extend(evenly(below, above, points - points / 2));
+        if (hi - lo) / (points / 2) as f64 > 3.0 * self.sigma {
+            let distances = (0..).map(|i| 6.0 * self.sigma * 1.5_f64.powi(i));
+            for distance in distances.take_while(|distance| *distance < hi - lo) {
+                let sides = [self.poi - distance, self.poi + distance];
+                grid.extend(sides.into_iter().filter(|r| lo < *r && *r < hi));
+            }
+        }
         if matches!(prior.kind, PriorKind::Jeffreys | PriorKind::LogUniform) {
             if lo > 0.0 {
                 grid.extend(evenly(0.0, (hi / lo).ln(), 96).map(|u| lo * u.exp()));
@@ -74,20 +83,14 @@ impl Peak {
     }
 }
 
-/// How the density is integrated between two points of the grid.
-#[derive(Clone, Copy)]
-pub(super) struct Precision {
-    pub tolerance: f64,
-    pub max_panels: usize,
-}
-
 /// A posterior density between the points of a grid.
 struct Posterior<'a> {
     grid: &'a [f64],
     /// `ln` of the likelihood as a function of the POI.
     ln_likelihood: &'a (dyn Fn(f64) -> f64 + Sync),
     prior: &'a Prior<'a>,
-    precision: Precision,
+    /// The relative error of the integral between two points of the grid.
+    tolerance: f64,
     ln_evidence: f64,
     /// The probability below each point.
     cdf: Vec<f64>,
@@ -137,21 +140,14 @@ impl Posterior<'_> {
 
     /// `ln` of the integral of the density between two values of the integration variable.
     fn ln_integral(&self, from: f64, to: f64, tolerance: f64) -> f64 {
-        let max_panels = self.precision.max_panels;
-        ln_integral(
-            &mut |x| self.at(x).1,
-            (from, to),
-            &[],
-            tolerance,
-            max_panels,
-        )
+        ln_integral(&mut |x| self.at(x).1, (from, to), &[], tolerance, 32)
     }
 
     /// Normalize the density: set the evidence and the cumulative probabilities.
     fn normalize(&mut self) -> Result<(), String> {
         let of_cell = |cell: &[f64]| {
             let (from, to) = (self.to_coordinate(cell[0]), self.to_coordinate(cell[1]));
-            self.ln_integral(from, to, self.precision.tolerance)
+            self.ln_integral(from, to, self.tolerance)
         };
         let cells: Vec<f64> = self.grid.par_windows(2).map(of_cell).collect();
         self.ln_evidence = ln_sum_exp(cells.iter().copied());
@@ -193,7 +189,7 @@ impl Posterior<'_> {
         let start = self.to_coordinate(a);
         let (mut lo, mut hi) = (start, self.to_coordinate(b));
         let mut x = lo + (hi - lo) * missing / in_cell;
-        let tolerance = self.precision.tolerance;
+        let tolerance = self.tolerance;
         let mut excess = self.probability(start, x, tolerance) - missing;
         for _ in 0..60 {
             if excess > 0.0 {
@@ -249,14 +245,13 @@ pub(super) fn summarize(
     at_grid: &[f64],
     ln_likelihood: &(dyn Fn(f64) -> f64 + Sync),
     prior: &Prior,
-    precision: Precision,
     opts: &BayesianOptions,
 ) -> Result<Summary, String> {
     let mut posterior = Posterior {
         grid,
         ln_likelihood,
         prior,
-        precision,
+        tolerance: opts.tolerance.min(1e-8),
         ln_evidence: f64::NAN,
         cdf: Vec::new(),
     };

@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 
 use super::convergence::mean_and_std;
-use super::posterior::{summarize, Peak, Precision, Summary};
+use super::posterior::{summarize, Peak, Summary};
 use super::prior::Prior;
 use super::quadrature::ln_sum_exp;
 use super::spline::Spline;
@@ -120,18 +120,7 @@ pub fn bayesian_toy_mc(
         let ln_n = (n_toys as f64).ln();
         let at_grid: Vec<f64> = sums.iter().map(|sum| sum - ln_n).collect();
         let spline = Spline::new(grid.to_vec(), at_grid.clone());
-        let precision = Precision {
-            tolerance: 1.0,
-            max_panels: 1,
-        };
-        summarize(
-            grid,
-            &at_grid,
-            &|r| spline.value(r),
-            &prior,
-            precision,
-            opts,
-        )
+        summarize(grid, &at_grid, &|r| spline.value(r), &prior, opts)
     };
     let sum_at = |i: usize| ln_sum_exp(batches.iter().map(|batch| batch[i]));
     let sums: Vec<f64> = (0..grid.len()).map(sum_at).collect();
