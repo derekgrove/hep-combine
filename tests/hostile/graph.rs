@@ -178,6 +178,22 @@ fn types_that_are_malformed() {
 }
 
 #[test]
+fn binning_with_narrowed_range() {
+    let edges = Value::Doubles(vec![0.0, 5.0, 10.0, 20.0, 40.0]);
+    let narrowed = |lo, hi| {
+        edges_of(binning("RooBinning", 2, lo, hi).with("_boundaries", edges.clone())).unwrap()
+    };
+    assert_eq!(narrowed(0.0, 40.0), [0.0, 5.0, 10.0, 20.0, 40.0]);
+    assert_eq!(narrowed(5.0, 20.0), [5.0, 10.0, 20.0]);
+    assert_eq!(narrowed(7.0, 30.0), [7.0, 10.0, 20.0, 30.0]);
+    assert_eq!(
+        narrowed(-1.0, 41.0),
+        [-1.0, 0.0, 5.0, 10.0, 20.0, 40.0, 41.0]
+    );
+    assert_eq!(narrowed(11.0, 12.0), [11.0, 12.0]);
+}
+
+#[test]
 fn binning_with_impossible_numbers() {
     for nbins in [-1, i64::MIN, i64::MAX, 1 << 40] {
         edges_of(binning("RooUniformBinning", nbins, 0.0, 1.0)).unwrap_err();
