@@ -12,7 +12,7 @@ use super::{MultiDimOptions, TangentScanStats};
 use crate::error::EngineResult;
 
 /// All combinations of the values on some axes; the last axis runs fastest, as in Combine.
-pub(super) struct Lattice {
+pub(crate) struct Lattice {
     axes: Vec<Vec<f64>>,
     /// Distance between neighbours along each axis.
     strides: Vec<usize>,

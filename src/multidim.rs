@@ -49,6 +49,7 @@ pub use chi2::{
     TWO_DELTA_NLL_2D_68, TWO_DELTA_NLL_2D_95,
 };
 pub use contour_lines::{count_nan_grid_cells, extract_contours_from_grid};
+pub(crate) use grid::Lattice;
 pub use options::MultiDimAlgo;
 pub use points::parse_points_csv;
 pub use result::{
