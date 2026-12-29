@@ -31,7 +31,7 @@
 use std::collections::HashSet;
 
 use nalgebra::DMatrix;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::diagnostics::full_covariance;
 use crate::fit::FitResult;
@@ -71,19 +71,20 @@ pub struct GlobalImpactEntry {
 impl GlobalImpactEntry {
     /// Serialize to JSON.
     pub fn to_json(&self) -> Value {
-        let mut obj = Map::new();
-        obj.insert("name".into(), json!(self.name));
-        obj.insert("kind".into(), json!(self.kind));
-        obj.insert("impact".into(), json!(self.impact));
-        obj.insert("abs_impact".into(), json!(self.abs_impact));
-        obj.insert("variance_fraction".into(), json!(self.variance_fraction));
-        obj.insert("groups".into(), json!(self.groups));
-        obj.insert("gobs_sigma".into(), json!(self.gobs_sigma));
-        obj.insert("value".into(), json!(self.value));
-        if let Some(ci) = self.conditional_impact {
-            obj.insert("conditional_impact".into(), json!(ci));
+        let mut entry = json!({
+            "name": self.name,
+            "kind": self.kind,
+            "impact": self.impact,
+            "abs_impact": self.abs_impact,
+            "variance_fraction": self.variance_fraction,
+            "groups": self.groups,
+            "gobs_sigma": self.gobs_sigma,
+            "value": self.value,
+        });
+        if let Some(impact) = self.conditional_impact {
+            entry["conditional_impact"] = json!(impact);
         }
-        Value::Object(obj)
+        entry
     }
 }
 
@@ -164,15 +165,20 @@ impl GlobalObservableImpacts {
             .map(|g| g.impact)
     }
 
+    /// Every nuisance, BB-lite and formula-constraint entry.
+    fn entries(&self) -> impl Iterator<Item = &GlobalImpactEntry> {
+        self.nuisances
+            .iter()
+            .chain(&self.bb_impacts)
+            .chain(&self.formula_constraints)
+    }
+
     /// Compute the exact additive quadrature impact $\sqrt{\sum_{k \in S} \Delta_{p,k}^2}$
     /// for an arbitrary subset of nuisance, BB-lite, or formula-constraint names.
     pub fn custom_group_impact(&self, members: &[&str]) -> f64 {
         let wanted: HashSet<&str> = members.iter().copied().collect();
         let var: f64 = self
-            .nuisances
-            .iter()
-            .chain(&self.bb_impacts)
-            .chain(&self.formula_constraints)
+            .entries()
             .filter(|e| wanted.contains(e.name.as_str()))
             .map(|e| e.impact * e.impact)
             .sum();
@@ -238,12 +244,7 @@ impl GlobalObservableImpacts {
                 ));
             }
         }
-        let mut all_entries: Vec<&GlobalImpactEntry> = self
-            .nuisances
-            .iter()
-            .chain(&self.bb_impacts)
-            .chain(&self.formula_constraints)
-            .collect();
+        let mut all_entries: Vec<&GlobalImpactEntry> = self.entries().collect();
         all_entries.sort_by(|a, b| b.abs_impact.total_cmp(&a.abs_impact));
         let limit = top.unwrap_or(all_entries.len()).min(all_entries.len());
         if limit > 0 {
@@ -262,104 +263,136 @@ impl GlobalObservableImpacts {
     }
 }
 
-fn build_fixed_mask(model: &Model, fixed: &[usize]) -> Vec<bool> {
-    let n = model.names.len();
-    let mut mask = vec![false; n];
-    for &k in &model.constant {
-        if k < n {
-            mask[k] = true;
-        }
-    }
-    for &k in fixed {
-        if k < n {
-            mask[k] = true;
-        }
-    }
-    mask
+/// The parameters of the model that are neither constant nor in `fixed`.
+fn free_parameters(model: &Model, fixed: &[usize]) -> Vec<usize> {
+    let is_free = |k: &usize| !model.constant.contains(k) && !fixed.contains(k);
+    (0..model.names.len()).filter(is_free).collect()
 }
 
-/// Extract adjoint vector $\mathbf{u}_p = \Sigma_{\theta\theta} \mathbf{e}_p$ from either a dense
-/// covariance matrix (full `N x N` or free-subspace `n_free x n_free`) or a single matrix-free
-/// PCG solve [`crate::krylov::hinv_solve`] when `covariance` is `None`.
+/// The row of every free parameter, as (parameter, row), in a covariance of all parameters or of the free ones.
+fn covariance_rows(
+    covariance: &DMatrix<f64>,
+    n: usize,
+    free: &[usize],
+    caller: &str,
+) -> Result<Vec<(usize, usize)>, String> {
+    let n_free = free.len();
+    if covariance.shape() == (n, n) {
+        Ok(free.iter().map(|&k| (k, k)).collect())
+    } else if covariance.shape() == (n_free, n_free) {
+        Ok(free.iter().copied().zip(0..).collect())
+    } else {
+        Err(format!(
+            "{caller}: covariance shape {}x{} matches neither full ({n}x{n}) nor free ({n_free}x{n_free}) parameter counts",
+            covariance.nrows(),
+            covariance.ncols(),
+        ))
+    }
+}
+
+/// H_free^-1 `rhs` by matrix-free conjugate gradients; `purpose` ends the error messages.
+fn solve_matrix_free(
+    model: &Model,
+    params: &[f64],
+    fixed: &[usize],
+    rhs: &[f64],
+    tolerance: f64,
+    purpose: &str,
+) -> Result<Vec<f64>, String> {
+    let n_free = free_parameters(model, fixed).len();
+    let max_iter = (2 * n_free).clamp(150, 4000);
+    let solved = hinv_solve(model, params, fixed, rhs, tolerance, max_iter)?;
+    if solved.negative_curvature {
+        return Err(format!("Hessian is not positive definite {purpose}"));
+    }
+    if !solved.converged {
+        return Err(format!(
+            "PCG did not converge {purpose} (iters={}, rel_res={:.3e})",
+            solved.iterations, solved.relative_residual
+        ));
+    }
+    Ok(solved.solution)
+}
+
+/// The adjoint u_p = Sigma e_p of the POI, from a dense covariance (with its diagonal) or from one matrix-free solve.
 fn solve_adjoint(
     model: &Model,
     params: &[f64],
     fixed: &[usize],
-    is_fixed: &[bool],
-    free: &[usize],
     covariance: Option<&DMatrix<f64>>,
-    poi_idx: usize,
+    poi: usize,
 ) -> Result<(Vec<f64>, Option<Vec<f64>>), String> {
     let n = model.names.len();
-    if is_fixed[poi_idx] {
+    let name = &model.names[poi];
+    let free = free_parameters(model, fixed);
+    if !free.contains(&poi) {
         return Err(format!(
-            "global_observable_impacts: target POI '{}' is fixed/constant",
-            model.names[poi_idx]
+            "global_observable_impacts: target POI '{name}' is fixed/constant"
         ));
     }
-    if let Some(cov) = covariance {
-        if cov.nrows() == n && cov.ncols() == n {
-            let mut u = vec![0.0; n];
-            let mut diag = vec![0.0; n];
-            for k in 0..n {
-                if !is_fixed[k] {
-                    let v = cov[(k, poi_idx)];
-                    if !v.is_finite() {
-                        return Err(format!(
-                            "global_observable_impacts: non-finite covariance entry at ({k}, {poi_idx})"
-                        ));
-                    }
-                    u[k] = v;
-                    diag[k] = cov[(k, k)];
-                }
+    let Some(covariance) = covariance else {
+        let mut rhs = vec![0.0; n];
+        rhs[poi] = 1.0;
+        let purpose = format!("along POI '{name}'");
+        let solution = solve_matrix_free(model, params, fixed, &rhs, 1e-11, &purpose)
+            .map_err(|e| format!("global_observable_impacts: {e}"))?;
+        return Ok((solution, None));
+    };
+    let rows = covariance_rows(covariance, n, &free, "global_observable_impacts")?;
+    let mut adjoint = vec![0.0; n];
+    let mut diagonal = vec![0.0; n];
+    for &(_, column) in rows.iter().filter(|(k, _)| *k == poi) {
+        for &(k, row) in &rows {
+            adjoint[k] = covariance[(row, column)];
+            diagonal[k] = covariance[(row, row)];
+            if !adjoint[k].is_finite() {
+                return Err(format!(
+                    "global_observable_impacts: non-finite covariance entry at ({row}, {column})"
+                ));
             }
-            return Ok((u, Some(diag)));
         }
-        if cov.nrows() == free.len() && cov.ncols() == free.len() {
-            let Some(poi_pos) = free.iter().position(|&k| k == poi_idx) else {
-                return Ok((vec![0.0; n], None));
-            };
-            let mut u = vec![0.0; n];
-            let mut diag = vec![0.0; n];
-            for (r, &k) in free.iter().enumerate() {
-                let v = cov[(r, poi_pos)];
-                if !v.is_finite() {
-                    return Err(format!(
-                        "global_observable_impacts: non-finite free covariance entry at ({r}, {poi_pos})"
-                    ));
-                }
-                u[k] = v;
-                diag[k] = cov[(r, r)];
-            }
-            return Ok((u, Some(diag)));
-        }
-        return Err(format!(
-            "global_observable_impacts: covariance shape {}x{} matches neither full ({n}x{n}) nor free ({}x{}) parameter counts",
-            cov.nrows(),
-            cov.ncols(),
-            free.len(),
-            free.len()
-        ));
     }
+    Ok((adjoint, Some(diagonal)))
+}
 
-    // Matrix-free single PCG solve H_free * u_p = e_p
-    let mut rhs = vec![0.0; n];
-    rhs[poi_idx] = 1.0;
-    let max_iter = (2 * free.len()).clamp(150, 4000);
-    let pcg = hinv_solve(model, params, fixed, &rhs, 1e-11, max_iter)?;
-    if pcg.negative_curvature {
-        return Err(format!(
-            "global_observable_impacts: Hessian is not positive definite along POI '{}'",
-            model.names[poi_idx]
-        ));
+/// Every member of a group must be a parameter, an active BB-lite bin or a formula constraint, so that a typo does not
+/// make an empty group (`EXT-43.10`).
+fn check_groups(model: &Model) -> Result<(), String> {
+    let bb_names = model.bb_names.iter().zip(&model.bb);
+    let bb_names = bb_names.filter(|(name, &active)| active && !name.is_empty());
+    let known: HashSet<&String> = model
+        .names
+        .iter()
+        .chain(bb_names.map(|(name, _)| name))
+        .chain(model.formula_constraints.iter().map(|c| &c.name))
+        .collect();
+    for (group, members) in &model.groups {
+        if members.is_empty() {
+            return Err(format!(
+                "global_observable_impacts: nuisance group '{group}' matched no parameters"
+            ));
+        }
+        if let Some(member) = members.iter().find(|m| !known.contains(m)) {
+            return Err(format!(
+                "global_observable_impacts: nuisance group '{group}' references unknown member '{member}'"
+            ));
+        }
     }
-    if !pcg.converged {
-        return Err(format!(
-            "global_observable_impacts: PCG adjoint solve did not converge for POI '{}' (iters={}, rel_res={:.3e})",
-            model.names[poi_idx], pcg.iterations, pcg.relative_residual
-        ));
-    }
-    Ok((pcg.solution, None))
+    Ok(())
+}
+
+/// The sum of the squared impacts, and the entries sorted by |impact|, largest first.
+fn total_and_sorted(mut entries: Vec<GlobalImpactEntry>) -> (f64, Vec<GlobalImpactEntry>) {
+    let variance = entries.iter().fold(0.0, |sum, e| sum + e.impact * e.impact);
+    entries.sort_by(|a, b| b.abs_impact.total_cmp(&a.abs_impact));
+    (variance, entries)
+}
+
+fn bound_warning(poi: &str, value: f64) -> String {
+    format!(
+        "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
+        g(value, 6)
+    )
 }
 
 /// Compute exact orthogonal global-observable impacts (`RABBIT` / `SMP-23-002`) on target POI `poi`
@@ -385,285 +418,204 @@ pub fn global_observable_impacts(
         ));
     }
     let poi_idx = model
-        .names
-        .iter()
-        .position(|name| name == poi)
+        .index(poi)
         .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
-
-    // EXT-43.10: validate every user-specified group member name against the model's parameters,
-    // active BB-lite bin parameters, and formula constraints so typos never produce silent empty groups.
-    if !model.groups.is_empty() {
-        let mut known_members: HashSet<&str> = HashSet::new();
-        for name in &model.names {
-            known_members.insert(name.as_str());
-        }
-        for (b, &has_bb) in model.bb.iter().enumerate() {
-            if has_bb {
-                if let Some(bb_name) = model.bb_names.get(b) {
-                    if !bb_name.is_empty() {
-                        known_members.insert(bb_name.as_str());
-                    }
-                }
-            }
-        }
-        for fc in &model.formula_constraints {
-            known_members.insert(fc.name.as_str());
-        }
-        for (gname, members) in &model.groups {
-            if members.is_empty() {
-                return Err(format!(
-                    "global_observable_impacts: nuisance group '{gname}' matched no parameters"
-                ));
-            }
-            for member in members {
-                if !known_members.contains(member.as_str()) {
-                    return Err(format!(
-                        "global_observable_impacts: nuisance group '{gname}' references unknown member '{member}'"
-                    ));
-                }
-            }
-        }
-    }
-
-    let is_fixed = build_fixed_mask(model, fixed);
-    let free: Vec<usize> = (0..n).filter(|&k| !is_fixed[k]).collect();
-    let (u_p, postfit_diag) =
-        solve_adjoint(model, params, fixed, &is_fixed, &free, covariance, poi_idx)?;
-
-    let total_var = u_p[poi_idx];
-    let poi_error = total_var.max(0.0).sqrt();
+    check_groups(model)?;
+    let (adjoint, postfit_variance) = solve_adjoint(model, params, fixed, covariance, poi_idx)?;
+    let total_var = adjoint[poi_idx];
     let inv_total_var = if total_var > 0.0 {
         1.0 / total_var
     } else {
         0.0
     };
 
-    // Single O(nnz) forward-over-reverse pass along u_p gives:
-    //  - exact data-Hessian quadratic form v_p^T H_data v_p
-    //  - RABBIT expected-Fisher data variance v_p^T J_data v_p
-    //  - exact BB-lite impacts dx_b = (d x_hat_b / d theta) . u_p for every bin b (active & pinned)
-    //  - exact formula-constraint directional derivatives
-    let decomp = directional_decomposition(model, params, &u_p);
+    // One O(nnz) forward-over-reverse pass along the adjoint gives the data's quadratic form and Fisher variance, the
+    // shift of every BB-lite bin and the directional derivatives of the formula constraints.
+    let decomp = directional_decomposition(model, params, &adjoint);
 
     let mut warnings = Vec::new();
     let (poi_lo, poi_hi) = model.bounds[poi_idx];
-    let poi_val = params[poi_idx];
-    let poi_grad = decomp.grad[poi_idx];
-    if (poi_lo.is_finite() && poi_val <= poi_lo + 1e-12 && poi_grad > 0.0)
-        || (poi_hi.is_finite() && poi_val >= poi_hi - 1e-12 && poi_grad < 0.0)
+    let (poi_value, poi_grad) = (params[poi_idx], decomp.grad[poi_idx]);
+    if (poi_lo.is_finite() && poi_value <= poi_lo + 1e-12 && poi_grad > 0.0)
+        || (poi_hi.is_finite() && poi_value >= poi_hi - 1e-12 && poi_grad < 0.0)
     {
-        warnings.push(format!(
-            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
-            g(poi_val, 6)
-        ));
+        warnings.push(bound_warning(poi, poi_value));
     }
 
-    let groups_of = |name: &str| -> Vec<String> {
-        model
-            .groups
-            .iter()
-            .filter(|(_, members)| members.iter().any(|m| m == name))
-            .map(|(gname, _)| gname.clone())
-            .collect()
+    let entry = |name: &String, kind: &str, impact: f64, gobs_sigma: f64, value: f64| {
+        let groups = model.groups.iter();
+        GlobalImpactEntry {
+            name: name.clone(),
+            kind: kind.into(),
+            impact,
+            abs_impact: impact.abs(),
+            variance_fraction: impact * impact * inv_total_var,
+            groups: groups
+                .filter(|(_, members)| members.contains(name))
+                .map(|(group, _)| group.clone())
+                .collect(),
+            gobs_sigma,
+            value,
+            conditional_impact: None,
+        }
+    };
+    let nuisance = |k: usize, kind: &str, impact: f64, gobs_sigma: f64| {
+        let variance = postfit_variance.as_ref().map(|v| v[k]);
+        let variance = variance.filter(|v| *v > 0.0 && v.is_finite());
+        GlobalImpactEntry {
+            conditional_impact: variance.map(|v| adjoint[k] / v.sqrt()),
+            ..entry(&model.names[k], kind, impact, gobs_sigma, params[k])
+        }
     };
 
     let mut nuisances = Vec::new();
-    let mut nuis_var_sum = 0.0;
-
-    // 1. Gaussian / bifurcated-Gaussian constraints
     for c in &model.constraints {
-        if model.is_constraint_ignored(c.index) {
+        let k = c.index;
+        if model.is_constraint_ignored(k) {
             continue;
         }
-        let k = c.index;
         let sigma = if params[k] >= model.gobs[k] {
             c.sigma_up
         } else {
             c.sigma_down
         };
-        let impact = if sigma > 0.0 { u_p[k] / sigma } else { 0.0 };
-        let var = impact * impact;
-        nuis_var_sum += var;
-        let conditional_impact = postfit_diag.as_ref().and_then(|d| {
-            let v = d[k];
-            (v > 0.0 && v.is_finite()).then(|| u_p[k] / v.sqrt())
-        });
-        let name = model.names[k].clone();
-        nuisances.push(GlobalImpactEntry {
-            groups: groups_of(&name),
-            name,
-            kind: if c.is_asymmetric() {
-                "AsymmetricGaussian".into()
-            } else {
-                "Gaussian".into()
-            },
-            impact,
-            abs_impact: impact.abs(),
-            variance_fraction: var * inv_total_var,
-            gobs_sigma: sigma,
-            value: params[k],
-            conditional_impact,
-        });
+        let impact = if sigma > 0.0 { adjoint[k] / sigma } else { 0.0 };
+        let kind = if c.is_asymmetric() {
+            "AsymmetricGaussian"
+        } else {
+            "Gaussian"
+        };
+        nuisances.push(nuisance(k, kind, impact, sigma));
     }
-
-    // 2. Poisson constraints (gmN & per-process MC statistics)
+    // gmN and per-process MC statistics
     for &k in &model.poisson {
         if model.is_constraint_ignored(k) {
             continue;
         }
-        let g_obs = model.gobs[k];
-        let gobs_sigma = g_obs.max(0.0).sqrt();
-        let impact = if params[k] > 0.0 && g_obs > 0.0 {
-            u_p[k] * gobs_sigma / params[k]
+        let gobs = model.gobs[k];
+        let sigma = gobs.max(0.0).sqrt();
+        let impact = if params[k] > 0.0 && gobs > 0.0 {
+            adjoint[k] * sigma / params[k]
         } else {
             0.0
         };
-        let var = impact * impact;
-        nuis_var_sum += var;
-        let conditional_impact = postfit_diag.as_ref().and_then(|d| {
-            let v = d[k];
-            (v > 0.0 && v.is_finite()).then(|| u_p[k] / v.sqrt())
-        });
-        let name = model.names[k].clone();
-        nuisances.push(GlobalImpactEntry {
-            groups: groups_of(&name),
-            name,
-            kind: "Poisson".into(),
-            impact,
-            abs_impact: impact.abs(),
-            variance_fraction: var * inv_total_var,
-            gobs_sigma,
-            value: params[k],
-            conditional_impact,
-        });
+        nuisances.push(nuisance(k, "Poisson", impact, sigma));
     }
 
-    // 3. Profiled Barlow–Beeston-lite bin parameters (both GaussianBbLite and GammaBbLite, EXT-25 / INF-08)
-    let mut bb_impacts = Vec::new();
-    let mut bb_var_sum = 0.0;
-    for b in 0..model.bins.len() {
-        if !model.bb[b] {
-            continue;
-        }
+    // profiled Barlow–Beeston-lite bins, Gaussian and Gamma (EXT-25 / INF-08)
+    let bb_bins = (0..model.bins.len()).filter(|&b| model.bb[b]);
+    let bb_entry = |b: usize| {
+        let sigma = decomp.bb_gobs_sigma[b];
+        let name = &model.bb_names[b];
         let impact = decomp.bb_impact[b];
-        let var = impact * impact;
-        bb_var_sum += var;
-        let name = model.bb_names[b].clone();
-        let mut grps = groups_of(&name);
-        if !grps.iter().any(|g| g == "autoMCStats") {
-            grps.push("autoMCStats".into());
+        let mut entry = entry(name, "BarlowBeeston", impact, sigma, decomp.bb_x[b]);
+        if !entry.groups.iter().any(|g| g == "autoMCStats") {
+            entry.groups.push("autoMCStats".into());
         }
-        bb_impacts.push(GlobalImpactEntry {
-            name,
-            kind: "BarlowBeeston".into(),
-            impact,
-            abs_impact: impact.abs(),
-            variance_fraction: var * inv_total_var,
-            groups: grps,
-            gobs_sigma: decomp.bb_gobs_sigma[b],
-            value: decomp.bb_x[b],
-            conditional_impact: None,
-        });
-    }
+        entry
+    };
+    let constraints = model.formula_constraints.iter().enumerate();
+    let formula_entry = |(i, c): (usize, &crate::model::FormulaConstraint)| {
+        let impact = decomp.fc_directional_derivs[i] / c.sigma;
+        let value = decomp.fc_values[i];
+        entry(&c.name, "FormulaConstraint", impact, c.sigma, value)
+    };
 
-    // 4. Formula constraints (`constr`)
-    let mut formula_constraints = Vec::new();
-    let mut fc_var_sum = 0.0;
-    for (ci, fc) in model.formula_constraints.iter().enumerate() {
-        let impact = decomp.fc_directional_derivs[ci] / fc.sigma;
-        let var = impact * impact;
-        fc_var_sum += var;
-        formula_constraints.push(GlobalImpactEntry {
-            groups: groups_of(&fc.name),
-            name: fc.name.clone(),
-            kind: "FormulaConstraint".into(),
-            impact,
-            abs_impact: impact.abs(),
-            variance_fraction: var * inv_total_var,
-            gobs_sigma: fc.sigma,
-            value: decomp.fc_values[ci],
-            conditional_impact: None,
-        });
-    }
+    let (nuis_var, nuisances) = total_and_sorted(nuisances);
+    let (bb_var, bb_impacts) = total_and_sorted(bb_bins.map(bb_entry).collect());
+    let (fc_var, formula_constraints) = total_and_sorted(constraints.map(formula_entry).collect());
 
-    // Sort individual lists by |impact| descending
-    nuisances.sort_by(|a, b| b.abs_impact.total_cmp(&a.abs_impact));
-    bb_impacts.sort_by(|a, b| b.abs_impact.total_cmp(&a.abs_impact));
-    formula_constraints.sort_by(|a, b| b.abs_impact.total_cmp(&a.abs_impact));
-
-    let data_stat_variance = decomp.data_hessian_quad;
-    let data_stat = data_stat_variance.max(0.0).sqrt();
-    let data_stat_fisher = decomp.data_fisher_var.max(0.0).sqrt();
-    let total_nuisance_syst = nuis_var_sum.sqrt();
-    let total_bb_mc_stat = bb_var_sum.sqrt();
-    let total_formula_constr = fc_var_sum.sqrt();
+    let data_var = decomp.data_hessian_quad;
+    let fisher_var = decomp.data_fisher_var;
     let bb_pinned_curvature_remainder = decomp.bb_pinned_curvature_remainder;
-
-    let sum_var =
-        data_stat_variance + nuis_var_sum + bb_var_sum + fc_var_sum + bb_pinned_curvature_remainder;
-    let closure_residual = (sum_var - total_var).abs();
-    let poi_error_sandwich = (decomp.data_fisher_var + nuis_var_sum + bb_var_sum + fc_var_sum)
-        .max(0.0)
-        .sqrt();
-
-    // 5. Exact additive group impacts
-    let mut groups = Vec::new();
-    groups.push(GroupImpact {
-        name: "data_stat".into(),
-        impact: data_stat,
-        variance_fraction: data_stat_variance * inv_total_var,
-        n_terms: model.channel_mask.iter().filter(|&&m| !m).count(),
-    });
-    for (gname, members) in &model.groups {
-        let member_set: HashSet<&str> = members.iter().map(String::as_str).collect();
-        let mut g_var = 0.0;
-        let mut count = 0;
-        for e in nuisances
-            .iter()
-            .chain(&bb_impacts)
-            .chain(&formula_constraints)
-        {
-            if member_set.contains(e.name.as_str()) {
-                g_var += e.impact * e.impact;
-                count += 1;
-            }
-        }
-        groups.push(GroupImpact {
-            name: gname.clone(),
-            impact: g_var.sqrt(),
-            variance_fraction: g_var * inv_total_var,
-            n_terms: count,
-        });
-    }
-    if !bb_impacts.is_empty() && !groups.iter().any(|gr| gr.name == "autoMCStats") {
-        groups.push(GroupImpact {
-            name: "autoMCStats".into(),
-            impact: total_bb_mc_stat,
-            variance_fraction: bb_var_sum * inv_total_var,
-            n_terms: bb_impacts.len(),
-        });
-    }
-
-    Ok(GlobalObservableImpacts {
+    let sum_var = data_var + nuis_var + bb_var + fc_var + bb_pinned_curvature_remainder;
+    let mut result = GlobalObservableImpacts {
         poi: poi.to_string(),
-        poi_value: params[poi_idx],
-        poi_error,
-        data_stat,
-        data_stat_variance,
-        data_stat_fisher,
-        poi_error_sandwich,
-        total_nuisance_syst,
-        total_bb_mc_stat,
-        total_formula_constr,
+        poi_value,
+        poi_error: total_var.max(0.0).sqrt(),
+        data_stat: data_var.max(0.0).sqrt(),
+        data_stat_variance: data_var,
+        data_stat_fisher: fisher_var.max(0.0).sqrt(),
+        poi_error_sandwich: (fisher_var + nuis_var + bb_var + fc_var).max(0.0).sqrt(),
+        total_nuisance_syst: nuis_var.sqrt(),
+        total_bb_mc_stat: bb_var.sqrt(),
+        total_formula_constr: fc_var.sqrt(),
         bb_pinned_curvature_remainder,
-        closure_residual,
+        closure_residual: (sum_var - total_var).abs(),
         nuisances,
         bb_impacts,
         formula_constraints,
-        groups,
-        adjoint: u_p,
+        groups: Vec::new(),
+        adjoint,
         warnings,
-    })
+    };
+
+    // the groups add in quadrature
+    let mut groups = vec![GroupImpact {
+        name: "data_stat".into(),
+        impact: result.data_stat,
+        variance_fraction: data_var * inv_total_var,
+        n_terms: model.channel_mask.iter().filter(|&&m| !m).count(),
+    }];
+    let group = |name: &str, variance: f64, n_terms: usize| GroupImpact {
+        name: name.into(),
+        impact: variance.sqrt(),
+        variance_fraction: variance * inv_total_var,
+        n_terms,
+    };
+    for (name, members) in &model.groups {
+        let members: HashSet<&String> = members.iter().collect();
+        let (mut variance, mut n_terms) = (0.0, 0);
+        for e in result.entries().filter(|e| members.contains(&e.name)) {
+            variance += e.impact * e.impact;
+            n_terms += 1;
+        }
+        groups.push(group(name, variance, n_terms));
+    }
+    if !result.bb_impacts.is_empty() && !groups.iter().any(|g| g.name == "autoMCStats") {
+        groups.push(group("autoMCStats", bb_var, result.bb_impacts.len()));
+    }
+    result.groups = groups;
+    Ok(result)
+}
+
+/// The parameters a fit did not leave free: not among its `names`, or held at a bound.
+fn held_in_fit(model: &Model, names: &[String], at_bound: &[String]) -> Vec<usize> {
+    let is_held = |name: &String| !names.contains(name) || at_bound.contains(name);
+    (0..model.names.len())
+        .filter(|&k| is_held(&model.names[k]))
+        .collect()
+}
+
+/// The impacts at a fitted `point`. The other parameters held in the fit stay fixed, the POI does not (`EXT-24`).
+/// `covariance` is used if it holds for the POI.
+fn impacts_at_fit(
+    model: &Model,
+    names: &[String],
+    at_bound: &[String],
+    point: &[f64],
+    covariance: Option<&DMatrix<f64>>,
+    poi: &str,
+) -> Result<GlobalObservableImpacts, String> {
+    let k = model
+        .index(poi)
+        .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
+    if !names.iter().any(|n| n == poi) {
+        return Err(format!(
+            "global_observable_impacts: target POI '{poi}' is fixed/constant in the fit"
+        ));
+    }
+    let mut fixed = held_in_fit(model, names, at_bound);
+    fixed.retain(|&j| j != k);
+    // the covariance of a fit with the POI at its bound has zeros for it (`EXT-26`): solve for its local tangent
+    let is_at_bound = at_bound.iter().any(|n| n == poi);
+    let covariance = covariance
+        .filter(|cov| !is_at_bound && cov.iter().all(|v| v.is_finite()) && cov[(k, k)] > 0.0);
+    let mut impacts = global_observable_impacts(model, point, &fixed, covariance, poi)?;
+    if is_at_bound && impacts.warnings.is_empty() {
+        impacts.warnings.push(bound_warning(poi, point[k]));
+    }
+    Ok(impacts)
 }
 
 /// Convenience wrapper computing [`global_observable_impacts`] directly from a dense [`FitResult`].
@@ -682,41 +634,15 @@ pub fn global_observable_impacts_from_fit(
             fit.message
         ));
     }
-    let poi_idx = model
-        .names
-        .iter()
-        .position(|name| name == poi)
-        .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
-    if !fit.names.iter().any(|n| n == poi) {
-        return Err(format!(
-            "global_observable_impacts: target POI '{poi}' is fixed/constant in the fit"
-        ));
-    }
-    let poi_at_bound = fit.at_bound.iter().any(|n| n == poi);
-    let mut fixed = Vec::new();
-    for (k, name) in model.names.iter().enumerate() {
-        if k == poi_idx {
-            continue;
-        }
-        if !fit.names.contains(name) || fit.at_bound.contains(name) {
-            fixed.push(k);
-        }
-    }
-    let cov = full_covariance(model, fit);
-    // When `poi` sits at a bound, `fit.covariance` and `full_covariance` zero the POI row/col
-    // (`EXT-26`); fall back to a matrix-free PCG solve with `poi` kept active so we compute the
-    // exact unconstrained local Hessian tangent rather than all-zero impacts (`EXT-24`).
-    let cov_opt =
-        (!poi_at_bound && cov.iter().all(|v| v.is_finite()) && cov[(poi_idx, poi_idx)] > 0.0)
-            .then_some(&cov);
-    let mut res = global_observable_impacts(model, &fit.point, &fixed, cov_opt, poi)?;
-    if poi_at_bound && res.warnings.is_empty() {
-        res.warnings.push(format!(
-            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
-            g(fit.point[poi_idx], 6)
-        ));
-    }
-    Ok(res)
+    let covariance = full_covariance(model, fit);
+    impacts_at_fit(
+        model,
+        &fit.names,
+        &fit.at_bound,
+        &fit.point,
+        Some(&covariance),
+        poi,
+    )
 }
 
 /// Convenience wrapper computing [`global_observable_impacts`] matrix-free directly from a
@@ -733,34 +659,7 @@ pub fn global_observable_impacts_from_krylov(
             fit.message
         ));
     }
-    let poi_idx = model
-        .names
-        .iter()
-        .position(|name| name == poi)
-        .ok_or_else(|| format!("global_observable_impacts: unknown parameter '{poi}'"))?;
-    if !fit.names.iter().any(|n| n == poi) {
-        return Err(format!(
-            "global_observable_impacts: target POI '{poi}' is fixed/constant in the fit"
-        ));
-    }
-    let poi_at_bound = fit.at_bound.iter().any(|n| n == poi);
-    let mut fixed = Vec::new();
-    for (k, name) in model.names.iter().enumerate() {
-        if k == poi_idx {
-            continue;
-        }
-        if !fit.names.contains(name) || fit.at_bound.contains(name) {
-            fixed.push(k);
-        }
-    }
-    let mut res = global_observable_impacts(model, &fit.point, &fixed, None, poi)?;
-    if poi_at_bound && res.warnings.is_empty() {
-        res.warnings.push(format!(
-            "POI '{poi}' sits on its bound ({}) at the best fit; impacts are evaluated along the unconstrained local Hessian tangent",
-            g(fit.point[poi_idx], 6)
-        ));
-    }
-    Ok(res)
+    impacts_at_fit(model, &fit.names, &fit.at_bound, &fit.point, None, poi)
 }
 
 // ============================================================================
@@ -945,17 +844,16 @@ impl PropagatedObservables {
 
     /// Serialize to JSON.
     pub fn to_json(&self) -> Value {
-        let m = self.observables.len();
-        let cov_rows: Vec<Vec<f64>> = (0..m)
-            .map(|r| (0..m).map(|c| self.covariance[(r, c)]).collect())
-            .collect();
-        let cor_rows: Vec<Vec<f64>> = (0..m)
-            .map(|r| (0..m).map(|c| self.correlation[(r, c)]).collect())
-            .collect();
+        let rows = |matrix: &DMatrix<f64>| -> Vec<Vec<f64>> {
+            matrix
+                .row_iter()
+                .map(|r| r.iter().copied().collect())
+                .collect()
+        };
         json!({
             "observables": self.observables.iter().map(PropagatedObservable::to_json).collect::<Vec<_>>(),
-            "covariance": cov_rows,
-            "correlation": cor_rows,
+            "covariance": rows(&self.covariance),
+            "correlation": rows(&self.correlation),
         })
     }
 
@@ -982,41 +880,7 @@ impl PropagatedObservables {
     }
 }
 
-/// Precomputed exact analytic sparse yield sensitivities and blind-safe BB-lite state at `params`,
-/// routed through [`Model`]'s shared yield & BB-lite kernel for both `GaussianBbLite` and
-/// `GammaBbLite` (`ARCH-02`, `INF-08`).
-struct YieldSensitivity {
-    jac: SparseYieldJacobian,
-    bb_sens: Vec<BbBinSens>,
-    s_x: Vec<f64>,
-}
-
-impl YieldSensitivity {
-    fn build(model: &Model, params: &[f64]) -> Self {
-        let jac = model.sparse_yield_jacobian(params);
-        let n_bins = model.bins.len();
-        let bb_sens: Vec<BbBinSens> = (0..n_bins)
-            .map(|b| model.bb_bin_sensitivity(b, jac.nu_b[b], jac.t_b[b], false))
-            .collect();
-        let s_x: Vec<f64> = bb_sens.iter().map(|bs| bs.cond_var.sqrt()).collect();
-        Self { jac, bb_sens, s_x }
-    }
-
-    /// Accumulate one cell's effective post-fit yield (including its BB-lite share & exact
-    /// $\theta$–$x_b$ Schur derivative) into `(val, grad_theta, grad_eps_bb)`.
-    fn accumulate_cell(
-        &self,
-        model: &Model,
-        cell: usize,
-        val: &mut f64,
-        grad_theta: &mut [f64],
-        grad_eps_bb: &mut [f64],
-    ) {
-        self.jac
-            .accumulate_cell_postfit(model, &self.bb_sens, cell, val, grad_theta, grad_eps_bb);
-    }
-}
-
+/// The value of an observable and its derivatives by the parameters and by the independent part of every BB-lite bin.
 struct EvaluatedObservable {
     value: f64,
     grad_theta: Vec<f64>,
@@ -1024,227 +888,195 @@ struct EvaluatedObservable {
     from_masked: bool,
 }
 
-fn eval_observable_spec(
-    model: &Model,
-    params: &[f64],
-    sens: &YieldSensitivity,
-    spec: &DerivedObservableSpec,
-) -> Result<EvaluatedObservable, String> {
-    let n_params = model.names.len();
-    let n_bins = model.bins.len();
-    match spec {
-        DerivedObservableSpec::ChannelTotal {
-            name,
-            channel,
-            include_signal,
-            include_background,
-        } => {
-            let mut val = 0.0;
-            let mut grad_theta = vec![0.0; n_params];
-            let mut grad_eps_bb = vec![0.0; n_bins];
-            let mut matched = false;
-            let mut from_masked = false;
-            for i in 0..model.cells.len() {
-                let b = model.cell_bin[i];
-                if model.channel_of[b] == *channel || model.bins[b] == *channel {
-                    matched = true;
-                    let keep = if model.is_signal[i] {
-                        *include_signal
-                    } else {
-                        *include_background
-                    };
-                    if keep {
-                        if model.channel_mask[b] {
-                            from_masked = true;
-                        }
-                        sens.accumulate_cell(model, i, &mut val, &mut grad_theta, &mut grad_eps_bb);
-                    }
+/// Evaluates observables at `params`, with the exact sparse yield Jacobian and blind-safe BB-lite sensitivities of the
+/// model (`ARCH-02`, `INF-08`).
+struct Evaluator<'a> {
+    model: &'a Model,
+    params: &'a [f64],
+    jacobian: SparseYieldJacobian,
+    bb: Vec<BbBinSens>,
+}
+
+impl<'a> Evaluator<'a> {
+    fn new(model: &'a Model, params: &'a [f64]) -> Self {
+        let jacobian = model.sparse_yield_jacobian(params);
+        let sensitivity =
+            |b: usize| model.bb_bin_sensitivity(b, jacobian.nu_b[b], jacobian.t_b[b], false);
+        Evaluator {
+            model,
+            params,
+            bb: (0..model.bins.len()).map(sensitivity).collect(),
+            jacobian,
+        }
+    }
+
+    fn zero(&self) -> EvaluatedObservable {
+        EvaluatedObservable {
+            value: 0.0,
+            grad_theta: vec![0.0; self.model.names.len()],
+            grad_eps_bb: vec![0.0; self.model.bins.len()],
+            from_masked: false,
+        }
+    }
+
+    /// The summed post-fit yield of `cells`, each with its share of the BB-lite shift.
+    fn sum(&self, cells: impl Iterator<Item = usize>) -> EvaluatedObservable {
+        let mut total = self.zero();
+        for cell in cells {
+            total.from_masked |= self.model.channel_mask[self.model.cell_bin[cell]];
+            self.jacobian.accumulate_cell_postfit(
+                self.model,
+                &self.bb,
+                cell,
+                &mut total.value,
+                &mut total.grad_theta,
+                &mut total.grad_eps_bb,
+            );
+        }
+        total
+    }
+
+    /// The cells of a channel, given by its name or by that of one of its bins.
+    fn cells_of(&self, channel: &str) -> Vec<usize> {
+        let model = self.model;
+        let is_inside = |cell: &usize| {
+            let b = model.cell_bin[*cell];
+            model.channel_of[b] == channel || model.bins[b] == channel
+        };
+        (0..model.cells.len()).filter(is_inside).collect()
+    }
+
+    fn eval(&self, spec: &DerivedObservableSpec) -> Result<EvaluatedObservable, String> {
+        let model = self.model;
+        let keeps = |signal: bool, background: bool| {
+            move |cell: &usize| {
+                if model.is_signal[*cell] {
+                    signal
+                } else {
+                    background
                 }
             }
-            if !matched {
-                return Err(format!(
-                    "propagate_masked_observables: observable '{name}' references unknown channel '{channel}'"
-                ));
-            }
-            Ok(EvaluatedObservable {
-                value: val,
-                grad_theta,
-                grad_eps_bb,
-                from_masked,
-            })
-        }
-        DerivedObservableSpec::ProcessYield {
-            name,
-            channel,
-            process,
-        } => {
-            let mut val = 0.0;
-            let mut grad_theta = vec![0.0; n_params];
-            let mut grad_eps_bb = vec![0.0; n_bins];
-            let mut matched = false;
-            let mut from_masked = false;
-            for i in 0..model.cells.len() {
-                let b = model.cell_bin[i];
-                if (model.channel_of[b] == *channel || model.bins[b] == *channel)
-                    && model.cells[i].1 == *process
-                {
-                    matched = true;
-                    if model.channel_mask[b] {
-                        from_masked = true;
-                    }
-                    sens.accumulate_cell(model, i, &mut val, &mut grad_theta, &mut grad_eps_bb);
+        };
+        match spec {
+            DerivedObservableSpec::ChannelTotal {
+                name,
+                channel,
+                include_signal,
+                include_background,
+            } => {
+                let cells = self.cells_of(channel);
+                if cells.is_empty() {
+                    return Err(format!(
+                        "propagate_masked_observables: observable '{name}' references unknown channel '{channel}'"
+                    ));
                 }
+                let kept = keeps(*include_signal, *include_background);
+                Ok(self.sum(cells.into_iter().filter(kept)))
             }
-            if !matched {
-                return Err(format!(
-                    "propagate_masked_observables: observable '{name}' found no cells for channel '{channel}', process '{process}'"
-                ));
+            DerivedObservableSpec::ProcessYield {
+                name,
+                channel,
+                process,
+            } => {
+                let mut cells = self.cells_of(channel);
+                cells.retain(|&cell| model.cells[cell].1 == *process);
+                if cells.is_empty() {
+                    return Err(format!(
+                        "propagate_masked_observables: observable '{name}' found no cells for channel '{channel}', process '{process}'"
+                    ));
+                }
+                Ok(self.sum(cells.into_iter()))
             }
-            Ok(EvaluatedObservable {
-                value: val,
-                grad_theta,
-                grad_eps_bb,
-                from_masked,
-            })
-        }
-        DerivedObservableSpec::BinTotal {
-            name,
-            bin,
-            include_signal,
-            include_background,
-        } => {
-            let b = model
-                .bins
-                .iter()
-                .position(|bn| bn == bin)
-                .ok_or_else(|| {
+            DerivedObservableSpec::BinTotal {
+                name,
+                bin,
+                include_signal,
+                include_background,
+            } => {
+                let b = model.bins.iter().position(|b| b == bin).ok_or_else(|| {
                     format!(
                         "propagate_masked_observables: observable '{name}' references unknown bin '{bin}'"
                     )
                 })?;
-            let mut val = 0.0;
-            let mut grad_theta = vec![0.0; n_params];
-            let mut grad_eps_bb = vec![0.0; n_bins];
-            let mut from_masked = false;
-            for i in 0..model.cells.len() {
-                if model.cell_bin[i] != b {
-                    continue;
-                }
-                let keep = if model.is_signal[i] {
-                    *include_signal
-                } else {
-                    *include_background
-                };
-                if keep {
-                    if model.channel_mask[b] {
-                        from_masked = true;
-                    }
-                    sens.accumulate_cell(model, i, &mut val, &mut grad_theta, &mut grad_eps_bb);
-                }
+                let cells = (0..model.cells.len()).filter(|&cell| model.cell_bin[cell] == b);
+                Ok(self.sum(cells.filter(keeps(*include_signal, *include_background))))
             }
-            Ok(EvaluatedObservable {
-                value: val,
-                grad_theta,
-                grad_eps_bb,
-                from_masked,
-            })
-        }
-        DerivedObservableSpec::Ratio {
-            name,
-            numerator,
-            denominator,
-        } => {
-            let num = eval_observable_spec(model, params, sens, numerator)?;
-            let den = eval_observable_spec(model, params, sens, denominator)?;
-            if den.value == 0.0 || !den.value.is_finite() {
-                return Err(format!(
-                    "propagate_masked_observables: ratio '{name}' has zero or non-finite denominator ({})",
-                    den.value
-                ));
-            }
-            let inv_d = 1.0 / den.value;
-            let ratio = num.value * inv_d;
-            let grad_theta: Vec<f64> = (0..n_params)
-                .map(|k| (num.grad_theta[k] - ratio * den.grad_theta[k]) * inv_d)
-                .collect();
-            let grad_eps_bb: Vec<f64> = (0..n_bins)
-                .map(|b| (num.grad_eps_bb[b] - ratio * den.grad_eps_bb[b]) * inv_d)
-                .collect();
-            Ok(EvaluatedObservable {
-                value: ratio,
-                grad_theta,
-                grad_eps_bb,
-                from_masked: num.from_masked || den.from_masked,
-            })
-        }
-        DerivedObservableSpec::Expr { name, expr, args } => {
-            expr.check()
-                .map_err(|e| format!("propagate_masked_observables: expr '{name}': {e}"))?;
-            if let Some(max_a) = expr.max_arg() {
-                if max_a >= args.len() {
+            DerivedObservableSpec::Ratio {
+                name,
+                numerator,
+                denominator,
+            } => {
+                let (num, den) = (self.eval(numerator)?, self.eval(denominator)?);
+                if den.value == 0.0 || !den.value.is_finite() {
                     return Err(format!(
-                        "propagate_masked_observables: expr '{name}' references @{max_a}, but only {} arguments were provided",
-                        args.len()
+                        "propagate_masked_observables: ratio '{name}' has zero or non-finite denominator ({})",
+                        den.value
                     ));
                 }
+                let inverse = 1.0 / den.value;
+                let ratio = num.value * inverse;
+                let derivatives = |num: &[f64], den: &[f64]| -> Vec<f64> {
+                    let pairs = num.iter().zip(den);
+                    pairs.map(|(n, d)| (n - ratio * d) * inverse).collect()
+                };
+                Ok(EvaluatedObservable {
+                    value: ratio,
+                    grad_theta: derivatives(&num.grad_theta, &den.grad_theta),
+                    grad_eps_bb: derivatives(&num.grad_eps_bb, &den.grad_eps_bb),
+                    from_masked: num.from_masked || den.from_masked,
+                })
             }
-            let mut arg_vals = Vec::with_capacity(args.len());
-            let mut arg_evals = Vec::with_capacity(args.len());
-            let mut from_masked = false;
-            for arg in args {
-                match arg {
-                    ObservableArg::Param(pname) => {
-                        let k = model.names.iter().position(|n| n == pname).ok_or_else(|| {
-                            format!(
-                                "propagate_masked_observables: expr '{name}' references unknown parameter '{pname}'"
-                            )
-                        })?;
-                        let mut gt = vec![0.0; n_params];
-                        gt[k] = 1.0;
-                        arg_vals.push(params[k]);
-                        arg_evals.push(EvaluatedObservable {
-                            value: params[k],
-                            grad_theta: gt,
-                            grad_eps_bb: vec![0.0; n_bins],
-                            from_masked: false,
-                        });
-                    }
-                    ObservableArg::Observable(sub) => {
-                        let ev = eval_observable_spec(model, params, sens, sub)?;
-                        if ev.from_masked {
-                            from_masked = true;
-                        }
-                        arg_vals.push(ev.value);
-                        arg_evals.push(ev);
-                    }
-                }
-            }
-            let (val, df) = expr.eval_grad(&arg_vals);
-            if !val.is_finite() {
-                return Err(format!(
-                    "propagate_masked_observables: expr '{name}' evaluated to non-finite value {val}"
-                ));
-            }
-            let mut grad_theta = vec![0.0; n_params];
-            let mut grad_eps_bb = vec![0.0; n_bins];
-            for (ev, &w) in arg_evals.iter().zip(&df) {
-                if w == 0.0 {
-                    continue;
-                }
-                for (gt, &eg) in grad_theta.iter_mut().zip(&ev.grad_theta) {
-                    *gt += w * eg;
-                }
-                for (ge, &eb) in grad_eps_bb.iter_mut().zip(&ev.grad_eps_bb) {
-                    *ge += w * eb;
-                }
-            }
-            Ok(EvaluatedObservable {
-                value: val,
-                grad_theta,
-                grad_eps_bb,
-                from_masked,
-            })
+            DerivedObservableSpec::Expr { name, expr, args } => self.eval_expr(name, expr, args),
         }
+    }
+
+    fn eval_expr(
+        &self,
+        name: &str,
+        expr: &Expr,
+        args: &[ObservableArg],
+    ) -> Result<EvaluatedObservable, String> {
+        let error = |e: String| format!("propagate_masked_observables: expr '{name}'{e}");
+        expr.check().map_err(|e| error(format!(": {e}")))?;
+        if let Some(max) = expr.max_arg().filter(|max| *max >= args.len()) {
+            return Err(error(format!(
+                " references @{max}, but only {} arguments were provided",
+                args.len()
+            )));
+        }
+        let evaluate = |arg: &ObservableArg| match arg {
+            ObservableArg::Param(param) => {
+                let k = self
+                    .model
+                    .index(param)
+                    .ok_or_else(|| error(format!(" references unknown parameter '{param}'")))?;
+                let mut own = self.zero();
+                own.value = self.params[k];
+                own.grad_theta[k] = 1.0;
+                Ok(own)
+            }
+            ObservableArg::Observable(spec) => self.eval(spec),
+        };
+        let args: Vec<EvaluatedObservable> =
+            args.iter().map(evaluate).collect::<Result<_, String>>()?;
+        let values: Vec<f64> = args.iter().map(|arg| arg.value).collect();
+        let (value, slopes) = expr.eval_grad(&values);
+        if !value.is_finite() {
+            return Err(error(format!(" evaluated to non-finite value {value}")));
+        }
+        let mut result = self.zero();
+        result.value = value;
+        result.from_masked = args.iter().any(|arg| arg.from_masked);
+        let add = |sum: &mut [f64], slope: f64, terms: &[f64]| {
+            for (sum, term) in sum.iter_mut().zip(terms) {
+                *sum += slope * term;
+            }
+        };
+        for (arg, &slope) in args.iter().zip(&slopes).filter(|(_, slope)| **slope != 0.0) {
+            add(&mut result.grad_theta, slope, &arg.grad_theta);
+            add(&mut result.grad_eps_bb, slope, &arg.grad_eps_bb);
+        }
+        Ok(result)
     }
 }
 
@@ -1271,149 +1103,84 @@ pub fn propagate_masked_observables(
             params.len()
         ));
     }
-    let m = specs.len();
-    if m == 0 {
-        return Ok(PropagatedObservables {
-            observables: Vec::new(),
-            covariance: DMatrix::zeros(0, 0),
-            correlation: DMatrix::zeros(0, 0),
-        });
-    }
+    let evaluator = Evaluator::new(model, params);
+    let evals: Vec<EvaluatedObservable> = specs
+        .iter()
+        .map(|spec| evaluator.eval(spec))
+        .collect::<Result<_, _>>()?;
 
-    let is_fixed = build_fixed_mask(model, fixed);
-    let free: Vec<usize> = (0..n).filter(|&k| !is_fixed[k]).collect();
-    let sens = YieldSensitivity::build(model, params);
-
-    let mut evals = Vec::with_capacity(m);
-    for spec in specs {
-        evals.push(eval_observable_spec(model, params, &sens, spec)?);
-    }
-
-    // Compute w_a = Sigma_{theta,theta} * g_{theta, a} for each observable a in 0..m
-    let w_vecs: Vec<Vec<f64>> = if let Some(cov) = covariance {
-        if cov.nrows() == n && cov.ncols() == n {
-            evals
-                .iter()
-                .map(|ev| {
-                    let mut w = vec![0.0; n];
-                    for r in 0..n {
-                        if is_fixed[r] {
-                            continue;
-                        }
-                        let mut acc = 0.0;
-                        for c in 0..n {
-                            if !is_fixed[c] && ev.grad_theta[c] != 0.0 {
-                                acc += cov[(r, c)] * ev.grad_theta[c];
-                            }
-                        }
-                        w[r] = acc;
-                    }
-                    w
-                })
-                .collect()
-        } else if cov.nrows() == free.len() && cov.ncols() == free.len() {
-            evals
-                .iter()
-                .map(|ev| {
-                    let mut w = vec![0.0; n];
-                    for (r, &kr) in free.iter().enumerate() {
-                        let mut acc = 0.0;
-                        for (c, &kc) in free.iter().enumerate() {
-                            if ev.grad_theta[kc] != 0.0 {
-                                acc += cov[(r, c)] * ev.grad_theta[kc];
-                            }
-                        }
-                        w[kr] = acc;
-                    }
-                    w
-                })
-                .collect()
-        } else {
-            return Err(format!(
-                "propagate_masked_observables: covariance shape {}x{} matches neither full ({n}x{n}) nor free ({}x{}) parameter counts",
-                cov.nrows(),
-                cov.ncols(),
-                free.len(),
-                free.len()
-            ));
-        }
+    // the parameters' covariance times every gradient
+    let shifts: Vec<Vec<f64>> = if let Some(cov) = covariance {
+        let free = free_parameters(model, fixed);
+        let rows = covariance_rows(cov, n, &free, "propagate_masked_observables")?;
+        let shift = |grad: &[f64]| {
+            let mut shift = vec![0.0; n];
+            for &(k, row) in &rows {
+                for &(j, column) in rows.iter().filter(|(j, _)| grad[*j] != 0.0) {
+                    shift[k] += cov[(row, column)] * grad[j];
+                }
+            }
+            shift
+        };
+        evals.iter().map(|e| shift(&e.grad_theta)).collect()
     } else {
-        let max_iter = (2 * free.len()).clamp(150, 4000);
-        let mut out = Vec::with_capacity(m);
-        for ev in &evals {
-            let pcg = hinv_solve(model, params, fixed, &ev.grad_theta, 1e-10, max_iter)?;
-            if pcg.negative_curvature {
-                return Err(
-                    "propagate_masked_observables: Hessian is not positive definite during matrix-free propagation"
-                        .into(),
-                );
-            }
-            if !pcg.converged {
-                return Err(format!(
-                    "propagate_masked_observables: PCG did not converge during matrix-free propagation (iters={}, rel_res={:.3e})",
-                    pcg.iterations, pcg.relative_residual
-                ));
-            }
-            out.push(pcg.solution);
-        }
-        out
+        let solve = |e: &EvaluatedObservable| {
+            let purpose = "during matrix-free propagation";
+            solve_matrix_free(model, params, fixed, &e.grad_theta, 1e-10, purpose)
+                .map_err(|e| format!("propagate_masked_observables: {e}"))
+        };
+        evals.iter().map(solve).collect::<Result<_, _>>()?
     };
 
-    // Assemble M x M observable covariance & correlation matrices
-    let n_bins = model.bins.len();
-    let mut cov_mat = DMatrix::zeros(m, m);
+    let m = specs.len();
+    let mut covariance = DMatrix::zeros(m, m);
     let mut observables = Vec::with_capacity(m);
-
-    for a in 0..m {
-        let mut param_var_a = 0.0;
-        let mut mc_var_a = 0.0;
+    for (a, eval) in evals.iter().enumerate() {
+        let from_params = |b: usize| -> f64 {
+            let pairs = eval.grad_theta.iter().zip(&shifts[b]);
+            pairs.map(|(grad, shift)| grad * shift).sum()
+        };
+        // the independent part of the MC statistics
+        let from_mc = |b: usize| -> f64 {
+            let bins = eval.grad_eps_bb.iter().zip(&evals[b].grad_eps_bb);
+            let term = |((x, y), bb): ((&f64, &f64), &BbBinSens)| {
+                let sigma = bb.cond_var.sqrt();
+                if sigma > 0.0 {
+                    x * y * sigma * sigma
+                } else {
+                    0.0
+                }
+            };
+            bins.zip(&evaluator.bb).map(term).sum()
+        };
         for b in a..m {
-            let p_cov: f64 = (0..n).map(|k| evals[a].grad_theta[k] * w_vecs[b][k]).sum();
-            let mc_cov: f64 = (0..n_bins)
-                .map(|bin| {
-                    let sb = sens.s_x[bin];
-                    if sb > 0.0 {
-                        evals[a].grad_eps_bb[bin] * evals[b].grad_eps_bb[bin] * sb * sb
-                    } else {
-                        0.0
-                    }
-                })
-                .sum();
-            let total_cov = p_cov + mc_cov;
-            cov_mat[(a, b)] = total_cov;
-            cov_mat[(b, a)] = total_cov;
-            if a == b {
-                param_var_a = p_cov;
-                mc_var_a = mc_cov;
-            }
+            covariance[(a, b)] = from_params(b) + from_mc(b);
+            covariance[(b, a)] = covariance[(a, b)];
         }
+        let (param_var, mc_var) = (from_params(a), from_mc(a));
         observables.push(PropagatedObservable {
             name: specs[a].name().to_string(),
-            value: evals[a].value,
-            error: (param_var_a + mc_var_a).max(0.0).sqrt(),
-            param_error: param_var_a.max(0.0).sqrt(),
-            mc_stat_error: mc_var_a.max(0.0).sqrt(),
-            from_masked_channel: evals[a].from_masked,
+            value: eval.value,
+            error: (param_var + mc_var).max(0.0).sqrt(),
+            param_error: param_var.max(0.0).sqrt(),
+            mc_stat_error: mc_var.max(0.0).sqrt(),
+            from_masked_channel: eval.from_masked,
         });
     }
-
-    let mut corr_mat = DMatrix::zeros(m, m);
-    for a in 0..m {
-        let sa = observables[a].error;
-        for b in 0..m {
-            let sb = observables[b].error;
-            if a == b {
-                corr_mat[(a, b)] = if sa > 0.0 { 1.0 } else { 0.0 };
-            } else if sa > 0.0 && sb > 0.0 {
-                corr_mat[(a, b)] = (cov_mat[(a, b)] / (sa * sb)).clamp(-1.0, 1.0);
-            }
+    let correlation = DMatrix::from_fn(m, m, |a, b| {
+        let (sa, sb) = (observables[a].error, observables[b].error);
+        if !(sa > 0.0 && sb > 0.0) {
+            0.0
+        } else if a == b {
+            1.0
+        } else {
+            (covariance[(a, b)] / (sa * sb)).clamp(-1.0, 1.0)
         }
-    }
-
+    });
     Ok(PropagatedObservables {
         observables,
-        covariance: cov_mat,
-        correlation: corr_mat,
+        covariance,
+        correlation,
     })
 }
 
@@ -1423,15 +1190,11 @@ pub fn propagate_masked_observables_from_fit(
     fit: &FitResult,
     specs: &[DerivedObservableSpec],
 ) -> Result<PropagatedObservables, String> {
-    let mut fixed = Vec::new();
-    for (k, name) in model.names.iter().enumerate() {
-        if !fit.names.contains(name) || fit.at_bound.contains(name) {
-            fixed.push(k);
-        }
-    }
-    let cov = full_covariance(model, fit);
-    let cov_opt = cov.iter().all(|v| v.is_finite()).then_some(&cov);
-    propagate_masked_observables(model, &fit.point, &fixed, cov_opt, specs)
+    let fixed = held_in_fit(model, &fit.names, &fit.at_bound);
+    let covariance = full_covariance(model, fit);
+    let usable = covariance.iter().all(|v| v.is_finite());
+    let covariance = usable.then_some(&covariance);
+    propagate_masked_observables(model, &fit.point, &fixed, covariance, specs)
 }
 
 /// Automatically discover all masked channels in `model` and propagate each masked channel's
@@ -1442,39 +1205,27 @@ pub fn propagate_all_masked_channels(
     fixed: &[usize],
     covariance: Option<&DMatrix<f64>>,
 ) -> Result<PropagatedObservables, String> {
-    let mut masked_channels = Vec::new();
-    for (b, ch) in model.channel_of.iter().enumerate() {
-        if model.channel_mask[b] && !masked_channels.contains(ch) {
-            masked_channels.push(ch.clone());
+    let mut channels: Vec<&String> = Vec::new();
+    for (channel, &masked) in model.channel_of.iter().zip(&model.channel_mask) {
+        if masked && !channels.contains(&channel) {
+            channels.push(channel);
         }
     }
+    type Spec = DerivedObservableSpec;
     let mut specs = Vec::new();
-    for ch in &masked_channels {
-        specs.push(DerivedObservableSpec::channel_background(
-            format!("{ch}/TotalBkg"),
-            ch,
-        ));
-        specs.push(DerivedObservableSpec::channel_signal(
-            format!("{ch}/TotalSig"),
-            ch,
-        ));
-        specs.push(DerivedObservableSpec::channel_total(
-            format!("{ch}/TotalProcs"),
-            ch,
-        ));
-        let mut procs = Vec::new();
-        for (i, (_, proc_name)) in model.cells.iter().enumerate() {
-            if model.channel_of[model.cell_bin[i]] == *ch && !procs.contains(proc_name) {
-                procs.push(proc_name.clone());
+    for channel in channels {
+        let name = |what: &str| format!("{channel}/{what}");
+        specs.push(Spec::channel_background(name("TotalBkg"), channel));
+        specs.push(Spec::channel_signal(name("TotalSig"), channel));
+        specs.push(Spec::channel_total(name("TotalProcs"), channel));
+        let mut processes: Vec<&String> = Vec::new();
+        for ((_, process), &b) in model.cells.iter().zip(&model.cell_bin) {
+            if model.channel_of[b] == *channel && !processes.contains(&process) {
+                processes.push(process);
             }
         }
-        for proc_name in procs {
-            specs.push(DerivedObservableSpec::process_yield(
-                format!("{ch}/{proc_name}"),
-                ch,
-                proc_name,
-            ));
-        }
+        let one = |process: &String| Spec::process_yield(name(process), channel, process);
+        specs.extend(processes.into_iter().map(one));
     }
     propagate_masked_observables(model, params, fixed, covariance, &specs)
 }
