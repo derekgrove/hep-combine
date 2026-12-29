@@ -1338,6 +1338,10 @@ pub fn migration_matrix(
         }
     }
 
+    if yields.iter().any(|y: &f64| !y.is_finite()) {
+        return Err("migration_matrix: a yield of the truth processes is not finite".into());
+    }
+
     let mut response = yields.clone();
     for mut column in response.column_iter_mut() {
         normalize(column.iter_mut());

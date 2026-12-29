@@ -8,6 +8,7 @@ use hep_combine::model::Model;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec, PhysicsModelSummary};
 use hep_combine::simplified::extract_simplified_likelihood_prefit;
 use hep_combine::snapshot::Snapshot;
+use hep_combine::unfolding::migration_matrix;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 /// A directory of its own for one test, removed again when dropped.
@@ -247,6 +248,13 @@ fn built(text: &str) -> Model {
     Model::new(&card, None).unwrap()
 }
 
+/// `initial` with one parameter somewhere else.
+fn at(model: &Model, name: &str, value: f64) -> Vec<f64> {
+    let mut params = model.initial.clone();
+    params[model.index(name).unwrap()] = value;
+    params
+}
+
 #[test]
 fn channels_with_one_name_are_refused() {
     // The cells of `a` went to one of the two, and the other had an observation without a prediction
@@ -367,4 +375,17 @@ fn snapshots_with_arrays_of_other_lengths_are_refused() {
         assert!(error.contains("mismatched lengths"), "{error}");
     }
     assert!(intact.apply(&mut model.clone(), false).is_ok());
+}
+
+/// The singular value decomposition panicked on them.
+#[test]
+fn migration_matrix_of_infinite_yields_is_refused() {
+    let extra = "x rateParam a sig 1/@0 z\nz rateParam b bkg 1 [-1,1]";
+    let model = built(&two_channel_card("1 5 2 10", extra));
+    let truth = ["sig".to_string(), "bkg".to_string()];
+    assert!(migration_matrix(&model, &truth, None).is_ok());
+    for value in [0.0, f64::NAN] {
+        let error = migration_matrix(&model, &truth, Some(&at(&model, "z", value))).unwrap_err();
+        assert!(error.contains("not finite"), "{error}");
+    }
 }
