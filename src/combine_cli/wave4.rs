@@ -29,7 +29,7 @@ use super::toys_gof::wave3_generate_only;
 use super::{
     asked_signal, check_cl, check_fit_quality, check_likelihood_fit_quality,
     check_profile_best_fit, combine_warn_log, generated_signal, print_captured_warnings,
-    profile_best_fit, toy_mode,
+    profile_best_fit,
 };
 
 /// Combine's runtime defines (`--X-rtd NAME[=value]`) that change nothing this tool computes, on or off: how Combine
@@ -311,7 +311,12 @@ pub(super) fn bayesian_toy_mc(model: &Model, o: &Options, card_path: &str) -> Re
 
     let rows = if o.toys > 0 && o.toys_file.is_none() {
         let r_gen = generated_signal(model, o);
-        let mode = toy_mode(o, ToyMode::PriorPredictive);
+        // Not `toy_mode`: `--frequentist` is an option of HybridNew, and does not change these toys.
+        let mode = match (o.toys_frequentist, o.toys_no_systematics) {
+            (true, _) => ToyMode::Frequentist,
+            (false, true) => ToyMode::NoSystematics,
+            (false, false) => ToyMode::PriorPredictive,
+        };
         let generated = toys::generate_toys(model, o.toys as usize, r_gen, mode, o.seed as u64)?;
         let mut rows = Vec::with_capacity(generated.len());
         for (idx, toy_data) in generated.iter().enumerate() {
