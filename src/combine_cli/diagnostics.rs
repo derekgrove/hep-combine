@@ -17,7 +17,7 @@ use crate::discrete::DiscreteModel;
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
 use crate::multidim::{self, MultiDimAlgo, MultiDimOptions, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
-use crate::parametric;
+use crate::parametric::{self, ParametricModel};
 use crate::pyfmt::g;
 use crate::robust_hesse;
 use crate::toys::ToyDataset;
@@ -184,14 +184,13 @@ fn prefit_tree(nuisances: &[Nuisance], m: &Model) -> Option<Tree> {
     (!columns.is_empty()).then(|| Tree::new("tree_prefit", columns))
 }
 
-/// The error Minuit gives a parameter it keeps in `[lo, hi]`, which Combine writes as `rErr` (the `RooRealVar`'s error
-/// after the fit). Minuit fits an angle, `value = lo + (hi - lo) (sin(angle) + 1) / 2`, and gives half the distance
-/// between the values one standard deviation of the angle either side, the upper side counting as the whole range
-/// above one radian (`MnUserTransformation::Int2extError`). Off the limits the angle's standard deviation is the
-/// parameter's, `sigma`, over the slope of the transformation. On a limit that slope is 0, and the angle's variance
-/// comes from the slope of the NLL in the parameter, `slope`: 2 / (|slope| (hi - lo)). A standard deviation is that
-/// of a rise of 0.5; Minuit's error is the one of its error level, `level` (`minuit_level`), the square root of
-/// twice the level times as large, in the angle.
+/// Compute the Minuit external parameter error for a parameter bounded to `[lo, hi]`, matching
+/// Combine's `rErr` (`MnUserTransformation::Int2extError`). Minuit parameterizes the bound via an
+/// internal angle `value = lo + (hi - lo) * (sin(angle) + 1) / 2` and reports half the interval
+/// between `+/- 1` standard deviation in that angle (clamping angles above 1 radian to the full
+/// range). In the interior, the angle error is `sigma` divided by the Jacobian; on a bound where
+/// the Jacobian vanishes, its variance comes from the NLL slope (`2 / (|slope| * (hi - lo))`).
+/// The angle step scales by `sqrt(2 * level)` for Minuit's error definition `level`.
 fn minuit_error(
     value: f64,
     (lo, hi): (f64, f64),
@@ -1036,9 +1035,10 @@ pub(super) fn fit_diagnostics(
     };
     let nll0 = starting_nll(&m, o)?;
     let fb = diag.fit_b.as_ref().map(|f| &f.result);
-    // A background-only fit in which nothing floats (no nuisance, or every one frozen; the bins' MC-statistics
-    // parameters are not the minimiser's, unless Combine is told to minimise them itself) is no fit to Combine's
-    // minimiser: its tree is that of a failed fit, with the NLL where it is, and the file has no shapes_fit_b
+    // In Combine, a background-only fit with zero floating parameters (no nuisances or all frozen;
+    // Barlow-Beeston-lite parameters are profiled analytically unless minimized explicitly) is not
+    // minimized by Minuit: its tree records a failed-fit status at the initial NLL and `shapes_fit_b`
+    // is omitted.
     let b_unfitted = match fb {
         Some(fb) => only_r_floats(&m, o, &fb.names)?,
         None => false,
@@ -1297,14 +1297,15 @@ fn envelope_signal(
     })
 }
 
-/// r's intervals in a workspace without floating discrete indices.
+/// Compute `r` intervals in a workspace without floating discrete indices.
 fn parametric_signal(
-    fitter: &WorkspaceFitter,
+    locked: &ParametricModel,
+    dm: &DiscreteModel,
     poi_name: &str,
     o: &Options,
 ) -> Result<WorkspaceSignal, String> {
     let poi = [poi_name.to_string()];
-    let intervals = parametric::singles_parametric(&fitter.locked, &poi, &[], &crate::quiet)?;
+    let intervals = parametric::singles_parametric(locked, &poi, &[], &crate::quiet)?;
     let iv = &intervals[0];
     let r = iv.best;
     let error = if iv.hesse_err.is_finite() {
@@ -1313,7 +1314,7 @@ fn parametric_signal(
         0.0
     };
     let interval = if o.minos.eq_ignore_ascii_case("none") {
-        let (bottom, top) = fitter.dm.base.bounds[fitter.dm.base.primary_poi()?];
+        let (bottom, top) = dm.base.bounds[dm.base.primary_poi()?];
         (
             (r - bottom).min(error).max(0.0),
             (top - r).min(error).max(0.0),
@@ -1327,7 +1328,7 @@ fn parametric_signal(
         error,
         interval,
         interval_95: o.do95.then_some(interval_95),
-        combos: vec![fitter.dm.default_combo(); if o.do95 { 4 } else { 2 }],
+        combos: vec![dm.default_combo(); if o.do95 { 4 } else { 2 }],
     })
 }
 
@@ -1338,7 +1339,8 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
     let nll0 = if o.rtd.remove_constant_zero_point {
         0.0
     } else {
-        fitter.locked.nll(&fitter.locked.nominal(0.0))
+        let model = fitter.default_model()?;
+        model.nll(&model.nominal(0.0))
     };
     let checked_fit = |what: &str, fixed: &[(String, f64)]| -> Result<WorkspaceFit, String> {
         let best = fitter.fit(fixed, &combine_warn_log)?;
@@ -1364,10 +1366,9 @@ pub(super) fn wave3_fit_diagnostics(dm: &DiscreteModel, o: &Options) -> Result<(
         (None, FitRow::unfitted(1.0, -1.0, Some(-1.0)))
     } else {
         let best = checked_fit("fit_s", &[])?;
-        let signal = if fitter.floating {
-            envelope_signal(dm, &poi_name, &best, o)?
-        } else {
-            parametric_signal(&fitter, &poi_name, o)?
+        let signal = match fitter.locked() {
+            Some(locked) => parametric_signal(locked, dm, &poi_name, o)?,
+            None => envelope_signal(dm, &poi_name, &best, o)?,
         };
         print_best_fit(&poi_name, signal.r, signal.interval, "68%");
         if let Some(interval) = signal.interval_95 {

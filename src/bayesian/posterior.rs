@@ -8,12 +8,12 @@ use super::{BayesianOptions, IntervalKind, PriorKind};
 use crate::fit::{fit, FitResult};
 use crate::model::Model;
 
-/// Roughly where the likelihood is the largest for a POI in the range of its prior.
+/// Approximate location and width of the likelihood maximum within the prior range.
 pub(super) struct Peak {
-    /// All parameters there.
+    /// Full parameter vector at the peak.
     pub point: Vec<f64>,
     pub poi: f64,
-    /// The error of the POI, or a part of its range where there is none.
+    /// Estimated POI uncertainty, or a fallback fraction of the prior range.
     pub sigma: f64,
     pub fit: Option<FitResult>,
 }
@@ -36,8 +36,8 @@ impl Peak {
         let error = fit.error_of(&model.names[k]);
         let error = error.filter(|sigma| sigma.is_finite() && *sigma > 1e-6);
         let sigma = error.unwrap_or_else(|| {
-            // For a best fit at a bound, mostly: a tenth of the range. If the likelihood falls by a factor of e within
-            // a tenth of that, about a step of the grid, the distance over which it does.
+            // Usually reached when the best fit lies on a bound: start from 10% of the range and
+            // halve if the likelihood already drops by a factor of e within a single grid step.
             let rise = |distance: f64| {
                 let mut point = fit.point.clone();
                 point[k] += if point[k] + distance < hi {
@@ -63,9 +63,9 @@ impl Peak {
         }
     }
 
-    /// Points for a posterior on the range of `prior`: some evenly over all of it, some within six errors of the peak,
-    /// and more near the lower end for a prior that is steep there. If the peak is narrow, there are more at growing
-    /// distances from it, for a smooth curve through them.
+    /// Build a non-uniform POI grid over `prior.range`: a coarse uniform sweep, a dense cluster
+    /// within +/-6 sigma of the peak, geometrically spaced transition knots when the peak is
+    /// narrow, and extra low-end knots for steep priors (`Jeffreys` / `LogUniform`).
     pub fn grid(&self, prior: &Prior, points: usize) -> Vec<f64> {
         let (lo, hi) = prior.range;
         let evenly = |from: f64, to: f64, n: usize| {
@@ -74,13 +74,19 @@ impl Peak {
         let points = points.max(60);
         let below = (self.poi - 6.0 * self.sigma).max(lo);
         let above = (self.poi + 6.0 * self.sigma).min(hi);
-        let mut grid: Vec<f64> = evenly(below, above, points - points / 2).collect();
-        // Between two points that almost coincide, the slope of a huge likelihood would be that of its rounding errors.
+        let peak_intervals = (points - points / 2).max(1);
+        let mut grid: Vec<f64> = evenly(below, above, peak_intervals).collect();
+        // Skip coarse grid points nearly coincident with the peak grid so finite-difference
+        // secant slopes are not dominated by NLL floating-point round-off, but cap the exclusion
+        // radius so huge |NLL| cannot drop the entire coarse grid.
+        let peak_step = (above - below) / peak_intervals as f64;
         let nll = self.fit.as_ref().map_or(0.0, |fit| fit.nll.abs());
-        let too_near = 1e-11 * nll * self.sigma;
-        let is_new = |r: &f64| grid.iter().all(|other| (r - other).abs() >= too_near);
-        let over_all: Vec<f64> = evenly(lo, hi, points / 2).filter(is_new).collect();
-        grid.extend(over_all);
+        let min_spacing = (1e-11 * nll * self.sigma).min(0.25 * peak_step);
+        let is_new = |r: &f64| {
+            *r == lo || *r == hi || grid.iter().all(|other| (r - other).abs() >= min_spacing)
+        };
+        let uniform: Vec<f64> = evenly(lo, hi, points / 2).filter(is_new).collect();
+        grid.extend(uniform);
         if (hi - lo) / (points / 2) as f64 > 3.0 * self.sigma {
             let distances = (0..).map(|i| 6.0 * self.sigma * 1.5_f64.powi(i));
             for distance in distances.take_while(|distance| *distance < hi - lo) {
@@ -206,8 +212,8 @@ impl Posterior<'_> {
             return 0.5 * (a + b);
         }
 
-        // Newton's method, with bisection where it leaves the bracket. Each step integrates only what it moves over, as
-        // precisely as the whole needs it.
+        // Safeguarded Newton-Raphson with bisection fallback. Each iteration integrates only over
+        // the step taken, scaling relative tolerance only on accepted Newton steps.
         let start = self.to_coordinate(a);
         let (mut lo, mut hi) = (start, self.to_coordinate(b));
         let mut x = lo + (hi - lo) * missing / in_cell;
@@ -222,7 +228,12 @@ impl Posterior<'_> {
             let density = (self.at(x).1 - self.ln_evidence).exp();
             let newton = Some(x - excess / density).filter(|x| lo <= *x && *x <= hi);
             let next = newton.unwrap_or(0.5 * (lo + hi));
-            excess += self.probability(x, next, tolerance * in_cell / excess.abs());
+            let step_tol = if newton.is_some() {
+                (tolerance * in_cell / excess.abs()).clamp(tolerance, 1e-3)
+            } else {
+                tolerance
+            };
+            excess += self.probability(x, next, step_tol);
             let step = (next - x).abs();
             x = next;
             if step <= 1e-10 * x.abs().max(1.0) {
@@ -232,7 +243,7 @@ impl Posterior<'_> {
         self.at(x).0.clamp(a, b)
     }
 
-    /// The probability between two values of the integration variable, negative for `from > to`.
+    /// Probability mass between `from` and `to` in the integration coordinate (negative when `from > to`).
     fn probability(&self, from: f64, to: f64, tolerance: f64) -> f64 {
         let (lo, hi, sign) = if from <= to {
             (from, to, 1.0)
@@ -242,30 +253,38 @@ impl Posterior<'_> {
         sign * (self.ln_integral(lo, hi, tolerance) - self.ln_evidence).exp()
     }
 
-    /// The mean and the standard deviation, from the distances to a value near the peak: the squares of large values
-    /// would cancel all but for a few digits.
+    /// Posterior mean and standard deviation computed about `near_peak` to avoid catastrophic
+    /// cancellation, normalized by the single-panel quadrature mass.
     fn moments(&self, near_peak: f64) -> (f64, f64) {
         let in_cell = |cell: &[f64]| {
             let (a, b) = (self.to_coordinate(cell[0]), self.to_coordinate(cell[1]));
-            nodes(a, b).fold((0.0, 0.0), |(first, second), (x, weight, _)| {
+            nodes(a, b).fold((0.0, 0.0, 0.0), |(mass, first, second), (x, weight, _)| {
                 let (r, ln_density) = self.at(x);
                 let probability = weight * (ln_density - self.ln_evidence).exp();
                 let distance = r - near_peak;
-                let first = first + distance * probability;
-                (first, second + distance * distance * probability)
+                (
+                    mass + probability,
+                    first + distance * probability,
+                    second + distance * distance * probability,
+                )
             })
         };
-        let cells: Vec<(f64, f64)> = self.grid.par_windows(2).map(in_cell).collect();
-        let first: f64 = cells.iter().map(|cell| cell.0).sum();
-        let second: f64 = cells.iter().map(|cell| cell.1).sum();
+        let cells: Vec<(f64, f64, f64)> = self.grid.par_windows(2).map(in_cell).collect();
+        let mass: f64 = cells.iter().map(|cell| cell.0).sum();
+        let mut first: f64 = cells.iter().map(|cell| cell.1).sum();
+        let mut second: f64 = cells.iter().map(|cell| cell.2).sum();
+        if mass > 0.0 && mass.is_finite() {
+            first /= mass;
+            second /= mass;
+        }
         let variance = second - first * first;
         let std = if variance > 0.0 { variance.sqrt() } else { 0.0 };
         (near_peak + first, std)
     }
 }
 
-/// Summarize the posterior for a likelihood that is known at the points of `grid` (`at_grid`) and, by a function,
-/// between them.
+/// Summarize a posterior whose log-likelihood is tabulated at `grid` (`at_grid`) and evaluated
+/// between knots via `ln_likelihood`.
 pub(super) fn summarize(
     grid: &[f64],
     at_grid: &[f64],
@@ -325,8 +344,8 @@ pub(super) fn credible_interval(
     }
 }
 
-/// The shortest interval of probability `cl`, which is the one of the highest density: the best of some probabilities
-/// below it, improved by a golden-section search.
+/// Shortest highest-posterior-density (HPD) interval of probability `cl`: grid scan over lower
+/// tail probabilities refined by golden-section search.
 fn shortest_interval(cl: f64, quantile: &dyn Fn(f64) -> f64) -> (f64, f64) {
     const STEPS: usize = 200;
     let top = 1.0 - cl;
@@ -362,4 +381,66 @@ fn shortest_interval(cl: f64, quantile: &dyn Fn(f64) -> f64) -> (f64, f64) {
         .into_iter()
         .min_by(|x, y| width(*x).total_cmp(&width(*y)));
     interval(shortest.unwrap_or(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datacard;
+
+    fn dummy_model() -> Model {
+        let card = datacard::parse(
+            "test",
+            "imax 1\njmax 1\nkmax 0\nbin b\nobservation 10\nbin b b\nprocess s b\nprocess 0 1\nrate 5 5\n",
+        )
+        .unwrap();
+        Model::new(&card, None).unwrap()
+    }
+
+    #[test]
+    fn huge_nll_does_not_drop_uniform_grid_points() {
+        let model = dummy_model();
+        let mut fake_fit = FitResult::empty();
+        fake_fit.names = vec!["r".into()];
+        fake_fit.values = vec![5.0];
+        fake_fit.point = vec![5.0];
+        fake_fit.nll = -1e15;
+        fake_fit.converged = true;
+        fake_fit.errors = vec![0.2];
+        let peak = Peak {
+            point: vec![5.0],
+            poi: 5.0,
+            sigma: 0.2,
+            fit: Some(fake_fit),
+        };
+        let prior = Prior::new(&model, PriorKind::Flat, (0.0, 20.0));
+        let grid = peak.grid(&prior, 60);
+        // Must retain uniform coverage well outside [poi - 6*sigma, poi + 6*sigma] = [3.8, 6.2].
+        let far_right = grid.iter().filter(|&&x| x > 10.0 && x < 20.0).count();
+        assert!(
+            far_right >= 10,
+            "expected uniform grid points in (10, 20), got {far_right}"
+        );
+        assert_eq!(grid[0], 0.0);
+        assert_eq!(*grid.last().unwrap(), 20.0);
+    }
+
+    #[test]
+    fn moments_normalize_by_panel_mass() {
+        // Sharp Gaussian centered at r = 10 on a coarse grid so 1-panel quadrature mass can drift
+        // slightly from 1.0; moments must still recover the exact center and positive std.
+        let model = dummy_model();
+        let opts = BayesianOptions {
+            r_min: 0.0,
+            r_max: 20.0,
+            ..BayesianOptions::default()
+        };
+        let prior = Prior::new(&model, PriorKind::Flat, (0.0, 20.0));
+        let grid: Vec<f64> = (0..=40).map(|i| i as f64 * 0.5).collect();
+        let ln_like = |r: f64| -0.5 * ((r - 10.0) / 0.15).powi(2);
+        let at_grid: Vec<f64> = grid.iter().map(|&r| ln_like(r)).collect();
+        let summary = summarize(&grid, &at_grid, &ln_like, &prior, &opts).unwrap();
+        assert!((summary.mean - 10.0).abs() < 1e-4, "mean={}", summary.mean);
+        assert!((summary.std - 0.15).abs() < 1e-3, "std={}", summary.std);
+    }
 }

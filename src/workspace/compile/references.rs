@@ -240,7 +240,7 @@ fn function_references(def: &RooFuncDef) -> Vec<&String> {
     }
 }
 
-/// Names of the PDFs (and summands) that `def` is made of.
+/// Names of the child PDFs and summands contained in `def`.
 pub(super) fn child_pdf_names(def: &RooPdfDef) -> impl Iterator<Item = &str> {
     let is_child = |role| matches!(role, Role::Part | Role::Template | Role::Summand);
     pdf_references(def)

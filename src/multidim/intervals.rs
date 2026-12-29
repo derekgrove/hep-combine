@@ -231,9 +231,9 @@ fn other_minimum(scan: &Scan, poi: usize) -> Option<Conditional> {
     let interesting = (0..SLICE_POINTS)
         .filter(|&i| slice[i].is_finite() && (is_lower(i) || is_minimum(i)))
         .map(|i| (value(i), 0.10));
-    let everywhere = [0.2, 0.5, 0.8].map(|fraction| (lo + fraction * range, 0.12));
+    let fallback_starts = [0.2, 0.5, 0.8].map(|fraction| (lo + fraction * range, 0.12));
     let mut starts: Vec<f64> = Vec::new();
-    for (value, distance) in interesting.chain(everywhere) {
+    for (value, distance) in interesting.chain(fallback_starts) {
         let is_new = (value - scan.best.point[poi]).abs() > distance * range
             && starts.iter().all(|s| (s - value).abs() > 0.08 * range);
         if is_new {

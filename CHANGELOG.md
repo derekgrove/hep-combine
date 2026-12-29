@@ -8,69 +8,82 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-No change of the public API, the command line or the statistical methods. The library is the same code in smaller
-modules, with each step written once.
+No breaking changes to the public API, CLI, or statistical methods. Large modules have been split by
+responsibility with duplicated logic consolidated.
 
 ### Fixed
 
 Results that change for valid input:
 
-- **`BayesianToyMC`, `BayesianSimple`, `bayesian`: posteriors much narrower than the range of `r`.** The grid could miss
-  the peak: 300,003 events over 300 of background with a signal of 10⁶ gave `r < 0.0683` instead of `0.3009`, and 5
-  events over 5 of background with a signal of 1000 `r < 0.0035` instead of `0.0063`. For cards with nuisance parameters
-  and a best fit at `r = 0`, limits below about 2 % of the range of `r` were off by 0.1 to 40 %, mostly too low. The grid
-  now follows the width of the peak, moments are taken about it, and the curve between the points cannot overshoot in the
-  far tails.
-- **`MultiDimFit -P` on a workspace holds the POIs it does not scan** unless `--floatOtherPOIs 1` is given, as Combine
-  and the scans of text cards do (quirk Q012 was announced there, but not applied).
-- **p-values of a workspace scan have one degree of freedom per POI** (`--algo fixed`, and `--algo grid` with a floating
-  discrete index). A point without a likelihood has `deltaNLL = NaN` and p-value 0 in every scan.
-- **Signal grids** find the minimum on cards where the warm start ended in another one, give the observed limit where it
-  was missing, move the global observables of exotic constraints for the expected limits, and accept channel patterns with
-  brackets.
-- **`HHModel` accepts shape cards** with several bins per channel. Every bin counted as a duplicate benchmark coupling.
-- **pyhf patchsets:** the digest of a workspace is the one pyhf computes. Every digest of a real patchset was reported as
-  a mismatch.
-- **`batch-script`** wrote `r = 0` for signal strengths below 10⁻⁸.
-- **`MultiDimFit`** scans along tangents start their rows from the fit at the right `x`, and the ends of 95 % intervals
-  beyond a kink are found.
-- **HS3 and TOML:** a channel `a` with two bins and a channel `a__b1` no longer mix their yields; names that a formula
-  cannot hold keep their placeholder (`n-sig` was read as a subtraction); whole numbers from 10¹⁵ on are written so that
-  TOML can read them; default observables are listed in the same order in every run.
-- **ROOT workspaces:** files with class names, names and titles of more than 200 characters are read; boundaries of a
-  `RooBinning` outside its range are no bins; a `RooTreeDataStore` may have columns of any number type.
-- **Discrete profiling:** the bounds of the branch-and-bound strategy use the global observable that belongs to each
-  formula constraint. With another one, every combination was fitted.
-- `floatingBRHiggs` keeps one order of its remapped POIs; it changed from run to run.
+- **`BayesianToyMC`, `BayesianSimple`, `bayesian`: posteriors much narrower than the `r` range.** The grid could
+  previously miss narrow peaks (e.g., 300,003 events over 300 background with signal 10⁶ gave `r < 0.0683` instead of
+  `0.3009`, and 5 events over 5 background with signal 1000 gave `r < 0.0035` instead of `0.0063`; on cards with
+  nuisances and a best fit at `r = 0`, limits below ~2% of the `r` range were off by 0.1–40%, mostly low). The grid now
+  tracks the peak width (capped so large `|NLL|` cannot drop the uniform sweep), moments are centered around the peak
+  and normalized by panel mass, quantile tolerances are clamped on Newton steps only, and cubic Hermite segments cannot
+  overshoot next to steep drops or in the far tails.
+- **`MultiDimFit -P` on a workspace holds unscanned POIs constant** unless `--floatOtherPOIs 1` is passed, matching
+  Combine and binned text-card scans (quirk Q012 is now applied as well as emitted), and deduplicates repeated `-P`
+  entries in order.
+- **Workspace scan p-values count one degree of freedom per POI** (`--algo fixed`, and `--algo grid` with a floating
+  discrete index). Points with non-finite likelihood now consistently report `deltaNLL = NaN` and `quantileExpected = 0`.
+- **Signal grids** recover the global minimum on cards where the warm start previously converged to a local minimum,
+  report the observed limit when previously omitted, shift global observables of exotic constraints for expected limits,
+  and accept channel patterns containing brackets.
+- **`HHModel` accepts shape cards** with multiple bins per channel (each bin previously triggered a false duplicate
+  benchmark coupling error).
+- **pyhf patchsets:** workspace SHA-256 digests now match `pyhf` (previously every real patchset digest reported a
+  mismatch).
+- **`batch-script`** no longer rounds signal strengths below 10⁻⁸ down to `r = 0`.
+- **`MultiDimFit`** tangent scans now warm-start each row from the matching `x`, 95% interval endpoints beyond a kink
+  are located accurately, and exhausted doubling brackets report `hit_bound = true`.
+- **HS3 and TOML:** a 2-bin channel `a` and a channel `a__b1` no longer collide; non-identifier names stay positional in
+  HS3 formulas (avoiding parsing `n-sig` as subtraction), and portable HS3 export rejects non-identifier formula
+  parameters with guidance to use `Hs3ExportProfile::LegacyInline`; integers `>= 10¹⁵` format cleanly for TOML; default
+  observables use a deterministic order.
+- **ROOT workspaces:** files with class names, names, or titles longer than 200 characters pass header checks;
+  `RooBinning` boundaries outside `[lo, hi]` or non-finite are discarded; `RooTreeDataStore` supports all numeric
+  column types; `RooVectorDataStore::sum_weights` reads `_sumWeight` directly without double-counting `_sumWeightCarry`.
+- **Discrete profiling:** branch-and-bound lower bounds now select the proper global observable for each formula
+  constraint instead of falling back to fitting every combination; `WorkspaceFitter` avoids eagerly materializing a
+  locked model when discrete indices float.
+- **`floatingBRHiggs`** preserves a deterministic order for remapped POIs across runs; **`STXStoEFTModel`** records
+  its model label before registering unused mass POIs; unspaced ternary expressions (`r>0 ? a:b`) in physics-model
+  formulas no longer swallow `:b` into an identifier.
+- **CLI / viewer hardening:** `unfold` honors the last `--no-negative` / `--allow-negative` flag regardless of other
+  flags; SVG sanitization regexes fail fast rather than silently degrading; `heat_map` guards `< 2` grid axes.
 
 Hangs and panics:
 
-- A fit with a parameter at a bound could wait forever if the likelihood has unbinned channels: the gradient at the centre
-  of the Hessian was computed under a lock while the threads took up each other's work.
-- `simplified CARD --toys N --fit` for a card without nuisance parameters, `contour` and `fast-scan` with ranges that are
-  none or very narrow, signal grids with `r_min` ≥ 100, confidence intervals of absurd counts, constraints with a range
-  outside their support, malformed `expr::` factory expressions, HS3 lists of the wrong length, and a `RooLinTransBinning`
-  that transforms itself.
-- Workspaces: chains of functions and PDFs overflowed the stack (now an error beyond 1000 functions or 500 PDFs inside
-  each other), and functions that use each other twice per level took exponential time to compile.
+- Fixed a deadlock when fitting unbinned channels with a parameter on a bound (the Hessian center gradient was computed
+  while holding a lock across Rayon work-stealing).
+- Fixed panics/hangs on `simplified CARD --toys N --fit` with zero nuisances, `contour` and `fast-scan` with invalid or
+  ultra-narrow ranges, signal grids with `r_min >= 100`, confidence intervals on extreme counts, constraints with user
+  ranges outside their support, malformed `expr::` factory expressions, mismatched HS3 list lengths, integer overflows
+  in ROOT header/2D template bounds checks, and self-referential `RooLinTransBinning` chains.
+- Workspaces: deeply nested function and PDF chains now fail cleanly beyond 1000 functions or 500 PDFs (compiling
+  large graphs on a dedicated 16 MiB scoped stack so 2 MiB worker threads never overflow), and diamond function DAGs
+  compile in linear rather than exponential time.
 
-Input that gave a wrong or NaN likelihood without a word is now refused:
+Invalid inputs that previously produced silent wrong or NaN likelihoods are now rejected:
 
-- a channel named twice in the `bin` line of a card; NaN or infinite `Up`/`Down` templates and MC errors; NaN or infinite
-  options and couplings of physics models; a migration matrix of infinite yields; `krylov-fit --fix r=nan`; HS3 functions
-  that cannot be evaluated; ROOT columns with NaN, infinity or indices beyond 32 bits; horizontal morphs whose templates
-  do not match their points or bins.
-- L-BFGS-B no longer reports convergence for a NaN gradient at the start, and a profile interval around a best fit with an
-  infinite NLL is an error.
+- Duplicate channel names in a datacard `bin` line; NaN or infinite `Up`/`Down` templates and MC errors; NaN or infinite
+  physics-model options and couplings; infinite migration-matrix yields; `krylov-fit --fix r=nan`; unparseable HS3
+  functions; ROOT columns with NaN, infinity, or out-of-range category indices; horizontal morphs with mismatched
+  templates or binning.
+- L-BFGS-B no longer reports convergence on non-finite initial or mid-loop gradients; Newton backtracking halves steps
+  that evaluate to non-finite NLL; Krylov fits guard `self.edm` against NaN predicted decreases; profile intervals around
+  a best fit with infinite NLL return an error.
 
 ### Changed
 
-- Large files are split by task (`src/likelihood/`, `src/fit/`, `src/pdfs/`, `src/toys/`, `src/multidim/`,
-  `src/workspace/compile/`, …). All public paths are as before.
-- A toy ensemble that needs all of its toys names the first one that fails; before, it depended on the threads.
-- `tests/hostile/`: one test target for hard inputs (malformed cards, zero and negative rates, extreme asymmetries,
-  empty bins with `autoMCStats`, cyclic formulas, NaN and infinite histograms, damaged ROOT, TOML, HS3 and pyhf files),
-  with a module per part of the crate.
+- Split large files by responsibility (`src/likelihood/`, `src/fit/`, `src/pdfs/`, `src/toys/`, `src/multidim/`,
+  `src/workspace/compile/`, ...). All public module paths and symbols remain unchanged.
+- Toy ensembles that require all toys to succeed now deterministically report the first failing toy regardless of thread
+  scheduling.
+- Added `tests/hostile/`, a dedicated adversarial integration test target covering malformed cards, zero/negative rates,
+  extreme asymmetries, empty `autoMCStats` bins, cyclic formulas, non-finite histograms, and corrupt ROOT/TOML/HS3/pyhf
+  inputs.
 
 ### Performance
 

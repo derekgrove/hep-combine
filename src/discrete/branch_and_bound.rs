@@ -19,8 +19,9 @@ const MAX_CHANNEL_COMBINATIONS: usize = 64;
 /// The smallest margin of [`bnb_prune_margin`].
 const BNB_PRUNE_SAFETY_FLOOR: f64 = 1e-4;
 
-/// By how much a bound may exceed a fitted NLL without a contradiction (`EXT-02`): 50 times the tolerance of every fit
-/// that the bound is made of, and for a large NLL the rounding and the steps of its numerical Hessian.
+/// Safety tolerance by which a lower bound may exceed a fitted NLL without indicating a sound
+/// bound violation (`EXT-02`): accounts for `50 * n_fits * tolerance` across constituent fits plus
+/// floating-point round-off at large |NLL|.
 fn bnb_prune_margin(tolerance: f64, n_fits: usize, bound: f64, nll: f64) -> f64 {
     let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
         tolerance
@@ -369,7 +370,7 @@ struct Tree {
     lowest_from: Vec<f64>,
     /// The number of combinations of the groups from a position on.
     n_leaves_from: Vec<usize>,
-    /// The number of fits that a bound is made of.
+    /// Number of independent sub-fits contributing to the lower bound.
     n_fits: usize,
     tolerance: f64,
 }

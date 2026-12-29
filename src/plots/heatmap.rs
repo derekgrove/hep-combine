@@ -13,8 +13,9 @@ fn cell_edges(g: &[f64]) -> Vec<f64> {
     edges
 }
 
-/// The values `z` at (gx[i], gy[j]), stored as j * gx.len() + i, each a cell in the colour of `norm(z)` in [0, 1]. A
-/// run of equal colours is drawn as one rectangle, a cell that is not finite is left out.
+/// Render values `z` at `(gx[i], gy[j])` (stored in row-major order `j * gx.len() + i`) as colored
+/// cells mapped through `norm(z)` in `[0, 1]`. Adjacent cells with the same color are merged into a
+/// single rectangle, and non-finite cells are omitted.
 pub fn heat_map(
     canvas: &mut Canvas,
     ax: &Axes,
@@ -22,6 +23,9 @@ pub fn heat_map(
     z: &[f64],
     norm: impl Fn(f64) -> f64,
 ) {
+    if gx.len() < 2 || gy.len() < 2 {
+        return;
+    }
     let (ex, ey) = (cell_edges(gx), cell_edges(gy));
     for (j, row) in z.chunks(gx.len()).enumerate() {
         let (top, bottom) = (ax.py(ey[j + 1]), ax.py(ey[j]));

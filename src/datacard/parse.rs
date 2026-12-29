@@ -126,8 +126,7 @@ impl<'a> Line<'a> {
         }
     }
 
-    /// The columns of a systematic from the `k`-th word on, one for each cell of `card`: (cell, text) of those that
-    /// are no dash.
+    /// Non-dash systematic entries starting at column `k`, yielding `(cell_index, token)`.
     fn columns(
         &self,
         k: usize,

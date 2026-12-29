@@ -3,9 +3,8 @@
 //! [`crate::parametric::ParametricModel`] instances plus [`CompiledDiscreteSlot`] metadata
 //! (`G2.04`–`G2.06`).
 //!
-//! [`context::LowerCtx`] turns the nodes of a workspace into PDFs and expressions of the model's
-//! parameters; what it finds on the way (parameters, constraints, `RooMultiPdf`s) goes into a
-//! [`context::Build`].
+//! Internal `context::LowerCtx` lowers workspace nodes into PDFs and parameter expressions,
+//! collecting parameters, constraints, and `RooMultiPdf` slots into `context::Build`.
 
 mod card;
 mod channels;
@@ -214,6 +213,32 @@ pub fn compile_workspace_strict(
 }
 
 fn compile_workspace_inner(
+    graph: &RooWorkspaceGraph,
+    opts: &CompileOptions,
+    require_model_config: bool,
+) -> Result<CompiledWorkspace, String> {
+    // Deep PDF/function graphs (up to 1000 levels) can exceed a 2 MiB worker thread stack during
+    // recursive lowering; dispatch large graphs onto a dedicated 16 MiB scoped stack.
+    let node_count = graph.pdfs.len() + graph.functions.len() + graph.formulas.len();
+    if node_count >= 128 {
+        return std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("hep-combine-workspace-compile".into())
+                .stack_size(16 << 20)
+                .spawn_scoped(scope, || {
+                    compile_workspace_body(graph, opts, require_model_config)
+                })
+                .map_err(|e| format!("failed to spawn workspace compiler thread: {e}"))?;
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err("workspace compiler thread panicked unexpectedly".into()),
+            }
+        });
+    }
+    compile_workspace_body(graph, opts, require_model_config)
+}
+
+fn compile_workspace_body(
     graph: &RooWorkspaceGraph,
     opts: &CompileOptions,
     require_model_config: bool,

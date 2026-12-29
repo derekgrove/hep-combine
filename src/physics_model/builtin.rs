@@ -3442,11 +3442,13 @@ fn apply_stxs_eft(
         Ok(*scale)
     })?;
 
-    b.label = "STXStoSMEFTModel".into();
-    b.unused_mass_poi(125.0)?;
-    if is_hel {
-        b.label = "STXStoEFTModel".into();
+    b.label = if is_hel {
+        "STXStoEFTModel"
+    } else {
+        "STXStoSMEFTModel"
     }
+    .into();
+    b.unused_mass_poi(125.0)?;
     b.finish_or_keep_pois()
 }
 

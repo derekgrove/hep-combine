@@ -728,9 +728,9 @@ pub fn read(path: &str, text: &str, mass: &str, files: &mut Files) -> Ch {
         mass: mass.to_string(),
         obs_ws_bins: BTreeSet::new(),
     };
-    // a RooWorkspace mapping: CombineHarvester loads the workspace while reading the shapes lines, and the one of
-    // its systematics pattern when it has one (`SystWorkspaceName`, empty when the pattern has no `:`); `ws_store`
-    // keeps each under the file as written followed by the workspace's name, in the order of a `std::map`
+    // RooWorkspace mappings: CombineHarvester loads the nominal workspace (and the systematics
+    // workspace when `syst_pattern` contains `:`, else empty `SystWorkspaceName`) while parsing
+    // `shapes` lines, keying `ws_store` by the literal file path + workspace name in `std::map` order.
     let mut store: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     for (m, &line) in reader.mappings.iter().zip(&shapes_lines) {
         let Some(path) = m.file.as_ref().filter(|_| m.is_pdf()) else {

@@ -177,7 +177,7 @@ pub(super) fn extract_fast_histo_2d(
     };
     let nx = bin_count("binX_", &x_edges)?;
     let ny = bin_count("binY_", &y_edges)?;
-    let n_bins = check_count(nx * ny, MAX_2D_TEMPLATE_BINS, context)?;
+    let n_bins = check_count(nx.saturating_mul(ny), MAX_2D_TEMPLATE_BINS, context)?;
     let values = read_fast_template(object, context)?.values;
     check_count(values.len(), MAX_2D_TEMPLATE_BINS, context)?;
     if n_bins > 0 && values.len() != n_bins {

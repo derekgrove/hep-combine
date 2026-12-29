@@ -31,9 +31,9 @@ use crate::error::{EngineError, EngineResult};
 use crate::formula::Expr;
 use crate::model::{CellStat, Model, Morph, Template, TemplateMode, YieldScale};
 use crate::workspace::declarative::schema::{
-    comparison_symbol, logic_symbol, scan_formula_ident, PdfKind, HS3_DIST_BIFURCATED_GAUSSIAN,
-    HS3_DIST_GAUSSIAN, HS3_DIST_GENERIC, HS3_DIST_HISTFACTORY, HS3_DIST_LOGNORMAL,
-    HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
+    comparison_symbol, is_formula_ident, logic_symbol, scan_formula_ident, PdfKind,
+    HS3_DIST_BIFURCATED_GAUSSIAN, HS3_DIST_GAUSSIAN, HS3_DIST_GENERIC, HS3_DIST_HISTFACTORY,
+    HS3_DIST_LOGNORMAL, HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
 };
 
 pub use import::{
@@ -297,12 +297,20 @@ fn expr_to_portable_string(
         Expr::Number(_) => Err(format!(
             "{ctx}: non-finite constant in portable HS3 expression"
         )),
-        Expr::Arg(i) => param_names.get(*i).cloned().ok_or_else(|| {
-            format!(
-                "{ctx}: positional argument @{i} out of bounds for {} parameter(s)",
-                param_names.len()
-            )
-        }),
+        Expr::Arg(i) => {
+            let name = param_names.get(*i).ok_or_else(|| {
+                format!(
+                    "{ctx}: positional argument @{i} out of bounds for {} parameter(s)",
+                    param_names.len()
+                )
+            })?;
+            if !is_formula_ident(name) {
+                return Err(format!(
+                    "{ctx}: parameter name '{name}' is not a valid portable HS3 expression identifier ({USE_LEGACY})"
+                ));
+            }
+            Ok(name.clone())
+        }
         Expr::Neg(e) => Ok(format!("(-({}))", text(e)?)),
         Expr::Binary('^', a, b) => Ok(format!("pow({}, {})", text(a)?, text(b)?)),
         Expr::Binary(op, a, b) => Ok(format!("({} {op} {})", text(a)?, text(b)?)),

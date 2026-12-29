@@ -1,10 +1,10 @@
-//! Smooth curves through the points of a table.
+//! Smooth cubic Hermite interpolation over tabulated log-likelihood points.
 
-/// How far below the highest value of a table of logarithms nothing counts anymore: `e^-60` of it.
+/// Log-likelihood drop below the peak beyond which density contributions are negligible (`e^-60`).
 const NEGLIGIBLE: f64 = 60.0;
 
-/// A cubic Hermite spline whose slope at a point follows from its two neighbours. A value that is not finite leaves a
-/// gap up to the points next to it.
+/// Cubic Hermite spline whose nodal slopes follow from adjacent secants. Non-finite knot values
+/// leave gaps bounded by `-inf` up to the neighboring knots.
 pub(super) struct Spline {
     xs: Vec<f64>,
     ys: Vec<f64>,
@@ -12,13 +12,13 @@ pub(super) struct Spline {
     highest: f64,
 }
 
-/// A piece of a spline between two of its points.
+/// A single spline segment between two adjacent knots.
 struct Piece {
     width: f64,
-    /// The position on the piece, from 0 to 1.
+    /// Normalized position along the segment, in `[0, 1]`.
     t: f64,
     values: [f64; 2],
-    /// The slopes with respect to `t`.
+    /// Endpoint derivatives with respect to `t`.
     slopes: [f64; 2],
 }
 
@@ -32,7 +32,7 @@ impl Piece {
             + (t3 - t2) * self.slopes[1]
     }
 
-    /// The same with slopes that let the curve only rise or only fall (Fritsch & Carlson 1980).
+    /// Clamp endpoint slopes so the cubic segment is monotone (Fritsch & Carlson 1980).
     fn monotonic(mut self) -> Self {
         let rise = self.values[1] - self.values[0];
         for slope in &mut self.slopes {
@@ -52,7 +52,7 @@ impl Piece {
 }
 
 impl Spline {
-    /// The spline through at least two points with increasing `xs`.
+    /// Build a spline through at least two knots with strictly increasing `xs`.
     pub fn new(xs: Vec<f64>, ys: Vec<f64>) -> Self {
         let secant = |i: usize| {
             let is_gap = !(ys[i].is_finite() && ys[i + 1].is_finite());
@@ -93,10 +93,11 @@ impl Spline {
         }
     }
 
-    /// The value at `x`: minus infinity in a gap and outside of the points.
+    /// Interpolated value at `x`, returning `-inf` inside non-finite gaps or outside the knot range.
     ///
-    /// For a likelihood that rises by thousands from one point to the next, a cubic can overshoot by more than what there
-    /// is of a peak. Hence the curve does not overshoot next to a point where nothing counts anymore.
+    /// When adjacent log-likelihood values drop sharply, an unclamped cubic can overshoot above the
+    /// true peak. Any segment deep in the tail or with slopes violating Fritsch-Carlson monotonicity
+    /// bounds (unless it genuinely brackets an interior peak) falls back to the monotone cubic.
     pub fn value(&self, x: f64) -> f64 {
         if let Ok(i) = self.xs.binary_search_by(|other| other.total_cmp(&x)) {
             return self.ys[i];
@@ -104,17 +105,56 @@ impl Spline {
         let is_inside = self.xs[0] < x && x < self.xs[self.xs.len() - 1];
         let piece = self.piece(x);
         if !(is_inside && piece.values.iter().all(|y| y.is_finite())) {
-            f64::NEG_INFINITY
-        } else if piece.values[0].min(piece.values[1]) < self.highest - NEGLIGIBLE {
+            return f64::NEG_INFINITY;
+        }
+        let rise = piece.values[1] - piece.values[0];
+        let brackets_peak = piece.slopes[0] > 0.0 && piece.slopes[1] < 0.0;
+        let exceeds_monotonic_bounds = !brackets_peak
+            && piece
+                .slopes
+                .iter()
+                .any(|&s| s * rise < 0.0 || s.abs() > 3.0 * rise.abs());
+        if piece.values[0].min(piece.values[1]) < self.highest - NEGLIGIBLE
+            || exceeds_monotonic_bounds
+        {
             piece.monotonic().value()
         } else {
             piece.value()
         }
     }
 
-    /// The value and the slope at `x`, or at the nearest end for an `x` outside of the points.
+    /// Value and derivative at `x`, clamped to the nearest endpoint if `x` is outside the knot range.
     pub fn value_and_slope(&self, x: f64) -> (f64, f64) {
         let piece = self.piece(x.clamp(self.xs[0], self.xs[self.xs.len() - 1]));
         (piece.value(), piece.slope())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cliff_adjacent_cell_does_not_overshoot() {
+        let xs = vec![0.0, 1.0, 2.0, 3.0];
+        let ys = vec![0.0, -20.0, -50.0, -5000.0];
+        let spline = Spline::new(xs.clone(), ys.clone());
+        for i in 0..xs.len() - 1 {
+            let cap = ys[i].max(ys[i + 1]);
+            for k in 1..20 {
+                let x = xs[i] + (xs[i + 1] - xs[i]) * (k as f64 / 20.0);
+                let y = spline.value(x);
+                assert!(
+                    y <= cap + 1e-12,
+                    "overshoot at x={x}: got {y}, expected <= {cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interior_peak_cell_preserves_smooth_maximum() {
+        let spline = Spline::new(vec![0.0, 1.0, 2.0, 3.0], vec![-4.0, -1.0, -1.0, -4.0]);
+        assert!(spline.value(1.5) > -1.0);
     }
 }

@@ -371,8 +371,19 @@ fn functions_that_use_each_other_twice_do_not_grow_without_limit() {
 }
 
 #[test]
-fn long_chains_of_nodes_are_no_stack_overflow() {
-    // As much stack as the main thread of a program has.
+fn deep_node_chains_do_not_overflow_stack() {
+    // Rejecting overly deep graphs (100_000 nodes) must never overflow even a 2 MiB worker thread
+    // stack, because `compile_workspace` dispatches large graphs onto a dedicated 16 MiB stack.
+    let mut too_deep = Workspace::new();
+    for i in 0..10_000 {
+        too_deep.pdf(&format!("p{i}"), sum(&[&format!("p{}", i + 1)], &[], false));
+    }
+    too_deep.pdf("p10000", gaussian("x", "a", "b"));
+    too_deep.pdf("model", sum(&["p0"], &["r"], true));
+    let err = too_deep.error();
+    assert!(err.contains("deep"), "{err}");
+
+    // Evaluating compiled 900-deep function / 450-deep PDF trees runs on a main-sized 8 MiB stack.
     let thread = std::thread::Builder::new().stack_size(8 << 20);
     thread.spawn(compile_long_chains).unwrap().join().unwrap();
 }

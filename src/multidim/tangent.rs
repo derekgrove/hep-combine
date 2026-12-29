@@ -378,7 +378,7 @@ impl<'a> Line<'a> {
         let mut last_slope = f64::INFINITY;
         let mut steps = 0;
         loop {
-            // a parameter that was at a bound wants to leave it
+            // A parameter previously held on a bound now has a gradient pulling it into the interior.
             let is_released = |k: usize| {
                 !self.is_fixed[k]
                     && !last.active.contains(&k)

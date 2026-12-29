@@ -1,5 +1,5 @@
-//! Posteriors, compatibility of channels and goodness of fit at the edges: nothing observed, no background, huge
-//! counts, likelihoods that vanish, chains that do not move, and options without a meaning.
+//! Edge-case tests for Bayesian posteriors, channel compatibility, and goodness-of-fit:
+//! zero observations, zero background, huge counts, vanishing posteriors, stalled chains, and invalid options.
 
 use hep_combine::bayesian::{
     bayesian_simple, bayesian_toy_mc, markov_chain_mc, quantile_ess, split_rhat_and_ess, tail_ess,
@@ -258,7 +258,7 @@ fn a_posterior_that_vanishes_is_an_error_or_a_warning() {
 }
 
 #[test]
-fn options_without_a_meaning_are_refused() {
+fn invalid_bayesian_options_are_rejected() {
     let model = counting(&[("a", 6.0, 2.0, 5.0)], "a lnN - 1.2");
     let nan = f64::NAN;
     let default = BayesianOptions::default;
@@ -341,7 +341,7 @@ fn options_without_a_meaning_are_refused() {
 }
 
 #[test]
-fn chains_that_tell_nothing_have_no_rhat() {
+fn constant_or_single_chains_have_no_rhat() {
     let none: Vec<Vec<Vec<f64>>> = vec![
         vec![],
         vec![vec![]],

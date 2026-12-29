@@ -85,7 +85,7 @@ impl Columns {
     }
 }
 
-/// Adds a column, or replaces the one of the same name.
+/// Insert a column or replace an existing column with the same name.
 fn insert_column<T>(columns: &mut Vec<(String, T)>, name: String, values: T) {
     match columns.iter_mut().find(|(known, _)| *known == name) {
         Some((_, old)) => *old = values,
@@ -252,7 +252,7 @@ impl<'r, S: ByteSource> StoreContext<'r, S> {
         let kinds = ["real column", "category column", "weight column"];
         self.check_lengths(&columns, num_entries, kinds, "num_entries")?;
         let sum_weights = match store.get_f64("_sumWeight") {
-            Some(sum) => sum + store.get_f64("_sumWeightCarry").unwrap_or(0.0),
+            Some(sum) => sum,
             None => columns.sum_weights(num_entries),
         };
         Ok(self.data_set(columns, num_entries, sum_weights))

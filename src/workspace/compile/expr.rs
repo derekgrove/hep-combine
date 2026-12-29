@@ -413,7 +413,7 @@ pub(super) fn rewrite_roofit_formula(
     let mut rest = raw;
     while let Some(c) = rest.chars().next() {
         if !c.is_ascii_alphabetic() && c != '_' {
-            // numbers (their `e` is no name), `@k`, operators, spaces
+            // Skip numeric literals (avoiding `e`/`E` exponents), `@k` placeholders, operators, and whitespace.
             let length = match number_length(rest) {
                 0 if c == '@' => 1 + digits(&rest[1..]),
                 0 => c.len_utf8(),

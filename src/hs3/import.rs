@@ -660,7 +660,7 @@ fn hs3_aux_observables(
                 if functions.contains_key(x) || functions.contains_key(mean) {
                     continue;
                 }
-                // Prefer the one that is no parameter, then the constant one, then the name.
+                // Prefer the non-parameter name, then the constant, then the observable-like name.
                 let is_mean = [
                     (params.contains(x), params.contains(mean)),
                     (

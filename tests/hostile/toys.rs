@@ -209,7 +209,7 @@ fn huge_and_tiny_means_give_counts_near_them() {
 }
 
 #[test]
-fn a_signal_strength_that_is_none_is_refused() {
+fn non_finite_signal_strength_is_rejected() {
     let model = counting(3.0, 1.0, 2.0, "");
     let options = HybridNewOptions::lhc_limits().with_toys_per_point(5);
     let belt = FeldmanCousinsOptions {
@@ -340,7 +340,7 @@ fn a_belt_that_ends_before_the_interval_does_says_so() {
 }
 
 #[test]
-fn no_background_toy_in_the_tail_is_no_exclusion() {
+fn zero_background_toys_in_tail_do_not_exclude() {
     let tested = point(1.0, 5.0, &[1.0, 6.0], &[1.0, 2.0]);
     assert_eq!((tested.clsb, tested.clb), (0.5, 0.0));
     assert!(tested.cls.is_nan() && tested.cls_err.is_nan());
@@ -429,7 +429,7 @@ fn merged_grids_have_the_toys_of_all_jobs() {
 }
 
 #[test]
-fn a_grid_file_that_is_none_is_refused() {
+fn invalid_grid_file_is_rejected() {
     let folder = folder("grids");
     let good = grid(&[(1.0, 40), (3.0, 1)]);
     let path = folder.join("deep/er/grid.json");
@@ -492,7 +492,7 @@ fn a_grid_file_that_is_none_is_refused() {
 }
 
 #[test]
-fn a_toy_file_that_is_none_is_refused() {
+fn invalid_toy_file_is_rejected() {
     let folder = folder("toys");
     let model = every_constraint();
     let mut toys = generate_toys(&model, 3, 0.5, ToyMode::Frequentist, 9).expect("toys");
@@ -692,7 +692,7 @@ fn the_jobs_of_a_campaign_test_all_points_with_seeds_of_their_own() {
 }
 
 #[test]
-fn names_of_options_are_refused_when_there_are_none() {
+fn unknown_option_names_are_rejected() {
     assert!(HybridRule::parse("CLsplusb").unwrap_err().contains("Pmu"));
     for wrong in ["", "CL", "cls\0"] {
         assert!(HybridRule::parse(wrong).is_err());

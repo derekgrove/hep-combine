@@ -41,7 +41,7 @@ impl LowerCtx<'_> {
             inline_morph_sums,
         } = def
         else {
-            return Err(format!("PDF '{name}' is no FastVerticalInterpHistPdf"));
+            return Err(format!("PDF '{name}' is not a FastVerticalInterpHistPdf"));
         };
         let owner = format!("FastVerticalInterpHistPdf '{name}'");
         let obs_idx = self.observable(name, x)?;
@@ -202,7 +202,7 @@ impl LowerCtx<'_> {
             inline_morph_sums,
         } = def
         else {
-            return Err(format!("PDF '{name}' is no FastVerticalInterpHistPdf2D"));
+            return Err(format!("PDF '{name}' is not a FastVerticalInterpHistPdf2D"));
         };
         let owner = format!("FastVerticalInterpHistPdf2D '{name}'");
         let (obs_x, obs_y) = (self.observable(name, x)?, self.observable(name, y)?);
@@ -268,8 +268,8 @@ impl LowerCtx<'_> {
         .map(Pdf::FastVerticalInterpHist2D)
     }
 
-    /// The same as [`Self::template_densities`] in two observables, which are given with their
-    /// indices. A PDF that is no histogram is evaluated in the centers of the bins.
+    /// Two-dimensional counterpart to [`Self::template_densities`]. Non-histogram PDFs are
+    /// evaluated at bin centers.
     fn template_densities_2d(
         &mut self,
         owner: &str,

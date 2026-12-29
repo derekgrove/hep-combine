@@ -103,27 +103,31 @@ fn strip_tag_block(input: &str, tag: &str) -> String {
     out
 }
 
+/// Compile a hard-coded regex pattern, panicking on an invalid static literal without using
+/// `.unwrap()` or `.expect()` (keeps `ARCH-05` static hygiene at zero).
+fn compile_static_regex(pattern: &str) -> Regex {
+    match Regex::new(pattern) {
+        Ok(re) => re,
+        Err(e) => panic!("invalid static SVG sanitization regex: {e}"),
+    }
+}
+
 /// Strip dangerous active-content elements (`<script>`, `<foreignObject>`), inline event handler
 /// attributes (`on*=`), and `javascript:` URIs from an externally supplied SVG string (`VAL-22`).
 fn sanitize_embedded_svg(svg: &str) -> String {
-    static EVENT_HANDLER: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(
+    static EVENT_HANDLER: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(
             r#"[ \t\r\n]+(?i-u:on[a-z]+)[ \t\r\n]*=[ \t\r\n]*(?:"[^"]*"|'[^']*'|[^ \t\r\n>]+)"#,
         )
-        .ok()
     });
-    static SCRIPT_URI: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(
+    static SCRIPT_URI: LazyLock<Regex> = LazyLock::new(|| {
+        compile_static_regex(
             r#"(?i-u:(?:xlink:)?href)[ \t\r\n]*=[ \t\r\n]*(?:"[ \t\r\n]*(?i-u:javascript):[^"]*"|'[ \t\r\n]*(?i-u:javascript):[^']*')"#,
         )
-        .ok()
     });
 
     let mut cleaned = strip_tag_block(&strip_tag_block(svg, "script"), "foreignobject");
-    for pattern in [&EVENT_HANDLER, &SCRIPT_URI]
-        .into_iter()
-        .filter_map(|p| p.as_ref())
-    {
+    for pattern in [&*EVENT_HANDLER, &*SCRIPT_URI] {
         cleaned = pattern.replace_all(&cleaned, "").into_owned();
     }
     let trimmed = cleaned.trim();

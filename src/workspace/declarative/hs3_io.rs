@@ -1287,8 +1287,8 @@ fn format_portable_expr_named(expr: &Expr, dependents: &[String]) -> Option<Stri
 
 /// Rewrite positional `@0`, `@1`, ... placeholders to named dependent identifiers (and `^` to
 /// `pow(a, b)` when present) for portable HS3 `v0.2` / `pyhs3` compatibility while preserving
-/// exact round-trip idempotency for formulas without `^`. Names that are no identifiers would
-/// change the meaning of the formula, so their placeholders stay.
+/// exact round-trip idempotency for formulas without `^`. Non-identifier names are kept as
+/// positional placeholders so they cannot alter formula parsing.
 pub(super) fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String {
     if expr.contains('^') {
         if let Ok(ast) = crate::formula::parse(expr) {

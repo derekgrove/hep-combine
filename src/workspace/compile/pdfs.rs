@@ -608,7 +608,7 @@ impl<'a> LowerCtx<'a> {
             ..
         } = def
         else {
-            return Err(format!("PDF '{name}' is no RooFFTConvPdf"));
+            return Err(format!("PDF '{name}' is not a RooFFTConvPdf"));
         };
         let obs_idx = self.observable(name, x)?;
         let (lo, hi) = self.obs.bounds[obs_idx];
@@ -737,8 +737,8 @@ impl<'a> LowerCtx<'a> {
     }
 }
 
-/// `fractions` and the one of the last part. The recursive fraction `k` is one of what the parts
-/// before `k` leave.
+/// Expand component fractions into explicit weights for all components, including the last.
+/// For recursive fractions, component `k` takes fraction `f_k` of the remaining probability mass.
 fn all_fractions(fractions: &[ParamRef], recursive: bool) -> Vec<ParamRef> {
     let exprs = fractions.iter().cloned().map(LoweredExpr::from);
     if !recursive {

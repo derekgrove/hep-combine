@@ -20,7 +20,8 @@ use hep_root::{LocalFile, RootFile};
 use nalgebra::DMatrix;
 use serde_json::Value;
 
-/// An unbinned workspace: a peak of `20 r` events, `r` from -30, over an exponential of `nbkg`.
+/// Binned parametric workspace: a Gaussian peak of `20 * r` events (`r >= -30`) over an
+/// exponential background with yield `nbkg`.
 const PEAK_WORKSPACE: &str = r#"
 [workspace]
 name = "peak"
@@ -232,10 +233,10 @@ fn points_of_a_workspace_scan_have_a_degree_of_freedom_per_poi() {
     }
 }
 
-/// A point without a likelihood (here a negative yield) is no point that agrees with the data: its p-value was 1, or
-/// NaN, or its deltaNLL infinite, as the options would have it.
+/// Points with an undefined likelihood (here a negative yield) must be excluded (`deltaNLL = NaN`,
+/// `quantileExpected = 0`), not treated as compatible with the data.
 #[test]
-fn points_without_a_likelihood_are_excluded() {
+fn points_with_undefined_likelihood_are_excluded() {
     let scratch = Scratch::with(&[("ws.toml", PEAK_WORKSPACE)]);
     for options in [
         "",
@@ -287,9 +288,9 @@ fn a_workspace_scan_holds_the_pois_it_does_not_scan() {
     assert!(exact_quantile[1] < quantile[1]);
 }
 
-/// `contour` with a range for r that is none ended in a panic.
+/// `contour` must reject invalid or inverted `r` bounds rather than panicking.
 #[test]
-fn contour_refuses_a_range_that_is_none() {
+fn contour_rejects_invalid_r_range() {
     let scratch = Scratch::with(&[("card.txt", TWO_BIN_CARD)]);
     for algo in ["grid", "contour2d", "cross", "none"] {
         for (range, message) in [
@@ -330,7 +331,7 @@ fn a_parameter_is_fixed_at_a_finite_value() {
 }
 
 #[test]
-fn an_input_that_is_no_card_is_refused() {
+fn non_datacard_input_is_rejected() {
     let scratch = Scratch::with(&[
         ("empty.txt", ""),
         ("words.txt", "a card is not\nthis text\n"),
@@ -471,7 +472,7 @@ fn a_command_line_cut_after_an_option_lacks_its_value() {
 }
 
 #[test]
-fn the_api_refuses_numbers_that_are_none() {
+fn api_rejects_non_finite_numeric_options() {
     let model = BinnedModel::from_text("c.txt", TWO_BIN_CARD).unwrap();
     let kind_of_fit = |options: FitOptions| fit(&model, &options).unwrap_err().kind();
     let options = FitOptions::default;
@@ -585,7 +586,7 @@ fn payload(page: &str, name: &str) -> Value {
 }
 
 #[test]
-fn a_covariance_that_is_none_gives_a_page_without_numbers() {
+fn non_finite_covariance_renders_without_numeric_entries() {
     let names: Vec<String> = ["r", "</script><b>", "c", "extra"].map(String::from).into();
     let (nan, inf) = (f64::NAN, f64::INFINITY);
     let matrix = DMatrix::from_row_slice(3, 3, &[4.0, 8.0, nan, 8.0, 1.0, 0.1, nan, 0.1, -inf]);

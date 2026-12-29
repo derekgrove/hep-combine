@@ -168,7 +168,7 @@ fn first_zero(
         below = probe;
         probe = origin + 2.0 * (probe - origin);
     }
-    Ok((probe, false))
+    Ok((probe, true))
 }
 
 /// Bisect between a position where `f` is negative and one where it is not finite: the last negative position, and one

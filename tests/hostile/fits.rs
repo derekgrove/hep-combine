@@ -167,7 +167,7 @@ fn quadratic(x: &[f64]) -> (f64, Vec<f64>) {
 }
 
 #[test]
-fn the_descent_never_calls_a_function_that_is_not_finite_converged() {
+fn lbfgs_never_marks_non_finite_objective_converged() {
     let hessian = DMatrix::identity(2, 2) * 2.0;
     let nan = f64::NAN;
     for (f, gradient) in [
@@ -392,7 +392,7 @@ fn z_scores_of_odd_bins_have_the_right_sign() {
 }
 
 #[test]
-fn pulls_without_a_meaning_say_so() {
+fn undefined_pulls_are_flagged_non_finite() {
     let nan = f64::NAN;
     assert_eq!(
         diff_pull_asym(nan, 0.5, 0.5, 0.0, 1.0, 1.0),
@@ -402,7 +402,7 @@ fn pulls_without_a_meaning_say_so() {
         diff_pull_asym(0.3, 0.5, 0.5, 0.0, 0.0, 0.0),
         PullValue::Unconstrained
     );
-    // a fit that is no better than the prior, or worse
+    // Post-fit error >= pre-fit error (no constraint improvement)
     for error in [1.0, 1.5] {
         for pull in [
             diff_pull_asym(0.3, error, error, 0.0, 1.0, 1.0),
@@ -508,7 +508,7 @@ fn diagnostics_work_without_data_and_without_nuisance_parameters() {
 /// The second derivative of `a^e` for `e` is NaN for a negative `a`. The Krylov fit then judges its steps by the NLL
 /// alone, instead of making them ever smaller.
 #[test]
-fn a_krylov_fit_goes_on_where_a_second_derivative_is_not_finite() {
+fn krylov_fit_recovers_from_non_finite_second_derivative() {
     let nuisances =
         "lumi lnN 1.05 1.05\na extArg -2 [-5,5]\ne extArg 2 [0,5]\nf rateParam a s (@0^@1) a,e";
     let model = counting("20", "1", "10", nuisances);

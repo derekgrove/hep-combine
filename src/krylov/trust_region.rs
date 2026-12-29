@@ -2,16 +2,16 @@
 
 use super::{add_scaled, dot, squared_length, HessianProducts};
 
-/// How the conjugate gradients ended.
+/// Termination status of the Steihaug-Toint conjugate-gradient trust-region subproblem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
-    /// At the minimum of the quadratic model, to the accuracy asked for.
+    /// Converged to the quadratic-model minimum within the requested CG tolerance.
     Converged,
-    /// At the edge of the trust region.
+    /// Reached the trust-region boundary along a positive-curvature direction.
     Edge,
-    /// At the edge of the trust region, along a direction in which the NLL curves down.
+    /// Reached the trust-region boundary along a negative-curvature direction.
     NegativeCurvature,
-    /// After the most iterations, or because of a product that is not finite.
+    /// Exhausted the CG iteration budget or encountered a non-finite Hessian-vector product.
     Stopped,
 }
 

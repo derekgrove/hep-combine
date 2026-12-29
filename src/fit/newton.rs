@@ -84,8 +84,8 @@ impl FreeNll<'_> {
                 },
             };
 
-            // Near the minimum the NLL changes by less than its rounding error. Then a full step also counts as one
-            // downhill if it halves the gradient.
+            // Near the minimum the NLL change can fall below floating-point round-off. In that
+            // regime, accept a full Newton step if it halves the infinity norm of the gradient.
             let tolerance = at_least_rounding(goal.tolerance, value);
             let is_near = edm < tolerance;
             let steepest_of = |gradient: &[f64]| selected(gradient, &moving).amax();
@@ -93,18 +93,20 @@ impl FreeNll<'_> {
             let mut new = self.after_step(&x, &moving, &step, scale);
             let (mut new_value, mut new_gradient) = self.value_and_gradient(&new);
             let halves_gradient = is_near
+                && new_value.is_finite()
                 && new_value <= value + 2.0 * at_least_rounding(0.0, value)
                 && steepest_of(&new_gradient) < 0.5 * steepest;
             if !halves_gradient {
                 let smallest = if is_near { 0.25 } else { 1e-12 };
-                while new_value > value && scale > smallest {
+                while (!new_value.is_finite() || new_value > value) && scale > smallest {
                     scale /= 2.0;
                     new = self.after_step(&x, &moving, &step, scale);
                     (new_value, new_gradient) = self.value_and_gradient(&new);
                 }
             }
-            let is_better =
-                halves_gradient || new_value < value || (new_value == value && !is_near);
+            let is_better = halves_gradient
+                || (new_value.is_finite()
+                    && (new_value < value || (new_value == value && !is_near)));
             if !is_better || new == x {
                 break;
             }

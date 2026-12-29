@@ -1960,7 +1960,7 @@ fn parse_snapshot_category(
     })
 }
 
-/// The name of the model at this position when the document gives none.
+/// Default `ModelConfig` name for model index `position` when omitted from the document.
 pub(super) fn default_model_name(position: usize) -> String {
     match position {
         0 => "ModelConfig".to_string(),

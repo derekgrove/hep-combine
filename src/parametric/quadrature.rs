@@ -914,7 +914,7 @@ impl<'a> Quadrature<'a> {
                 x[0] = at;
                 pdf.eval_norm(&x, domain, params).unwrap_or(f64::NAN)
             }));
-            // A kink that moves with a parameter, such as the one of a Crystal Ball, needs an edge.
+            // Parameter-dependent kinks (such as Crystal Ball transitions) require explicit panel edges.
             if !self.is_conditional {
                 let kinks = pdf.breakpoints_at(0, &[], domain, params);
                 start = with_edges(start, kinks, domain[0], max_panels);

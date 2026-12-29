@@ -926,7 +926,7 @@ fn signal_key(card: &Datacard, model: &Model, path: &str) -> String {
     }
 }
 
-/// The strings of a TOML array; none if it is no array.
+/// Parse a TOML array into strings, returning an empty vector if missing or not an array.
 fn toml_strings(value: Option<&toml::Value>) -> Vec<String> {
     value
         .and_then(|v| v.as_array())
@@ -1497,8 +1497,8 @@ fn asked_poi_bounds(args: &Args, context: &str, bounds: (f64, f64)) -> Result<(f
     Ok((lo, hi))
 }
 
-/// Set the bounds of the parameter at `poi` to `--r-min` and `--r-max`, where they are given.
-/// `context` opens the message for a range that is none.
+/// Apply `--r-min` and `--r-max` to parameter `poi` when provided, using `context` as the error
+/// message prefix for invalid bounds.
 fn apply_poi_bounds(
     args: &Args,
     context: &str,
@@ -2811,8 +2811,10 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
     // `--no-negative` constrains POIs >= 0 while `--allow-negative` remains accepted for compatibility.
     let allow_negative = args
         .flags
-        .last()
-        .is_none_or(|last| last == "--allow-negative");
+        .iter()
+        .rev()
+        .find(|f| matches!(f.as_str(), "--no-negative" | "--allow-negative"))
+        .is_none_or(|f| f == "--allow-negative");
     let config = UnfoldConfig {
         truth_pois,
         reg_order: unfolding::RegOrder::parse(args.get("--order").unwrap_or("2"))?,

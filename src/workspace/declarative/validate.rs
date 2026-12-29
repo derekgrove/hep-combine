@@ -802,7 +802,7 @@ fn validate_model_configs_and_discrete(graph: &RooWorkspaceGraph) -> Result<(), 
     Ok(())
 }
 
-/// The names of a PDF and of all that it is made of, sorted.
+/// Sorted set of `root` and all PDFs transitively referenced by it.
 pub(super) fn reachable_pdfs<'a>(
     root: &'a str,
     pdfs: &'a BTreeMap<String, RooPdfDef>,

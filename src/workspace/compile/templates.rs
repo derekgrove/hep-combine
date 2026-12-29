@@ -269,7 +269,7 @@ impl<'a> LowerCtx<'a> {
             morph_sums,
         } = def
         else {
-            return Err(format!("PDF '{name}' is no RooParametricHist"));
+            return Err(format!("PDF '{name}' is not a RooParametricHist"));
         };
         let obs_idx = self.observable(name, x)?;
         let n_bins = pars.len();
@@ -490,7 +490,7 @@ impl<'a> LowerCtx<'a> {
             bintypes,
         } = def
         else {
-            return Err(format!("function '{name}' is no CMSHistErrorPropagator"));
+            return Err(format!("function '{name}' is not a CMSHistErrorPropagator"));
         };
         let owner = format!("CMSHistErrorPropagator '{name}'");
         let obs_idx = self.observable(name, x)?;
@@ -562,7 +562,7 @@ impl<'a> LowerCtx<'a> {
         open: &mut Vec<String>,
     ) -> Result<BinnedTemplate, String> {
         let RooFuncDef::CmsHistFuncWrapper { x, func, err, idx } = def else {
-            return Err(format!("function '{name}' is no CMSHistFuncWrapper"));
+            return Err(format!("function '{name}' is not a CMSHistFuncWrapper"));
         };
         let owner = format!("CMSHistFuncWrapper '{name}'");
         let obs_idx = self.observable(name, x)?;
@@ -673,7 +673,7 @@ impl<'a> LowerCtx<'a> {
             bintypes,
         } = def
         else {
-            return Err(format!("function '{name}' is no CMSHistSum"));
+            return Err(format!("function '{name}' is not a CMSHistSum"));
         };
         let owner = format!("CMSHistSum '{name}'");
         let obs_idx = self.observable(name, x)?;
@@ -754,7 +754,7 @@ impl<'a> LowerCtx<'a> {
             do_floor,
         } = def
         else {
-            return Err(format!("PDF '{name}' is no RooRealSumPdf"));
+            return Err(format!("PDF '{name}' is not a RooRealSumPdf"));
         };
         if funcs.is_empty() {
             return Err(format!("RooRealSumPdf '{name}' has no functions"));

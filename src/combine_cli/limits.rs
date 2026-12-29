@@ -339,18 +339,16 @@ fn adjust_binned_observed_range(
     let at = |r: f64, top: f64| r >= top * (1.0 - 1e-6);
     let (lo, top) = model.bounds[poi_idx];
     let mut r = best(model)?;
-    // Where Combine's own search for the observed limit ends (`AsymptoticLimits::runLimit`): it looks from the
-    // best r to three of the errors its fit has for r beyond it, takes that end five times to its double, and
-    // where the limit is further still it prints the end, which is no limit. The error is Minuit's, and at
-    // the least a fiftieth of r's range. At an end of a range that the fit would leave it is no measure of
-    // anything: at most the range, and half of it or more where the likelihood is flat across the range
-    // (0.65 to 1 of it in every run of Combine looked at); only at a top that the likelihood falls steeply
-    // towards is it small (b100's 0.036 of the range)
+    // Match Combine's observed-limit bracket expansion (`AsymptoticLimits::runLimit`): it starts
+    // at `best_r + 3 * err` (clamped to at least 1/50 of the POI range) and doubles the upper end
+    // up to 5 times, reporting the final upper bound if the crossing lies beyond it. At a bound
+    // where the fit pushes outward, Minuit's error is unreliable (typically 0.65-1.0 of the full
+    // range on flat likelihoods, shrinking only when the likelihood falls steeply into the top
+    // bound, e.g. ~0.036 of the range on b100).
     let search_ends =
         |r: f64, top: f64, errors: f64| 32.0 * (r.max(0.0) + 3.0 * errors * (top - lo));
-    // The top of r's range is the one Combine fits the data in: after its search for the expected limits,
-    // where that runs first. It counts where the best r is at the top, and the limit is measured from there,
-    // and where the limit is far above the range
+    // Track the upper bound of `r` used when Combine fits the observed data (which may have been
+    // widened during the expected-limit pass when `--run both` runs expected first).
     let mut reached = top;
     if o.run == "both" && (at(r, top) || limit > search_ends(r, top, 0.5)) {
         let asimov_bg = stats::asimov_background(model, prefit, &crate::quiet)?;
@@ -764,10 +762,9 @@ pub(super) fn wave3_significance(dm: &DiscreteModel, o: &Options) -> Result<(), 
 
     let output = Output::new("Significance", Source::Workspace(dm), o);
     let fitter = WorkspaceFitter::new(dm)?;
-    if fitter.floating {
-        run_significance_generic(dm, o, &output)
-    } else {
-        run_significance_generic(&fitter.locked, o, &output)
+    match fitter.locked() {
+        Some(locked) => run_significance_generic(locked, o, &output),
+        None => run_significance_generic(dm, o, &output),
     }
 }
 
@@ -797,9 +794,8 @@ pub(super) fn wave3_asymptotic_limits(dm: &DiscreteModel, o: &Options) -> Result
     }
 
     let output = Output::new("AsymptoticLimits", Source::Workspace(dm), o);
-    if fitter.floating {
-        run_asymptotic_generic(dm, &plan, o, |_| Ok(()), &output)
-    } else {
-        run_asymptotic_generic(&fitter.locked, &plan, o, |_| Ok(()), &output)
+    match fitter.locked() {
+        Some(locked) => run_asymptotic_generic(locked, &plan, o, |_| Ok(()), &output),
+        None => run_asymptotic_generic(dm, &plan, o, |_| Ok(()), &output),
     }
 }

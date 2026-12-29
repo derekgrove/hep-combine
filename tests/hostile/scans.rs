@@ -258,7 +258,7 @@ fn contour_points_are_on_the_contour() {
 }
 
 #[test]
-fn points_without_a_meaning_are_refused_by_name() {
+fn invalid_fixed_points_are_rejected_with_name() {
     let model = counting(5.0, 1.0, 3.0);
     let at = |name: &str, value: f64| vec![(name.to_string(), value)];
     for (point, message) in [
@@ -455,7 +455,7 @@ fn selectors_with_broken_brackets_are_errors() {
 }
 
 #[test]
-fn limits_without_an_answer_are_errors() {
+fn unbracketed_limits_return_errors() {
     let limits = |model: &Model| {
         asymptotic_limits_generic(model, &LimitsOptions::default(), &quiet).map(|l| l.observed)
     };

@@ -184,7 +184,7 @@ pub(crate) struct YieldExtras {
 }
 
 impl YieldExtras {
-    /// Whether anything asked for is made of the integrated yields.
+    /// True if any requested diagnostic output depends on integrated per-process norms.
     fn use_norms(&self) -> bool {
         self.norms || self.process_covariances || self.toy_predictions
     }
@@ -1024,12 +1024,11 @@ impl<'a> Draws<'a> {
             let (lo, hi) = model.bounds[k];
             set(k, lo + (hi - lo) * flat_rng.uniform());
         }
-        // The MC-stat parameters: at their constraint's centre pre-fit, post-fit following the other parameters along
-        // their slopes; a normal deviation around that, without a range (Combine makes them in -7 to 7 and takes the
-        // range away for the fit and its draws, as it does for every Gaussian-constrained nuisance:
-        // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's yields,
-        // and so is each process's share of the shift (CMSHistErrorPropagator computes both from the processes'
-        // current normalisations).
+        // Draw MC-stat parameters: centered at the constraint mean pre-fit, or shifted along the
+        // nuisance-parameter slopes post-fit, with unbounded normal fluctuations (matching Combine's
+        // `FitterAlgoBase::optimizeBounds`, which removes the +/-7 range during fitting/sampling).
+        // Each draw's bin MC error and process shift shares are recomputed from that draw's yields
+        // (matching `CMSHistErrorPropagator`).
         drawn.move_to(model, layout, point, scratch);
         if !layout.has_mc_stat {
             return drawn;

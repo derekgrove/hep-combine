@@ -9,7 +9,8 @@ use crate::pdfs::ParamRef;
 use crate::workspace::graph::{RooFuncDef, RooPdfDef};
 
 impl LowerCtx<'_> {
-    /// The factors of the PDF `name` that are no constraints. Constraints go into the model.
+    /// Return the non-constraint physics factors of PDF `name`, extracting constraint terms into
+    /// the model.
     pub(super) fn strip_top_constraints(
         &mut self,
         name: &str,
@@ -114,7 +115,7 @@ impl LowerCtx<'_> {
         let Some(def) = graph.pdf(name) else {
             return Ok(());
         };
-        // A constraint knows nothing of the channel that it was found in.
+        // Constraints are channel-independent; temporarily clear channel observables while lowering.
         let channel = std::mem::take(&mut self.obs);
         self.add_constraint(name, def)?;
         self.obs = channel;

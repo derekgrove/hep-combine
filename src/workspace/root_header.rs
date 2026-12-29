@@ -111,8 +111,9 @@ struct Fields {
 
 impl Fields {
     fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let bytes = self.bytes.get(self.pos..self.pos + n)?;
-        self.pos += n;
+        let end = self.pos.checked_add(n)?;
+        let bytes = self.bytes.get(self.pos..end)?;
+        self.pos = end;
         Some(bytes)
     }
 

@@ -516,10 +516,10 @@ fn extract_plain_binning(r: &Reader, b: &Object) -> DecodeResult<Binning> {
             if edges.is_empty() && (nbins > 0 || class == "RooUniformBinning") {
                 return Ok((lo, hi, Some(RooBinning::Uniform { nbins, lo, hi })));
             }
-            // ROOT's RooBinning stores all boundary points (including _xlo and _xhi when owned), also those
-            // outside of a range narrowed later, which do not count as bins;
-            // ensure _xlo and _xhi bracket the edges cleanly.
-            edges.retain(|&edge| !(edge < lo - 1e-12 || edge > hi + 1e-12));
+            // ROOT's RooBinning stores all boundary points (including _xlo and _xhi when owned),
+            // even those outside a narrowed range; drop non-finite and out-of-range boundaries,
+            // and ensure _xlo and _xhi bracket the edges cleanly.
+            edges.retain(|&edge| edge.is_finite() && !(edge < lo - 1e-12 || edge > hi + 1e-12));
             edges.sort_by(f64::total_cmp);
             edges.dedup();
             if lo.is_finite() && edges.first().is_none_or(|&e| (e - lo).abs() > 1e-12) {

@@ -438,8 +438,8 @@ fn double(name: &str, text: &str) -> Read<f64> {
     real(name, name, text, false)
 }
 
-/// A whole number of the command line, of the type Combine reads it into: what is no whole number, or one
-/// beyond the type, stops boost, and the run under boost's words (`-t x`, `-t 1.5`, `-t 3000000000`).
+/// Parse an integer CLI argument matching Combine's target type: non-integer or out-of-range
+/// values fail with Boost's error wording (`-t x`, `-t 1.5`, `-t 3000000000`).
 fn whole<T: std::str::FromStr>(name: &str, text: &str) -> Result<T, String> {
     text.parse().map_err(|_| invalid(name, text))
 }
@@ -819,9 +819,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let detected_method = prescan_method(args);
     let multi = detected_method.as_deref() == Some("MultiDimFit");
     let missing = |name: &str| format!("the required argument for option '{name}' is missing");
-    // The word after an option that takes a value. boost tries it as an option first: a long one that ends in its
-    // `=` stops it there, under the name of the option before; one of the short options is no value; any other
-    // word is
+    // Read the token following an option that expects a value. Boost checks option syntax first:
+    // a long option ending with `=` triggers the empty-value error under the previous option name,
+    // and recognized short flags are rejected as missing values; all other tokens are accepted.
     let value = |i: &mut usize, name: &str| -> Result<String, String> {
         *i += 1;
         match args.get(*i) {
@@ -843,9 +843,10 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     while i < args.len() {
         let word = &args[i];
         refused.at = i;
-        // boost's rules. After a bare `--` every word is the datacard's, and so is a word that is no option. A
-        // long option has its value after `=` or in the next word; a short one takes the rest of its own word, an
-        // `=` included: `-m125` is the mass 125, `-n=x` the name "=x", and `-m=125` no number
+        // Follow Boost program_options syntax: after `--` every token is treated as a positional
+        // datacard, as is any non-option token. Long options take values after `=` or in the next
+        // token; short options take the remainder of the same token verbatim (including `=`, so
+        // `-m125` parses mass 125, `-n=x` sets name "=x", and `-m=125` fails as invalid mass).
         if word == "--" && !options_over {
             options_over = true;
             i += 1;

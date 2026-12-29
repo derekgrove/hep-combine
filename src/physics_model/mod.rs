@@ -341,7 +341,7 @@ pub(crate) fn is_parameter_used(model: &Model, k: usize) -> bool {
         || (k < model.n_lnn && !model.lnn[k].cells.is_empty())
 }
 
-/// Freeze any parameter index in `candidates` that is no POI and that nothing depends on any more.
+/// Freeze any non-POI parameter index in `candidates` that is no longer referenced by the model.
 pub(crate) fn freeze_unused_params(model: &mut Model, candidates: &[usize]) {
     for &k in candidates {
         if !model.pois.contains(&k) && !is_parameter_used(model, k) && !model.constant.contains(&k)
@@ -495,8 +495,8 @@ fn expand_helpers(
     })
 }
 
-/// Copy the text of a formula with `replacement(name)`, if there is one, in the place of every name in it that is
-/// not a function call.
+/// Copy formula `text`, substituting `replacement(name)` for each non-call identifier when it
+/// returns `Some`.
 pub(crate) fn replace_names(
     text: &str,
     mut replacement: impl FnMut(&str) -> Result<Option<String>, String>,
@@ -506,8 +506,7 @@ pub(crate) fn replace_names(
     while let Some(c) = rest.chars().next() {
         let is_name = c.is_ascii_alphabetic() || c == '_';
         let length = if is_name {
-            rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
-                .unwrap_or(rest.len())
+            crate::workspace::declarative::schema::scan_formula_ident(rest.as_bytes(), 0).0
         } else {
             number_length(rest).max(c.len_utf8())
         };
@@ -524,7 +523,8 @@ pub(crate) fn replace_names(
     Ok(out)
 }
 
-/// The length of the number (such as `1.5e-3`, whose `e` is no name) `text` starts with, 0 if none.
+/// Length of a numeric literal prefix (e.g., `1.5e-3`, whose `e` is not an identifier), or 0 if
+/// `text` does not start with a number.
 fn number_length(text: &str) -> usize {
     let bytes = text.as_bytes();
     let digits_from = usize::from(bytes.first() == Some(&b'.'));
@@ -556,4 +556,23 @@ pub(crate) fn expr_to_yield_scale(
         return Ok(YieldScale::Param(args[0]));
     }
     add_yield_expr_dedup(model, name, expr, args).map(YieldScale::Expr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_names_handles_unspaced_ternary_and_cpp_namespaces() {
+        let out = replace_names("r>0 ? a:b + TMath::Power(a, 2)", |name| {
+            Ok(match name {
+                "r" => Some("@0".into()),
+                "a" => Some("@1".into()),
+                "b" => Some("@2".into()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(out, "@0>0 ? @1:@2 + TMath::Power(@1, 2)");
+    }
 }

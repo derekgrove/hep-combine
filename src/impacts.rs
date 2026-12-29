@@ -769,7 +769,8 @@ impl NewtonProfile<'_> {
         self.free_but(k).map(component).fold(0.0, f64::max)
     }
 
-    /// Whether a parameter that was on its bound at the best fit wants to leave it.
+    /// True if a parameter that sat on a bound at the best fit now has a gradient pulling it into
+    /// the interior.
     fn leaves_bound(&self, k: usize, at: &Evaluated, tolerance: f64) -> bool {
         self.free_but(k).any(|j| {
             self.curvature.row[j].is_none()

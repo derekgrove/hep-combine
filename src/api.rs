@@ -249,7 +249,7 @@ impl BinnedModel {
         Self::from_parts(card, model, path, source_sha256, self.mass.clone())
     }
 
-    /// The digest of the pruned `card`, or the one of the source where nothing was pruned.
+    /// SHA-256 digest of the pruned `card`, or the original source digest when nothing was pruned.
     fn sha256_of_pruned(&self, card: &Datacard, report: &PruneReport) -> Option<String> {
         let unchanged = report.dropped_cells.is_empty()
             && report.dropped_entries.is_empty()
@@ -351,7 +351,7 @@ impl BinnedModel {
         self.provenance(command)
     }
 
-    /// The model with the POI's range as asked for.
+    /// Clone the model with the requested POI bounds applied.
     fn with_poi_bounds(
         &self,
         r_min: Option<f64>,
@@ -508,9 +508,9 @@ impl WorkspaceModel {
         self.provenance(command)
     }
 
-    /// The compiled workspace with the POI's range as asked for. It is set here, before a `DiscreteModel` is made
-    /// of the workspace, so that a `RooMultiPdf` is profiled over its candidates with a range as it is without
-    /// (`CLI-07`).
+    /// Clone the compiled workspace with the requested POI bounds applied. Applying the bounds
+    /// before building `DiscreteModel` ensures `RooMultiPdf` profiling uses the same POI range
+    /// as non-envelope fits (`CLI-07`).
     fn with_poi_bounds(
         &self,
         r_min: Option<f64>,
@@ -2711,11 +2711,13 @@ fn synthetic_datacard_for_hs3(path: &str, model: &Model) -> Datacard {
     for (_, process) in &model.cells {
         let id = *ids.entry(process).or_insert_with(|| {
             if signals.contains(process) {
+                let id = next_signal;
                 next_signal -= 1;
-                next_signal + 1
+                id
             } else {
+                let id = next_background;
                 next_background += 1;
-                next_background - 1
+                id
             }
         });
         process_ids.push(id);

@@ -86,8 +86,12 @@ fn difference(a: &[f64], b: &[f64]) -> Vec<f64> {
     a.iter().zip(b).map(|(a, b)| a - b).collect()
 }
 
-/// The largest component of the projected gradient: how far a unit steepest-descent step moves inside the bounds.
+/// Infinity norm of the projected gradient: the largest displacement from a unit steepest-descent
+/// step projected onto `bounds`. Returns `NaN` if any gradient component is non-finite.
 pub(crate) fn projected_gradient_norm(x: &[f64], g: &[f64], bounds: &[(f64, f64)]) -> f64 {
+    if g.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
     x.iter()
         .zip(g)
         .zip(bounds)
@@ -429,7 +433,8 @@ fn line_search(
             value,
             slope: dot(&gradient, d),
         };
-        let is_flat = trial.slope.abs() <= -CURVATURE * start.slope;
+        let grad_finite = gradient.iter().all(|g| g.is_finite());
+        let is_flat = grad_finite && trial.slope.abs() <= -CURVATURE * start.slope;
         let is_same = |rounding: f64| {
             let is_flatter = trial.slope.abs() <= -0.1 * start.slope;
             trial.slope.is_finite()
@@ -439,6 +444,7 @@ fn line_search(
                 && (low_point.is_none() || value <= low.value + rounding)
         };
         if value.is_finite()
+            && grad_finite
             && value <= start.value + SUFFICIENT_DECREASE * step * start.slope
             && value < low.value
         {
@@ -450,7 +456,7 @@ fn line_search(
             }
             low = trial;
             low_point = Some((x, value, gradient));
-        } else if value.is_finite() && rounding.is_some_and(is_same) {
+        } else if value.is_finite() && grad_finite && rounding.is_some_and(is_same) {
             return Some((x, value, gradient));
         } else {
             high = Some(trial);
@@ -591,5 +597,26 @@ mod tests {
             minimize_preconditioned(&mut rosen, &[-1.2, 1.0], &free, &Options::default(), &bad_h);
         assert!(out.message.starts_with("CONVERGENCE"), "{out:?}");
         assert!((out.x[0] - 1.0).abs() < 1e-6 && (out.x[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn non_finite_gradient_does_not_falsely_converge() {
+        let bounds = [(f64::NEG_INFINITY, f64::INFINITY)];
+        assert!(projected_gradient_norm(&[0.0], &[f64::NAN], &bounds).is_nan());
+        assert!(projected_gradient_norm(&[0.0], &[f64::INFINITY], &bounds).is_nan());
+
+        // Valid start at x = 0, but any non-zero step returns a finite lower value with NaN gradient.
+        let mut fg = |x: &[f64]| {
+            if x[0] == 0.0 {
+                (10.0, vec![-2.0])
+            } else {
+                (9.0, vec![f64::NAN])
+            }
+        };
+        let out = minimize(&mut fg, &[0.0], &bounds, &Options::default());
+        assert!(
+            !out.message.starts_with("CONVERGENCE"),
+            "NaN gradient must not trigger convergence: {out:?}"
+        );
     }
 }

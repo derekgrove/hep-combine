@@ -152,7 +152,7 @@ fn control_characters_survive_toml() {
     assert_eq!(format!("{graph:?}"), format!("{again:?}"));
 }
 
-/// TOML has `nan` and `inf`, which are no parameter values.
+/// Reject non-finite TOML values (`nan` and `inf`) for parameter fields.
 #[test]
 fn invalid_numbers_in_toml() {
     for (field, value) in [
@@ -329,7 +329,7 @@ fn root_tree_columns() {
 
 /// A formula would read the name `n-sig` as a difference, so that its placeholder must stay.
 #[test]
-fn hs3_names_that_are_no_identifiers() {
+fn hs3_non_identifier_parameter_names() {
     let text = r#"
         [[parameter]]
         name = "n"

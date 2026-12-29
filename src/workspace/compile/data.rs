@@ -94,7 +94,7 @@ impl ChannelData {
                     masked: false,
                     extended,
                 })?;
-                // The binning that the workspace declares is the one of the Asimov data (`EXT-39`).
+                // Use the workspace's declared observable binning when generating Asimov data (`EXT-39`).
                 for (observable, n_bins) in obs.names.iter().zip(obs.n_bins) {
                     if n_bins > 0 {
                         model.set_observable_nbins(&name, observable, n_bins);

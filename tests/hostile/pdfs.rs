@@ -696,7 +696,7 @@ fn template_grids_must_increase_and_match_their_templates() {
 }
 
 #[test]
-fn formulas_that_are_not_formulas_do_not_parse() {
+fn malformed_formulas_fail_to_parse() {
     for text in [
         "",
         " ",
@@ -906,7 +906,7 @@ fn root_finding_needs_a_bracket_of_numbers() {
 }
 
 #[test]
-fn signal_names_without_masses_are_an_error() {
+fn signal_names_without_parseable_masses_fail() {
     assert_eq!(masses("TChiWZ_300_292p5"), Ok((300.0, 292.5)));
     for name in [
         "",

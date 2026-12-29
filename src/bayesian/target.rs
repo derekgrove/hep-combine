@@ -189,15 +189,16 @@ impl<'a> Target<'a> {
         }
     }
 
-    /// [`Self::potential`] and its gradient; zeros where they are not finite.
+    /// [`Self::potential`] and its gradient; returns `(+inf, zeros)` when non-finite or outside
+    /// support.
     ///
-    /// A trajectory amplifies rounding errors: in another order of the operations here and in the sampler, the same seed
-    /// gives another chain.
+    /// Note: HMC trajectories amplify floating-point round-off, so changing the evaluation order
+    /// here or in the sampler will change chains for the same seed.
     pub fn potential_and_gradient(&self, u: &[f64], scratch: &mut NllScratch) -> (f64, Vec<f64>) {
-        let nowhere = || (f64::INFINITY, vec![0.0; u.len()]);
+        let out_of_support = || (f64::INFINITY, vec![0.0; u.len()]);
         let place = self.place(u);
         if !(place.ln_prior.is_finite() && place.ln_jacobian.is_finite()) {
-            return nowhere();
+            return out_of_support();
         }
         let (nll, mut slopes) = self.model.nll_and_grad_with_scratch(&place.point, scratch);
         slopes[self.parameters[0]] -= place.prior_slope;
@@ -209,7 +210,7 @@ impl<'a> Target<'a> {
         if potential.is_finite() && gradient.iter().all(|slope| slope.is_finite()) {
             (potential, gradient)
         } else {
-            nowhere()
+            out_of_support()
         }
     }
 

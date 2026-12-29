@@ -1024,7 +1024,7 @@ impl WorkspaceColumns {
         } else {
             None
         };
-        let model = winner.as_ref().unwrap_or(&fitter.locked);
+        let model = winner.as_ref().or_else(|| fitter.locked());
         let point = &at.fit.point;
         let value = |(name, constraint): &(String, Option<usize>)| match constraint {
             Some(i) => {
@@ -1037,8 +1037,11 @@ impl WorkspaceColumns {
             }
             None => {
                 let channel = name.strip_prefix("n_exp_").unwrap_or(name);
-                let at = model.channels.iter().position(|ch| ch.name() == channel);
-                at.and_then(|k| model.channel_expected_yields(k, point).ok())
+                model
+                    .and_then(|model| {
+                        let at = model.channels.iter().position(|ch| ch.name() == channel)?;
+                        model.channel_expected_yields(at, point).ok()
+                    })
                     .map_or(f64::NAN, |yields| yields.into_iter().map(|(_, y)| y).sum())
             }
         };
@@ -1132,15 +1135,17 @@ impl WorkspaceScan<'_> {
     /// value in each row.
     fn impact(&mut self, name: &str, idx: usize) -> Result<Vec<f32>, String> {
         let best = self.best.fit.point[idx];
-        let (lo, hi) = if self.fitter.floating {
-            let (lo, hi) =
-                discrete_poi_interval(self.fitter.dm, name, &self.best, DELTA_NLL_1SIGMA)?;
-            (lo.0, hi.0)
-        } else {
-            let names = [name.to_string()];
-            let locked = &self.fitter.locked;
-            let intervals = parametric::singles_parametric(locked, &names, &[], &crate::quiet)?;
-            (intervals[0].lo_68, intervals[0].hi_68)
+        let (lo, hi) = match self.fitter.locked() {
+            Some(locked) => {
+                let names = [name.to_string()];
+                let intervals = parametric::singles_parametric(locked, &names, &[], &crate::quiet)?;
+                (intervals[0].lo_68, intervals[0].hi_68)
+            }
+            None => {
+                let (lo, hi) =
+                    discrete_poi_interval(self.fitter.dm, name, &self.best, DELTA_NLL_1SIGMA)?;
+                (lo.0, hi.0)
+            }
         };
         println!("Impact of {name} ({lo:+.3} / {best:+.3} / {hi:+.3}):");
         for value in [lo, hi] {
@@ -1161,11 +1166,11 @@ impl WorkspaceScan<'_> {
         println!("{BEST_FIT_INTERVALS}");
         let (dm, o) = (self.fitter.dm, self.o);
         let hesse = o.minos.eq_ignore_ascii_case("none");
-        let profiled = if hesse || self.fitter.floating {
-            Vec::new()
-        } else {
-            let locked = &self.fitter.locked;
-            parametric::singles_parametric(locked, &self.names, &[], &crate::quiet)?
+        let profiled = match self.fitter.locked() {
+            Some(locked) if !hesse => {
+                parametric::singles_parametric(locked, &self.names, &[], &crate::quiet)?
+            }
+            _ => Vec::new(),
         };
         let levels = if o.do95 { 2 } else { 1 };
         for k in 0..self.names.len() {
@@ -1270,7 +1275,13 @@ impl WorkspaceScan<'_> {
         let mut winner = String::new();
         if !self.columns.is_empty() {
             self.fit_points(xs.iter().map(|&x| vec![x]).collect())?;
-        } else if self.fitter.floating {
+        } else if let Some(locked) = self.fitter.locked() {
+            let points =
+                parametric::profile_nll_1d_parametric(locked, &name, &xs, &[], &crate::quiet)?;
+            for (x, delta_2nll, _) in points {
+                self.push_scanned(x, delta_2nll, dm.default_combo());
+            }
+        } else {
             let strategy = EnvelopeStrategy::Auto;
             let scan = discrete::profile_envelope_1d(dm, &name, &xs, &[], strategy, &crate::quiet)?;
             best = scan.best_fit.best_fit.point[idx];
@@ -1280,13 +1291,6 @@ impl WorkspaceScan<'_> {
             self.rows[0].combo = scan.best_fit.best_combo;
             for pt in scan.points {
                 self.push_scanned(pt.poi_val, pt.delta_2nll, pt.winning_combo);
-            }
-        } else {
-            let locked = &self.fitter.locked;
-            let points =
-                parametric::profile_nll_1d_parametric(locked, &name, &xs, &[], &crate::quiet)?;
-            for (x, delta_2nll, _) in points {
-                self.push_scanned(x, delta_2nll, dm.default_combo());
             }
         }
         println!(
@@ -1338,25 +1342,28 @@ impl WorkspaceScan<'_> {
                 n_points,
             })
             .collect();
-        let n_points = if self.fitter.floating || !self.columns.is_empty() {
-            let points = cartesian_points(&specs);
-            let n_points = points.len();
-            self.fit_points(points)?;
-            n_points
-        } else {
-            let locked = &self.fitter.locked;
-            let grid = parametric::multidim_grid_parametric(locked, &specs, &[], &crate::quiet)?;
-            self.best_nll = grid.best_fit.nll;
-            for pt in &grid.points {
-                self.rows.push(ScanRow {
-                    pois: pt.poi_values.clone(),
-                    delta_nll: pt.delta_nll,
-                    quantile: self.quantile(pt.delta_nll),
-                    combo: dm.default_combo(),
-                    extras: Vec::new(),
-                });
+        let n_points = match self.fitter.locked() {
+            Some(locked) if self.columns.is_empty() => {
+                let grid =
+                    parametric::multidim_grid_parametric(locked, &specs, &[], &crate::quiet)?;
+                self.best_nll = grid.best_fit.nll;
+                for pt in &grid.points {
+                    self.rows.push(ScanRow {
+                        pois: pt.poi_values.clone(),
+                        delta_nll: pt.delta_nll,
+                        quantile: self.quantile(pt.delta_nll),
+                        combo: dm.default_combo(),
+                        extras: Vec::new(),
+                    });
+                }
+                grid.points.len()
             }
-            grid.points.len()
+            _ => {
+                let points = cartesian_points(&specs);
+                let n_points = points.len();
+                self.fit_points(points)?;
+                n_points
+            }
         };
         println!("Multi-POI {} grid: {n_points} points", self.kind());
         Ok(())
@@ -1437,12 +1444,16 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     let indices = if impact.is_some() || o.mdf_parameters.is_empty() {
         dm.base.pois.clone()
     } else {
-        let index = |name: &String| {
-            let unknown = || format!("MultiDimFit -P/--parameters: unknown parameter '{name}'");
-            dm.base.index(name).ok_or_else(unknown)
-        };
-        let scanned = o.mdf_parameters.iter().map(index);
-        scanned.collect::<Result<Vec<usize>, String>>()?
+        let mut unique = Vec::with_capacity(o.mdf_parameters.len());
+        for name in &o.mdf_parameters {
+            let k = dm.base.index(name).ok_or_else(|| {
+                format!("MultiDimFit -P/--parameters: unknown parameter '{name}'")
+            })?;
+            if !unique.contains(&k) {
+                unique.push(k);
+            }
+        }
+        unique
     };
     if indices.is_empty() {
         return Err("MultiDimFit: no active POIs found in workspace".into());
@@ -1466,7 +1477,8 @@ pub(super) fn wave3_multidimfit(dm: &DiscreteModel, o: &Options) -> Result<(), S
     let nll0 = if o.rtd.remove_constant_zero_point {
         0.0
     } else {
-        fitter.locked.nll(&fitter.locked.initial)
+        let model = fitter.default_model()?;
+        model.nll(&model.initial)
     };
 
     println!("Doing initial fit: ");

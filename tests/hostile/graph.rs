@@ -105,7 +105,7 @@ fn edges_of(binning: Object) -> Result<Vec<f64>, String> {
 }
 
 #[test]
-fn bytes_that_are_no_workspace() {
+fn non_workspace_bytes_are_rejected() {
     let inputs: [&[u8]; 5] = [
         b"",
         b"\0",
@@ -194,7 +194,7 @@ fn binning_with_narrowed_range() {
 }
 
 #[test]
-fn binning_made_of_itself() {
+fn self_referential_binning_is_rejected() {
     let mut builder = Builder::new();
     let around = Object::new("RooLinTransBinning", 1)
         .with("_slope", Value::Float(2.0))
@@ -329,7 +329,7 @@ fn composite_store_of_parts_with_and_without_weights() {
 }
 
 #[test]
-fn composite_store_of_itself() {
+fn self_referential_composite_store_is_rejected() {
     let mut builder = Builder::new();
     let part = Object::new("pair<int,RooAbsDataStore*>", 1)
         .with("first", Value::Int(0))

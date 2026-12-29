@@ -633,8 +633,8 @@ pub(super) fn classify_input(o: &Options) -> InputKind {
     }
 }
 
-/// The kind of a file that is no binned JSON: by its extension, or else by what it holds. A file that cannot be read
-/// counts as a card, which then says why.
+/// Classify a non-binned-JSON input file by extension or header bytes. Unreadable files fall
+/// through to the datacard loader so it can report the I/O error.
 fn classify_contents(path: &Path, keyword_values: &[(String, String)]) -> InputKind {
     if extension(path).is_some_and(|e| matches!(e.as_str(), "toml" | "json" | "hs3")) {
         return InputKind::Workspace;
@@ -724,7 +724,7 @@ pub fn materialize_locked(dm: &DiscreteModel) -> Result<ParametricModel, String>
     Ok(mat)
 }
 
-/// Options of a fit whose covariance nobody asks for.
+/// Fit options when the caller does not need a covariance matrix.
 pub(super) fn without_covariance() -> ParametricFitOptions {
     ParametricFitOptions {
         compute_covariance: false,
@@ -732,36 +732,56 @@ pub(super) fn without_covariance() -> ParametricFitOptions {
     }
 }
 
-/// A fit of a workspace.
+/// Result of fitting a parametric or discrete-profiling workspace.
 pub(super) struct WorkspaceFit {
     pub(super) fit: FitResult,
-    /// The NLL at the minimum, with the envelope's penalty where a discrete index floats.
+    /// Minimum NLL, including the discrete-envelope complexity penalty when discrete indices float.
     pub(super) nll: f64,
-    /// That penalty.
+    /// Discrete-envelope complexity penalty at the winning combination (`0.0` when locked).
     pub(super) penalty: f64,
-    /// The discrete indices at the minimum.
+    /// Winning discrete category indices at the minimum.
     pub(super) combo: Vec<usize>,
 }
 
-/// Fits of a workspace: over the combinations of its floating discrete indices or, where none floats, of the one
-/// model that is left.
+/// Workspace fitter supporting both floating discrete-profiling combinations and single locked
+/// parametric models.
 pub(super) struct WorkspaceFitter<'a> {
     pub(super) dm: &'a DiscreteModel,
-    /// The model with the discrete indices at their defaults.
-    pub(super) locked: ParametricModel,
+    /// Materialized locked model when no discrete indices float; `None` when discrete indices float.
+    locked: Option<ParametricModel>,
     pub(super) floating: bool,
 }
 
 impl<'a> WorkspaceFitter<'a> {
     pub(super) fn new(dm: &'a DiscreteModel) -> Result<Self, String> {
+        let floating = has_floating_discrete(dm);
+        let locked = if floating {
+            None
+        } else {
+            Some(materialize_locked(dm)?)
+        };
         Ok(Self {
             dm,
-            locked: materialize_locked(dm)?,
-            floating: has_floating_discrete(dm),
+            locked,
+            floating,
         })
     }
 
-    /// Fit with `fixed` held, from the initial values.
+    /// Borrow the locked parametric model when no discrete indices float (`None` if floating).
+    pub(super) fn locked(&self) -> Option<&ParametricModel> {
+        self.locked.as_ref()
+    }
+
+    /// Borrow the locked model when `!self.floating`, or materialize the default discrete
+    /// combination on demand (e.g. to evaluate `nll0`).
+    pub(super) fn default_model(&self) -> Result<std::borrow::Cow<'_, ParametricModel>, String> {
+        match &self.locked {
+            Some(model) => Ok(std::borrow::Cow::Borrowed(model)),
+            None => Ok(std::borrow::Cow::Owned(materialize_locked(self.dm)?)),
+        }
+    }
+
+    /// Fit with `fixed` parameters held, starting from the model's initial values.
     pub(super) fn fit(
         &self,
         fixed: &[(String, f64)],
@@ -777,7 +797,7 @@ impl<'a> WorkspaceFitter<'a> {
         options: &ParametricFitOptions,
         log: &dyn Fn(&str),
     ) -> Result<WorkspaceFit, String> {
-        if self.floating {
+        let Some(locked) = &self.locked else {
             let strategy = EnvelopeStrategy::Auto;
             let res = discrete::fit_discrete_with(self.dm, fixed, start, options, strategy, log)?;
             return Ok(WorkspaceFit {
@@ -786,8 +806,8 @@ impl<'a> WorkspaceFitter<'a> {
                 penalty: res.penalty,
                 combo: res.best_combo,
             });
-        }
-        let fit = parametric::fit_parametric_with(&self.locked, fixed, start, options, log)?;
+        };
+        let fit = parametric::fit_parametric_with(locked, fixed, start, options, log)?;
         Ok(WorkspaceFit {
             nll: fit.nll,
             penalty: 0.0,
@@ -796,8 +816,8 @@ impl<'a> WorkspaceFitter<'a> {
         })
     }
 
-    /// Fit with `fixed` held and check the fit's quality. `start` is where a workspace without floating indices
-    /// starts; the envelope has its own starts.
+    /// Fit with `fixed` parameters held and verify fit quality. `start` is used only when no
+    /// discrete indices float (the envelope solver manages its own starting points).
     pub(super) fn checked_fit(
         &self,
         context: &str,
@@ -807,11 +827,11 @@ impl<'a> WorkspaceFitter<'a> {
         let start = start.filter(|_| !self.floating);
         let options = ParametricFitOptions::default();
         let res = self.fit_with(fixed, start, &options, &combine_warn_log)?;
-        if self.floating {
+        if let Some(locked) = &self.locked {
+            check_likelihood_fit_quality(context, &res.fit, Some(locked))?;
+        } else {
             let (winner, _, _) = self.dm.materialize(&res.combo)?;
             check_likelihood_fit_quality(context, &res.fit, Some(&winner))?;
-        } else {
-            check_likelihood_fit_quality(context, &res.fit, Some(&self.locked))?;
         }
         Ok(res)
     }

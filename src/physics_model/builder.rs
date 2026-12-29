@@ -173,7 +173,7 @@ impl<'a> ModelBuilder<'a> {
         Ok(idx)
     }
 
-    /// A floating parameter that is no POI by itself.
+    /// Declare a floating non-POI parameter.
     pub fn floating(
         &mut self,
         name: &str,

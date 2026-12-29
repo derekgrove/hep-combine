@@ -271,7 +271,7 @@ fn unusual_but_valid_cards_describe_the_same_model() {
     ] {
         assert_same_nll(&card, &parse("b.txt", &text).unwrap(), what);
     }
-    // An entry of 0, 1 or `-` is no effect at all.
+    // Entries of 0, 1, or `-` represent a no-op systematic.
     let free = parse("a.txt", &with("1.02 1.02", "1.02 -")).unwrap();
     for none in ["0", "1", "1.0", "--"] {
         let text = with("1.02 1.02", &format!("1.02 {none}"));
@@ -391,7 +391,7 @@ fn split_and_merge_conserve_the_size_of_an_effect() {
 }
 
 #[test]
-fn edits_that_make_no_sense_are_refused() {
+fn invalid_nuisance_edits_are_rejected() {
     for (edit, message) in [
         ("explode s sr lumi", "unknown nuisance edit command"),
         ("drop ( * lumi", "invalid regex"),

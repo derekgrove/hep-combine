@@ -494,7 +494,7 @@ fn in_set(set: &[char], c: char) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     /// Apply `nuisance edit` directives in file order as they are encountered (`true` for
-    /// [`parse`], `false` for [`parse_raw`] / `combineCards.py`).
+    /// [`parse()`], `false` for [`parse_raw`] / `combineCards.py`).
     pub apply_edits: bool,
     /// Allow cards with no signal process (`process_id <= 0`), matching Combine's `--X-allow-no-signal`.
     pub allow_no_signal: bool,

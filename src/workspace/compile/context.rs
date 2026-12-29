@@ -131,13 +131,13 @@ pub(super) struct LowerCtx<'a> {
     pub(super) is_binned: bool,
 }
 
-/// How deep functions of parameters, and PDFs and templates, can be nested. Every level needs space on the stack; the
-/// 8 MB of a main thread hold this many.
+/// Maximum nesting depth for parameter functions (1000) and PDFs/templates (500).
+/// Large graphs compile on a dedicated 16 MiB scoped stack so even 2 MiB worker threads never
+/// overflow during lowering.
 const MAX_NESTED_FUNCTIONS: usize = 1000;
 pub(super) const MAX_NESTED_SHAPES: usize = 500;
 
-/// Fails if `name` is among the `open` nodes, from the outside in: then it refers to itself.
-/// There can be `most` of them.
+/// Fail if `name` is already in `open` (a cycle) or if nesting depth reaches `most`.
 pub(super) fn check_acyclic(
     open: &[String],
     name: &str,

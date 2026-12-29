@@ -169,8 +169,8 @@ pub fn fit_krylov(
     Ok(result)
 }
 
-/// The uncertainty of each POI from the inverse of the Hessian, with the parameters `held` out of it. A failure
-/// means that the fit has not converged.
+/// Compute POI uncertainties from the inverse Hessian with `held` parameters fixed. Any solve
+/// failure marks the fit as non-converged.
 fn add_poi_errors(result: &mut KrylovFitResult, model: &Model, free: &[usize], held: &[usize]) {
     for &poi in &model.pois {
         let mut error = 0.0;
@@ -183,8 +183,9 @@ fn add_poi_errors(result: &mut KrylovFitResult, model: &Model, free: &[usize], h
             error = match solved {
                 Some(solved) if solved.converged => solved.solution[poi].sqrt(),
                 failed => {
-                    let curves_down = failed.is_some_and(|solved| solved.negative_curvature);
-                    if curves_down || result.message == NEGATIVE_CURVATURE {
+                    let hit_negative_curvature =
+                        failed.is_some_and(|solved| solved.negative_curvature);
+                    if hit_negative_curvature || result.message == NEGATIVE_CURVATURE {
                         result.message = NEGATIVE_CURVATURE.into();
                     } else {
                         result.message = "PCG covariance solve did not converge".into();
@@ -200,9 +201,9 @@ fn add_poi_errors(result: &mut KrylovFitResult, model: &Model, free: &[usize], h
 
 const NEGATIVE_CURVATURE: &str = "encountered negative curvature";
 
-/// A point of the search.
+/// State at one trust-region iteration.
 struct Iterate {
-    /// The free parameters, and all of them.
+    /// Free parameters and full model parameter vector.
     x: Vec<f64>,
     full: Vec<f64>,
     nll: f64,
@@ -222,7 +223,7 @@ impl Iterate {
         }
     }
 
-    /// The largest step that a parameter takes against its gradient within its bounds, with and without the metric.
+    /// Projected gradient infinity norm, either Euclidean or scaled by the diagonal preconditioner.
     fn projected_gradient(&self, bounds: &[(f64, f64)], in_metric: bool) -> f64 {
         let step = |i: usize| {
             let (x, slope, (lo, hi)) = (self.x[i], self.gradient[i], bounds[i]);
@@ -243,8 +244,8 @@ struct Search<'a> {
     products: usize,
     edm: f64,
     converged: bool,
-    /// Whether the NLL curved down along the last step.
-    curves_down: bool,
+    /// True if the last trust-region step encountered negative curvature.
+    hit_negative_curvature: bool,
 }
 
 impl<'a> Search<'a> {
@@ -260,7 +261,7 @@ impl<'a> Search<'a> {
             products: 0,
             edm: f64::INFINITY,
             converged: false,
-            curves_down: false,
+            hit_negative_curvature: false,
         }
     }
 
@@ -273,27 +274,27 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Whether the EDM of a full Newton step and the gradient are those of a minimum.
+    /// True when both the full-Newton EDM and the metric-scaled projected gradient meet tolerance.
     fn is_at_minimum(&self) -> bool {
         let largest = (2.0 * self.opts.tolerance).sqrt().max(1e-10);
         self.edm < self.opts.tolerance
             && self.at.projected_gradient(&self.nll.bounds, true) <= largest
     }
 
-    /// One step; whether to go on.
+    /// Perform one trust-region step; returns `true` if optimization should continue.
     fn iterate(&mut self) -> bool {
         let moving = self.nll.moving(&self.at.x, &self.at.gradient);
         if moving.is_empty() || self.at.projected_gradient(&self.nll.bounds, false) <= 1e-13 {
             self.edm = 0.0;
             self.converged = true;
-            self.curves_down = false;
+            self.hit_negative_curvature = false;
             return false;
         }
 
         let (step, trial, is_newton) = self.step(&moving);
-        self.curves_down = step.end == End::NegativeCurvature;
-        // The EDM is that of a full Newton step, which ends within the trust region and the bounds (INF-11).
-        if is_newton {
+        self.hit_negative_curvature = step.end == End::NegativeCurvature;
+        // Record the EDM only from an interior full Newton step with finite predicted decrease (INF-11).
+        if is_newton && step.decrease.is_finite() {
             self.edm = step.decrease.max(0.0);
         }
         if step.length == 0.0 {
@@ -313,7 +314,7 @@ impl<'a> Search<'a> {
                 return false;
             }
         }
-        // of the decrease that the quadratic model predicts
+        // Ratio of actual NLL reduction to quadratic-model predicted reduction.
         let fraction = if step.decrease > 1e-30 {
             decrease / step.decrease
         } else if decrease == 0.0 {
@@ -336,18 +337,22 @@ impl<'a> Search<'a> {
             self.radius = (2.0 * self.radius).min(1e6);
         }
         if self.radius < 1e-12 {
-            self.converged = !self.curves_down && self.is_at_minimum();
+            self.converged = !self.hit_negative_curvature && self.is_at_minimum();
             return false;
         }
         true
     }
 
-    /// The next step within the bounds and the point it leads to, and whether it is a full Newton step.
+    /// Compute the next bounded trial step, the resulting parameter vector, and whether it is an
+    /// unclamped full Newton step.
     fn step(&mut self, moving: &[usize]) -> (Step, Vec<f64>, bool) {
-        let of_moving =
+        let select_moving =
             |values: &[f64]| -> Vec<f64> { moving.iter().map(|&i| values[i]).collect() };
         let parameters: Vec<usize> = moving.iter().map(|&i| self.nll.free[i]).collect();
-        let (gradient, metric) = (of_moving(&self.at.gradient), of_moving(&self.at.metric));
+        let (gradient, metric) = (
+            select_moving(&self.at.gradient),
+            select_moving(&self.at.metric),
+        );
         let model = self.nll.model;
         let mut hessian =
             HessianProducts::new(model, &self.at.full, &parameters, &mut self.scratch);
@@ -369,14 +374,15 @@ impl<'a> Search<'a> {
         if !is_inside {
             (found.decrease, found.length) = self.quadratic_model(&trial);
         }
-        // A decrease of NaN (a second derivative that is not finite) says nothing: then only the NLL judges the step.
-        let is_spoilt = found.decrease <= 0.0 || found.length == 0.0;
-        if !is_spoilt {
+        // If predicted decrease is NaN (non-finite second derivative), let the true NLL evaluation
+        // decide whether to accept the step rather than discarding it upfront.
+        let step_rejected = found.decrease <= 0.0 || found.length == 0.0;
+        if !step_rejected {
             let is_newton = is_inside && found.end == End::Converged;
             return (found, trial, is_newton);
         }
 
-        // The bounds spoil this step: go down the gradient instead, if need be only a little.
+        // Clamping spoiled the Newton step: fall back to a backtracking steepest-descent step.
         let downhill: Vec<f64> = gradient.iter().zip(&metric).map(|(g, m)| -g / m).collect();
         let length = squared_length(&downhill, &metric).sqrt();
         let mut factor = if length > 0.0 {
@@ -397,7 +403,8 @@ impl<'a> Search<'a> {
         (found, trial, false)
     }
 
-    /// By how much the quadratic model of the NLL falls from here to `x`, and the distance in the metric.
+    /// Quadratic-model predicted NLL decrease from the current iterate to `x`, and step length in
+    /// the diagonal metric.
     fn quadratic_model(&mut self, x: &[f64]) -> (f64, f64) {
         let step: Vec<f64> = x
             .iter()
@@ -412,7 +419,7 @@ impl<'a> Search<'a> {
         (-change, squared_length(&step, &self.at.metric).sqrt())
     }
 
-    /// The result without the uncertainties, for free parameters with these `names`.
+    /// Assemble the fit result (before POI covariance solves) for free parameters `names`.
     fn result(self, names: Vec<String>) -> KrylovFitResult {
         let moving = self.nll.moving(&self.at.x, &self.at.gradient);
         let on_bound = (0..names.len()).filter(|i| !moving.contains(i));
@@ -422,7 +429,7 @@ impl<'a> Search<'a> {
             "converged"
         } else if !self.at.nll.is_finite() {
             "NLL is not finite"
-        } else if self.curves_down {
+        } else if self.hit_negative_curvature {
             NEGATIVE_CURVATURE
         } else {
             "EDM above tolerance"
