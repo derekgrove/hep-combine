@@ -2,7 +2,6 @@
 //! that does not depend on the event is computed once, and events are then evaluated without heap
 //! allocations.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::binned::find_bin;
@@ -377,57 +376,70 @@ fn map_leaf_pdf_params<'a>(
     })
 }
 
-/// Leaf PDF whose compound observable-independent `ParamRef`s have been evaluated once: they
-/// became constants, or, when they carry a gradient, extra parameters appended to `params`.
+/// Leaf PDF whose compound observable-independent `ParamRef`s have been evaluated once.
 struct PreparedLeaf<'a> {
-    pdf: Cow<'a, Pdf>,
-    params: Cow<'a, [f64]>,
-    /// Gradient of each appended parameter with respect to the global parameters.
-    hoisted_grads: Vec<SparseGrad>,
+    pdf: &'a Pdf,
+    params: &'a [f64],
+    /// Replaces `pdf` and `params` if there were any.
+    hoisted: Option<Box<HoistedLeaf>>,
 }
 
-impl<'a> PreparedLeaf<'a> {
-    fn new(want_grad: bool, pdf: &'a Pdf, params: &'a [f64]) -> Self {
-        Self::try_hoisted(want_grad, pdf, params).unwrap_or(Self {
-            pdf: Cow::Borrowed(pdf),
-            params: Cow::Borrowed(params),
-            hoisted_grads: Vec::new(),
-        })
-    }
+/// Leaf PDF whose compound `ParamRef`s became constants, or, when they carry a gradient, extra
+/// parameters appended to `params`.
+struct HoistedLeaf {
+    pdf: Pdf,
+    params: Vec<f64>,
+    /// Gradient of each appended parameter with respect to the global parameters.
+    grads: Vec<SparseGrad>,
+}
 
+impl HoistedLeaf {
     /// `None` when there is nothing to hoist.
-    fn try_hoisted(want_grad: bool, pdf: &'a Pdf, params: &'a [f64]) -> Option<Self> {
+    fn new(want_grad: bool, pdf: &Pdf, params: &[f64]) -> Option<Self> {
         if !any_leaf_pdf_param(pdf, &mut ParamRef::is_hoistable_compound)
             || references_unknown_param(pdf, params.len())
         {
             return None;
         }
-        let mut hoisted_params = Cow::Borrowed(params);
-        let mut hoisted_grads = Vec::new();
-        let hoisted = map_leaf_pdf_params(pdf, &mut |r| match PreparedParam::new(
-            want_grad, r, params,
-        ) {
-            PreparedParam::Const(val) => ParamRef::Const(val),
-            PreparedParam::Hoisted { val, grad } => {
-                let slot = params.len() + hoisted_grads.len();
-                hoisted_params.to_mut().push(val);
-                hoisted_grads.push(grad);
-                ParamRef::Param(slot)
-            }
-            PreparedParam::Obs(_) | PreparedParam::Param(_) | PreparedParam::PerEvent(_) => {
-                r.clone()
-            }
-        })?;
+        let mut hoisted_params = params.to_vec();
+        let mut grads = Vec::new();
+        let pdf = map_leaf_pdf_params(
+            pdf,
+            &mut |r| match PreparedParam::new(want_grad, r, params) {
+                PreparedParam::Const(val) => ParamRef::Const(val),
+                PreparedParam::Hoisted { val, grad } => {
+                    hoisted_params.push(val);
+                    grads.push(grad);
+                    ParamRef::Param(hoisted_params.len() - 1)
+                }
+                PreparedParam::Obs(_) | PreparedParam::Param(_) | PreparedParam::PerEvent(_) => {
+                    r.clone()
+                }
+            },
+        )?;
         Some(Self {
-            pdf: Cow::Owned(hoisted),
+            pdf,
             params: hoisted_params,
-            hoisted_grads,
+            grads,
         })
+    }
+}
+
+impl<'a> PreparedLeaf<'a> {
+    fn new(want_grad: bool, pdf: &'a Pdf, params: &'a [f64]) -> Self {
+        Self {
+            pdf,
+            params,
+            hoisted: HoistedLeaf::new(want_grad, pdf, params).map(Box::new),
+        }
     }
 
     #[inline]
     fn eval_unnorm(&self, x: &[f64]) -> f64 {
-        self.pdf.eval_unnorm(x, &self.params)
+        match &self.hoisted {
+            None => self.pdf.eval_unnorm(x, self.params),
+            Some(hoisted) => hoisted.pdf.eval_unnorm(x, &hoisted.params),
+        }
     }
 
     /// Unnormalized value, and its gradient at the `active` global parameter indices.
@@ -438,16 +450,21 @@ impl<'a> PreparedLeaf<'a> {
         active: &[usize],
         buffer: &'b mut LeafGrad,
     ) -> (f64, &'b [f64]) {
-        let n_params = self.params.len() - self.hoisted_grads.len();
-        let leaf_grad = buffer.get(self.params.len());
+        let n_params = self.params.len();
+        let (pdf, params) = match &self.hoisted {
+            None => (self.pdf, self.params),
+            Some(hoisted) => (&hoisted.pdf, hoisted.params.as_slice()),
+        };
+        let leaf_grad = buffer.get(params.len());
         for &idx in active {
             leaf_grad[idx] = 0.0;
         }
         leaf_grad[n_params..].fill(0.0);
-        let val = self.pdf.eval_unnorm_and_grad(x, &self.params, leaf_grad);
-        for (off, hoisted_grad) in self.hoisted_grads.iter().enumerate() {
-            let adjoint = leaf_grad[n_params + off];
-            accum_sparse(hoisted_grad, adjoint, leaf_grad);
+        let val = pdf.eval_unnorm_and_grad(x, params, leaf_grad);
+        if let Some(hoisted) = &self.hoisted {
+            for (off, grad) in hoisted.grads.iter().enumerate() {
+                accum_sparse(grad, leaf_grad[n_params + off], leaf_grad);
+            }
         }
         (val, leaf_grad)
     }
