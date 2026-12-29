@@ -55,6 +55,35 @@ pub const MAX_PARSE_DEPTH: usize = 256;
 /// during parsing, validation, evaluation, or recursive `Drop`.
 pub const MAX_FORMULA_NODES: usize = 4096;
 
+/// Builds the node of a binary operator from its two operands.
+type Join = fn(Box<Expr>, Box<Expr>) -> Expr;
+
+/// Left-associative binary operators, loosest level first. Within a level an operator comes
+/// before its own prefixes (`<=` before `<`).
+const BINARY_LEVELS: [&[(&str, Join)]; 6] = [
+    &[("||", |a, b| Expr::Logic(LogicOp::Or, a, b))],
+    &[("&&", |a, b| Expr::Logic(LogicOp::And, a, b))],
+    &[
+        ("==", |a, b| Expr::Compare(CmpOp::Eq, a, b)),
+        ("!=", |a, b| Expr::Compare(CmpOp::Ne, a, b)),
+    ],
+    &[
+        ("<=", |a, b| Expr::Compare(CmpOp::Le, a, b)),
+        (">=", |a, b| Expr::Compare(CmpOp::Ge, a, b)),
+        ("<", |a, b| Expr::Compare(CmpOp::Lt, a, b)),
+        (">", |a, b| Expr::Compare(CmpOp::Gt, a, b)),
+    ],
+    &[
+        ("+", |a, b| Expr::Binary('+', a, b)),
+        ("-", |a, b| Expr::Binary('-', a, b)),
+    ],
+    // `**` never gets here: it is the power operator, taken by `Parser::unary`.
+    &[
+        ("*", |a, b| Expr::Binary('*', a, b)),
+        ("/", |a, b| Expr::Binary('/', a, b)),
+    ],
+];
+
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
@@ -103,19 +132,35 @@ impl Parser<'_> {
         self.text[self.at..].starts_with(lit)
     }
 
-    fn expr(&mut self) -> Result<Expr, String> {
-        self.ternary()
+    /// Consume the byte `c`, or fail with `error`.
+    fn expect(&mut self, c: u8, error: &str) -> Result<(), String> {
+        if self.peek() != Some(c) {
+            return Err(error.into());
+        }
+        self.at += 1;
+        Ok(())
+    }
+
+    /// Consume the longest run of ASCII bytes for which `accept(byte, previous byte)` holds.
+    fn take_while(&mut self, accept: impl Fn(u8, Option<u8>) -> bool) -> &str {
+        let start = self.at;
+        let mut previous = None;
+        while let Some(&c) = self.text.get(self.at) {
+            if !accept(c, previous) {
+                break;
+            }
+            previous = Some(c);
+            self.at += 1;
+        }
+        std::str::from_utf8(&self.text[start..self.at]).expect("only ASCII bytes are accepted")
     }
 
     fn ternary(&mut self) -> Result<Expr, String> {
-        let cond = self.logical_or()?;
+        let cond = self.binary(0)?;
         if self.peek() == Some(b'?') {
             self.at += 1;
-            let then_branch = self.with_depth(Self::expr)?;
-            if self.peek() != Some(b':') {
-                return Err("missing : in ternary expression".into());
-            }
-            self.at += 1;
+            let then_branch = self.with_depth(Self::ternary)?;
+            self.expect(b':', "missing : in ternary expression")?;
             let else_branch = self.with_depth(Self::ternary)?;
             self.bump_node()?;
             return Ok(Expr::Ternary(
@@ -127,99 +172,20 @@ impl Parser<'_> {
         Ok(cond)
     }
 
-    fn logical_or(&mut self) -> Result<Expr, String> {
-        let mut left = self.logical_and()?;
-        while self.starts_with(b"||") {
-            self.at += 2;
-            let right = self.logical_and()?;
+    /// Left-associative chain of the operators of [`BINARY_LEVELS`]`[level]` and tighter ones.
+    fn binary(&mut self, level: usize) -> Result<Expr, String> {
+        let Some(operators) = BINARY_LEVELS.get(level) else {
+            return self.unary();
+        };
+        let mut left = self.binary(level + 1)?;
+        while let Some(&(text, join)) = operators
+            .iter()
+            .find(|(text, _)| self.starts_with(text.as_bytes()))
+        {
+            self.at += text.len();
+            let right = self.binary(level + 1)?;
             self.bump_node()?;
-            left = Expr::Logic(LogicOp::Or, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn logical_and(&mut self) -> Result<Expr, String> {
-        let mut left = self.equality()?;
-        while self.starts_with(b"&&") {
-            self.at += 2;
-            let right = self.equality()?;
-            self.bump_node()?;
-            left = Expr::Logic(LogicOp::And, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn equality(&mut self) -> Result<Expr, String> {
-        let mut left = self.relational()?;
-        loop {
-            let op = if self.starts_with(b"==") {
-                self.at += 2;
-                CmpOp::Eq
-            } else if self.starts_with(b"!=") {
-                self.at += 2;
-                CmpOp::Ne
-            } else {
-                break;
-            };
-            let right = self.relational()?;
-            self.bump_node()?;
-            left = Expr::Compare(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn relational(&mut self) -> Result<Expr, String> {
-        let mut left = self.sum()?;
-        loop {
-            let op = if self.starts_with(b"<=") {
-                self.at += 2;
-                CmpOp::Le
-            } else if self.starts_with(b">=") {
-                self.at += 2;
-                CmpOp::Ge
-            } else if self.peek() == Some(b'<') {
-                self.at += 1;
-                CmpOp::Lt
-            } else if self.peek() == Some(b'>') {
-                self.at += 1;
-                CmpOp::Gt
-            } else {
-                break;
-            };
-            let right = self.sum()?;
-            self.bump_node()?;
-            left = Expr::Compare(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn sum(&mut self) -> Result<Expr, String> {
-        let mut left = self.product()?;
-        while let Some(c @ (b'+' | b'-')) = self.peek() {
-            self.at += 1;
-            let right = self.product()?;
-            self.bump_node()?;
-            left = Expr::Binary(c as char, Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    fn product(&mut self) -> Result<Expr, String> {
-        let mut left = self.unary()?;
-        loop {
-            if self.starts_with(b"**") {
-                // `**` binds tighter as power inside unary; never consumed as `*`
-                break;
-            }
-            match self.peek() {
-                Some(c @ (b'*' | b'/')) => {
-                    self.at += 1;
-                    let right = self.unary()?;
-                    self.bump_node()?;
-                    left = Expr::Binary(c as char, Box::new(left), Box::new(right));
-                }
-                _ => break,
-            }
+            left = join(Box::new(left), Box::new(right));
         }
         Ok(left)
     }
@@ -245,73 +211,49 @@ impl Parser<'_> {
             _ => {}
         }
         let base = self.atom()?;
-        if self.peek() == Some(b'^') {
-            self.at += 1;
-            let exp = self.with_depth(Self::unary)?;
-            self.bump_node()?;
-            return Ok(Expr::Binary('^', Box::new(base), Box::new(exp)));
-        }
-        if self.starts_with(b"**") {
-            self.at += 2;
-            let exp = self.with_depth(Self::unary)?;
-            self.bump_node()?;
-            return Ok(Expr::Binary('^', Box::new(base), Box::new(exp)));
-        }
-        Ok(base)
+        let power_len = if self.starts_with(b"^") {
+            1
+        } else if self.starts_with(b"**") {
+            2
+        } else {
+            return Ok(base);
+        };
+        self.at += power_len;
+        let exp = self.with_depth(Self::unary)?;
+        self.bump_node()?;
+        Ok(Expr::Binary('^', Box::new(base), Box::new(exp)))
     }
 
     fn atom(&mut self) -> Result<Expr, String> {
         match self.peek() {
             Some(b'(') => {
                 self.at += 1;
-                let e = self.with_depth(Self::expr)?;
-                if self.peek() != Some(b')') {
-                    return Err("missing )".into());
-                }
-                self.at += 1;
+                let e = self.with_depth(Self::ternary)?;
+                self.expect(b')', "missing )")?;
                 Ok(e)
             }
             Some(b'@') => {
                 self.at += 1;
-                let start = self.at;
-                while self.at < self.text.len() && self.text[self.at].is_ascii_digit() {
-                    self.at += 1;
-                }
-                let digits = std::str::from_utf8(&self.text[start..self.at]).unwrap();
+                let digits = self.take_while(|c, _| c.is_ascii_digit());
                 let idx = digits.parse().map_err(|_| "@ needs a number".to_string())?;
                 self.bump_node()?;
                 Ok(Expr::Arg(idx))
             }
             Some(c) if c.is_ascii_digit() || c == b'.' => {
-                let start = self.at;
-                while self.at < self.text.len() {
-                    let d = self.text[self.at];
-                    let exponent_sign = (d == b'-' || d == b'+')
-                        && self.at > start
-                        && matches!(self.text[self.at - 1], b'e' | b'E');
-                    if d.is_ascii_digit() || d == b'.' || d == b'e' || d == b'E' || exponent_sign {
-                        self.at += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let s = std::str::from_utf8(&self.text[start..self.at]).unwrap();
+                let s = self.take_while(|c, previous| {
+                    let exponent_sign =
+                        matches!(c, b'-' | b'+') && matches!(previous, Some(b'e' | b'E'));
+                    c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E') || exponent_sign
+                });
                 let val = s.parse().map_err(|_| format!("bad number {s}"))?;
                 self.bump_node()?;
                 Ok(Expr::Number(val))
             }
             Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
-                let start = self.at;
-                while self.at < self.text.len()
-                    && (self.text[self.at].is_ascii_alphanumeric()
-                        || self.text[self.at] == b':'
-                        || self.text[self.at] == b'_')
-                {
-                    self.at += 1;
-                }
-                let raw = std::str::from_utf8(&self.text[start..self.at]).unwrap();
-                let lowered = raw.to_ascii_lowercase();
-                let name = lowered.replace("tmath::", "");
+                let name = self
+                    .take_while(|c, _| c.is_ascii_alphanumeric() || matches!(c, b':' | b'_'))
+                    .to_ascii_lowercase()
+                    .replace("tmath::", "");
                 if self.peek() != Some(b'(') {
                     return Err(format!(
                         "{name}: only functions are known here, use @i for variables"
@@ -320,16 +262,13 @@ impl Parser<'_> {
                 self.at += 1;
                 let mut args = Vec::new();
                 if self.peek() != Some(b')') {
-                    args.push(self.with_depth(Self::expr)?);
+                    args.push(self.with_depth(Self::ternary)?);
                     while self.peek() == Some(b',') {
                         self.at += 1;
-                        args.push(self.with_depth(Self::expr)?);
+                        args.push(self.with_depth(Self::ternary)?);
                     }
                 }
-                if self.peek() != Some(b')') {
-                    return Err("missing )".into());
-                }
-                self.at += 1;
+                self.expect(b')', "missing )")?;
                 self.bump_node()?;
                 Ok(Expr::Call(name, args))
             }
@@ -346,7 +285,7 @@ pub fn parse(text: &str) -> Result<Expr, String> {
         depth: 0,
         nodes: 0,
     };
-    let e = p.expr()?;
+    let e = p.ternary()?;
     if p.peek().is_some() {
         return Err(format!("{text}: trailing text"));
     }
@@ -377,19 +316,20 @@ impl ExprScratch {
     }
 }
 
-fn eval_cmp(op: CmpOp, x: f64, y: f64) -> f64 {
-    let b = match op {
+/// Append `op` to the tape; returns its index and the node's `value`.
+fn record(tape: &mut Vec<TapeOp>, op: TapeOp, value: f64) -> (usize, f64) {
+    tape.push(op);
+    (tape.len() - 1, value)
+}
+
+fn compare(op: CmpOp, x: f64, y: f64) -> bool {
+    match op {
         CmpOp::Lt => x < y,
         CmpOp::Le => x <= y,
         CmpOp::Gt => x > y,
         CmpOp::Ge => x >= y,
         CmpOp::Eq => x == y,
         CmpOp::Ne => x != y,
-    };
-    if b {
-        1.0
-    } else {
-        0.0
     }
 }
 
@@ -450,6 +390,22 @@ fn unary_math(name: &str, x: f64) -> Option<(f64, f64)> {
     Some(out)
 }
 
+/// Value and partial derivatives `(f, df/dx, df/dy)` for all supported 2-argument math functions.
+fn binary_math(name: &str, x: f64, y: f64, y_is_const: bool) -> Option<(f64, f64, f64)> {
+    let out = match name {
+        "pow" | "power" => pow_partials(x, y, y_is_const),
+        "atan2" => {
+            let r2 = y * y + x * x;
+            (x.atan2(y), y / r2, -x / r2)
+        }
+        "min" if x < y => (x, 1.0, 0.0),
+        "max" if x > y => (x, 1.0, 0.0),
+        "min" | "max" => (y, 0.0, 1.0),
+        _ => return None,
+    };
+    Some(out)
+}
+
 /// Value and partial derivatives `(val, d/dx, d/dy)` of `x^y`.
 fn pow_partials(x: f64, y: f64, y_is_const: bool) -> (f64, f64, f64) {
     let v = x.powf(y);
@@ -477,17 +433,11 @@ fn pow_partials(x: f64, y: f64, y_is_const: bool) -> (f64, f64, f64) {
 impl Expr {
     /// Evaluate only the value (zero allocations).
     pub fn eval_value(&self, args: &[f64]) -> f64 {
+        let is_true = |e: &Expr| e.eval_value(args) != 0.0;
         match self {
             Expr::Number(v) => *v,
             Expr::Arg(i) => args.get(*i).copied().unwrap_or(f64::NAN),
             Expr::Neg(e) => -e.eval_value(args),
-            Expr::Not(e) => {
-                if e.eval_value(args) == 0.0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
             Expr::Binary(op, a, b) => {
                 let (x, y) = (a.eval_value(args), b.eval_value(args));
                 match op {
@@ -498,49 +448,28 @@ impl Expr {
                     _ => x.powf(y),
                 }
             }
-            Expr::Compare(op, a, b) => eval_cmp(*op, a.eval_value(args), b.eval_value(args)),
-            Expr::Logic(LogicOp::And, a, b) => {
-                if a.eval_value(args) != 0.0 && b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                }
+            Expr::Not(e) => f64::from(!is_true(e)),
+            Expr::Compare(op, a, b) => {
+                f64::from(compare(*op, a.eval_value(args), b.eval_value(args)))
             }
-            Expr::Logic(LogicOp::Or, a, b) => {
-                if a.eval_value(args) != 0.0 || b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
+            Expr::Logic(LogicOp::And, a, b) => f64::from(is_true(a) && is_true(b)),
+            Expr::Logic(LogicOp::Or, a, b) => f64::from(is_true(a) || is_true(b)),
             Expr::Ternary(cond, then_e, else_e) => {
-                if cond.eval_value(args) != 0.0 {
-                    then_e.eval_value(args)
-                } else {
-                    else_e.eval_value(args)
-                }
+                let branch = if is_true(cond) { then_e } else { else_e };
+                branch.eval_value(args)
             }
-            Expr::Call(name, list) => match (name.as_str(), list.len()) {
-                ("pi", 0) => PI,
-                (f, 1) => unary_math(f, list[0].eval_value(args))
-                    .map(|(v, _)| v)
-                    .unwrap_or(f64::NAN),
-                ("pow" | "power", 2) => list[0].eval_value(args).powf(list[1].eval_value(args)),
-                ("atan2", 2) => list[0].eval_value(args).atan2(list[1].eval_value(args)),
-                ("min", 2) => {
-                    let (x, y) = (list[0].eval_value(args), list[1].eval_value(args));
-                    if x < y {
-                        x
-                    } else {
-                        y
-                    }
-                }
-                ("max", 2) => {
-                    let (x, y) = (list[0].eval_value(args), list[1].eval_value(args));
-                    if x > y {
-                        x
-                    } else {
-                        y
+            Expr::Call(name, list) => match (name.as_str(), list.as_slice()) {
+                ("pi", []) => PI,
+                (f, [x]) => unary_math(f, x.eval_value(args)).map_or(f64::NAN, |(v, _)| v),
+                (f, [x, y]) => {
+                    let (x, y) = (x.eval_value(args), y.eval_value(args));
+                    match f {
+                        "pow" | "power" => x.powf(y),
+                        "atan2" => x.atan2(y),
+                        "min" if x < y => x,
+                        "max" if x > y => x,
+                        "min" | "max" => y,
+                        _ => f64::NAN,
                     }
                 }
                 _ => f64::NAN,
@@ -548,162 +477,37 @@ impl Expr {
         }
     }
 
-    /// The value and its derivative in argument `wrt`.
+    /// The value and its derivative in argument `wrt` (`0.0` for `None`).
     pub fn eval(&self, args: &[f64], wrt: Option<usize>) -> (f64, f64) {
-        if wrt.is_none() {
+        let Some(wrt) = wrt else {
             return (self.eval_value(args), 0.0);
-        }
-        match self {
-            Expr::Number(v) => (*v, 0.0),
-            Expr::Arg(i) => match args.get(*i) {
-                Some(&v) => (v, if wrt == Some(*i) { 1.0 } else { 0.0 }),
-                None => (f64::NAN, f64::NAN),
-            },
-            Expr::Neg(e) => {
-                let (v, d) = e.eval(args, wrt);
-                (-v, -d)
-            }
-            Expr::Not(e) => (if e.eval_value(args) == 0.0 { 1.0 } else { 0.0 }, 0.0),
-            Expr::Compare(op, a, b) => (eval_cmp(*op, a.eval_value(args), b.eval_value(args)), 0.0),
-            Expr::Logic(LogicOp::And, a, b) => {
-                let v = if a.eval_value(args) != 0.0 && b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                (v, 0.0)
-            }
-            Expr::Logic(LogicOp::Or, a, b) => {
-                let v = if a.eval_value(args) != 0.0 || b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                (v, 0.0)
-            }
-            Expr::Ternary(cond, then_e, else_e) => {
-                if cond.eval_value(args) != 0.0 {
-                    then_e.eval(args, wrt)
-                } else {
-                    else_e.eval(args, wrt)
-                }
-            }
-            Expr::Binary(op, a, b) => {
-                let ((x, dx), (y, dy)) = (a.eval(args, wrt), b.eval(args, wrt));
-                match op {
-                    '+' => (x + y, dx + dy),
-                    '-' => (x - y, dx - dy),
-                    '*' => (x * y, dx * y + x * dy),
-                    '/' => (x / y, (dx * y - x * dy) / (y * y)),
-                    _ => pow(x, dx, y, dy),
-                }
-            }
-            Expr::Call(name, list) => match (name.as_str(), list.len()) {
-                ("pi", 0) => (PI, 0.0),
-                (f, 1) => {
-                    let (x, dx) = list[0].eval(args, wrt);
-                    match unary_math(f, x) {
-                        Some((v, dv)) => (v, if dx == 0.0 { 0.0 } else { dv * dx }),
-                        None => (f64::NAN, f64::NAN),
-                    }
-                }
-                ("pow" | "power", 2) => {
-                    let ((x, dx), (y, dy)) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    pow(x, dx, y, dy)
-                }
-                ("atan2", 2) => {
-                    let ((y, dy), (x, dx)) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    let r2 = x * x + y * y;
-                    let d = (x * dy - y * dx) / r2;
-                    (y.atan2(x), d)
-                }
-                ("min", 2) => {
-                    let (a, b) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    if a.0 < b.0 {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                ("max", 2) => {
-                    let (a, b) = (list[0].eval(args, wrt), list[1].eval(args, wrt));
-                    if a.0 > b.0 {
-                        a
-                    } else {
-                        b
-                    }
-                }
-                _ => (f64::NAN, f64::NAN),
-            },
-        }
+        };
+        let (value, gradient) = self.eval_grad(args);
+        (value, gradient.get(wrt).copied().unwrap_or(0.0))
     }
 
     /// Forward pass populating the reverse-mode tape, returning `(tape_index, value)`.
     fn forward(&self, args: &[f64], tape: &mut Vec<TapeOp>, oob: &mut bool) -> (usize, f64) {
         match self {
-            Expr::Number(v) => {
-                let idx = tape.len();
-                tape.push(TapeOp::Const);
-                (idx, *v)
-            }
-            Expr::Arg(i) => {
-                let idx = tape.len();
-                match args.get(*i) {
-                    Some(&v) => {
-                        tape.push(TapeOp::Arg(*i));
-                        (idx, v)
-                    }
-                    None => {
-                        *oob = true;
-                        tape.push(TapeOp::Const);
-                        (idx, f64::NAN)
-                    }
+            Expr::Number(v) => record(tape, TapeOp::Const, *v),
+            Expr::Arg(i) => match args.get(*i) {
+                Some(&v) => record(tape, TapeOp::Arg(*i), v),
+                None => {
+                    *oob = true;
+                    record(tape, TapeOp::Const, f64::NAN)
                 }
-            }
+            },
             Expr::Neg(e) => {
                 let (ia, a) = e.forward(args, tape, oob);
-                let idx = tape.len();
-                tape.push(TapeOp::Unary(ia, -1.0));
-                (idx, -a)
+                record(tape, TapeOp::Unary(ia, -1.0), -a)
             }
-            Expr::Not(e) => {
-                let v = if e.eval_value(args) == 0.0 { 1.0 } else { 0.0 };
-                let idx = tape.len();
-                tape.push(TapeOp::Const);
-                (idx, v)
-            }
-            Expr::Compare(op, a, b) => {
-                let v = eval_cmp(*op, a.eval_value(args), b.eval_value(args));
-                let idx = tape.len();
-                tape.push(TapeOp::Const);
-                (idx, v)
-            }
-            Expr::Logic(LogicOp::And, a, b) => {
-                let v = if a.eval_value(args) != 0.0 && b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let idx = tape.len();
-                tape.push(TapeOp::Const);
-                (idx, v)
-            }
-            Expr::Logic(LogicOp::Or, a, b) => {
-                let v = if a.eval_value(args) != 0.0 || b.eval_value(args) != 0.0 {
-                    1.0
-                } else {
-                    0.0
-                };
-                let idx = tape.len();
-                tape.push(TapeOp::Const);
-                (idx, v)
+            Expr::Not(_) | Expr::Compare(..) | Expr::Logic(..) => {
+                record(tape, TapeOp::Const, self.eval_value(args))
             }
             Expr::Ternary(cond, then_e, else_e) => {
-                if cond.eval_value(args) != 0.0 {
-                    then_e.forward(args, tape, oob)
-                } else {
-                    else_e.forward(args, tape, oob)
-                }
+                let is_true = cond.eval_value(args) != 0.0;
+                let branch = if is_true { then_e } else { else_e };
+                branch.forward(args, tape, oob)
             }
             Expr::Binary(op, a, b) => {
                 let (ia, x) = a.forward(args, tape, oob);
@@ -715,62 +519,25 @@ impl Expr {
                     '/' => (x / y, 1.0 / y, -x / (y * y)),
                     _ => pow_partials(x, y, matches!(b.as_ref(), Expr::Number(_))),
                 };
-                let idx = tape.len();
-                tape.push(TapeOp::Binary(ia, dx, ib, dy));
-                (idx, v)
+                record(tape, TapeOp::Binary(ia, dx, ib, dy), v)
             }
-            Expr::Call(name, list) => match (name.as_str(), list.len()) {
-                ("pi", 0) => {
-                    let idx = tape.len();
-                    tape.push(TapeOp::Const);
-                    (idx, PI)
-                }
-                (f, 1) => {
-                    let (ix, x) = list[0].forward(args, tape, oob);
+            Expr::Call(name, list) => match (name.as_str(), list.as_slice()) {
+                ("pi", []) => record(tape, TapeOp::Const, PI),
+                (f, [x]) => {
+                    let (ix, x) = x.forward(args, tape, oob);
                     let (v, dv) = unary_math(f, x).unwrap_or((f64::NAN, f64::NAN));
-                    let idx = tape.len();
-                    tape.push(TapeOp::Unary(ix, dv));
-                    (idx, v)
+                    record(tape, TapeOp::Unary(ix, dv), v)
                 }
-                ("pow" | "power", 2) => {
-                    let (ix, x) = list[0].forward(args, tape, oob);
-                    let (iy, y) = list[1].forward(args, tape, oob);
-                    let (v, dx, dy) = pow_partials(x, y, matches!(&list[1], Expr::Number(_)));
-                    let idx = tape.len();
-                    tape.push(TapeOp::Binary(ix, dx, iy, dy));
-                    (idx, v)
-                }
-                ("atan2", 2) => {
-                    let (iy, y) = list[0].forward(args, tape, oob);
-                    let (ix, x) = list[1].forward(args, tape, oob);
-                    let r2 = x * x + y * y;
-                    let idx = tape.len();
-                    tape.push(TapeOp::Binary(iy, x / r2, ix, -y / r2));
-                    (idx, y.atan2(x))
-                }
-                ("min", 2) => {
-                    let (ia, x) = list[0].forward(args, tape, oob);
-                    let (ib, y) = list[1].forward(args, tape, oob);
-                    if x < y {
-                        (ia, x)
-                    } else {
-                        (ib, y)
+                (f, [x, y]) => {
+                    let y_is_const = matches!(y, Expr::Number(_));
+                    let (ix, x) = x.forward(args, tape, oob);
+                    let (iy, y) = y.forward(args, tape, oob);
+                    match binary_math(f, x, y, y_is_const) {
+                        Some((v, dx, dy)) => record(tape, TapeOp::Binary(ix, dx, iy, dy), v),
+                        None => record(tape, TapeOp::Const, f64::NAN),
                     }
                 }
-                ("max", 2) => {
-                    let (ia, x) = list[0].forward(args, tape, oob);
-                    let (ib, y) = list[1].forward(args, tape, oob);
-                    if x > y {
-                        (ia, x)
-                    } else {
-                        (ib, y)
-                    }
-                }
-                _ => {
-                    let idx = tape.len();
-                    tape.push(TapeOp::Const);
-                    (idx, f64::NAN)
-                }
+                _ => record(tape, TapeOp::Const, f64::NAN),
             },
         }
     }
@@ -862,83 +629,55 @@ impl Expr {
         Ok(self.eval_grad(args))
     }
 
+    /// Visit the direct subexpressions in order until `visit` returns `true`; tells whether it did.
+    pub(crate) fn any_child<'a>(&'a self, visit: &mut dyn FnMut(&'a Expr) -> bool) -> bool {
+        match self {
+            Expr::Number(_) | Expr::Arg(_) => false,
+            Expr::Neg(a) | Expr::Not(a) => visit(a),
+            Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
+                visit(a) || visit(b)
+            }
+            Expr::Ternary(c, a, b) => visit(c) || visit(a) || visit(b),
+            Expr::Call(_, args) => args.iter().any(visit),
+        }
+    }
+
     /// Highest argument index `@i` referenced by this expression, or `None` if constant.
     pub fn max_arg(&self) -> Option<usize> {
-        match self {
-            Expr::Number(_) => None,
-            Expr::Arg(i) => Some(*i),
-            Expr::Neg(e) | Expr::Not(e) => e.max_arg(),
-            Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
-                match (a.max_arg(), b.max_arg()) {
-                    (Some(x), Some(y)) => Some(x.max(y)),
-                    (x, y) => x.or(y),
-                }
-            }
-            Expr::Ternary(c, t, f) => [c.max_arg(), t.max_arg(), f.max_arg()]
-                .into_iter()
-                .flatten()
-                .max(),
-            Expr::Call(_, list) => list.iter().filter_map(Expr::max_arg).max(),
+        if let Expr::Arg(i) = self {
+            return Some(*i);
         }
+        let mut highest = None;
+        self.any_child(&mut |child| {
+            highest = highest.max(child.max_arg());
+            false
+        });
+        highest
     }
 
     /// Function names the evaluator does not know, for an early error.
     pub fn check(&self) -> Result<(), String> {
-        match self {
-            Expr::Neg(e) | Expr::Not(e) => e.check(),
-            Expr::Binary(_, a, b) | Expr::Compare(_, a, b) | Expr::Logic(_, a, b) => {
-                a.check()?;
-                b.check()
+        if let Expr::Call(name, list) = self {
+            let known = match list.len() {
+                0 => name == "pi",
+                1 => unary_math(name, 0.0).is_some(),
+                2 => binary_math(name, 0.0, 0.0, true).is_some(),
+                _ => false,
+            };
+            if !known {
+                return Err(format!(
+                    "function {name} with {} arguments is not known",
+                    list.len()
+                ));
             }
-            Expr::Ternary(c, t, f) => {
-                c.check()?;
-                t.check()?;
-                f.check()
-            }
-            Expr::Call(name, list) => {
-                let known = matches!(
-                    (name.as_str(), list.len()),
-                    ("pi", 0)
-                        | (
-                            "sin"
-                                | "cos"
-                                | "tan"
-                                | "asin"
-                                | "acos"
-                                | "atan"
-                                | "sinh"
-                                | "cosh"
-                                | "tanh"
-                                | "erf"
-                                | "erfc"
-                                | "exp"
-                                | "log"
-                                | "ln"
-                                | "log10"
-                                | "sqrt"
-                                | "abs",
-                            1
-                        )
-                        | ("atan2" | "pow" | "power" | "min" | "max", 2)
-                );
-                if !known {
-                    return Err(format!(
-                        "function {name} with {} arguments is not known",
-                        list.len()
-                    ));
-                }
-                list.iter().try_for_each(Expr::check)
-            }
-            _ => Ok(()),
         }
+        let mut result = Ok(());
+        self.any_child(&mut |child| {
+            result = child.check();
+            result.is_err()
+        });
+        result
     }
-}
-
-fn pow(x: f64, dx: f64, y: f64, dy: f64) -> (f64, f64) {
-    let (v, px, py) = pow_partials(x, y, dy == 0.0);
-    let by_x = if dx != 0.0 { px * dx } else { 0.0 };
-    let by_y = if dy != 0.0 { py * dy } else { 0.0 };
-    (v, by_x + by_y)
 }
 
 #[cfg(test)]
