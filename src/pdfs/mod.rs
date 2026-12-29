@@ -9,7 +9,8 @@
 //!   [`Voigtian`], [`BreitWigner`], [`Landau`], [`Argus`], [`Exponential`], [`SumExp`], [`PowerLaw`],
 //!   [`Bernstein`], [`Chebychev`], [`Laurent`], [`Dijet`]) with closed-form or adaptive normalization
 //!   integrals and exact analytic parameter gradients.
-//! - [`combinators`]: [`AddPdf`], [`ProdPdf`], [`HistPdf`], and [`ParametricShapeBinPdf`].
+//! - `binned`: [`HistPdf`], [`ParametricShapeBinPdf`] and [`ParametricHistPdf`].
+//! - [`combinators`]: [`AddPdf`], [`ProdPdf`] and [`VerticalInterpPdf`].
 //! - `generic`: [`GenericPdf`], formula densities normalized numerically after a peak search.
 //! - [`ParamRef`] and [`Pdf`]: composable, `Clone + Debug + Send + Sync` AST with zero-allocation
 //!   inner-loop gradient evaluation, fast batch log-likelihood evaluation ([`Pdf::eval_log_norm_batch`]),
@@ -17,6 +18,7 @@
 //!   ([`Pdf::sample`]).
 
 pub mod analytic;
+mod binned;
 pub mod combinators;
 pub mod fft_conv;
 pub(crate) mod generic;
@@ -30,10 +32,8 @@ pub use analytic::{
     Lognormal, ModZPdf, Novosibirsk, Poisson, PowerLaw, PowerLawPdf, SumExp, SumTwoExpPdf, Uniform,
     Voigtian,
 };
-pub use combinators::{
-    AddMode, AddPdf, HistInterpolation, HistPdf, ParametricHistPdf, ParametricShapeBinPdf,
-    ProdFactor, ProdPdf, VerticalInterpPdf,
-};
+pub use binned::{HistInterpolation, HistPdf, ParametricHistPdf, ParametricShapeBinPdf};
+pub use combinators::{AddMode, AddPdf, ProdFactor, ProdPdf, VerticalInterpPdf};
 pub use fft_conv::{
     fft_radix2, ifft_radix2, normalize_fft_bins, BufferStrategy, Complex, FftConvPdf,
     DEFAULT_BUFFER_FRACTION, DEFAULT_FFT_BINS, MAX_BUFFER_FRACTION, MAX_FFT_BINS, MIN_FFT_BINS,
@@ -52,6 +52,7 @@ use crate::morph::{
 };
 
 use analytic::domain_1d;
+use binned::{check_increasing, normalized_bins};
 use params::{match_analytic_leaf, ParamFields, PdfInput};
 use special::smooth_step_and_theta_deriv;
 
@@ -70,6 +71,58 @@ pub(crate) fn sorted_unique(mut indices: Vec<usize>) -> Vec<usize> {
     indices.sort_unstable();
     indices.dedup();
     indices
+}
+
+/// `dst += factor * src`, elementwise.
+#[inline]
+pub(crate) fn add_scaled(dst: &mut [f64], factor: f64, src: &[f64]) {
+    for (dst, &src) in dst.iter_mut().zip(src) {
+        *dst += factor * src;
+    }
+}
+
+/// A gradient over many parameters that depends on few of them, so that quadrature only has to
+/// carry those.
+pub(crate) struct ActiveGrad {
+    /// Sorted indices of the parameters that matter.
+    active: Vec<usize>,
+    /// Gradient in all parameters; only the `active` entries are ever non-zero.
+    full: Vec<f64>,
+}
+
+impl ActiveGrad {
+    /// For the parameters `indices` that are below `n_params` (0: no gradient is wanted).
+    pub(crate) fn new(mut indices: Vec<usize>, n_params: usize) -> Self {
+        indices.retain(|&idx| idx < n_params);
+        Self {
+            active: sorted_unique(indices),
+            full: vec![0.0_f64; n_params],
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Run `eval` on a zeroed gradient in all parameters and write its active entries to `out`.
+    #[inline]
+    pub(crate) fn gather(&mut self, out: &mut [f64], eval: impl FnOnce(&mut [f64]) -> f64) -> f64 {
+        for &idx in &self.active {
+            self.full[idx] = 0.0;
+        }
+        let value = eval(&mut self.full);
+        for (slot, &idx) in out.iter_mut().zip(&self.active) {
+            *slot = self.full[idx];
+        }
+        value
+    }
+
+    /// Accumulate the active entries `gathered` into a gradient in all parameters.
+    pub(crate) fn scatter(&self, gathered: &[f64], grad_out: &mut [f64]) {
+        for (&idx, &d) in self.active.iter().zip(gathered) {
+            grad_out[idx] += d;
+        }
+    }
 }
 
 /// `z` if it can normalize a density, otherwise an error of `error` followed by the value.
@@ -1097,30 +1150,30 @@ impl ParamRef {
             }
             Self::Expr(expr, indices) => {
                 for_each_expr_partial(
-                expr,
-                indices.len(),
-                |k| value_or_nan(params, indices[k]),
-                scratch,
-                |k, partial, _| {
-                    if let Some(slot) = grad_out.get_mut(indices[k]) {
-                        *slot += adjoint * partial;
-                    }
-                },
+                    expr,
+                    indices.len(),
+                    |k| value_or_nan(params, indices[k]),
+                    scratch,
+                    |k, partial, _| {
+                        if let Some(slot) = grad_out.get_mut(indices[k]) {
+                            *slot += adjoint * partial;
+                        }
+                    },
                 );
             }
             Self::MixedExpr(expr, bindings) => {
                 for_each_expr_partial(
-                expr,
-                bindings.len(),
-                |k| bindings[k].value(x, params),
-                scratch,
-                |k, partial, _| {
-                    if let VarBinding::Param(idx) = bindings[k] {
-                        if let Some(slot) = grad_out.get_mut(idx) {
-                            *slot += adjoint * partial;
+                    expr,
+                    bindings.len(),
+                    |k| bindings[k].value(x, params),
+                    scratch,
+                    |k, partial, _| {
+                        if let VarBinding::Param(idx) = bindings[k] {
+                            if let Some(slot) = grad_out.get_mut(idx) {
+                                *slot += adjoint * partial;
+                            }
                         }
-                    }
-                },
+                    },
                 );
             }
             Self::Spline1D(curve, arg) => {
@@ -1132,17 +1185,17 @@ impl ParamRef {
             }
             Self::CompositeExpr(expr, children) => {
                 for_each_expr_partial(
-                expr,
-                children.len(),
-                |k| children[k].eval_at(x, params),
-                scratch,
-                |k, partial, scratch| {
-                    if partial.is_finite() {
-                        let adjoint = adjoint * partial;
-                        children[k]
-                            .accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
-                    }
-                },
+                    expr,
+                    children.len(),
+                    |k| children[k].eval_at(x, params),
+                    scratch,
+                    |k, partial, scratch| {
+                        if partial.is_finite() {
+                            let adjoint = adjoint * partial;
+                            children[k]
+                                .accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
+                        }
+                    },
                 );
             }
             Self::VerticalMorph(vm) => {
@@ -1517,31 +1570,9 @@ impl Pdf {
             ),
             Self::Add(p) => {
                 // Conditional mixture: normalize each component over `cond_obs` holding other x fixed.
-                let (weights, total_yield) = p.component_weights(x, params)?;
-                let n = p.pdfs.len();
-                let want_grad = !grad_out.is_empty();
-                let mut comp_p = vec![0.0_f64; n];
-                let mut total = 0.0_f64;
-                let mut scratch = zeros_if(want_grad, grad_out.len());
-                for k in 0..n {
-                    scratch.fill(0.0);
-                    let pk = p.pdfs[k].eval_norm_conditional_and_grad(
-                        x,
-                        cond_obs,
-                        domain,
-                        params,
-                        &mut scratch,
-                    )?;
-                    comp_p[k] = pk;
-                    total += weights[k] * pk;
-                    for (dst, &src) in grad_out.iter_mut().zip(&scratch) {
-                        *dst += weights[k] * src;
-                    }
-                }
-                if want_grad {
-                    p.accum_coeff_grads(x, params, &comp_p, total, total_yield, grad_out);
-                }
-                Ok(total)
+                p.mix_normalized(x, params, grad_out, |pdf, g| {
+                    pdf.eval_norm_conditional_and_grad(x, cond_obs, domain, params, g)
+                })
             }
             Self::FastVerticalInterpHist2D(p) => {
                 if p.conditional || (cond_obs.len() == 1 && cond_obs[0] == p.obs_y) {
@@ -1643,94 +1674,35 @@ impl Pdf {
         if edges.len() < 2 {
             return Err("bin_integrals_and_grad requires at least 2 edges".into());
         }
-        for w in edges.windows(2) {
-            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-                return Err(format!(
-                    "bin edges must be finite and strictly increasing, got {}..{}",
-                    w[0], w[1]
-                ));
-            }
-        }
+        check_increasing("bin edges", edges)?;
 
-        if let Self::Generic(g) = self {
-            return Ok(g.bin_integrals_opt_grad(edges, params, want_grad)?);
-        }
-        if let Self::Add(add) = self {
-            return add.bin_integrals_and_grad(edges, params);
-        }
-        if let Self::ParametricHist(ph) = self {
-            return ph.bin_integrals_and_grad(edges, params);
-        }
-        if let Self::FftConv(fc) = self {
-            return fc.bin_integrals_and_grad(edges, params);
-        }
-        if let Self::SumTwoExp(s2e) = self {
-            return s2e.bin_integrals_and_grad(edges, params);
+        match self {
+            Self::Generic(p) => return Ok(p.bin_integrals_opt_grad(edges, params, want_grad)?),
+            Self::Add(p) => return p.bin_integrals_and_grad(edges, params),
+            Self::ParametricHist(p) => return p.bin_integrals_and_grad(edges, params),
+            Self::FftConv(p) => return p.bin_integrals_and_grad(edges, params),
+            Self::SumTwoExp(p) => return p.bin_integrals_and_grad(edges, params),
+            _ => {}
         }
 
         let obs = self.observables();
-        if obs.len() != 1 {
+        let [oi] = *obs else {
             return Err(format!(
                 "bin_integrals_and_grad requires a 1D PDF, got {} observables",
                 obs.len()
             ));
-        }
-        let oi = obs[0];
-        let n_bins = edges.len() - 1;
-        let n_params = params.len();
-
-        let mut raw_i = Vec::with_capacity(n_bins);
-        let mut raw_g = if want_grad {
-            Vec::with_capacity(n_bins)
-        } else {
-            Vec::new()
         };
-        let mut total_i = 0.0_f64;
-        let mut total_g = zeros_if(want_grad, n_params);
         let mut dom = vec![(0.0, 1.0); oi + 1];
-
-        for b in 0..n_bins {
-            dom[oi] = (edges[b], edges[b + 1]);
-            if want_grad {
-                let mut gb = vec![0.0_f64; n_params];
-                let ib = self.integral_and_grad(&dom, params, &mut gb)?;
-                total_i += ib;
-                for j in 0..n_params {
-                    total_g[j] += gb[j];
-                }
-                raw_i.push(ib);
-                raw_g.push(gb);
-            } else {
-                let ib = self.integral_and_grad(&dom, params, &mut [])?;
-                total_i += ib;
-                raw_i.push(ib);
-            }
-        }
-
-        if !total_i.is_finite() || total_i <= 0.0 {
-            return Err(format!(
-                "bin_integrals_and_grad total integral must be > 0, got {total_i}"
-            ));
-        }
-        let inv_tot = 1.0 / total_i;
-        let mut probs = Vec::with_capacity(n_bins);
-        let mut grads = if want_grad {
-            Vec::with_capacity(n_bins)
-        } else {
-            Vec::new()
-        };
-        for b in 0..n_bins {
-            let pb = raw_i[b] * inv_tot;
-            probs.push(pb);
-            if want_grad {
-                let mut dpb = vec![0.0_f64; n_params];
-                for j in 0..n_params {
-                    dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
-                }
-                grads.push(dpb);
-            }
-        }
-        Ok((probs, grads))
+        normalized_bins(
+            edges.len() - 1,
+            params.len(),
+            want_grad,
+            "bin_integrals_and_grad total integral must be > 0, got",
+            |b, grad| {
+                dom[oi] = (edges[b], edges[b + 1]);
+                self.integral_and_grad(&dom, params, grad)
+            },
+        )
     }
 
     /// Compute the exact normalized acceptance fraction

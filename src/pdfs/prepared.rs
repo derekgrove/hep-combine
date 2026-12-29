@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::analytic::domain_1d;
+use super::binned::find_bin;
 use super::combinators::ProdFactorGroup;
 use super::fft_conv::CachedFftEntry;
 use super::params::{match_analytic_leaf, ParamFields};
@@ -1239,46 +1240,6 @@ impl<'a> PreparedPdf<'a> {
                 accum_leaf(norm, p, leaf_grad, grad_out);
                 Ok(p)
             }
-            PreparedKind::Generic {
-                generic,
-                norm: None,
-            } => self.eval_over_integral(
-                (&self.active, &[]),
-                NORM_ERROR,
-                x,
-                want_grad.then_some(scale),
-                scratch,
-                grad_out,
-                |formula, gx| Ok(generic.eval_unnorm(x, self.params, formula, gx)),
-                |gz| {
-                    generic
-                        .pdf
-                        .integral_and_grad_at(x, self.domain, self.params, gz)
-                },
-            ),
-            PreparedKind::DynamicLeaf { rewritten, slots } => {
-                let n_params = self.params.len();
-                let mut params = std::mem::take(&mut scratch.dyn_params);
-                params.resize(n_params + slots.len(), 0.0);
-                for &idx in &self.active {
-                    params[idx] = self.params[idx];
-                }
-                for (dst, slot) in params[n_params..].iter_mut().zip(slots) {
-                    *dst = slot.value(x, self.params);
-                }
-                let result = self.eval_over_integral(
-                    (&self.active, slots),
-                    NORM_ERROR,
-                    x,
-                    want_grad.then_some(scale),
-                    scratch,
-                    grad_out,
-                    |_, gx| Ok(rewritten.eval_unnorm_and_grad(x, &params, gx)),
-                    |gz| rewritten.integral_and_grad_at(x, self.domain, &params, gz),
-                );
-                scratch.dyn_params = params;
-                result
-            }
             PreparedKind::Add(mixture) => {
                 Self::eval_mixture(mixture, x, scale, want_grad, scratch, grad_out)
             }
@@ -1291,13 +1252,9 @@ impl<'a> PreparedPdf<'a> {
                 bin_densities,
                 bin_grads,
             } => {
-                let nb = bin_densities.len();
-                let xv = value_or_nan(x, *obs_idx);
-                if !xv.is_finite() || xv < bin_edges[0] || xv > bin_edges[nb] {
+                let Some(b) = find_bin(bin_edges, value_or_nan(x, *obs_idx)) else {
                     return Ok(0.0);
-                }
-                let pos = bin_edges.partition_point(|&e| e <= xv);
-                let b = pos.saturating_sub(1).min(nb - 1);
+                };
                 if want_grad {
                     let n_act = self.active.len();
                     let row = &bin_grads[b * n_act..(b + 1) * n_act];
@@ -1399,11 +1356,71 @@ impl<'a> PreparedPdf<'a> {
                 }
                 Ok(p)
             }
+            PreparedKind::Generic { norm: None, .. }
+            | PreparedKind::DynamicLeaf { .. }
+            | PreparedKind::Dynamic(_) => {
+                self.eval_with_event_norm(x, scale, want_grad, scratch, grad_out)
+            }
+        }
+    }
+
+    /// [`Self::eval_scaled_and_accum_grad`] of the kinds normalized anew for every event.
+    #[inline(never)]
+    fn eval_with_event_norm(
+        &self,
+        x: &[f64],
+        scale: f64,
+        want_grad: bool,
+        scratch: &mut PreparedScratch,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match &self.kind {
+            PreparedKind::Generic {
+                generic,
+                norm: None,
+            } => self.eval_over_integral(
+                (&self.active, &[]),
+                NORM_ERROR,
+                x,
+                want_grad.then_some(scale),
+                scratch,
+                grad_out,
+                |formula, gx| Ok(generic.eval_unnorm(x, self.params, formula, gx)),
+                |gz| {
+                    generic
+                        .pdf
+                        .integral_and_grad_at(x, self.domain, self.params, gz)
+                },
+            ),
+            PreparedKind::DynamicLeaf { rewritten, slots } => {
+                let n_params = self.params.len();
+                let mut params = std::mem::take(&mut scratch.dyn_params);
+                params.resize(n_params + slots.len(), 0.0);
+                for &idx in &self.active {
+                    params[idx] = self.params[idx];
+                }
+                for (dst, slot) in params[n_params..].iter_mut().zip(slots) {
+                    *dst = slot.value(x, self.params);
+                }
+                let result = self.eval_over_integral(
+                    (&self.active, slots),
+                    NORM_ERROR,
+                    x,
+                    want_grad.then_some(scale),
+                    scratch,
+                    grad_out,
+                    |_, gx| Ok(rewritten.eval_unnorm_and_grad(x, &params, gx)),
+                    |gz| rewritten.integral_and_grad_at(x, self.domain, &params, gz),
+                );
+                scratch.dyn_params = params;
+                result
+            }
             PreparedKind::Dynamic(pdf) => {
                 self.eval_scaled(&self.active, scale, want_grad, scratch, grad_out, |g| {
                     pdf.eval_norm_and_grad(x, self.domain, self.params, g)
                 })
             }
+            _ => self.eval_scaled_and_accum_grad(x, scale, scratch, grad_out),
         }
     }
 

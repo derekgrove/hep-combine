@@ -9,7 +9,7 @@ use super::special::{
     adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
     graded_mesh_edges_params, QuadConfig, QuadError,
 };
-use super::{eval_expr, for_each_expr_partial, sorted_unique, value_or_nan, ParamRef};
+use super::{eval_expr, for_each_expr_partial, sorted_unique, value_or_nan, ActiveGrad, ParamRef};
 
 pub(super) fn quad_error_to_engine(err: QuadError, context: String) -> EngineError {
     match err {
@@ -179,7 +179,7 @@ impl GenericPdf {
         let bounds =
             |oi| domain_1d(domain, oi).map_err(|e| EngineError::out_of_domain("GenericPdf", e));
 
-        let (z, grad, active) = match *integrate_obs {
+        let (z, derivs, active_grad) = match *integrate_obs {
             [] => {
                 // Constant over observables -> evaluate directly at cond_x
                 let z = self.eval_unnorm_and_grad(cond_x, params, grad_out);
@@ -193,7 +193,7 @@ impl GenericPdf {
                 let (feats, bps) = self.features_and_breakpoints_at(oi, cond_x, domain, params);
                 let edges = graded_mesh_edges_params(lo, hi, 64, &feats, &bps, 0.5, 12.0, 1.4);
                 let mut density = Integrand::new(self, cond_x, n_obs, params, grad_out.len());
-                let n_active = density.active.len();
+                let n_active = density.grad.len();
                 let (z, grad) = integrate_strictly(lo, hi, n_active, &edges, 4, |xv, out| {
                     density.x[oi] = xv;
                     density.eval(out)
@@ -207,7 +207,7 @@ impl GenericPdf {
                     )
                 })?;
                 positive_integral(z, "1D ", format_args!(" on [{lo}, {hi}]"))?;
-                (z, grad, density.active)
+                (z, grad, density.grad)
             }
             [o0, o1] => {
                 let (lo0, hi0) = bounds(o0)?;
@@ -218,7 +218,7 @@ impl GenericPdf {
                 let (feats0, bps0) = self.features_and_breakpoints_at(o0, cond_x, domain, params);
                 let edges0 = graded_mesh_edges_params(lo0, hi0, 16, &feats0, &bps0, 1.0, 10.0, 1.5);
                 let mut density = Integrand::new(self, cond_x, n_obs, params, grad_out.len());
-                let n_active = density.active.len();
+                let n_active = density.grad.len();
                 let mut inner_err: Option<EngineError> = None;
                 let inner_integral = |x0: f64, outer_out: &mut [f64]| {
                     density.x[o0] = x0;
@@ -230,7 +230,7 @@ impl GenericPdf {
                         lo1,
                         hi1,
                         n_active,
-                        relative_tolerance(1e-10, 14),
+                        QuadConfig::relative(1e-10, 14),
                         &edges1,
                         |x1, inner_out| {
                             density.x[o1] = x1;
@@ -257,7 +257,7 @@ impl GenericPdf {
                     lo0,
                     hi0,
                     n_active,
-                    relative_tolerance(1e-9, 12),
+                    QuadConfig::relative(1e-9, 12),
                     &edges0,
                     inner_integral,
                 );
@@ -275,7 +275,7 @@ impl GenericPdf {
                     "2D ",
                     format_args!(" on [{lo0}, {hi0}] x [{lo1}, {hi1}]"),
                 )?;
-                (z, grad, density.active)
+                (z, grad, density.grad)
             }
             _ => {
                 return Err(EngineError::unsupported(
@@ -287,9 +287,7 @@ impl GenericPdf {
                 ))
             }
         };
-        for (&idx, &g) in active.iter().zip(&grad) {
-            grad_out[idx] += g;
-        }
+        active_grad.scatter(&derivs, grad_out);
         Ok(z)
     }
 
@@ -353,7 +351,7 @@ impl GenericPdf {
         // integrated derivative into parameter derivatives.
         let mut chain: Vec<Vec<(usize, f64)>> = Vec::new();
         let bins = if any_param_uses_obs {
-            chain.extend((0..density.active.len()).map(|slot| vec![(slot, 1.0)]));
+            chain.extend((0..density.grad.len()).map(|slot| vec![(slot, 1.0)]));
             integrate_bins(edges, &mesh, chain.len(), |xv, out| {
                 density.x[oi] = xv;
                 density.eval(out)
@@ -369,7 +367,7 @@ impl GenericPdf {
                     obs_slots.push(k);
                     continue;
                 };
-                if density.active.is_empty() {
+                if density.grad.len() == 0 {
                     args[k] = p.eval_at(&[], params);
                     continue;
                 }
@@ -378,7 +376,9 @@ impl GenericPdf {
                 let factors: Vec<(usize, f64)> = sparse
                     .into_iter()
                     .filter(|&(_, dp)| dp != 0.0 && dp.is_finite())
-                    .filter_map(|(idx, dp)| Some((density.active.binary_search(&idx).ok()?, dp)))
+                    .filter_map(|(idx, dp)| {
+                        Some((density.grad.active.binary_search(&idx).ok()?, dp))
+                    })
                     .collect();
                 if !factors.is_empty() {
                     grad_slots.push(k);
@@ -403,19 +403,17 @@ impl GenericPdf {
             })?
         };
 
-        let active = &density.active;
-        let n_active = active.len();
+        let n_active = density.grad.len();
         let mut total = 0.0_f64;
         let mut total_grad = vec![0.0_f64; n_active];
-        let mut bin_grads = vec![0.0_f64; bins.len() * n_active];
-        for (b, (integral, derivs)) in bins.iter().enumerate() {
+        let mut bin_grads = vec![vec![0.0_f64; n_active]; bins.len()];
+        for ((integral, derivs), bin_grad) in bins.iter().zip(&mut bin_grads) {
             total += integral;
-            let row = &mut bin_grads[b * n_active..(b + 1) * n_active];
             for (&deriv, factors) in derivs.iter().zip(&chain) {
                 if deriv != 0.0 {
                     for &(slot, factor) in factors {
                         let contrib = deriv * factor;
-                        row[slot] += contrib;
+                        bin_grad[slot] += contrib;
                         total_grad[slot] += contrib;
                     }
                 }
@@ -429,33 +427,30 @@ impl GenericPdf {
         }
 
         let inv_tot = 1.0 / total;
-        let probs: Vec<f64> = bins
-            .iter()
-            .map(|(integral, _)| integral * inv_tot)
-            .collect();
+        let probs: Vec<f64> = bins.iter().map(|(z, _)| z * inv_tot).collect();
         let mut grads = Vec::new();
         if want_grad {
-            grads = vec![vec![0.0_f64; n_params]; bins.len()];
-            for (b, (grad, &prob)) in grads.iter_mut().zip(&probs).enumerate() {
-                let row = &bin_grads[b * n_active..(b + 1) * n_active];
-                for (slot, &idx) in active.iter().enumerate() {
-                    grad[idx] = (row[slot] - prob * total_grad[slot]) * inv_tot;
+            for (bin_grad, prob) in bin_grads.iter_mut().zip(&probs) {
+                for (d, d_total) in bin_grad.iter_mut().zip(&total_grad) {
+                    *d = (*d - prob * d_total) * inv_tot;
                 }
+                let mut grad = vec![0.0_f64; n_params];
+                density.grad.scatter(bin_grad, &mut grad);
+                grads.push(grad);
             }
         }
         Ok((probs, grads))
     }
 
-    /// Sorted parameter indices below `n_params` the PDF depends on.
-    fn active_params_below(&self, n_params: usize) -> Vec<usize> {
+    /// Indices of the parameters the PDF depends on, in no particular order.
+    fn param_indices(&self) -> Vec<usize> {
         let mut out = Vec::new();
         for b in &self.bindings {
             if let GenericArg::Param(p) = b {
                 p.collect_params(&mut out);
             }
         }
-        out.retain(|&idx| idx < n_params);
-        sorted_unique(out)
+        out
     }
 
     /// Sorted observable indices the PDF depends on.
@@ -480,10 +475,7 @@ struct Integrand<'a> {
     pdf: &'a GenericPdf,
     params: &'a [f64],
     x: Vec<f64>,
-    /// Sorted indices of the parameters to differentiate in; empty for values only.
-    active: Vec<usize>,
-    /// Gradient in all parameters; only the `active` entries are ever non-zero.
-    full_grad: Vec<f64>,
+    grad: ActiveGrad,
     tape: ExprScratch,
 }
 
@@ -498,40 +490,21 @@ impl<'a> Integrand<'a> {
     ) -> Self {
         let mut x = vec![0.0_f64; n_obs];
         x[..cond_x.len()].copy_from_slice(cond_x);
-        let active = pdf.active_params_below(n_grad);
-        let full_grad = vec![0.0_f64; if active.is_empty() { 0 } else { n_grad }];
         Self {
             pdf,
             params,
             x,
-            active,
-            full_grad,
+            grad: ActiveGrad::new(pdf.param_indices(), n_grad),
             tape: ExprScratch::new(),
         }
     }
 
-    /// Density at `self.x`; writes the derivatives in the `active` parameters to `out`.
+    /// Density at `self.x`; writes its derivatives in the active parameters to `out`.
     fn eval(&mut self, out: &mut [f64]) -> f64 {
-        for &idx in &self.active {
-            self.full_grad[idx] = 0.0;
-        }
-        let (params, tape) = (self.params, &mut self.tape);
-        let value = self
-            .pdf
-            .eval_with_tape(&self.x, params, &mut self.full_grad, tape);
-        for (slot, &idx) in out.iter_mut().zip(&self.active) {
-            *slot = self.full_grad[idx];
-        }
-        value
-    }
-}
-
-/// Purely relative tolerance: strictly invariant under rescaling the integrand.
-fn relative_tolerance(rtol: f64, max_depth: usize) -> QuadConfig {
-    QuadConfig {
-        rtol,
-        atol: 0.0,
-        max_depth,
+        let Self { pdf, params, x, .. } = self;
+        let tape = &mut self.tape;
+        self.grad
+            .gather(out, |grad| pdf.eval_with_tape(x, params, grad, tape))
     }
 }
 
@@ -561,7 +534,7 @@ fn integrate_strictly(
             lo,
             hi,
             n_extra,
-            relative_tolerance(rtol, max_depth),
+            QuadConfig::relative(rtol, max_depth),
             breakpoints,
             min_panels,
             &mut f,

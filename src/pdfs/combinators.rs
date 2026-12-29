@@ -1,498 +1,23 @@
-//! Composite and non-analytic PDF combinators matching RooFit / CMS Combine:
+//! PDFs built from other PDFs, matching RooFit / CMS Combine:
 //! - [`AddPdf`] (`RooAddPdf`: non-recursive fractions, recursive fractions, and extended yield sums)
 //! - [`ProdPdf`] (`RooProdPdf`: 2D/3D factorized products, conditional $p(x|y)q(y)$ products, and same-observable products)
-//! - [`HistPdf`] (`RooHistPdf`: piecewise-constant and linear-interpolated binned templates)
-//! - [`ParametricShapeBinPdf`] (`RooParametricShapeBinPdf`: exact per-bin integration on variable bin edges)
+//! - [`VerticalInterpPdf`] (Combine's vertical morphing between arbitrary PDFs)
 
 use crate::error::EngineError;
 use crate::fit::Rng;
 
 use super::analytic::domain_1d;
+use super::binned::WeightedSegments;
 use super::generic::{dedup_features, quad_error_to_engine};
 use super::special::{
-    adaptive_integrate_vec_typed, gauss_legendre_32, graded_mesh_edges_params,
-    smooth_step_and_theta_deriv, QuadConfig,
+    adaptive_integrate_vec_typed, graded_mesh_edges_params, smooth_step_and_theta_deriv, QuadConfig,
 };
-use super::{sorted_unique, zeros_if, ParamRef, Pdf};
+use super::{
+    add_scaled, normalized_value_and_grad, sorted_unique, with_small_buf, ActiveGrad, ParamRef, Pdf,
+};
 
 // ============================================================================
-// 1. HistPdf (RooHistPdf)
-// ============================================================================
-
-/// Interpolation mode for [`HistPdf`] (`RooHistPdf`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HistInterpolation {
-    /// Order 0: piecewise-constant density $d_i = \text{content}_i / (e_{i+1} - e_i)$ within each bin.
-    PiecewiseConstant,
-    /// Order 1: continuous piecewise-linear interpolation between bin centers $(c_i, d_i)$,
-    /// flat in $[e_0, c_0]$ and $[c_{B-1}, e_B]$.
-    Linear,
-    /// Order $k \ge 2$: RooFit `RooDataHist::interpolateDim` local Lagrange/Neville polynomial
-    /// interpolation over neighboring bin centers with mirrored boundary ghost bins (`WS-11`).
-    Polynomial(usize),
-}
-
-/// 1D histogram template PDF (`RooHistPdf`) with arbitrary variable bin edges and exact integration.
-///
-/// Supports 1D histograms with interpolation order 0 (piecewise-constant), 1 (piecewise-linear),
-/// and higher-order polynomial interpolation `intOrder >= 2` (`WS-11`).
-#[derive(Debug, Clone, PartialEq)]
-pub struct HistPdf {
-    pub obs_idx: usize,
-    /// Strictly increasing bin edges (length $B + 1$).
-    pub bin_edges: Vec<f64>,
-    /// Non-negative bin contents (length $B$, matching `TH1` / `RooDataHist` counts per bin).
-    pub bin_contents: Vec<f64>,
-    pub interpolation: HistInterpolation,
-}
-
-impl HistPdf {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.bin_edges.len() < 2 {
-            return Err("HistPdf requires at least 2 bin edges".into());
-        }
-        if self.bin_contents.len() + 1 != self.bin_edges.len() {
-            return Err(format!(
-                "HistPdf bin_contents length ({}) must equal bin_edges.len() - 1 ({})",
-                self.bin_contents.len(),
-                self.bin_edges.len() - 1
-            ));
-        }
-        for w in self.bin_edges.windows(2) {
-            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-                return Err(format!(
-                    "HistPdf bin_edges must be finite and strictly increasing, got {}..{}",
-                    w[0], w[1]
-                ));
-            }
-        }
-        for (i, &c) in self.bin_contents.iter().enumerate() {
-            if !c.is_finite() || c < 0.0 {
-                return Err(format!(
-                    "HistPdf bin {i} content must be finite >= 0, got {c}"
-                ));
-            }
-        }
-        if let HistInterpolation::Polynomial(ord) = self.interpolation {
-            if ord == 0 || ord > 16 {
-                return Err(format!(
-                    "HistPdf polynomial interpolation order must be in 1..=16, got {ord}"
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn bin_density(&self, i: usize) -> f64 {
-        let w = self.bin_edges[i + 1] - self.bin_edges[i];
-        self.bin_contents[i] / w
-    }
-
-    #[inline]
-    fn bin_center(&self, i: usize) -> f64 {
-        0.5 * (self.bin_edges[i] + self.bin_edges[i + 1])
-    }
-
-    /// Lookup stencil knot `(x_k, d_k)` for bin index `idx`, with RooFit-matching ghost bins
-    /// for `idx < 0` and `idx >= nb`.
-    #[inline]
-    fn stencil_point(&self, idx: isize) -> (f64, f64) {
-        let nb = self.bin_contents.len();
-        if idx < 0 {
-            let w0 = self.bin_edges[1] - self.bin_edges[0];
-            (
-                self.bin_edges[0] + (idx as f64 + 0.5) * w0,
-                self.bin_density(0),
-            )
-        } else if idx >= nb as isize {
-            let w_last = self.bin_edges[nb] - self.bin_edges[nb - 1];
-            (
-                self.bin_edges[nb] + ((idx - nb as isize) as f64 + 0.5) * w_last,
-                self.bin_density(nb - 1),
-            )
-        } else {
-            let u = idx as usize;
-            (self.bin_center(u), self.bin_density(u))
-        }
-    }
-
-    /// Evaluate RooFit `RooDataHist::interpolateDim` degree-`order` Neville polynomial at scalar `xv`.
-    fn eval_polynomial_scalar(&self, xv: f64, order: usize) -> f64 {
-        let nb = self.bin_contents.len();
-        if nb == 1 {
-            return self.bin_density(0);
-        }
-        // Largest bin-center index `j` with `bin_center(j) <= xv` (or `-1` if `xv < bin_center(0)`).
-        let j: isize = if xv < self.bin_center(0) {
-            -1
-        } else if xv >= self.bin_center(nb - 1) {
-            (nb - 1) as isize
-        } else {
-            let mut lo = 0usize;
-            let mut hi = nb - 1;
-            while lo + 1 < hi {
-                let mid = (lo + hi) / 2;
-                if self.bin_center(mid) <= xv {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            lo as isize
-        };
-        let eff_order = order.min(16);
-        let half_l = (eff_order / 2) as isize;
-        let half_r = eff_order.div_ceil(2) as isize;
-        let (idx_lo, idx_hi) = if eff_order.is_multiple_of(2) {
-            let center = j.clamp(0, nb as isize - 1);
-            (
-                (center - half_l).max(-1),
-                (center + half_r).min(nb as isize),
-            )
-        } else {
-            ((j - half_l).max(-1), (j + half_r).min(nb as isize))
-        };
-        let m = (idx_hi - idx_lo + 1).max(1) as usize;
-        let mut xs = [0.0_f64; 17];
-        let mut p = [0.0_f64; 17];
-        let n_pts = m.min(xs.len());
-        for k in 0..n_pts {
-            let (xk, yk) = self.stencil_point(idx_lo + k as isize);
-            xs[k] = xk;
-            p[k] = yk;
-        }
-        // Neville's table for exact degree-(n_pts - 1) polynomial evaluation.
-        for level in 1..n_pts {
-            for i in (level..n_pts).rev() {
-                let denom = xs[i] - xs[i - level];
-                if denom.abs() > 0.0 {
-                    p[i] = ((xv - xs[i - level]) * p[i] - (xv - xs[i]) * p[i - 1]) / denom;
-                }
-            }
-        }
-        let val = p[n_pts - 1];
-        if val.is_finite() {
-            val.max(0.0)
-        } else {
-            0.0
-        }
-    }
-
-    /// Evaluate unnormalized histogram density at scalar observable coordinate `xv`.
-    pub fn eval_unnorm_scalar(&self, xv: f64) -> f64 {
-        let nb = self.bin_contents.len();
-        if nb == 0 || self.bin_edges.len() != nb + 1 {
-            return 0.0;
-        }
-        let x_lo = self.bin_edges[0];
-        let x_hi = self.bin_edges[nb];
-        if !xv.is_finite() || xv < x_lo || xv > x_hi {
-            return 0.0;
-        }
-
-        match self.interpolation {
-            HistInterpolation::PiecewiseConstant => {
-                // Find i such that bin_edges[i] <= xv < bin_edges[i+1] (include right endpoint in last bin).
-                let idx = self.bin_edges.partition_point(|&e| e <= xv);
-                let i = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-                self.bin_density(i)
-            }
-            HistInterpolation::Linear => {
-                if nb == 1 {
-                    return self.bin_density(0);
-                }
-                let c0 = self.bin_center(0);
-                if xv <= c0 {
-                    return self.bin_density(0);
-                }
-                let c_last = self.bin_center(nb - 1);
-                if xv >= c_last {
-                    return self.bin_density(nb - 1);
-                }
-                // Binary search bin centers: find largest i with center(i) <= xv
-                let mut lo = 0usize;
-                let mut hi = nb - 1;
-                while lo + 1 < hi {
-                    let mid = (lo + hi) / 2;
-                    if self.bin_center(mid) <= xv {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let ci = self.bin_center(lo);
-                let cj = self.bin_center(lo + 1);
-                let di = self.bin_density(lo);
-                let dj = self.bin_density(lo + 1);
-                let t = (xv - ci) / (cj - ci);
-                di + t * (dj - di)
-            }
-            HistInterpolation::Polynomial(order) => self.eval_polynomial_scalar(xv, order),
-        }
-    }
-
-    /// Evaluate unnormalized histogram density at `x`.
-    pub fn eval_unnorm(&self, x: &[f64]) -> f64 {
-        let xv = x.get(self.obs_idx).copied().unwrap_or(f64::NAN);
-        self.eval_unnorm_scalar(xv)
-    }
-
-    /// Build piecewise-linear segments `(a, b, da, db)` for exact integration & sampling of Linear mode.
-    fn linear_segments(&self) -> Vec<(f64, f64, f64, f64)> {
-        let nb = self.bin_contents.len();
-        let mut segs = Vec::with_capacity(nb + 1);
-        if nb == 0 {
-            return segs;
-        }
-        let c0 = self.bin_center(0);
-        let d0 = self.bin_density(0);
-        segs.push((self.bin_edges[0], c0, d0, d0));
-        for i in 0..(nb - 1) {
-            segs.push((
-                self.bin_center(i),
-                self.bin_center(i + 1),
-                self.bin_density(i),
-                self.bin_density(i + 1),
-            ));
-        }
-        let c_last = self.bin_center(nb - 1);
-        let d_last = self.bin_density(nb - 1);
-        segs.push((c_last, self.bin_edges[nb], d_last, d_last));
-        segs
-    }
-
-    /// Sorted knot intervals `(a, b)` on which `Polynomial(order)` uses a single fixed stencil.
-    fn polynomial_segments(&self) -> Vec<(f64, f64)> {
-        let nb = self.bin_contents.len();
-        let mut segs = Vec::with_capacity(nb + 1);
-        if nb == 0 {
-            return segs;
-        }
-        segs.push((self.bin_edges[0], self.bin_center(0)));
-        for i in 0..(nb - 1) {
-            segs.push((self.bin_center(i), self.bin_center(i + 1)));
-        }
-        segs.push((self.bin_center(nb - 1), self.bin_edges[nb]));
-        segs
-    }
-
-    /// Exact integral over `domain[self.obs_idx]`.
-    pub fn integral(&self, domain: &[(f64, f64)]) -> Result<f64, String> {
-        self.validate()?;
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let nb = self.bin_contents.len();
-        match self.interpolation {
-            HistInterpolation::PiecewiseConstant => {
-                let mut sum = 0.0_f64;
-                for i in 0..nb {
-                    let a = lo.max(self.bin_edges[i]);
-                    let b = hi.min(self.bin_edges[i + 1]);
-                    if b > a {
-                        let w = self.bin_edges[i + 1] - self.bin_edges[i];
-                        if a == self.bin_edges[i] && b == self.bin_edges[i + 1] {
-                            sum += self.bin_contents[i];
-                        } else {
-                            sum += self.bin_contents[i] * ((b - a) / w);
-                        }
-                    }
-                }
-                Ok(sum)
-            }
-            HistInterpolation::Linear => {
-                let mut sum = 0.0_f64;
-                for (sa, sb, da, db) in self.linear_segments() {
-                    let a = lo.max(sa);
-                    let b = hi.min(sb);
-                    if b > a {
-                        let span = sb - sa;
-                        let fa = da + ((a - sa) / span) * (db - da);
-                        let fb = da + ((b - sa) / span) * (db - da);
-                        sum += 0.5 * (fa + fb) * (b - a);
-                    }
-                }
-                Ok(sum)
-            }
-            HistInterpolation::Polynomial(order) => {
-                let mut sum = 0.0_f64;
-                for (sa, sb) in self.polynomial_segments() {
-                    let a = lo.max(sa);
-                    let b = hi.min(sb);
-                    if b > a {
-                        // 32-pt Gauss-Legendre is exact to machine precision for any polynomial
-                        // up to degree 63 on a fixed-stencil segment.
-                        sum += gauss_legendre_32(a, b, |xv| self.eval_polynomial_scalar(xv, order));
-                    }
-                }
-                Ok(sum)
-            }
-        }
-    }
-
-    /// Exact inverse-CDF (or piecewise majorant rejection for `Polynomial`) sampling on `[lo, hi]`.
-    pub fn sample_1d(&self, lo: f64, hi: f64, n: usize, rng: &mut Rng) -> Result<Vec<f64>, String> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(n);
-        match self.interpolation {
-            HistInterpolation::PiecewiseConstant => {
-                let mut segs: Vec<(f64, f64, f64)> = Vec::new(); // (a, b, cum_mass)
-                let mut total = 0.0_f64;
-                for i in 0..self.bin_contents.len() {
-                    let a = lo.max(self.bin_edges[i]);
-                    let b = hi.min(self.bin_edges[i + 1]);
-                    if b > a {
-                        let mass = self.bin_density(i) * (b - a);
-                        if mass > 0.0 {
-                            total += mass;
-                            segs.push((a, b, total));
-                        }
-                    }
-                }
-                if total <= 0.0 {
-                    return Err("HistPdf has zero probability mass on sampling domain".into());
-                }
-                for _ in 0..n {
-                    let target = rng.uniform() * total;
-                    let idx = segs
-                        .partition_point(|&(_, _, c)| c < target)
-                        .min(segs.len() - 1);
-                    let (a, b, _) = segs[idx];
-                    out.push(a + rng.uniform() * (b - a));
-                }
-            }
-            HistInterpolation::Linear => {
-                let mut segs: Vec<(f64, f64, f64, f64, f64)> = Vec::new(); // (a, b, fa, fb, cum)
-                let mut total = 0.0_f64;
-                for (sa, sb, da, db) in self.linear_segments() {
-                    let a = lo.max(sa);
-                    let b = hi.min(sb);
-                    if b > a {
-                        let span = sb - sa;
-                        let fa = (da + ((a - sa) / span) * (db - da)).max(0.0);
-                        let fb = (da + ((b - sa) / span) * (db - da)).max(0.0);
-                        let mass = 0.5 * (fa + fb) * (b - a);
-                        if mass > 0.0 {
-                            total += mass;
-                            segs.push((a, b, fa, fb, total));
-                        }
-                    }
-                }
-                if total <= 0.0 {
-                    return Err("HistPdf has zero probability mass on sampling domain".into());
-                }
-                for _ in 0..n {
-                    let target = rng.uniform() * total;
-                    let idx = segs
-                        .partition_point(|&(_, _, _, _, c)| c < target)
-                        .min(segs.len() - 1);
-                    let (a, b, fa, fb, _) = segs[idx];
-                    // Rationalized quadratic inverse CDF on linear segment (fa, fb)
-                    let u = rng.uniform();
-                    let disc = (fa * fa * (1.0 - u) + fb * fb * u).max(0.0).sqrt();
-                    let denom = fa + disc;
-                    let s = if denom > 0.0 {
-                        (u * (fa + fb) / denom).clamp(0.0, 1.0)
-                    } else {
-                        u
-                    };
-                    out.push(a + s * (b - a));
-                }
-            }
-            HistInterpolation::Polynomial(order) => {
-                // Piecewise-majorant rejection sampling over polynomial segments.
-                let mut segs: Vec<(f64, f64, f64, f64)> = Vec::new(); // (a, b, cap, cum_area)
-                let mut total_area = 0.0_f64;
-                for (sa, sb) in self.polynomial_segments() {
-                    let a = lo.max(sa);
-                    let b = hi.min(sb);
-                    if b > a {
-                        let mut mx = 0.0_f64;
-                        for k in 0..=16 {
-                            let xv = a + (b - a) * (k as f64 / 16.0);
-                            mx = mx.max(self.eval_polynomial_scalar(xv, order));
-                        }
-                        if mx > 0.0 {
-                            let cap = mx * 1.15;
-                            total_area += cap * (b - a);
-                            segs.push((a, b, cap, total_area));
-                        }
-                    }
-                }
-                if total_area <= 0.0 {
-                    return Err("HistPdf has zero probability mass on sampling domain".into());
-                }
-                let max_iters = n.saturating_mul(200).max(50_000);
-                let mut iters = 0usize;
-                while out.len() < n {
-                    iters += 1;
-                    if iters > max_iters {
-                        return Err(
-                            "HistPdf polynomial rejection sampler exceeded iteration limit".into(),
-                        );
-                    }
-                    let target = rng.uniform() * total_area;
-                    let idx = segs
-                        .partition_point(|&(_, _, _, c)| c < target)
-                        .min(segs.len() - 1);
-                    let (a, b, cap, _) = segs[idx];
-                    let xv = a + rng.uniform() * (b - a);
-                    let fx = self.eval_polynomial_scalar(xv, order);
-                    if rng.uniform() * cap <= fx {
-                        out.push(xv);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
-    pub(crate) fn features_at(&self, obs_idx: usize) -> Vec<(f64, f64)> {
-        if self.obs_idx != obs_idx || self.bin_contents.is_empty() {
-            return Vec::new();
-        }
-        let nb = self.bin_contents.len();
-        let mut max_d = 0.0_f64;
-        for i in 0..nb {
-            max_d = max_d.max(self.bin_density(i));
-        }
-        if max_d <= 0.0 || !max_d.is_finite() {
-            return Vec::new();
-        }
-        let range = self.bin_edges[nb] - self.bin_edges[0];
-        let mut feats = Vec::new();
-        for i in 0..nb {
-            let d = self.bin_density(i);
-            let w = self.bin_edges[i + 1] - self.bin_edges[i];
-            let is_local_peak = (i == 0 || d >= self.bin_density(i - 1))
-                && (i + 1 == nb || d >= self.bin_density(i + 1));
-            if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
-                feats.push((self.bin_center(i), w));
-            }
-        }
-        feats
-    }
-
-    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear/Polynomial).
-    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
-        if self.obs_idx != obs_idx {
-            return Vec::new();
-        }
-        let mut bps = self.bin_edges.clone();
-        if matches!(
-            self.interpolation,
-            HistInterpolation::Linear | HistInterpolation::Polynomial(_)
-        ) {
-            for i in 0..self.bin_contents.len() {
-                bps.push(self.bin_center(i));
-            }
-        }
-        bps
-    }
-}
-
-// ============================================================================
-// 2. AddPdf (RooAddPdf)
+// AddPdf (RooAddPdf)
 // ============================================================================
 
 /// Combination mode for [`AddPdf`] (`RooAddPdf`).
@@ -541,40 +66,29 @@ impl AddPdf {
                         self.coeffs.len()
                     ));
                 }
-                let mut weights = vec![0.0_f64; n];
-                if recursive {
-                    let mut rem = 1.0_f64;
-                    for (k, (w_slot, c)) in
-                        weights.iter_mut().take(n - 1).zip(&self.coeffs).enumerate()
-                    {
-                        let fk = c.eval_at(cond_x, params);
-                        if !fk.is_finite() {
-                            return Err(format!("AddPdf fraction {k} is non-finite: {fk}"));
-                        }
-                        *w_slot = rem * fk;
-                        rem *= 1.0 - fk;
+                let mut weights = Vec::with_capacity(n);
+                // What is left for the last component (`recursive`: also for each next one).
+                let mut rem = 1.0_f64;
+                let mut sum = 0.0_f64;
+                for (k, c) in self.coeffs.iter().enumerate() {
+                    let fk = c.eval_at(cond_x, params);
+                    if !fk.is_finite() {
+                        return Err(format!("AddPdf fraction {k} is non-finite: {fk}"));
                     }
-                    weights[n - 1] = rem;
-                } else {
-                    let mut sum = 0.0_f64;
-                    for (k, (w_slot, c)) in
-                        weights.iter_mut().take(n - 1).zip(&self.coeffs).enumerate()
-                    {
-                        let fk = c.eval_at(cond_x, params);
-                        if !fk.is_finite() {
-                            return Err(format!("AddPdf fraction {k} is non-finite: {fk}"));
-                        }
-                        *w_slot = fk;
-                        sum += fk;
-                    }
+                    weights.push(if recursive { rem * fk } else { fk });
+                    rem *= 1.0 - fk;
+                    sum += fk;
+                }
+                if !recursive {
                     if sum > 1.0 + 1e-5 {
                         return Err(format!(
                             "AddPdf plain fractions sum to {sum} (> 1.0 + 1e-5), making implicit last fraction negative ({})",
                             1.0 - sum
                         ));
                     }
-                    weights[n - 1] = 1.0 - sum;
+                    rem = 1.0 - sum;
                 }
+                weights.push(rem);
                 Ok((weights, None))
             }
             AddMode::Extended => {
@@ -633,34 +147,23 @@ impl AddPdf {
                 }
             }
             AddMode::Fractions { recursive: true } => {
-                if n <= 1 {
-                    return;
-                }
-                let nm1 = n - 1;
-                let mut f_stack = [0.0_f64; 16];
-                let mut p_stack = [0.0_f64; 16];
-                let mut f_heap;
-                let mut p_heap;
-                let (f_vals, pref): (&mut [f64], &mut [f64]) = if nm1 <= f_stack.len() {
-                    (&mut f_stack[..nm1], &mut p_stack[..nm1])
-                } else {
-                    f_heap = vec![0.0_f64; nm1];
-                    p_heap = vec![0.0_f64; nm1];
-                    (&mut f_heap, &mut p_heap)
-                };
-                let mut rem = 1.0_f64;
-                for (k, c) in self.coeffs.iter().enumerate() {
-                    let fk = c.eval_at(cond_x, params);
-                    f_vals[k] = fk;
-                    pref[k] = rem;
-                    rem *= 1.0 - fk;
-                }
-                let mut r_next = comp_vals[n - 1];
-                for k in (0..nm1).rev() {
-                    let df = pref[k] * (comp_vals[k] - r_next);
-                    self.coeffs[k].accum_grad_at(cond_x, params, df, grad_out);
-                    r_next = f_vals[k] * comp_vals[k] + (1.0 - f_vals[k]) * r_next;
-                }
+                // Every fraction with what the fractions before it have left over.
+                let fractions = self.coeffs.len();
+                with_small_buf(2 * fractions, |buf| {
+                    let (f_vals, remainders) = buf.split_at_mut(fractions);
+                    let mut rem = 1.0_f64;
+                    for (k, c) in self.coeffs.iter().enumerate() {
+                        f_vals[k] = c.eval_at(cond_x, params);
+                        remainders[k] = rem;
+                        rem *= 1.0 - f_vals[k];
+                    }
+                    let mut r_next = comp_vals[n - 1];
+                    for k in (0..fractions).rev() {
+                        let df = remainders[k] * (comp_vals[k] - r_next);
+                        self.coeffs[k].accum_grad_at(cond_x, params, df, grad_out);
+                        r_next = f_vals[k] * comp_vals[k] + (1.0 - f_vals[k]) * r_next;
+                    }
+                });
             }
             AddMode::Extended => {
                 if let Some(n_tot) = total_yield {
@@ -673,87 +176,77 @@ impl AddPdf {
         }
     }
 
+    /// $\sum_k w_k v_k$, where `eval(pdf_k, grad)` returns $v_k$ and accumulates its gradient into
+    /// the zeroed `grad`. The gradient of the sum at fixed weights is accumulated into `grad_out`,
+    /// and the $v_k$ are written to `comp_vals`.
+    fn weighted_sum(
+        &self,
+        weights: &[f64],
+        comp_vals: &mut [f64],
+        grad_out: &mut [f64],
+        mut eval: impl FnMut(&Pdf, &mut [f64]) -> Result<f64, String>,
+    ) -> Result<f64, String> {
+        let mut total = 0.0_f64;
+        let mut stack = [0.0_f64; 32];
+        let mut heap;
+        let comp_grad: &mut [f64] = if grad_out.len() <= stack.len() {
+            &mut stack[..grad_out.len()]
+        } else {
+            heap = vec![0.0_f64; grad_out.len()];
+            &mut heap
+        };
+        for ((pdf, &weight), comp_val) in self.pdfs.iter().zip(weights).zip(comp_vals) {
+            comp_grad.fill(0.0);
+            *comp_val = eval(pdf, comp_grad)?;
+            total += weight * *comp_val;
+            add_scaled(grad_out, weight, comp_grad);
+        }
+        Ok(total)
+    }
+
+    /// [`Self::weighted_sum`] with the weights $\tilde{w}_k$, which are the yields $\nu_k$ in
+    /// extended mode, and with their gradient.
+    fn raw_weighted_sum(
+        &self,
+        raw_weights: &[f64],
+        cond_x: &[f64],
+        params: &[f64],
+        grad_out: &mut [f64],
+        eval: impl FnMut(&Pdf, &mut [f64]) -> Result<f64, String>,
+    ) -> Result<f64, String> {
+        let mut comp_vals = vec![0.0_f64; self.pdfs.len()];
+        let total = self.weighted_sum(raw_weights, &mut comp_vals, grad_out, eval)?;
+        if self.mode == AddMode::Extended {
+            for (c, &v) in self.coeffs.iter().zip(&comp_vals) {
+                c.accum_grad_at(cond_x, params, v, grad_out);
+            }
+        } else {
+            self.accum_coeff_grads(cond_x, params, &comp_vals, total, None, grad_out);
+        }
+        Ok(total)
+    }
+
     /// Raw unnormalized combination $\sum_k \tilde{w}_k g_k(x)$ (with $\tilde{w}_k = w_k$ in fraction
     /// mode or $\tilde{w}_k = \nu_k$ in extended mode). Note that for RooFit-consistent normalized
     /// evaluation where each component is individually normalized, use [`Pdf::eval_norm_and_grad`].
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
+        let extended = self.mode == AddMode::Extended;
         let n = self.pdfs.len();
-        if n == 0 {
+        if n == 0 || self.coeffs.len() + usize::from(!extended) != n {
             return 0.0;
         }
-        let want_grad = !grad_out.is_empty();
-        let mut raw_weights = vec![0.0_f64; n];
-        match self.mode {
-            AddMode::Fractions { recursive } => {
-                if self.coeffs.len() + 1 != n {
-                    return 0.0;
-                }
-                if recursive {
-                    let mut rem = 1.0;
-                    for (w_slot, c) in raw_weights.iter_mut().take(n - 1).zip(&self.coeffs) {
-                        let fk = c.eval_at(x, params);
-                        *w_slot = rem * fk;
-                        rem *= 1.0 - fk;
-                    }
-                    raw_weights[n - 1] = rem;
-                } else {
-                    let mut s = 0.0;
-                    for (w_slot, c) in raw_weights.iter_mut().take(n - 1).zip(&self.coeffs) {
-                        let fk = c.eval_at(x, params);
-                        if !fk.is_finite() {
-                            return f64::NAN;
-                        }
-                        *w_slot = fk;
-                        s += fk;
-                    }
-                    if s > 1.0 + 1e-5 {
-                        return f64::NAN;
-                    }
-                    raw_weights[n - 1] = 1.0 - s;
-                }
+        let raw_weights = if extended {
+            self.coeffs.iter().map(|c| c.eval_at(x, params)).collect()
+        } else {
+            match self.component_weights(x, params) {
+                Ok((weights, _)) => weights,
+                Err(_) => return f64::NAN,
             }
-            AddMode::Extended => {
-                if self.coeffs.len() != n {
-                    return 0.0;
-                }
-                for (w_slot, c) in raw_weights.iter_mut().zip(&self.coeffs) {
-                    *w_slot = c.eval_at(x, params);
-                }
-            }
-        }
-
-        let mut comp_vals = vec![0.0_f64; n];
-        let mut total = 0.0_f64;
-        let mut scratch = zeros_if(want_grad, grad_out.len());
-        for k in 0..n {
-            let wk = raw_weights[k];
-            if want_grad {
-                scratch.fill(0.0);
-                let gk = self.pdfs[k].eval_unnorm_and_grad(x, params, &mut scratch);
-                comp_vals[k] = gk;
-                total += wk * gk;
-                for (g, &s) in grad_out.iter_mut().zip(&scratch) {
-                    *g += wk * s;
-                }
-            } else {
-                let gk = self.pdfs[k].eval_unnorm_and_grad(x, params, &mut []);
-                comp_vals[k] = gk;
-                total += wk * gk;
-            }
-        }
-        if want_grad {
-            match self.mode {
-                AddMode::Fractions { .. } => {
-                    self.accum_coeff_grads(x, params, &comp_vals, total, None, grad_out);
-                }
-                AddMode::Extended => {
-                    for (c, &gk) in self.coeffs.iter().zip(&comp_vals) {
-                        c.accum_grad_at(x, params, gk, grad_out);
-                    }
-                }
-            }
-        }
-        total
+        };
+        self.raw_weighted_sum(&raw_weights, x, params, grad_out, |pdf, g| {
+            Ok(pdf.eval_unnorm_and_grad(x, params, g))
+        })
+        .unwrap_or(f64::NAN)
     }
 
     /// Raw integral of [`AddPdf::eval_unnorm_and_grad`] over `domain`: $\sum_k \tilde{w}_k Z_k$.
@@ -764,42 +257,15 @@ impl AddPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let (weights, total_yield) = self.component_weights(cond_x, params)?;
-        let n = self.pdfs.len();
-        let want_grad = !grad_out.is_empty();
-        let scale_factor = total_yield.unwrap_or(1.0);
-        let mut comp_z = vec![0.0_f64; n];
-        let mut total = 0.0_f64;
-        let mut scratch = zeros_if(want_grad, grad_out.len());
-        for k in 0..n {
-            let wk = weights[k] * scale_factor;
-            if want_grad {
-                scratch.fill(0.0);
-                let zk = self.pdfs[k].integral_and_grad_at(cond_x, domain, params, &mut scratch)?;
-                comp_z[k] = zk;
-                total += wk * zk;
-                for (g, &s) in grad_out.iter_mut().zip(&scratch) {
-                    *g += wk * s;
-                }
-            } else {
-                let zk = self.pdfs[k].integral_and_grad_at(cond_x, domain, params, &mut [])?;
-                comp_z[k] = zk;
-                total += wk * zk;
+        let (mut weights, total_yield) = self.component_weights(cond_x, params)?;
+        if let Some(total_yield) = total_yield {
+            for w in &mut weights {
+                *w *= total_yield;
             }
         }
-        if want_grad {
-            match self.mode {
-                AddMode::Fractions { .. } => {
-                    self.accum_coeff_grads(cond_x, params, &comp_z, total, None, grad_out);
-                }
-                AddMode::Extended => {
-                    for (c, &zk) in self.coeffs.iter().zip(&comp_z) {
-                        c.accum_grad_at(cond_x, params, zk, grad_out);
-                    }
-                }
-            }
-        }
-        Ok(total)
+        self.raw_weighted_sum(&weights, cond_x, params, grad_out, |pdf, g| {
+            pdf.integral_and_grad_at(cond_x, domain, params, g)
+        })
     }
 
     /// Exact RooFit normalized mixture evaluation $p(x) = \sum_k w_k p_k(x)$ and $\nabla_\theta p(x)$.
@@ -810,49 +276,25 @@ impl AddPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
+        self.mix_normalized(x, params, grad_out, |pdf, g| {
+            pdf.eval_norm_and_grad(x, domain, params, g)
+        })
+    }
+
+    /// Mixture of the normalized densities `eval(pdf_k, grad)`.
+    pub(super) fn mix_normalized(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        grad_out: &mut [f64],
+        eval: impl FnMut(&Pdf, &mut [f64]) -> Result<f64, String>,
+    ) -> Result<f64, String> {
         let (weights, total_yield) = self.component_weights(x, params)?;
-        let n = self.pdfs.len();
-        let want_grad = !grad_out.is_empty();
-        let mut comp_stack = [0.0_f64; 16];
-        let mut comp_heap;
-        let comp_p: &mut [f64] = if n <= comp_stack.len() {
-            &mut comp_stack[..n]
-        } else {
-            comp_heap = vec![0.0_f64; n];
-            &mut comp_heap
-        };
-        let mut total = 0.0_f64;
-        let ng = grad_out.len();
-        let mut scratch_stack = [0.0_f64; 32];
-        let mut scratch_heap;
-        let scratch: &mut [f64] = if !want_grad {
-            &mut []
-        } else if ng <= scratch_stack.len() {
-            &mut scratch_stack[..ng]
-        } else {
-            scratch_heap = vec![0.0_f64; ng];
-            &mut scratch_heap
-        };
-        for k in 0..n {
-            let wk = weights[k];
-            if want_grad {
-                scratch.fill(0.0);
-                let pk = self.pdfs[k].eval_norm_and_grad(x, domain, params, scratch)?;
-                comp_p[k] = pk;
-                total += wk * pk;
-                for (g, &s) in grad_out.iter_mut().zip(scratch.iter()) {
-                    *g += wk * s;
-                }
-            } else {
-                let pk = self.pdfs[k].eval_norm_and_grad(x, domain, params, &mut [])?;
-                comp_p[k] = pk;
-                total += wk * pk;
-            }
-        }
-        if want_grad {
-            self.accum_coeff_grads(x, params, comp_p, total, total_yield, grad_out);
-        }
-        Ok(total)
+        with_small_buf(self.pdfs.len(), |densities| {
+            let total = self.weighted_sum(&weights, densities, grad_out, eval)?;
+            self.accum_coeff_grads(x, params, densities, total, total_yield, grad_out);
+            Ok(total)
+        })
     }
 
     /// [`Pdf::eval_log_norm_batch`] for this mixture.
@@ -893,13 +335,9 @@ impl AddPdf {
         for b in 0..n_bins {
             let mut pb = 0.0_f64;
             for k in 0..n_comp {
-                let pkb = comp_probs[k][b];
-                comp_b[k] = pkb;
-                pb += weights[k] * pkb;
-                let wk = weights[k];
-                for j in 0..n_params {
-                    grads[b][j] += wk * comp_grads[k][b][j];
-                }
+                comp_b[k] = comp_probs[k][b];
+                pb += weights[k] * comp_b[k];
+                add_scaled(&mut grads[b], weights[k], &comp_grads[k][b]);
             }
             probs[b] = pb;
             self.accum_coeff_grads(&[], params, &comp_b, pb, total_yield, &mut grads[b]);
@@ -938,22 +376,16 @@ impl AddPdf {
                 ));
             }
         }
-        let mut cdf = Vec::with_capacity(weights.len());
-        let mut acc = 0.0_f64;
-        for &w in &weights {
-            acc += w.max(0.0);
-            cdf.push(acc);
-        }
-        if acc <= 0.0 {
-            return Err("AddPdf weights sum to zero for sampling".into());
-        }
+        let components = WeightedSegments::new(
+            weights.iter().copied().enumerate(),
+            "AddPdf weights sum to zero for sampling",
+        )?;
 
         // Draw component assignment per event so event order stays i.i.d.
         let mut counts = vec![0usize; weights.len()];
         let mut assign = Vec::with_capacity(n);
         for _ in 0..n {
-            let u = rng.uniform() * acc;
-            let k = cdf.partition_point(|&c| c < u).min(weights.len() - 1);
+            let k = *components.draw(rng);
             counts[k] += 1;
             assign.push(k);
         }
@@ -982,7 +414,7 @@ impl AddPdf {
 }
 
 // ============================================================================
-// 3. ProdPdf (RooProdPdf)
+// ProdPdf (RooProdPdf)
 // ============================================================================
 
 /// Single factor inside [`ProdPdf`].
@@ -994,6 +426,24 @@ pub struct ProdFactor {
     /// holding all other observables in `x` fixed, matching `RooFit::Conditional`).
     /// If `None`, normalized over all of its own observables (standard factorized product).
     pub conditional_obs: Option<Vec<usize>>,
+}
+
+impl ProdFactor {
+    /// Density normalized over the factor's own (or only its conditional) observables.
+    fn eval_norm_and_grad(
+        &self,
+        x: &[f64],
+        domain: &[(f64, f64)],
+        params: &[f64],
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        match &self.conditional_obs {
+            None => self.pdf.eval_norm_and_grad(x, domain, params, grad_out),
+            Some(cobs) => self
+                .pdf
+                .eval_norm_conditional_and_grad(x, cobs, domain, params, grad_out),
+        }
+    }
 }
 
 /// Product PDF (`RooProdPdf`) supporting:
@@ -1015,6 +465,19 @@ pub(crate) struct ProdFactorGroup {
     pub(crate) norm_obs: Vec<usize>,
     /// Whether any factor in this group depends on an observable outside `norm_obs`.
     pub(crate) depends_on_other_obs: bool,
+}
+
+impl ProdFactorGroup {
+    /// The one observable shared by an overlapping group; `action` names what needs it.
+    fn shared_obs(&self, action: &str) -> Result<usize, String> {
+        match *self.norm_obs {
+            [obs_idx] => Ok(obs_idx),
+            _ => Err(format!(
+                "overlapping ProdPdf {action} supports 1D shared normalized observable, got {} observables",
+                self.norm_obs.len()
+            )),
+        }
+    }
 }
 
 impl ProdPdf {
@@ -1197,60 +660,18 @@ impl ProdPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let m = g.factor_indices.len();
-        if m == 0 {
-            return Ok(1.0);
-        }
-        let want_grad = !grad_out.is_empty();
-        if !want_grad {
-            let mut prod = 1.0_f64;
-            for &fi in &g.factor_indices {
-                let f = &self.factors[fi];
-                let v = match &f.pdf {
-                    Pdf::Add(_)
-                    | Pdf::Prod(_)
-                    | Pdf::ParametricShapeBin(_)
-                    | Pdf::FftConv(_)
-                    | Pdf::SumTwoExp(_)
-                    | Pdf::FastVerticalInterpHist2D(_) => match &f.conditional_obs {
-                        None => f.pdf.eval_norm_and_grad(x, domain, params, &mut [])?,
-                        Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
-                            x,
-                            cobs,
-                            domain,
-                            params,
-                            &mut [],
-                        )?,
-                    },
-                    _ => f.pdf.eval_unnorm_and_grad(x, params, &mut []),
-                };
-                prod *= v;
-            }
-            return Ok(prod);
-        }
-        let mut vals = Vec::with_capacity(m);
-        let mut grads = Vec::with_capacity(m);
-        for &fi in &g.factor_indices {
-            let f = &self.factors[fi];
-            let mut fg = vec![0.0_f64; grad_out.len()];
-            let v = match &f.pdf {
+        product_and_grad(g.factor_indices.len(), grad_out, |k, grad| {
+            let f = &self.factors[g.factor_indices[k]];
+            match &f.pdf {
                 Pdf::Add(_)
                 | Pdf::Prod(_)
                 | Pdf::ParametricShapeBin(_)
                 | Pdf::FftConv(_)
                 | Pdf::SumTwoExp(_)
-                | Pdf::FastVerticalInterpHist2D(_) => match &f.conditional_obs {
-                    None => f.pdf.eval_norm_and_grad(x, domain, params, &mut fg)?,
-                    Some(cobs) => f
-                        .pdf
-                        .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut fg)?,
-                },
-                _ => f.pdf.eval_unnorm_and_grad(x, params, &mut fg),
-            };
-            vals.push(v);
-            grads.push(fg);
-        }
-        Ok(accumulate_product_rule(&vals, &grads, grad_out))
+                | Pdf::FastVerticalInterpHist2D(_) => f.eval_norm_and_grad(x, domain, params, grad),
+                _ => Ok(f.pdf.eval_unnorm_and_grad(x, params, grad)),
+            }
+        })
     }
 
     /// Numerically integrate an overlapping 1D factor group `g` over its shared normalized
@@ -1266,111 +687,46 @@ impl ProdPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let (lo, hi) = domain_1d(domain, oi)?;
-        let want_grad = !grad_out.is_empty();
+        let factors: Vec<&Pdf> = g
+            .factor_indices
+            .iter()
+            .map(|&fi| &self.factors[fi].pdf)
+            .collect();
+        let mesh = feature_mesh((lo, hi), &factors, oi, cond_x, domain, params);
         let mut active = Vec::new();
-        if want_grad {
-            for &fi in &g.factor_indices {
-                self.factors[fi].pdf.collect_params(&mut active);
-            }
-            active.retain(|&idx| idx < grad_out.len());
+        for pdf in factors {
+            pdf.collect_params(&mut active);
         }
-        let active = sorted_unique(active);
-        let n_active = active.len();
-        let max_obs = domain.len().max(cond_x.len()).max(oi + 1);
-        let mut x_buf = vec![0.0_f64; max_obs];
-        for (i, &v) in cond_x.iter().enumerate() {
-            x_buf[i] = v;
-        }
-        let mut full_grad = zeros_if(want_grad, grad_out.len());
+        let mut grad = ActiveGrad::new(active, grad_out.len());
+        let mut x = vec![0.0_f64; domain.len().max(cond_x.len()).max(oi + 1)];
+        x[..cond_x.len()].copy_from_slice(cond_x);
 
-        // Collect recursive graded features & breakpoints from every factor in the overlapping group
-        // so tails beyond ±3σ are resolved accurately.
-        let mut feats = Vec::new();
-        let mut bps = Vec::new();
-        for &fi in &g.factor_indices {
-            feats.extend(self.factors[fi].pdf.features_at(oi, cond_x, domain, params));
-            bps.extend(
-                self.factors[fi]
-                    .pdf
-                    .breakpoints_at(oi, cond_x, domain, params),
-            );
-        }
-        dedup_features(&mut feats);
-        let edges = graded_mesh_edges_params(lo, hi, 32, &feats, &bps, 0.5, 12.0, 1.4);
-
-        let cfg = QuadConfig {
-            rtol: 1e-10,
-            atol: 0.0,
-            max_depth: 18,
-        };
+        let cfg = QuadConfig::relative(1e-10, 18);
         let mut eval_err: Option<String> = None;
-        let res = adaptive_integrate_vec_typed(lo, hi, n_active, cfg, &edges, |xv, out| {
-            x_buf[oi] = xv;
-            if want_grad {
-                for &idx in &active {
-                    full_grad[idx] = 0.0;
-                }
-                match self.eval_group_unnorm_and_grad(g, &x_buf, domain, params, &mut full_grad) {
-                    Ok(v) => {
-                        for (slot, &idx) in active.iter().enumerate() {
-                            out[slot] = full_grad[idx];
-                        }
-                        v
-                    }
-                    Err(e) => {
-                        if eval_err.is_none() {
-                            eval_err = Some(e);
-                        }
+        let integral = adaptive_integrate_vec_typed(lo, hi, grad.len(), cfg, &mesh, |xv, out| {
+            x[oi] = xv;
+            grad.gather(out, |full| {
+                self.eval_group_unnorm_and_grad(g, &x, domain, params, full)
+                    .unwrap_or_else(|e| {
+                        eval_err.get_or_insert(e);
                         f64::NAN
-                    }
-                }
-            } else {
-                match self.eval_group_unnorm_and_grad(g, &x_buf, domain, params, &mut []) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if eval_err.is_none() {
-                            eval_err = Some(e);
-                        }
-                        f64::NAN
-                    }
-                }
-            }
+                    })
+            })
         });
         if let Some(e) = eval_err {
             return Err(e);
         }
-        let (z, ext) = res.map_err(|e| EngineError::from(e).to_string())?;
-        if want_grad {
-            for (slot, &idx) in active.iter().enumerate() {
-                grad_out[idx] += ext[slot];
-            }
-        }
+        let (z, derivs) = integral.map_err(|e| EngineError::from(e).to_string())?;
+        grad.scatter(&derivs, grad_out);
         Ok(z)
     }
 
     /// Exact product-rule evaluation of $\prod_k g_k(x)$ and its gradient (handles zero factors without 0/0).
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let n = self.factors.len();
-        if n == 0 {
-            return 1.0;
-        }
-        let want_grad = !grad_out.is_empty();
-        if !want_grad {
-            let mut prod = 1.0_f64;
-            for f in &self.factors {
-                prod *= f.pdf.eval_unnorm_and_grad(x, params, &mut []);
-            }
-            return prod;
-        }
-        let mut vals = Vec::with_capacity(n);
-        let mut grads = Vec::with_capacity(n);
-        for f in &self.factors {
-            let mut g = vec![0.0_f64; grad_out.len()];
-            let v = f.pdf.eval_unnorm_and_grad(x, params, &mut g);
-            vals.push(v);
-            grads.push(g);
-        }
-        accumulate_product_rule(&vals, &grads, grad_out)
+        product_and_grad(self.factors.len(), grad_out, |k, grad| {
+            Ok(self.factors[k].pdf.eval_unnorm_and_grad(x, params, grad))
+        })
+        .unwrap_or(f64::NAN)
     }
 
     /// Integral of [`ProdPdf`]:
@@ -1385,55 +741,31 @@ impl ProdPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        if self.factors.is_empty() {
-            return Ok(1.0);
-        }
         let groups = self.factor_groups()?;
-        let want_grad = !grad_out.is_empty();
-        let mut vals = Vec::with_capacity(groups.len());
-        let mut grads = Vec::with_capacity(groups.len());
-
-        for g in &groups {
-            let mut g_grad = zeros_if(want_grad, grad_out.len());
-            let z_g = if g.factor_indices.len() == 1 {
-                let f = &self.factors[g.factor_indices[0]];
-                if f.conditional_obs.is_none() {
-                    f.pdf
-                        .integral_and_grad_at(cond_x, domain, params, &mut g_grad)?
-                } else {
-                    1.0
-                }
-            } else {
-                if g.norm_obs.len() != 1 {
-                    return Err(format!(
-                        "overlapping ProdPdf integration supports 1D shared normalized observable, got {} observables",
-                        g.norm_obs.len()
-                    ));
-                }
-                let oi = g.norm_obs[0];
-                if g.depends_on_other_obs {
-                    // Verify all conditioning observables for this overlapping group are present and finite.
-                    for &fi in &g.factor_indices {
-                        for o in self.factors[fi].pdf.observables() {
-                            if o != oi && !cond_x.get(o).is_some_and(|v| v.is_finite()) {
-                                return Err(format!(
-                                    "cannot compute x-independent integral of ProdPdf with overlapping conditional factors on observable {oi} (missing conditioning observable {o})"
-                                ));
-                            }
+        product_and_grad(groups.len(), grad_out, |k, grad| {
+            let g = &groups[k];
+            if let [fi] = *g.factor_indices {
+                let f = &self.factors[fi];
+                return match f.conditional_obs {
+                    None => f.pdf.integral_and_grad_at(cond_x, domain, params, grad),
+                    Some(_) => Ok(1.0),
+                };
+            }
+            let oi = g.shared_obs("integration")?;
+            if g.depends_on_other_obs {
+                // Verify all conditioning observables for this overlapping group are present and finite.
+                for &fi in &g.factor_indices {
+                    for o in self.factors[fi].pdf.observables() {
+                        if o != oi && !cond_x.get(o).is_some_and(|v| v.is_finite()) {
+                            return Err(format!(
+                                "cannot compute x-independent integral of ProdPdf with overlapping conditional factors on observable {oi} (missing conditioning observable {o})"
+                            ));
                         }
                     }
                 }
-                self.integrate_group_1d(g, oi, cond_x, domain, params, &mut g_grad)?
-            };
-            vals.push(z_g);
-            grads.push(g_grad);
-        }
-
-        if want_grad {
-            Ok(accumulate_product_rule(&vals, &grads, grad_out))
-        } else {
-            Ok(vals.iter().product())
-        }
+            }
+            self.integrate_group_1d(g, oi, cond_x, domain, params, grad)
+        })
     }
 
     /// Exact normalized evaluation of `ProdPdf` (factorized, conditional, overlapping unconditional,
@@ -1445,85 +777,28 @@ impl ProdPdf {
         params: &[f64],
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        if self.factors.is_empty() {
-            return Ok(1.0);
-        }
-        let want_grad = !grad_out.is_empty();
         if self.normalized_obs_disjoint() {
-            let mut vals = Vec::with_capacity(self.factors.len());
-            let mut grads = Vec::with_capacity(self.factors.len());
-            for f in &self.factors {
-                let mut g = zeros_if(want_grad, grad_out.len());
-                let p = match &f.conditional_obs {
-                    None => f.pdf.eval_norm_and_grad(x, domain, params, &mut g)?,
-                    Some(cobs) => f
-                        .pdf
-                        .eval_norm_conditional_and_grad(x, cobs, domain, params, &mut g)?,
-                };
-                vals.push(p);
-                grads.push(g);
-            }
-            if want_grad {
-                return Ok(accumulate_product_rule(&vals, &grads, grad_out));
-            }
-            return Ok(vals.iter().product());
+            return product_and_grad(self.factors.len(), grad_out, |k, grad| {
+                self.factors[k].eval_norm_and_grad(x, domain, params, grad)
+            });
         }
 
         // Connected-component group normalization: each group sharing normalized observables is
         // normalized jointly (at fixed conditioning values x for conditional groups).
         let groups = self.factor_groups()?;
-        let mut vals = Vec::with_capacity(groups.len());
-        let mut grads = Vec::with_capacity(groups.len());
-
-        for g in &groups {
-            let mut p_grad = zeros_if(want_grad, grad_out.len());
-            let p_g = if g.factor_indices.len() == 1 {
-                let f = &self.factors[g.factor_indices[0]];
-                match &f.conditional_obs {
-                    None => f.pdf.eval_norm_and_grad(x, domain, params, &mut p_grad)?,
-                    Some(cobs) => f.pdf.eval_norm_conditional_and_grad(
-                        x,
-                        cobs,
-                        domain,
-                        params,
-                        &mut p_grad,
-                    )?,
-                }
-            } else {
-                if g.norm_obs.len() != 1 {
-                    return Err(format!(
-                        "overlapping ProdPdf evaluation supports 1D shared normalized observable, got {} observables",
-                        g.norm_obs.len()
-                    ));
-                }
-                let oi = g.norm_obs[0];
-                let mut g_x = zeros_if(want_grad, grad_out.len());
-                let mut g_z = zeros_if(want_grad, grad_out.len());
-                let val = self.eval_group_unnorm_and_grad(g, x, domain, params, &mut g_x)?;
-                let z = self.integrate_group_1d(g, oi, x, domain, params, &mut g_z)?;
-                if !z.is_finite() || z <= 0.0 {
-                    return Err(format!(
-                        "overlapping ProdPdf group has non-positive integral {z}"
-                    ));
-                }
-                let p = val / z;
-                if want_grad {
-                    let inv_z = 1.0 / z;
-                    for i in 0..grad_out.len() {
-                        p_grad[i] = (g_x[i] - p * g_z[i]) * inv_z;
-                    }
-                }
-                p
-            };
-            vals.push(p_g);
-            grads.push(p_grad);
-        }
-
-        if want_grad {
-            Ok(accumulate_product_rule(&vals, &grads, grad_out))
-        } else {
-            Ok(vals.iter().product())
-        }
+        product_and_grad(groups.len(), grad_out, |k, grad| {
+            let g = &groups[k];
+            if let [fi] = *g.factor_indices {
+                return self.factors[fi].eval_norm_and_grad(x, domain, params, grad);
+            }
+            let oi = g.shared_obs("evaluation")?;
+            normalized_value_and_grad(
+                grad,
+                "overlapping ProdPdf group has non-positive integral",
+                |gx| self.eval_group_unnorm_and_grad(g, x, domain, params, gx),
+                |gz| self.integrate_group_1d(g, oi, x, domain, params, gz),
+            )
+        })
     }
 
     /// Sample from `ProdPdf` (factorized, conditional in dependency order, or 1D overlapping).
@@ -1651,615 +926,62 @@ impl ProdPdf {
     }
 }
 
-/// Compute $\prod_k v_k$ and accumulate exact product-rule gradient $\sum_k (\prod_{j \neq k} v_j) \nabla v_k$
-/// into `grad_out` without division by zero.
-fn accumulate_product_rule(vals: &[f64], grads: &[Vec<f64>], grad_out: &mut [f64]) -> f64 {
-    let n = vals.len();
-    if n == 0 {
-        return 1.0;
-    }
-    let mut pref = vec![1.0_f64; n];
-    for i in 1..n {
-        pref[i] = pref[i - 1] * vals[i - 1];
-    }
-    let mut suff = 1.0_f64;
-    for i in (0..n).rev() {
-        let other = pref[i] * suff;
-        if other != 0.0 {
-            for (dst, &src) in grad_out.iter_mut().zip(&grads[i]) {
-                *dst += other * src;
-            }
+/// $\prod_k v_k$ over `n` factors, where `eval(k, grad)` returns $v_k$ and accumulates its gradient
+/// into the zeroed `grad`. The gradient $\sum_k (\prod_{j \neq k} v_j) \nabla v_k$ is accumulated
+/// into `grad_out` without division, so that factors may vanish.
+fn product_and_grad(
+    n: usize,
+    grad_out: &mut [f64],
+    mut eval: impl FnMut(usize, &mut [f64]) -> Result<f64, String>,
+) -> Result<f64, String> {
+    if grad_out.is_empty() {
+        let mut product = 1.0_f64;
+        for k in 0..n {
+            product *= eval(k, &mut [])?;
         }
-        suff *= vals[i];
+        return Ok(product);
     }
-    suff
+    let mut factors = Vec::with_capacity(n);
+    let mut before = 1.0_f64;
+    for k in 0..n {
+        let mut grad = vec![0.0_f64; grad_out.len()];
+        let val = eval(k, &mut grad)?;
+        factors.push((before, val, grad));
+        before *= val;
+    }
+    let mut after = 1.0_f64;
+    for (before, val, grad) in factors.iter().rev() {
+        let others = before * after;
+        if others != 0.0 {
+            add_scaled(grad_out, others, grad);
+        }
+        after *= val;
+    }
+    Ok(after)
+}
+
+/// Quadrature mesh for a density built from `parts`, graded around the features of every part so
+/// that tails beyond ±3σ are resolved accurately.
+fn feature_mesh(
+    (lo, hi): (f64, f64),
+    parts: &[&Pdf],
+    obs_idx: usize,
+    cond_x: &[f64],
+    domain: &[(f64, f64)],
+    params: &[f64],
+) -> Vec<f64> {
+    let mut features = Vec::new();
+    let mut breakpoints = Vec::new();
+    for pdf in parts {
+        features.extend(pdf.features_at(obs_idx, cond_x, domain, params));
+        breakpoints.extend(pdf.breakpoints_at(obs_idx, cond_x, domain, params));
+    }
+    dedup_features(&mut features);
+    graded_mesh_edges_params(lo, hi, 32, &features, &breakpoints, 0.5, 12.0, 1.4)
 }
 
 // ============================================================================
-// 4. ParametricShapeBinPdf (RooParametricShapeBinPdf)
-// ============================================================================
-
-/// Piecewise-constant binned wrapper around any 1D parametric [`Pdf`] (`RooParametricShapeBinPdf`),
-/// computing exact per-bin integrals $I_b(\theta) = \int_{e_b}^{e_{b+1}} g(x;\theta)\,dx$, normalized
-/// bin probabilities $p_b(\theta) = I_b / \sum_j I_j$, and their exact Jacobian $\partial p_b / \partial\theta$.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParametricShapeBinPdf {
-    pub pdf: Box<Pdf>,
-    /// Strictly increasing bin edges (length $B + 1$, arbitrary variable widths).
-    pub bin_edges: Vec<f64>,
-}
-
-impl ParametricShapeBinPdf {
-    pub fn validate(&self) -> Result<usize, String> {
-        if self.bin_edges.len() < 2 {
-            return Err("ParametricShapeBinPdf requires at least 2 bin edges".into());
-        }
-        for w in self.bin_edges.windows(2) {
-            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-                return Err(format!(
-                    "ParametricShapeBinPdf bin_edges must be finite and strictly increasing, got {}..{}",
-                    w[0], w[1]
-                ));
-            }
-        }
-        let obs = self.pdf.observables();
-        if obs.len() != 1 {
-            return Err(format!(
-                "ParametricShapeBinPdf requires a 1D underlying PDF, got {} observables",
-                obs.len()
-            ));
-        }
-        Ok(obs[0])
-    }
-
-    /// Compute normalized bin probabilities $p_b(\theta)$ and exact Jacobians $\partial p_b / \partial\theta$.
-    pub fn bin_probs_and_grad(&self, params: &[f64]) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
-        let _ = self.validate()?;
-        self.pdf.bin_integrals_and_grad(&self.bin_edges, params)
-    }
-
-    /// Fallible piecewise-constant unnormalized bin density $I_b(\theta) / (e_{b+1} - e_b)$
-    /// and its exact parameter gradient, propagating any inner integral error (PDF-15).
-    pub fn try_eval_unnorm_and_grad(
-        &self,
-        x: &[f64],
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let oi = self.validate()?;
-        let nb = self.bin_edges.len() - 1;
-        let xv = x.get(oi).copied().unwrap_or(f64::NAN);
-        if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-            return Ok(0.0);
-        }
-        let idx = self.bin_edges.partition_point(|&e| e <= xv);
-        let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-        let e0 = self.bin_edges[b];
-        let e1 = self.bin_edges[b + 1];
-        let width = e1 - e0;
-        let mut dom = vec![(0.0, 1.0); oi + 1];
-        dom[oi] = (e0, e1);
-        let want_grad = !grad_out.is_empty();
-        let mut g_bin = zeros_if(want_grad, grad_out.len());
-        let ib = self.pdf.integral_and_grad_at(x, &dom, params, &mut g_bin)?;
-        if want_grad {
-            let inv_w = 1.0 / width;
-            for (dst, &src) in grad_out.iter_mut().zip(&g_bin) {
-                *dst += src * inv_w;
-            }
-        }
-        Ok(ib / width)
-    }
-
-    /// Evaluate piecewise-constant unnormalized bin density $I_b(\theta) / (e_{b+1} - e_b)$
-    /// and its exact parameter gradient (matching `RooParametricShapeBinPdf::evaluate()`).
-    ///
-    /// Returns `NaN` rather than silently returning `0.0` if the inner integral fails (use
-    /// [`Self::try_eval_unnorm_and_grad`] or [`Self::eval_norm_and_grad`] to inspect the `Err`).
-    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        self.try_eval_unnorm_and_grad(x, params, grad_out)
-            .unwrap_or(f64::NAN)
-    }
-
-    /// Exact integral of [`ParametricShapeBinPdf::eval_unnorm_and_grad`] over `domain`.
-    pub fn integral_and_grad_at(
-        &self,
-        cond_x: &[f64],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let oi = self.validate()?;
-        let (lo, hi) = domain_1d(domain, oi)?;
-        let nb = self.bin_edges.len() - 1;
-        let full = lo <= self.bin_edges[0] && hi >= self.bin_edges[nb];
-        let mut dom = vec![(0.0, 1.0); oi + 1];
-        if full {
-            dom[oi] = (self.bin_edges[0], self.bin_edges[nb]);
-            return self
-                .pdf
-                .integral_and_grad_at(cond_x, &dom, params, grad_out);
-        }
-        let want_grad = !grad_out.is_empty();
-        let mut total = 0.0_f64;
-        let mut g_bin = zeros_if(want_grad, grad_out.len());
-        for b in 0..nb {
-            let e0 = self.bin_edges[b];
-            let e1 = self.bin_edges[b + 1];
-            let a = lo.max(e0);
-            let c = hi.min(e1);
-            if c > a {
-                let frac = (c - a) / (e1 - e0);
-                dom[oi] = (e0, e1);
-                if want_grad {
-                    g_bin.fill(0.0);
-                    let ib = self
-                        .pdf
-                        .integral_and_grad_at(cond_x, &dom, params, &mut g_bin)?;
-                    total += frac * ib;
-                    for (dst, &src) in grad_out.iter_mut().zip(&g_bin) {
-                        *dst += frac * src;
-                    }
-                } else {
-                    total += frac
-                        * self
-                            .pdf
-                            .integral_and_grad_at(cond_x, &dom, params, &mut [])?;
-                }
-            }
-        }
-        Ok(total)
-    }
-
-    /// Normalized evaluation on the full bin range: returns $p_b(\theta) / (e_{b+1} - e_b)$ and exact gradient.
-    pub fn eval_norm_and_grad(
-        &self,
-        x: &[f64],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        let oi = self.validate()?;
-        let (lo, hi) = domain_1d(domain, oi)?;
-        let nb = self.bin_edges.len() - 1;
-        let xv = x.get(oi).copied().unwrap_or(f64::NAN);
-        if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-            return Ok(0.0);
-        }
-        let full =
-            (lo - self.bin_edges[0]).abs() <= 1e-12 && (hi - self.bin_edges[nb]).abs() <= 1e-12;
-        if full {
-            let (probs, grads) = self.bin_probs_and_grad(params)?;
-            let idx = self.bin_edges.partition_point(|&e| e <= xv);
-            let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-            let width = self.bin_edges[b + 1] - self.bin_edges[b];
-            if !grad_out.is_empty() {
-                let inv_w = 1.0 / width;
-                for (dst, &src) in grad_out.iter_mut().zip(&grads[b]) {
-                    *dst += src * inv_w;
-                }
-            }
-            return Ok(probs[b] / width);
-        }
-
-        // Subrange normalization fallback: eval_unnorm / integral(domain)
-        let want_grad = !grad_out.is_empty();
-        let mut gx = zeros_if(want_grad, grad_out.len());
-        let mut gz = zeros_if(want_grad, grad_out.len());
-        let val = self.try_eval_unnorm_and_grad(x, params, &mut gx)?;
-        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!(
-                "ParametricShapeBinPdf has non-positive integral {z}"
-            ));
-        }
-        let p = val / z;
-        if want_grad {
-            let inv_z = 1.0 / z;
-            for i in 0..grad_out.len() {
-                grad_out[i] += (gx[i] - p * gz[i]) * inv_z;
-            }
-        }
-        Ok(p)
-    }
-
-    /// Exact sampling: draw bin $b$ from $p_b(\theta)$ and draw uniform $x \in [e_b, e_{b+1}]$.
-    pub fn sample(
-        &self,
-        domain: &[(f64, f64)],
-        params: &[f64],
-        n: usize,
-        rng: &mut Rng,
-    ) -> Result<Vec<Vec<f64>>, String> {
-        let oi = self.validate()?;
-        let (lo, hi) = domain_1d(domain, oi)?;
-        let (probs, _) = self.bin_probs_and_grad(params)?;
-        let mut segs: Vec<(f64, f64, f64)> = Vec::new();
-        let mut total = 0.0_f64;
-        for (b, &pb) in probs.iter().enumerate() {
-            let e0 = self.bin_edges[b];
-            let e1 = self.bin_edges[b + 1];
-            let a = lo.max(e0);
-            let c = hi.min(e1);
-            if c > a {
-                let mass = pb * ((c - a) / (e1 - e0));
-                if mass > 0.0 {
-                    total += mass;
-                    segs.push((a, c, total));
-                }
-            }
-        }
-        if total <= 0.0 {
-            return Err("ParametricShapeBinPdf has zero probability mass on domain".into());
-        }
-        let mut out = vec![vec![0.0; n]; domain.len()];
-        for slot in &mut out[oi] {
-            let target = rng.uniform() * total;
-            let idx = segs
-                .partition_point(|&(_, _, cum)| cum < target)
-                .min(segs.len() - 1);
-            let (a, c, _) = segs[idx];
-            *slot = a + rng.uniform() * (c - a);
-        }
-        Ok(out)
-    }
-}
-
-// ============================================================================
-// 5. ParametricHistPdf (RooParametricHist / CMSHistFunc / CMSHistErrorPropagator / RooRealSumPdf)
-// ============================================================================
-
-/// Binned 1D histogram PDF with differentiable per-bin expected yields $Y_b(\theta)$
-/// (`RooParametricHist`, `CMSHistFunc`, `CMSHistFuncWrapper`, `CMSHistErrorPropagator`,
-/// and binned `RooRealSumPdf`).
-///
-/// For $x \in [e_b, e_{b+1})$, the unnormalized density is
-/// $$g(x; \theta) = \frac{\max(Y_b(\theta), \text{min\_bin\_yield})}{e_{b+1} - e_b},$$
-/// so the exact integral over bin $b$ is $\max(Y_b(\theta), \text{min\_bin\_yield})$ and the exact
-/// normalized bin probability is $p_b(\theta) = \tilde{Y}_b(\theta) / \sum_j \tilde{Y}_j(\theta)$.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ParametricHistPdf {
-    pub obs_idx: usize,
-    /// Strictly increasing bin edges (length $B + 1$).
-    pub bin_edges: Vec<f64>,
-    /// Per-bin expected yield (integral over bin $b$) parameter expressions (length $B$).
-    pub bin_yields: Vec<ParamRef>,
-    /// Per-bin lower floor applied to each bin yield (`>= 0.0`, e.g. `1e-9` for `CMSHistFunc`).
-    pub min_bin_yield: f64,
-}
-
-impl ParametricHistPdf {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.bin_edges.len() < 2 {
-            return Err("ParametricHistPdf requires at least 2 bin edges".into());
-        }
-        if self.bin_yields.len() + 1 != self.bin_edges.len() {
-            return Err(format!(
-                "ParametricHistPdf bin_yields length ({}) must equal bin_edges.len() - 1 ({})",
-                self.bin_yields.len(),
-                self.bin_edges.len() - 1
-            ));
-        }
-        for w in self.bin_edges.windows(2) {
-            if !w[0].is_finite() || !w[1].is_finite() || w[1] <= w[0] {
-                return Err(format!(
-                    "ParametricHistPdf bin_edges must be finite and strictly increasing, got {}..{}",
-                    w[0], w[1]
-                ));
-            }
-        }
-        if !self.min_bin_yield.is_finite() || self.min_bin_yield < 0.0 {
-            return Err(format!(
-                "ParametricHistPdf min_bin_yield must be finite >= 0, got {}",
-                self.min_bin_yield
-            ));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn eval_bin_yield_and_accum(
-        &self,
-        b: usize,
-        x: &[f64],
-        params: &[f64],
-        scale: f64,
-        grad_out: &mut [f64],
-    ) -> f64 {
-        let floor = self.min_bin_yield.max(0.0);
-        let raw = self.bin_yields[b].eval_at(x, params);
-        if !raw.is_finite() || raw <= floor {
-            return floor * scale;
-        }
-        if !grad_out.is_empty() && scale != 0.0 {
-            self.bin_yields[b].accum_grad_at(x, params, scale, grad_out);
-        }
-        raw * scale
-    }
-
-    #[inline]
-    fn edges_match(&self, edges: &[f64]) -> bool {
-        self.bin_edges.len() == edges.len()
-            && self
-                .bin_edges
-                .iter()
-                .zip(edges)
-                .all(|(&a, &b)| (a - b).abs() <= 1e-12 * (1.0 + a.abs().max(b.abs())))
-    }
-
-    /// Evaluate unnormalized bin density $\tilde{Y}_b(\theta) / (e_{b+1} - e_b)$ and exact gradient.
-    pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let nb = self.bin_yields.len();
-        if nb == 0 || self.bin_edges.len() != nb + 1 {
-            return 0.0;
-        }
-        let xv = x.get(self.obs_idx).copied().unwrap_or(f64::NAN);
-        if !xv.is_finite() || xv < self.bin_edges[0] || xv > self.bin_edges[nb] {
-            return 0.0;
-        }
-        let idx = self.bin_edges.partition_point(|&e| e <= xv);
-        let b = if idx == 0 { 0 } else { (idx - 1).min(nb - 1) };
-        let width = self.bin_edges[b + 1] - self.bin_edges[b];
-        if width <= 0.0 || !width.is_finite() {
-            return 0.0;
-        }
-        self.eval_bin_yield_and_accum(b, x, params, 1.0 / width, grad_out)
-    }
-
-    /// Exact integral of [`Self::eval_unnorm_and_grad`] over `domain[self.obs_idx]` and gradient.
-    pub fn integral_and_grad_at(
-        &self,
-        cond_x: &[f64],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        self.validate()?;
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let nb = self.bin_yields.len();
-        let mut total = 0.0_f64;
-        for b in 0..nb {
-            let e0 = self.bin_edges[b];
-            let e1 = self.bin_edges[b + 1];
-            let a = lo.max(e0);
-            let c = hi.min(e1);
-            if c > a {
-                let frac = if a == e0 && c == e1 {
-                    1.0
-                } else {
-                    (c - a) / (e1 - e0)
-                };
-                total += self.eval_bin_yield_and_accum(b, cond_x, params, frac, grad_out);
-            }
-        }
-        Ok(total)
-    }
-
-    /// Exact normalized bin probabilities $p_b(\theta) = \tilde{Y}_b / \sum_j \tilde{Y}_j$ and
-    /// their exact Jacobians $\partial p_b / \partial\theta$ on `self.bin_edges`.
-    pub fn bin_probs_and_grad(&self, params: &[f64]) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
-        self.validate()?;
-        let nb = self.bin_yields.len();
-        let n_params = params.len();
-        let mut raw_y = Vec::with_capacity(nb);
-        let mut raw_g = Vec::with_capacity(nb);
-        let mut total_y = 0.0_f64;
-        let mut total_g = vec![0.0_f64; n_params];
-        for b in 0..nb {
-            let mut gb = vec![0.0_f64; n_params];
-            let yb = self.eval_bin_yield_and_accum(b, &[], params, 1.0, &mut gb);
-            total_y += yb;
-            for j in 0..n_params {
-                total_g[j] += gb[j];
-            }
-            raw_y.push(yb);
-            raw_g.push(gb);
-        }
-        if !total_y.is_finite() || total_y <= 0.0 {
-            return Err(format!(
-                "ParametricHistPdf total yield must be > 0, got {total_y}"
-            ));
-        }
-        let inv_tot = 1.0 / total_y;
-        let mut probs = Vec::with_capacity(nb);
-        let mut grads = Vec::with_capacity(nb);
-        for b in 0..nb {
-            let pb = raw_y[b] * inv_tot;
-            let mut dpb = vec![0.0_f64; n_params];
-            for j in 0..n_params {
-                dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
-            }
-            probs.push(pb);
-            grads.push(dpb);
-        }
-        Ok((probs, grads))
-    }
-
-    /// Exact normalized bin probabilities and Jacobians over arbitrary target `edges` (fast $O(B)$
-    /// path when `edges` matches `self.bin_edges`).
-    pub fn bin_integrals_and_grad(
-        &self,
-        edges: &[f64],
-        params: &[f64],
-    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), String> {
-        self.validate()?;
-        if self.edges_match(edges) {
-            return self.bin_probs_and_grad(params);
-        }
-        let n_target = edges.len().saturating_sub(1);
-        let n_params = params.len();
-        let mut raw_i = Vec::with_capacity(n_target);
-        let mut raw_g = Vec::with_capacity(n_target);
-        let mut total_i = 0.0_f64;
-        let mut total_g = vec![0.0_f64; n_params];
-        let mut dom = vec![(0.0, 1.0); self.obs_idx + 1];
-        for b in 0..n_target {
-            dom[self.obs_idx] = (edges[b], edges[b + 1]);
-            let mut gb = vec![0.0_f64; n_params];
-            let ib = self.integral_and_grad_at(&[], &dom, params, &mut gb)?;
-            total_i += ib;
-            for j in 0..n_params {
-                total_g[j] += gb[j];
-            }
-            raw_i.push(ib);
-            raw_g.push(gb);
-        }
-        if !total_i.is_finite() || total_i <= 0.0 {
-            return Err(format!(
-                "ParametricHistPdf total integral over target edges must be > 0, got {total_i}"
-            ));
-        }
-        let inv_tot = 1.0 / total_i;
-        let mut probs = Vec::with_capacity(n_target);
-        let mut grads = Vec::with_capacity(n_target);
-        for b in 0..n_target {
-            let pb = raw_i[b] * inv_tot;
-            let mut dpb = vec![0.0_f64; n_params];
-            for j in 0..n_params {
-                dpb[j] = (raw_g[b][j] - pb * total_g[j]) * inv_tot;
-            }
-            probs.push(pb);
-            grads.push(dpb);
-        }
-        Ok((probs, grads))
-    }
-
-    /// Normalized density evaluation and exact parameter gradient.
-    pub fn eval_norm_and_grad(
-        &self,
-        x: &[f64],
-        domain: &[(f64, f64)],
-        params: &[f64],
-        grad_out: &mut [f64],
-    ) -> Result<f64, String> {
-        self.validate()?;
-        let want_grad = !grad_out.is_empty();
-        let mut gx = zeros_if(want_grad, grad_out.len());
-        let mut gz = zeros_if(want_grad, grad_out.len());
-        let val = self.eval_unnorm_and_grad(x, params, &mut gx);
-        let z = self.integral_and_grad_at(x, domain, params, &mut gz)?;
-        if !z.is_finite() || z <= 0.0 {
-            return Err(format!(
-                "ParametricHistPdf has non-positive normalization integral {z}"
-            ));
-        }
-        let p = val / z;
-        if want_grad {
-            let inv_z = 1.0 / z;
-            for i in 0..grad_out.len() {
-                grad_out[i] += (gx[i] - p * gz[i]) * inv_z;
-            }
-        }
-        Ok(p)
-    }
-
-    /// Exact sampling on `domain[self.obs_idx]`: draw bin $b$ proportional to overlap yield, then
-    /// uniform within `[a, c]`.
-    pub fn sample(
-        &self,
-        domain: &[(f64, f64)],
-        params: &[f64],
-        n: usize,
-        rng: &mut Rng,
-    ) -> Result<Vec<Vec<f64>>, String> {
-        self.validate()?;
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let col = self.sample_1d(&[], lo, hi, params, n, rng)?;
-        let mut out = vec![vec![0.0; n]; domain.len()];
-        out[self.obs_idx] = col;
-        Ok(out)
-    }
-
-    pub fn sample_1d(
-        &self,
-        cond_x: &[f64],
-        lo: f64,
-        hi: f64,
-        params: &[f64],
-        n: usize,
-        rng: &mut Rng,
-    ) -> Result<Vec<f64>, String> {
-        self.validate()?;
-        let mut segs: Vec<(f64, f64, f64)> = Vec::new();
-        let mut total = 0.0_f64;
-        for b in 0..self.bin_yields.len() {
-            let e0 = self.bin_edges[b];
-            let e1 = self.bin_edges[b + 1];
-            let a = lo.max(e0);
-            let c = hi.min(e1);
-            if c > a {
-                let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
-                let mass = yb * ((c - a) / (e1 - e0));
-                if mass > 0.0 {
-                    total += mass;
-                    segs.push((a, c, total));
-                }
-            }
-        }
-        if total <= 0.0 {
-            return Err("ParametricHistPdf has zero probability mass on domain".into());
-        }
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let target = rng.uniform() * total;
-            let idx = segs
-                .partition_point(|&(_, _, cum)| cum < target)
-                .min(segs.len() - 1);
-            let (a, c, _) = segs[idx];
-            out.push(a + rng.uniform() * (c - a));
-        }
-        Ok(out)
-    }
-
-    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
-    pub(crate) fn features_at(
-        &self,
-        obs_idx: usize,
-        cond_x: &[f64],
-        params: &[f64],
-    ) -> Vec<(f64, f64)> {
-        if self.obs_idx != obs_idx || self.bin_yields.is_empty() {
-            return Vec::new();
-        }
-        let nb = self.bin_yields.len();
-        let mut dens = Vec::with_capacity(nb);
-        let mut max_d = 0.0_f64;
-        for b in 0..nb {
-            let w = self.bin_edges[b + 1] - self.bin_edges[b];
-            let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
-            let d = if w > 0.0 { yb / w } else { 0.0 };
-            if d.is_finite() {
-                max_d = max_d.max(d);
-            }
-            dens.push(d);
-        }
-        if max_d <= 0.0 {
-            return Vec::new();
-        }
-        let range = self.bin_edges[nb] - self.bin_edges[0];
-        let mut feats = Vec::new();
-        for b in 0..nb {
-            let d = dens[b];
-            let w = self.bin_edges[b + 1] - self.bin_edges[b];
-            let is_local_peak = (b == 0 || d >= dens[b - 1]) && (b + 1 == nb || d >= dens[b + 1]);
-            if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
-                feats.push((0.5 * (self.bin_edges[b] + self.bin_edges[b + 1]), w));
-            }
-        }
-        feats
-    }
-
-    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
-        if self.obs_idx == obs_idx {
-            self.bin_edges.clone()
-        } else {
-            Vec::new()
-        }
-    }
-}
-
-// ============================================================================
-// 6. VerticalInterpPdf (Combine VerticalInterpPdf over arbitrary child PDFs)
+// VerticalInterpPdf (Combine VerticalInterpPdf over arbitrary child PDFs)
 // ============================================================================
 
 /// General vertical interpolation combinator matching CMS Combine's `VerticalInterpPdf`:
@@ -2324,210 +1046,140 @@ impl VerticalInterpPdf {
     }
 
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
-        let want_grad = !grad_out.is_empty();
+        self.eval_above_floor(x, params, grad_out)
+            .unwrap_or(self.pdf_floor)
+    }
+
+    /// The morphed density, or `None` (and no gradient) where the floor replaces it.
+    fn eval_above_floor(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> Option<f64> {
         let ng = grad_out.len();
-        let mut g0 = zeros_if(want_grad, ng);
+        let mut g0 = vec![0.0_f64; ng];
         let f0 = self.nominal.eval_unnorm_and_grad(x, params, &mut g0);
         if !f0.is_finite() {
-            return self.pdf_floor;
+            return None;
         }
-        if self.morphs.is_empty() {
-            if f0 > self.pdf_floor {
-                if want_grad {
-                    for i in 0..ng {
-                        grad_out[i] += g0[i];
-                    }
-                }
-                return f0;
-            }
-            return self.pdf_floor;
+        // The multiplicative morph is a sum in the logarithm of the density.
+        let multiplicative = self.quadratic_algo == -1 && !self.morphs.is_empty();
+        if multiplicative && f0 <= 0.0 {
+            return None;
         }
-
-        let algo = self.effective_algo();
-        if algo == -1 {
-            // Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == -1` (used by `shapeN`
-            // on `RooAbsPdf` shapes): multiplicative `f0 * prod_k (th > 0 ? fUp/f0 : f0/fDn)^|th|`
-            // with no smoothing region.
-            if f0 <= 0.0 {
-                return self.pdf_floor;
-            }
-            let mut log_val = f0.ln();
-            let mut dlog_df0 = 1.0 / f0;
-            let mut local_g = zeros_if(want_grad, ng);
-            let mut gu = zeros_if(want_grad, ng);
-            let mut gd = zeros_if(want_grad, ng);
-            for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
-                let th = theta_ref.eval_at(x, params);
-                if !th.is_finite() {
-                    return self.pdf_floor;
-                }
-                if th > 0.0 {
-                    if want_grad {
-                        gu.fill(0.0);
-                    }
-                    let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
-                    if !fu.is_finite() || fu <= 0.0 {
-                        return self.pdf_floor;
-                    }
-                    let log_r = (fu / f0).ln();
-                    log_val += th * log_r;
-                    if want_grad {
-                        if log_r != 0.0 && log_r.is_finite() {
-                            theta_ref.accum_grad_at(x, params, log_r, &mut local_g);
-                        }
-                        let s = th / fu;
-                        for i in 0..ng {
-                            local_g[i] += s * gu[i];
-                        }
-                        dlog_df0 -= th / f0;
-                    }
-                } else if th < 0.0 {
-                    if want_grad {
-                        gd.fill(0.0);
-                    }
-                    let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
-                    if fd.is_finite() && fd > 0.0 {
-                        // (f0 / fd)^|th| = (f0 / fd)^(-th) = (fd / f0)^th
-                        let log_r = (fd / f0).ln();
-                        log_val += th * log_r;
-                        if want_grad {
-                            if log_r != 0.0 && log_r.is_finite() {
-                                theta_ref.accum_grad_at(x, params, log_r, &mut local_g);
-                            }
-                            let s = th / fd;
-                            for i in 0..ng {
-                                local_g[i] += s * gd[i];
-                            }
-                            dlog_df0 -= th / f0;
-                        }
-                    }
-                } else if want_grad {
-                    let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut []);
-                    let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut []);
-                    let hi = if fu.is_finite() && fu > 0.0 {
-                        (fu / f0).ln()
-                    } else {
-                        0.0
-                    };
-                    let lo = if fd.is_finite() && fd > 0.0 {
-                        (fd / f0).ln()
-                    } else {
-                        0.0
-                    };
-                    let d_th = 0.5 * (hi + lo);
-                    if d_th != 0.0 && d_th.is_finite() {
-                        theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                    }
-                }
-            }
-            let val = log_val.clamp(-700.0, 700.0).exp();
-            if val > self.pdf_floor && val.is_finite() {
-                if want_grad {
-                    for i in 0..ng {
-                        grad_out[i] += val * (local_g[i] + dlog_df0 * g0[i]);
-                    }
-                }
-                val
-            } else {
-                self.pdf_floor
-            }
+        let (mut sum, mut dsum_df0) = if multiplicative {
+            (f0.ln(), 1.0 / f0)
         } else {
-            let mut val = f0;
-            let mut df_df0 = 1.0_f64;
-            let mut local_g = zeros_if(want_grad, ng);
-            let mut gu = zeros_if(want_grad, ng);
-            let mut gd = zeros_if(want_grad, ng);
-            for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
-                let th = theta_ref.eval_at(x, params);
-                if want_grad {
-                    gu.fill(0.0);
-                    gd.fill(0.0);
+            (f0, 1.0)
+        };
+        // Gradient of `sum` at fixed nominal density.
+        let mut sum_grad = vec![0.0_f64; ng];
+        let mut gu = vec![0.0_f64; ng];
+        let mut gd = vec![0.0_f64; ng];
+        for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
+            let th = theta_ref.eval_at(x, params);
+            if multiplicative && !th.is_finite() {
+                return None;
+            }
+            gu.fill(0.0);
+            gd.fill(0.0);
+            let term = if multiplicative {
+                let up = |g: &mut [f64]| up_pdf.eval_unnorm_and_grad(x, params, g);
+                let dn = |g: &mut [f64]| dn_pdf.eval_unnorm_and_grad(x, params, g);
+                if th == 0.0 {
+                    if ng == 0 {
+                        continue;
+                    }
+                    MorphTerm::at_multiplicative_kink(f0, up(&mut []), dn(&mut []))
+                } else if th > 0.0 {
+                    let fu = up(&mut gu);
+                    if !fu.is_finite() || fu <= 0.0 {
+                        return None;
+                    }
+                    MorphTerm::multiplicative(th, f0, fu)
+                } else {
+                    let fd = dn(&mut gd);
+                    if !fd.is_finite() || fd <= 0.0 {
+                        continue;
+                    }
+                    MorphTerm::multiplicative(th, f0, fd)
                 }
+            } else {
                 let fu = up_pdf.eval_unnorm_and_grad(x, params, &mut gu);
                 let fd = dn_pdf.eval_unnorm_and_grad(x, params, &mut gd);
-                if algo == 1 {
-                    // Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == 1`:
-                    // for |th| < R, c_up = (R + th)^2 / (4 R), c_dn = (R - th)^2 / (4 R),
-                    // c_cen = -c_up - c_dn; outside |th| >= R, linear extrapolation.
-                    let r = self.quadratic_region;
-                    if r > 0.0 && th.abs() < r {
-                        let rp = r + th;
-                        let rm = r - th;
-                        let c_up = (rp * rp) / (4.0 * r);
-                        let c_dn = (rm * rm) / (4.0 * r);
-                        let c_cen = -c_up - c_dn;
-                        val += c_up * fu + c_dn * fd + c_cen * f0;
-                        if want_grad {
-                            let d_th = (rp * (fu - f0) - rm * (fd - f0)) / (2.0 * r);
-                            if d_th != 0.0 && d_th.is_finite() {
-                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                            }
-                            for i in 0..ng {
-                                local_g[i] += c_up * gu[i] + c_dn * gd[i];
-                            }
-                            df_df0 += c_cen;
-                        }
-                    } else if th > 0.0 {
-                        val += th * (fu - f0);
-                        if want_grad {
-                            let d_th = fu - f0;
-                            if d_th != 0.0 && d_th.is_finite() {
-                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                            }
-                            for i in 0..ng {
-                                local_g[i] += th * gu[i];
-                            }
-                            df_df0 -= th;
-                        }
-                    } else if th < 0.0 {
-                        val += th * (f0 - fd);
-                        if want_grad {
-                            let d_th = f0 - fd;
-                            if d_th != 0.0 && d_th.is_finite() {
-                                theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                            }
-                            for i in 0..ng {
-                                local_g[i] -= th * gd[i];
-                            }
-                            df_df0 += th;
-                        }
-                    } else if want_grad {
-                        let d_th = 0.5 * (fu - fd);
-                        if d_th != 0.0 && d_th.is_finite() {
-                            theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                        }
-                    }
-                } else {
-                    let (h, d_th_h) = Self::smooth_step_and_deriv(th, self.quadratic_region, algo);
-                    let hi = fu - f0;
-                    let lo = fd - f0;
-                    let diff = hi - lo;
-                    let sum = hi + lo;
-                    val += 0.5 * th * (diff + h * sum);
-                    if want_grad {
-                        let w_u = 0.5 * th * (1.0 + h);
-                        let w_d = 0.5 * th * (h - 1.0);
-                        let d_th = 0.5 * (diff + d_th_h * sum);
-                        if d_th != 0.0 && d_th.is_finite() {
-                            theta_ref.accum_grad_at(x, params, d_th, &mut local_g);
-                        }
-                        for i in 0..ng {
-                            local_g[i] += w_u * gu[i] + w_d * gd[i];
-                        }
-                        df_df0 -= w_u + w_d;
+                self.additive_term(th, f0, fu, fd)
+            };
+            sum += term.value;
+            if term.d_theta != 0.0 && term.d_theta.is_finite() {
+                theta_ref.accum_grad_at(x, params, term.d_theta, &mut sum_grad);
+            }
+            match (term.w_up != 0.0, term.w_down != 0.0) {
+                (true, true) => {
+                    for ((dst, du), dd) in sum_grad.iter_mut().zip(&gu).zip(&gd) {
+                        *dst += term.w_up * du + term.w_down * dd;
                     }
                 }
+                (true, false) => add_scaled(&mut sum_grad, term.w_up, &gu),
+                (false, true) => add_scaled(&mut sum_grad, term.w_down, &gd),
+                (false, false) => {}
             }
-            if val > self.pdf_floor && val.is_finite() {
-                if want_grad {
-                    for i in 0..ng {
-                        grad_out[i] += local_g[i] + df_df0 * g0[i];
-                    }
-                }
-                val
-            } else {
-                self.pdf_floor
-            }
+            dsum_df0 -= term.w_nominal;
+        }
+        let (val, dval_dsum) = if multiplicative {
+            let val = sum.clamp(-700.0, 700.0).exp();
+            (val, val)
+        } else {
+            (sum, 1.0)
+        };
+        if val <= self.pdf_floor || !val.is_finite() {
+            return None;
+        }
+        for ((dst, d), d0) in grad_out.iter_mut().zip(&sum_grad).zip(&g0) {
+            *dst += dval_dsum * (d + dsum_df0 * d0);
+        }
+        Some(val)
+    }
+
+    /// Contribution of one morph to the additive interpolation between the densities.
+    fn additive_term(&self, th: f64, f0: f64, fu: f64, fd: f64) -> MorphTerm {
+        let r = self.quadratic_region;
+        let algo = self.effective_algo();
+        let (value, d_theta, w_up, w_down) = if algo != 1 {
+            let (h, d_th_h) = Self::smooth_step_and_deriv(th, r, algo);
+            let hi = fu - f0;
+            let lo = fd - f0;
+            let diff = hi - lo;
+            let sum = hi + lo;
+            (
+                0.5 * th * (diff + h * sum),
+                0.5 * (diff + d_th_h * sum),
+                0.5 * th * (1.0 + h),
+                0.5 * th * (h - 1.0),
+            )
+        } else if r > 0.0 && th.abs() < r {
+            // Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == 1`:
+            // for |th| < R, c_up = (R + th)^2 / (4 R), c_dn = (R - th)^2 / (4 R),
+            // c_cen = -c_up - c_dn; outside |th| >= R, linear extrapolation.
+            let rp = r + th;
+            let rm = r - th;
+            let c_up = (rp * rp) / (4.0 * r);
+            let c_dn = (rm * rm) / (4.0 * r);
+            let c_cen = -c_up - c_dn;
+            (
+                c_up * fu + c_dn * fd + c_cen * f0,
+                (rp * (fu - f0) - rm * (fd - f0)) / (2.0 * r),
+                c_up,
+                c_dn,
+            )
+        } else if th > 0.0 {
+            (th * (fu - f0), fu - f0, th, 0.0)
+        } else if th < 0.0 {
+            (th * (f0 - fd), f0 - fd, 0.0, -th)
+        } else {
+            (0.0, 0.5 * (fu - fd), 0.0, 0.0)
+        };
+        MorphTerm {
+            value,
+            d_theta,
+            w_up,
+            w_down,
+            w_nominal: w_up + w_down,
         }
     }
 
@@ -2539,58 +1191,78 @@ impl VerticalInterpPdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         let (lo, hi) = domain_1d(domain, self.obs_idx)?;
-        let want_grad = !grad_out.is_empty();
-        let ng = grad_out.len();
-        let max_obs = cond_x.len().max(self.obs_idx + 1);
-        let mut x_buf = vec![0.0_f64; max_obs];
-        for (i, &v) in cond_x.iter().enumerate() {
-            x_buf[i] = v;
+        let mut parts: Vec<&Pdf> = vec![&self.nominal];
+        let mut active = Vec::new();
+        for (theta_ref, up_pdf, dn_pdf) in &self.morphs {
+            parts.extend([up_pdf, dn_pdf]);
+            theta_ref.collect_params(&mut active);
         }
-        let mut feats = self
-            .nominal
-            .features_at(self.obs_idx, cond_x, domain, params);
-        for (_, up, dn) in &self.morphs {
-            feats.extend(up.features_at(self.obs_idx, cond_x, domain, params));
-            feats.extend(dn.features_at(self.obs_idx, cond_x, domain, params));
+        let mesh = feature_mesh((lo, hi), &parts, self.obs_idx, cond_x, domain, params);
+        for pdf in parts {
+            pdf.collect_params(&mut active);
         }
-        dedup_features(&mut feats);
-        let mut bps = self
-            .nominal
-            .breakpoints_at(self.obs_idx, cond_x, domain, params);
-        for (_, up, dn) in &self.morphs {
-            bps.extend(up.breakpoints_at(self.obs_idx, cond_x, domain, params));
-            bps.extend(dn.breakpoints_at(self.obs_idx, cond_x, domain, params));
+        let mut grad = ActiveGrad::new(active, grad_out.len());
+        let mut x = vec![0.0_f64; cond_x.len().max(self.obs_idx + 1)];
+        x[..cond_x.len()].copy_from_slice(cond_x);
+
+        let cfg = QuadConfig::relative(1e-10, 18);
+        let (z, derivs) =
+            adaptive_integrate_vec_typed(lo, hi, grad.len(), cfg, &mesh, |xv, out| {
+                x[self.obs_idx] = xv;
+                grad.gather(out, |full| self.eval_unnorm_and_grad(&x, params, full))
+            })
+            .map_err(|e| {
+                let context = format!("VerticalInterpPdf quadrature failed on [{lo}, {hi}]");
+                quad_error_to_engine(e, context).to_string()
+            })?;
+        grad.scatter(&derivs, grad_out);
+        Ok(z)
+    }
+}
+
+/// Contribution of one morphing nuisance to a [`VerticalInterpPdf`], and its derivatives.
+struct MorphTerm {
+    value: f64,
+    d_theta: f64,
+    /// Derivatives in the densities of the up and down variations.
+    w_up: f64,
+    w_down: f64,
+    /// Minus the derivative in the nominal density.
+    w_nominal: f64,
+}
+
+impl MorphTerm {
+    /// Exact CMS Combine v10.3.1 `VerticalInterpPdf::_quadraticAlgo == -1` (used by `shapeN`
+    /// on `RooAbsPdf` shapes): multiplicative `f0 * prod_k (th > 0 ? fUp/f0 : f0/fDn)^|th|`
+    /// with no smoothing region. `f` is the density on the side of `th`; note that
+    /// `(f0 / fDn)^|th| = (fDn / f0)^th` for `th < 0`.
+    fn multiplicative(th: f64, f0: f64, f: f64) -> Self {
+        let log_r = (f / f0).ln();
+        let weight = th / f;
+        Self {
+            value: th * log_r,
+            d_theta: log_r,
+            w_up: if th > 0.0 { weight } else { 0.0 },
+            w_down: if th > 0.0 { 0.0 } else { weight },
+            w_nominal: th / f0,
         }
-        let edges = graded_mesh_edges_params(lo, hi, 32, &feats, &bps, 0.5, 12.0, 1.4);
-        let cfg = QuadConfig {
-            rtol: 1e-10,
-            atol: 0.0,
-            max_depth: 18,
-        };
-        let (total_val, seg_grad) = adaptive_integrate_vec_typed(
-            lo,
-            hi,
-            if want_grad { ng } else { 0 },
-            cfg,
-            &edges,
-            |xv, g| {
-                g.fill(0.0);
-                x_buf[self.obs_idx] = xv;
-                self.eval_unnorm_and_grad(&x_buf, params, g)
-            },
-        )
-        .map_err(|e| {
-            quad_error_to_engine(
-                e,
-                format!("VerticalInterpPdf quadrature failed on [{lo}, {hi}]"),
-            )
-            .to_string()
-        })?;
-        if want_grad {
-            for (dst, src) in grad_out.iter_mut().zip(seg_grad) {
-                *dst += src;
+    }
+
+    /// The multiplicative morph at `th = 0`, with the mean of both one-sided derivatives.
+    fn at_multiplicative_kink(f0: f64, fu: f64, fd: f64) -> Self {
+        let log_ratio = |f: f64| {
+            if f.is_finite() && f > 0.0 {
+                (f / f0).ln()
+            } else {
+                0.0
             }
+        };
+        Self {
+            value: 0.0,
+            d_theta: 0.5 * (log_ratio(fu) + log_ratio(fd)),
+            w_up: 0.0,
+            w_down: 0.0,
+            w_nominal: 0.0,
         }
-        Ok(total_val)
     }
 }

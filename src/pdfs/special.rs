@@ -552,6 +552,17 @@ pub struct QuadConfig {
     pub max_depth: usize,
 }
 
+impl QuadConfig {
+    /// Purely relative tolerance: strictly invariant under rescaling the integrand.
+    pub(crate) fn relative(rtol: f64, max_depth: usize) -> Self {
+        Self {
+            rtol,
+            atol: 0.0,
+            max_depth,
+        }
+    }
+}
+
 impl Default for QuadConfig {
     fn default() -> Self {
         Self {
