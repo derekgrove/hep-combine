@@ -244,6 +244,8 @@ pub struct SharedBackgroundCache {
     /// What there is of the model without a signal (nothing if that depends on the signal).
     pub(super) backgrounds: Backgrounds,
     is_invariant: bool,
+    /// Whether formulas of r scale any yields, so that the likelihood can have several minima along r.
+    pub(super) has_formulas_of_r: bool,
     milliseconds: f64,
 }
 
@@ -263,6 +265,9 @@ impl SharedBackgroundCache {
         let is_invariant = signal_cells
             .iter()
             .all(|&cell| model.cell_yield_scale[cell] == scale);
+        let poi = model.primary_poi();
+        let has_formulas_of_r = model.formulas.iter().any(|f| f.args.contains(&poi))
+            || model.yield_exprs.iter().any(|e| e.args.contains(&poi));
         let backgrounds = if is_invariant {
             Backgrounds::new(&model, opts)?
         } else {
@@ -273,6 +278,7 @@ impl SharedBackgroundCache {
             signal_cells,
             backgrounds,
             is_invariant,
+            has_formulas_of_r,
             milliseconds: start.elapsed().as_secs_f64() * 1e3,
         })
     }

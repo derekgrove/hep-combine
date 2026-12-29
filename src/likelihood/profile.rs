@@ -245,6 +245,10 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
         self.width
     }
 
+    pub(crate) fn set_width(&mut self, width: f64) {
+        self.width = Some(width);
+    }
+
     /// The uncertainty of the POI, NaN where it is not known.
     pub(super) fn uncertainty(&self) -> f64 {
         self.width

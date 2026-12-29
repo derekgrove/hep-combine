@@ -1,7 +1,7 @@
 //! Native zero-ROOT 2D profile-likelihood contour plotter (PNG / SVG / PDF, `G2.02`).
 //!
 //! Draws a smooth viridis $-2\Delta\ln L$ heatmap with colorbar, solid 68% CL and dashed 95% CL
-//! confidence contours (using exact [`crate::multidim::Contour2DLevel`] curves when present or `grid::contour` over
+//! confidence contours (using exact [`crate::multidim::Contour2DLevel`] curves when present or marching squares over
 //! a smoothly interpolated grid), best-fit crosshair marker, optional Standard Model 5-pointed star,
 //! and collision-avoiding legend.
 
@@ -11,11 +11,11 @@ use super::axes::{
     auto_ticks, draw_ticks, header, labelled, linspace, ylabel, Axes, Scale, Side, TickStyle, Ticks,
 };
 use super::canvas::{measure, min_max, pt, Canvas, HAlign, Stroke, TextStyle, VAlign};
-use super::grid::{collinear, contour as marching_contour, TriGrid};
+use super::grid::{collinear, TriGrid};
 use super::heatmap::{color_bar, heat_map};
 use super::spline::CubicSpline;
 use super::{viridis, CMS_TEXT, DELTA_NLL_TITLE};
-use crate::multidim::{MultiDimPoint, MultiDimResult};
+use crate::multidim::{extract_contours_from_grid, MultiDimPoint, MultiDimResult};
 use crate::pyfmt::g;
 
 /// Configuration for [`plot_contour_2d`].
@@ -491,7 +491,7 @@ pub fn plot_contour_2d(
         {
             Some(contour) => contour.loops.clone(),
             None => {
-                let loops = marching_contour(&z_fine, &gx, &gy, *level);
+                let loops = extract_contours_from_grid(&gx, &gy, &z_fine, *level);
                 warnings
                     .extend(raw_step.and_then(|step| coarse_warning(&loops, step, *level, label)));
                 loops

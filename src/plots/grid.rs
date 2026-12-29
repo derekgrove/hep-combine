@@ -1,11 +1,7 @@
-//! Scattered mass points onto a regular grid, and contour lines on the grid.
-//!
-//! - Interpolation: linear over a Delaunay triangulation of the points (as matplotlib's `LinearTriInterpolator` and
-//!   ROOT's `TGraph2D` do); grid points outside the triangulation, or in a triangle with a missing value, are NaN.
-//! - Contours: marching squares at one level, cells with a NaN corner skipped, saddles decided by the cell's mean,
-//!   the segments joined into lines.
+//! Scattered mass points onto a regular grid: linear interpolation over a Delaunay triangulation of the points (as
+//! matplotlib's `LinearTriInterpolator` and ROOT's `TGraph2D` do). Grid points outside the triangulation, or in a
+//! triangle with a missing value, are NaN.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use super::canvas::min_max;
@@ -99,90 +95,6 @@ impl TriGrid {
     }
 }
 
-/// The lines where `f` (on the grid gx x gy, row-major, y outer) crosses `level`, in data coordinates.
-pub fn contour(f: &[f64], gx: &[f64], gy: &[f64], level: f64) -> Vec<Vec<(f64, f64)>> {
-    let nx = gx.len();
-    let at = |i: usize, j: usize| f[j * nx + i];
-    // a crossing point lives on an edge: (horizontal?, i, j) of its lower-left end
-    type Edge = (bool, usize, usize);
-    let point = |e: Edge| -> (f64, f64) {
-        let (horizontal, i, j) = e;
-        let (i2, j2) = if horizontal { (i + 1, j) } else { (i, j + 1) };
-        let (a, b) = (at(i, j), at(i2, j2));
-        let t = (level - a) / (b - a);
-        (gx[i] + t * (gx[i2] - gx[i]), gy[j] + t * (gy[j2] - gy[j]))
-    };
-    let mut segments: Vec<(Edge, Edge)> = Vec::new();
-    for j in 0..gy.len().saturating_sub(1) {
-        for i in 0..nx.saturating_sub(1) {
-            let v = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
-            if v.iter().any(|v| v.is_nan()) {
-                continue;
-            }
-            let above: Vec<bool> = v.iter().map(|&v| v >= level).collect();
-            // edges in order: bottom, right, top, left
-            let edges: [Edge; 4] = [
-                (true, i, j),
-                (false, i + 1, j),
-                (true, i, j + 1),
-                (false, i, j),
-            ];
-            let crossed: Vec<usize> = (0..4).filter(|&k| above[k] != above[(k + 1) % 4]).collect();
-            match crossed.len() {
-                2 => segments.push((edges[crossed[0]], edges[crossed[1]])),
-                4 => {
-                    // a saddle: the mean decides which corners connect
-                    let centre_above = v.iter().sum::<f64>() / 4.0 >= level;
-                    if centre_above == above[0] {
-                        segments.push((edges[0], edges[1]));
-                        segments.push((edges[2], edges[3]));
-                    } else {
-                        segments.push((edges[3], edges[0]));
-                        segments.push((edges[1], edges[2]));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    // join the segments into lines through their shared edges
-    let mut by_edge: HashMap<Edge, Vec<usize>> = HashMap::new();
-    for (k, (a, b)) in segments.iter().enumerate() {
-        by_edge.entry(*a).or_default().push(k);
-        by_edge.entry(*b).or_default().push(k);
-    }
-    let mut used = vec![false; segments.len()];
-    let mut lines = Vec::new();
-    for start in 0..segments.len() {
-        if used[start] {
-            continue;
-        }
-        used[start] = true;
-        let mut chain = vec![segments[start].0, segments[start].1];
-        for forward in [true, false] {
-            loop {
-                let end = if forward {
-                    chain[chain.len() - 1]
-                } else {
-                    chain[0]
-                };
-                let next = by_edge[&end].iter().copied().find(|&k| !used[k]);
-                let Some(k) = next else { break };
-                used[k] = true;
-                let (a, b) = segments[k];
-                let other = if a == end { b } else { a };
-                if forward {
-                    chain.push(other);
-                } else {
-                    chain.insert(0, other);
-                }
-            }
-        }
-        lines.push(chain.into_iter().map(point).collect());
-    }
-    lines
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,7 +116,7 @@ mod tests {
         let f = tg.interpolate(&z);
         assert!((f[3 * 13 + 7] - 13.0).abs() < 1e-12);
         assert!(f[11].is_nan());
-        let lines = contour(&f, &gx, &gy, 10.0);
+        let lines = crate::multidim::extract_contours_from_grid(&gx, &gy, &f, 10.0);
         assert_eq!(lines.len(), 1);
         for (x, y) in &lines[0] {
             assert!((x + 2.0 * y - 10.0).abs() < 1e-9);

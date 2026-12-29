@@ -2,12 +2,12 @@
 
 use std::time::Instant;
 
-use super::background::{Asimov, AsimovBackground, Background, Backgrounds, SharedBackgroundCache};
+use super::background::{Asimov, AsimovBackground, Backgrounds, SharedBackgroundCache};
 use super::best_fit::{fit_asimov, fit_signal, poi_error};
 use super::points::SignalYields;
 use super::{SignalGridOptions, SignalGridPointResult, SignalPointSpec};
 use crate::error::{EngineError, EngineResult};
-use crate::fit::minimize_typed;
+use crate::fit::{minimize_typed, Metric, MinimizeResult};
 use crate::likelihood::{
     asimov_range, data_range, excess, expected_limits, improves, observed_limit,
     significance_range, validate_cl_typed, ProfileCache,
@@ -50,6 +50,7 @@ pub(super) fn evaluate_point(
                     opts,
                     model: &model,
                     backgrounds,
+                    has_formulas_of_r: cache.has_formulas_of_r,
                     notes: backgrounds.warning.iter().cloned().collect(),
                     result,
                 };
@@ -69,16 +70,14 @@ pub(super) fn evaluate_point(
     result
 }
 
-/// The parameters of a fit to the data with r fixed.
+/// The fit with r fixed.
 fn fit_at(
     model: &Model,
     r: f64,
-    data: Option<&ProfileCache<'_, Model>>,
-    background: &Background,
-) -> EngineResult<Vec<f64>> {
+    start: &[f64],
+    metric: Option<&Metric>,
+) -> EngineResult<MinimizeResult> {
     let fixed = [(model.poi.clone(), r)];
-    let start = data.map_or(background.point.as_slice(), |data| data.solution_near(r));
-    let metric = data.and_then(ProfileCache::metric);
     let mut best = minimize_typed(model, &fixed, Some(start), metric)?;
     // Of rateParams that can replace each other, another one can be at its bound in the best fit.
     if !best.at_bound.is_empty() {
@@ -91,10 +90,10 @@ fn fit_at(
     if !best.nll.is_finite() {
         return Err(EngineError::non_finite(
             "signal_grid",
-            format!("the fit to the data at r = {} has no finite NLL", g(r, 6)),
+            format!("the fit at r = {} has no finite NLL", g(r, 6)),
         ));
     }
-    Ok(best.point)
+    Ok(best)
 }
 
 struct Point<'a> {
@@ -102,6 +101,7 @@ struct Point<'a> {
     /// The base model with the signal of the point.
     model: &'a Model,
     backgrounds: &'a Backgrounds,
+    has_formulas_of_r: bool,
     result: SignalGridPointResult,
     notes: Vec<String>,
 }
@@ -156,14 +156,18 @@ impl<'a> Point<'a> {
     fn fit_data<'m>(&mut self, model: &'m Model) -> Option<Profile<'m>> {
         let (background, _) = self.backgrounds.data.as_ref()?;
         let nuisances = background.nuisances.as_ref();
-        let fitted = fit_signal(model, &background.point, nuisances, None);
+        let second_start = self.has_formulas_of_r.then_some(model.initial.as_slice());
+        let fitted = fit_signal(model, &background.point, nuisances, second_start);
         let (mut profile, note) = self.done("observed data fit", fitted)?;
         profile.remember(0.0, background.nll, &background.point);
         self.notes.extend(note);
         if self.result.r_hat.is_none() {
             self.result.r_hat = Some(profile.best_r());
             match poi_error(&profile) {
-                Ok(error) => self.result.r_err = Some(error),
+                Ok(error) => {
+                    self.result.r_err = Some(error);
+                    profile.set_width(error);
+                }
                 Err(note) => self.notes.extend(note),
             }
         }
@@ -192,11 +196,12 @@ impl<'a> Point<'a> {
             let truth = self.model.nominal(r);
             return Ok((Asimov::nominal(self.model, &truth), truth));
         }
-        let background = &self.background(prefit)?.fit;
+        let background = &self.background(prefit)?.fit.point;
         let truth = if r == 0.0 {
-            background.point.clone()
+            background.clone()
         } else {
-            fit_at(self.model, r, data, background)?
+            let start = data.map_or(background.as_slice(), |data| data.solution_near(r));
+            fit_at(self.model, r, start, data.and_then(ProfileCache::metric))?.point
         };
         Ok((Asimov::fitted(self.model, &truth), truth))
     }
@@ -282,7 +287,7 @@ impl<'a> Point<'a> {
 
     /// The significances that need the data, from their profile.
     fn significances_with(&mut self, data: &mut Profile<'_>) {
-        let z = excess(data, &self.opts.significance_options).map(|(_, z)| z);
+        let z = self.significance(data);
         self.result.observed_significance = self.finite("observed significance", z);
         let postfit = self.expected_significance(false, Some(data));
         self.result.expected_significance_postfit =
@@ -299,8 +304,19 @@ impl<'a> Point<'a> {
         let model = significance_range(&asimov.applied_to(self.model), opts)?;
         let nuisances = self.background(prefit)?.fit.nuisances.as_ref();
         let mut profile = fit_asimov(&model, &truth, asimov.is_exact, nuisances)?;
-        let z = excess(&mut profile, opts).map(|(_, z)| z);
+        let z = self.significance(&mut profile);
         self.result.eval_count += profile.evaluations();
         z
+    }
+
+    fn significance(&mut self, profile: &mut Profile<'_>) -> EngineResult<f64> {
+        let opts = &self.opts.significance_options;
+        let null = opts.signal_for_significance;
+        let start = profile.solution_near(null);
+        if let Ok(fitted) = fit_at(profile.backend(), null, start, profile.metric()) {
+            self.result.eval_count += fitted.evaluations;
+            profile.remember(null, fitted.nll, &fitted.point);
+        }
+        excess(profile, opts).map(|(_, z)| z)
     }
 }

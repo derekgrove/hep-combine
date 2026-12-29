@@ -9,6 +9,7 @@ use super::canvas::{measure, min_max, pt, Canvas, HAlign, Stroke, TextStyle, VAl
 use super::heatmap::{color_bar, heat_map};
 use super::legend::{Legend, Swatch};
 use super::{grid, viridis, CMS_TEXT};
+use crate::multidim::extract_contours_from_grid;
 use crate::names::{masses, parse_mass_token};
 
 /// The limits of a mass point.
@@ -275,7 +276,7 @@ pub fn limit_map_with_options(
         if !drawn {
             continue;
         }
-        for line in grid::contour(&grid_r(key), &gx, &gy, 1.0) {
+        for line in extract_contours_from_grid(&gx, &gy, &grid_r(key), 1.0) {
             let line: Vec<(f64, f64)> = line.iter().map(|&(x, y)| ax.p(x, y)).collect();
             c.polyline(&line, &stroke);
         }

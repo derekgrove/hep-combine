@@ -441,12 +441,12 @@ fn validate_options(model: &Model, opts: &SignalGridOptions) -> EngineResult<()>
         let signal = Some(limits.signal_for_expected);
         numbers.push(("limits_options.signal_for_expected", signal));
         for (flag, name) in [
-            (limits.expected_only, "expected_only"),
+            (limits.expected_only, "limits_options: expected_only"),
             (opts.blind || limits.blind, "blind"),
         ] {
             if flag && limits.observed_only {
                 return Err(refused(format!(
-                    "limits_options: {name} and observed_only cannot both be true"
+                    "{name} and observed_only cannot both be true"
                 )));
             }
         }
