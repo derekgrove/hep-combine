@@ -1,5 +1,6 @@
 //! Densities, their integrals and derivatives, morphing and formulas.
 
+use hep_combine::fit::Rng;
 use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
 
@@ -62,4 +63,18 @@ fn prepared_modz_does_not_carry_a_gradient_from_one_event_to_the_next() {
     let density = prepared.eval_scaled_and_accum_grad(&[95.0], 1.0, &mut scratch, &mut outside);
     assert_eq!(density, Ok(0.0));
     assert_eq!(outside, [0.0; 2]);
+}
+
+#[test]
+fn histogram_of_yields_that_follow_another_observable_cannot_be_sampled_alone() {
+    let pdf = Pdf::ParametricHist(ParametricHistPdf {
+        obs_idx: 0,
+        bin_edges: vec![0.0, 1.0, 2.0],
+        bin_yields: vec![ParamRef::Obs(1), ParamRef::Const(1.0)],
+        min_bin_yield: 0.0,
+    });
+    let error = pdf
+        .sample(&[(0.0, 2.0), (0.0, 5.0)], &[], 4, &mut Rng::new(3))
+        .unwrap_err();
+    assert!(error.contains("got 2 observables"), "{error}");
 }

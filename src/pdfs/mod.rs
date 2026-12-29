@@ -576,7 +576,6 @@ impl Pdf {
             Self::Prod(p) => p.sample(domain, params, n, rng),
             Self::Uniform(p) => p.sample(domain, n, rng),
             Self::ParametricShapeBin(p) => p.sample(domain, params, n, rng),
-            Self::ParametricHist(p) => p.sample(domain, params, n, rng),
             Self::FastVerticalInterpHist2D(p) => p.sample(domain, params, n, rng),
             _ => {
                 let obs = self.observables();

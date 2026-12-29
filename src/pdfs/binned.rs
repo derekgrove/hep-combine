@@ -861,23 +861,6 @@ impl ParametricHistPdf {
             |g| self.integral_and_grad_at(x, domain, params, g),
         )
     }
-
-    /// Exact sampling on `domain[self.obs_idx]`: draw bin $b$ proportional to overlap yield, then
-    /// uniform within `[a, c]`.
-    pub fn sample(
-        &self,
-        domain: &[(f64, f64)],
-        params: &[f64],
-        n: usize,
-        rng: &mut Rng,
-    ) -> Result<Vec<Vec<f64>>, String> {
-        let range = domain_1d(domain, self.obs_idx)?;
-        let mut out = vec![vec![0.0; n]; domain.len()];
-        if let Some(draws) = self.sample_1d(&[], range, params, n, rng)? {
-            out[self.obs_idx] = draws;
-        }
-        Ok(out)
-    }
 }
 
 impl LeafPdf for ParametricHistPdf {
