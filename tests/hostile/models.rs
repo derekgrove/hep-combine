@@ -282,6 +282,71 @@ fn header_counts_at_the_integer_limit_are_compared() {
     }
 }
 
+/// One channel `ch` with a signal and a background from `shapes.root`.
+fn write_shape_card(dir: &Scratch, extra: &str) -> PathBuf {
+    let text = format!(
+        "imax 1\njmax 1\nkmax *\nshapes * * shapes.root $PROCESS $PROCESS_$SYSTEMATIC\n\
+         bin ch\nobservation -1\nbin ch ch\nprocess sig bkg\nprocess 0 1\nrate -1 -1\n{extra}\n"
+    );
+    dir.write("card.txt", &text)
+}
+
+const DATA: (&str, &[f64]) = ("data_obs", &[12.0, 19.0, 6.0]);
+const SIGNAL: (&str, &[f64]) = ("sig", &[1.0, 3.0, 2.0]);
+const BACKGROUND: (&str, &[f64]) = ("bkg", &[10.0, 20.0, 5.0]);
+
+#[test]
+fn histograms_with_nan_or_infinity_are_refused() {
+    let shapes = [
+        DATA,
+        SIGNAL,
+        BACKGROUND,
+        ("bkg_jesUp", &[12.0, 18.0, 6.0][..]),
+        ("bkg_jesDown", &[9.0, 22.0, 4.0]),
+    ];
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for k in 0..shapes.len() {
+            let dir = Scratch::new("nonfinite");
+            let mut shapes = shapes;
+            let contents = [shapes[k].1[0], bad, shapes[k].1[2]];
+            shapes[k].1 = &contents;
+            dir.write_shapes(&shapes);
+            let result = load(&write_shape_card(&dir, "jes shape - 1"));
+            let error = result
+                .err()
+                .unwrap_or_else(|| panic!("{} {bad}", shapes[k].0));
+            assert!(error.contains("integral"), "{} {bad}: {error}", shapes[k].0);
+        }
+    }
+}
+
+/// The square root of a negative sum of squared weights is NaN.
+#[test]
+fn mc_statistics_need_finite_errors() {
+    let dir = Scratch::new("errors");
+    let mut shapes = Directory::new();
+    for (name, contents) in [DATA, SIGNAL, BACKGROUND] {
+        let axis = Axis::Variable(vec![0.0, 1.0, 2.0, 3.0]);
+        let histogram = Histogram::new(HistogramClass::TH1D, name, name, axis);
+        let variances = if name == "bkg" {
+            [1.0, -1.0, 1.0]
+        } else {
+            [1.0; 3]
+        };
+        let histogram = histogram.with_values(contents).with_variances(&variances);
+        shapes.add_histogram(histogram).unwrap();
+    }
+    let path = dir.0.join("shapes.root");
+    shapes.write_file(&path, &Options::default()).unwrap();
+    let error = load(&write_shape_card(&dir, "* autoMCStats 10"))
+        .err()
+        .unwrap();
+    assert!(error.contains("bkg in ch: autoMCStats needs"), "{error}");
+    // without autoMCStats nothing uses them
+    let model = load(&write_shape_card(&dir, "")).unwrap();
+    assert!(model.nll(&model.initial).is_finite());
+}
+
 /// The fields of a `Snapshot` are public: arrays that do not fit each other are an error, not a panic.
 #[test]
 fn snapshots_with_arrays_of_other_lengths_are_refused() {

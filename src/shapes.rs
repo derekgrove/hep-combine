@@ -1018,6 +1018,11 @@ impl Nominal {
                 "{p} in {ch}: nominal template has non-finite integral {integral}"
             ));
         }
+        if channel.has_mc_stats && !errors.iter().all(|e| e.is_finite()) {
+            return refuse(format!(
+                "{p} in {ch}: autoMCStats needs the errors of the nominal template, and one is not a finite number"
+            ));
+        }
         // `CARD-12`: only `-1` means "take rate from histogram integral" (`ShapeTools.py:546`).
         let is_from_histogram = is_hist_sentinel(card_rate);
         let rate = if is_from_histogram {
@@ -1153,6 +1158,11 @@ fn add_morph(
     }
     let total_up: f64 = up.values.iter().sum();
     let total_down: f64 = down.values.iter().sum();
+    if !total_up.is_finite() || !total_down.is_finite() {
+        return refuse(format!(
+            "{name}: Up/Down templates for {p} in {ch} have non-finite integrals {total_up}/{total_down}"
+        ));
+    }
     let mut kappas = None;
     if integral > 0.0 {
         if total_up <= 0.0 || total_down <= 0.0 {
