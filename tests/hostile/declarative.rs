@@ -1,1 +1,202 @@
 //! TOML, HS3 and pyhf models.
+
+use hep_combine::datacard;
+use hep_combine::hs3::{import_model_from_hs3_json, import_pyhf_json, model_to_hs3, model_to_pyhf};
+use hep_combine::model::Model;
+use hep_combine::workspace::{export_hs3_json, parse_declarative_toml, parse_hs3_json};
+use serde_json::{json, Value};
+
+/// A Gaussian signal on an exponential background.
+const SIGNAL_ON_BACKGROUND: &str = r#"
+[[observable]]
+name = "mass"
+min = 100.0
+max = 180.0
+[[parameter]]
+name = "mean"
+initial = 125.0
+bounds = [110.0, 140.0]
+poi = true
+[[parameter]]
+name = "slope"
+initial = -0.03
+bounds = [-1.0, 0.0]
+[[parameter]]
+name = "fraction"
+initial = 0.2
+bounds = [0.0, 1.0]
+[[category]]
+name = "region"
+states = ["u", "v"]
+[[pdf]]
+name = "signal"
+kind = "gaussian"
+x = "mass"
+mean = "mean"
+sigma = 2.0
+[[pdf]]
+name = "background"
+kind = "exponential"
+x = "mass"
+lambda = "slope"
+[[pdf]]
+name = "total"
+kind = "add"
+pdfs = ["signal", "background"]
+coeffs = ["fraction"]
+"#;
+
+/// Two counting bins with an asymmetric lnN, a gmN, a rateParam and a constrained parameter.
+const CARD: &str = "
+imax 2
+jmax 1
+kmax *
+bin          a     b
+observation  12    30
+bin          a     a     b     b
+process      sig   bkg   sig   bkg
+process      0     1     0     1
+rate         3.0   10.0  1.5   28.0
+lumi  lnN    1.02  1.02  1.02  1.02
+scale lnN    -     0.9/1.2  -  1.1
+stat  gmN 25 -     0.4   -     -
+norm  rateParam b bkg 1.0 [0.1,5.0]
+norm  param  1.0  0.2
+";
+
+fn card_model() -> Model {
+    Model::new(&datacard::parse("card.txt", CARD).unwrap(), None).unwrap()
+}
+
+/// The HS3 document of [`card_model`], with its snapshot.
+fn card_hs3() -> Value {
+    serde_json::from_str(&model_to_hs3(&card_model(), "card").unwrap()).unwrap()
+}
+
+/// The same without the snapshot, so that the import reads the standard nodes.
+fn card_hs3_nodes() -> Value {
+    let mut doc = card_hs3();
+    doc.as_object_mut().unwrap().remove("misc");
+    doc
+}
+
+fn hs3_error(doc: &Value) -> String {
+    import_model_from_hs3_json(&doc.to_string())
+        .err()
+        .unwrap_or_else(|| panic!("accepted {doc}"))
+}
+
+fn toml_error(text: &str) -> String {
+    parse_declarative_toml(text, None)
+        .err()
+        .unwrap_or_else(|| panic!("accepted {text}"))
+}
+
+/// Every prefix of a valid document is an error or a model, not a panic.
+#[test]
+fn truncated_documents() {
+    for end in 0..SIGNAL_ON_BACKGROUND.len() {
+        let _ = parse_declarative_toml(&SIGNAL_ON_BACKGROUND[..end], None);
+    }
+    let graph = parse_declarative_toml(SIGNAL_ON_BACKGROUND, None).unwrap();
+    let parametric = export_hs3_json(&graph).unwrap();
+    let pyhf = r#"{"channels":[{"name":"c","samples":[{"name":"s","data":[1.0],"modifiers":[
+        {"name":"mu","type":"normfactor","data":null}]}]}],"observations":[{"name":"c","data":[1.0]}],
+        "measurements":[{"name":"m","config":{"poi":"mu","parameters":[]}}],"version":"1.0.0"}"#;
+    import_pyhf_json(pyhf).unwrap();
+    for (text, step) in [(parametric.as_str(), 7), (pyhf, 1)] {
+        for end in (0..text.len()).step_by(step) {
+            assert!(parse_hs3_json(&text[..end], None).is_err());
+            assert!(import_model_from_hs3_json(&text[..end]).is_err());
+            assert!(import_pyhf_json(&text[..end]).is_err());
+        }
+    }
+}
+
+/// TOML has `nan` and `inf`, which are no parameter values.
+#[test]
+fn invalid_numbers_in_toml() {
+    for (field, value) in [
+        ("initial", "nan"),
+        ("initial", "\"1.0\""),
+        ("bounds", "[nan, 1.0]"),
+        ("bounds", "[2.0, 1.0]"),
+        ("bounds", "[1.0]"),
+        ("bounds", "\"wide\""),
+        ("error", "-1.0"),
+    ] {
+        let error = toml_error(&format!("[[parameter]]\nname = \"x\"\n{field} = {value}\n"));
+        assert!(
+            error.contains("'x'") || error.contains("NaN"),
+            "{field} = {value}: {error}"
+        );
+    }
+}
+
+/// Functions that use each other twice double in size with each level.
+#[test]
+fn hs3_functions_that_grow_exponentially() {
+    let mut doc = card_hs3_nodes();
+    let functions = doc["functions"].as_array_mut().unwrap();
+    functions.push(json!({ "name": "f0", "type": "generic_function", "expression": "r*r" }));
+    for i in 1..200 {
+        let expression = format!("f{}+f{}", i - 1, i - 1);
+        functions.push(json!({
+            "name": format!("f{i}"), "type": "generic_function", "expression": expression
+        }));
+    }
+    let error = hs3_error(&doc);
+    assert!(error.contains("'f"), "{error}");
+}
+
+/// A workspace whose sample has no events in a bin gives finite numbers in both directions.
+#[test]
+fn pyhf_bins_without_events() {
+    let workspace = json!({
+        "channels": [{ "name": "c", "samples": [
+            { "name": "sig", "data": [0.0, 2.0], "modifiers": [
+                { "name": "mu", "type": "normfactor", "data": null },
+                { "name": "jes", "type": "histosys",
+                  "data": { "hi_data": [0.0, 2.5], "lo_data": [0.0, 1.5] } }] },
+            { "name": "bkg", "data": [0.0, 0.0], "modifiers": [
+                { "name": "stat", "type": "staterror", "data": [0.0, 0.0] },
+                { "name": "jes", "type": "histosys",
+                  "data": { "hi_data": [0.0, 0.0], "lo_data": [0.0, 0.0] } }] }] }],
+        "observations": [{ "name": "c", "data": [0.0, 3.0] }],
+        "measurements": [{ "name": "m", "config": { "poi": "mu", "parameters": [] } }],
+        "version": "1.0.0"
+    });
+    let model = import_pyhf_json(&workspace.to_string()).unwrap();
+    let again = import_pyhf_json(&model_to_pyhf(&model).unwrap()).unwrap();
+    for model in [&model, &again] {
+        let nll = model.nll(&model.initial);
+        assert!(nll.is_finite(), "{nll}");
+    }
+    assert_eq!(model.nll(&model.initial), again.nll(&again.initial));
+}
+
+#[test]
+fn pyhf_modifiers_of_wrong_length() {
+    for (kind, data) in [
+        ("shapesys", json!([1.0])),
+        ("staterror", json!([1.0, 1.0, 1.0])),
+        (
+            "histosys",
+            json!({ "hi_data": [1.0, 2.0], "lo_data": [1.0] }),
+        ),
+        ("normsys", json!({ "hi": 0.0, "lo": 1.0 })),
+        ("lumi", json!(null)),
+        ("mystery", json!(null)),
+    ] {
+        let workspace = json!({
+            "channels": [{ "name": "c", "samples": [{ "name": "s", "data": [1.0, 2.0], "modifiers": [
+                { "name": "mu", "type": "normfactor", "data": null },
+                { "name": "m", "type": kind, "data": data }] }] }],
+            "observations": [{ "name": "c", "data": [1.0, 2.0] }],
+            "measurements": [{ "name": "m", "config": { "poi": "mu", "parameters": [] } }],
+            "version": "1.0.0"
+        });
+        let error = import_pyhf_json(&workspace.to_string()).err();
+        assert!(error.is_some_and(|e| e.contains(kind)), "{kind}");
+    }
+}
