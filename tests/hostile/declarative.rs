@@ -3,6 +3,7 @@
 use hep_combine::datacard;
 use hep_combine::hs3::{
     apply_pyhf_patch, import_model_from_hs3_json, import_pyhf_json, model_to_hs3, model_to_pyhf,
+    pyhf_workspace_sha256,
 };
 use hep_combine::model::Model;
 use hep_combine::workspace::declarative::export_declarative_toml;
@@ -489,6 +490,36 @@ fn hs3_channel_named_like_a_bin() {
     });
     let model = import_model_from_hs3_json(&doc.to_string()).unwrap();
     assert_eq!(model.cell_bin, [0, 1, 2]);
+}
+
+/// The digest of the example in the documentation of `pyhf.utils.digest`, and of numbers that
+/// Python writes differently from Rust.
+#[test]
+fn pyhf_digest_is_that_of_pyhf() {
+    for (workspace, digest) in [
+        (
+            r#"{"a": 2.0, "b": 3.0, "c": 1.0}"#,
+            "a38f6093800189b79bc22ef677baf90c75705af2cfc7ff594159eca54eaa7928",
+        ),
+        (
+            r#"{"b":1.0,"a":[1,2.5,1e-5,1e16,1e22,100000.0]}"#,
+            "f279d6b0e48194c8dd60eaae4d04717ea91f2d178456cff3a0c6f341f7b0a3f0",
+        ),
+        (
+            r#"{"x\"1.50": [0.6105263157894737, 1.10e-3, -0.0, -0, 123456789012345678901234567890, 5E-324, 9.007199254740993e+15], "": null}"#,
+            "60f6797c031b936df0977c101e7486fc6916e0bd104429200edcf7ff6135d38b",
+        ),
+        (
+            "{\"a\":\"\u{e9}\"}",
+            "c6c0a269c3d5a55e9c687d138cc1fcd13962dc2d96c1b9ff1ea01ff4ad4047d3",
+        ),
+    ] {
+        assert_eq!(
+            pyhf_workspace_sha256(workspace).unwrap(),
+            digest,
+            "{workspace}"
+        );
+    }
 }
 
 #[test]

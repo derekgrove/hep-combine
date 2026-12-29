@@ -36,8 +36,6 @@ use crate::workspace::declarative::schema::{
     HS3_DIST_POISSON, HS3_VERSION as SHARED_HS3_VERSION,
 };
 
-use patch::canonicalize_json_value;
-
 pub use import::{
     import_model_from_hs3_json, import_model_from_hs3_json_typed,
     import_model_from_hs3_json_with_poi,
@@ -1387,6 +1385,25 @@ const PORTABLE_BB_GAMMA_WARN_THRESHOLD: usize = 2_000;
 /// Reserved constant unit parameter (`value = 1.0, const = true`) emitted when a bin-varying
 /// `shapefactor` leaves some channel bins unmodified in portable HS3 `v0.2`.
 const PORTABLE_UNIT_CONST_NAME: &str = "__hc_one";
+
+/// Recursively sort all JSON object keys in lexicographic order.
+fn canonicalize_json_value(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, Value> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), canonicalize_json_value(v)))
+                .collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k.to_string(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
+        other => other.clone(),
+    }
+}
 
 /// Compute the FIPS 180-4 SHA-256 hex digest of the canonical normative HS3 JSON (strictly
 /// excluding top-level `"misc"`).

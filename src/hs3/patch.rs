@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value};
+use serde::de::IgnoredAny;
+use serde_json::Value;
 
 fn decode_json_pointer(pointer: &str) -> Result<Vec<String>, String> {
     if pointer.is_empty() {
@@ -153,26 +154,26 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
     }
 }
 
+/// Equality as RFC 6902 defines it: numbers are compared by value, so that `1` equals `1.0`.
+fn is_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
+            x.as_f64() == y.as_f64()
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| is_equal(a, b))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            let has_equal = |(key, a)| b.get(key).is_some_and(|b| is_equal(a, b));
+            a.len() == b.len() && a.iter().all(has_equal)
+        }
+        _ => a == b,
+    }
+}
+
 fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
     for (i, op_val) in ops.iter().enumerate() {
         if !op_val.is_object() {
-            /// Equality as RFC 6902 defines it: numbers are compared by value, so that `1` equals `1.0`.
-            fn is_equal(a: &Value, b: &Value) -> bool {
-                match (a, b) {
-                    (Value::Number(x), Value::Number(y)) if x.is_f64() != y.is_f64() => {
-                        x.as_f64() == y.as_f64()
-                    }
-                    (Value::Array(a), Value::Array(b)) => {
-                        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| is_equal(a, b))
-                    }
-                    (Value::Object(a), Value::Object(b)) => {
-                        let has_equal = |(key, a)| b.get(key).is_some_and(|b| is_equal(a, b));
-                        a.len() == b.len() && a.iter().all(has_equal)
-                    }
-                    _ => a == b,
-                }
-            }
-
             return Err(format!("apply_pyhf_patch: op[{i}] must be a JSON object"));
         }
         let text = |key: &str| op_val[key].as_str();
@@ -214,45 +215,101 @@ fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-/// Recursively sort all JSON object keys in lexicographic order so serialization produces
-/// canonical JSON matching `pyhf.utils.digest` (`json.dumps(obj, sort_keys=True, separators=(",", ":"))`).
-pub(super) fn canonicalize_json_value(val: &Value) -> Value {
-    match val {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&str, Value> = map
-                .iter()
-                .map(|(k, v)| (k.as_str(), canonicalize_json_value(v)))
-                .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k.to_string(), v);
+/// Starts a string that stands for a number in the output of [`mark_numbers`].
+const NUMBER_MARK: char = '\0';
+
+/// Replace the numbers in a JSON text by marked strings that hold them as Python writes them.
+/// (`serde_json` can be off by one unit in the last place when it reads a float.)
+fn mark_numbers(json: &str) -> String {
+    let mut out = String::with_capacity(2 * json.len());
+    let mut rest = json;
+    while let Some(start) = rest.find(|c: char| c == '"' || c == '-' || c.is_ascii_digit()) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let is_string = rest.starts_with('"');
+        let len = if is_string {
+            let mut is_escaped = false;
+            let closing_quote = rest.bytes().skip(1).position(|b| {
+                let is_closing = b == b'"' && !is_escaped;
+                is_escaped = b == b'\\' && !is_escaped;
+                is_closing
+            });
+            closing_quote.map(|n| n + 2)
+        } else {
+            rest.find(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
+        };
+        let (token, after) = rest.split_at(len.unwrap_or(rest.len()));
+        rest = after;
+        let is_float = token.contains(['.', 'e', 'E']);
+        match token.parse::<f64>() {
+            _ if is_string => out.push_str(token),
+            Ok(value) if is_float && value.is_finite() => {
+                out += &format!("\"\\u0000{}\"", python_float(value));
             }
-            Value::Object(out)
+            Ok(_) if !is_float => {
+                let integer = if token == "-0" { "0" } else { token };
+                out += &format!("\"\\u0000{integer}\"");
+            }
+            // No number, or too large: an error when the text is parsed.
+            _ => out.push_str(token),
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json_value).collect()),
-        other => other.clone(),
+    }
+    out + rest
+}
+
+/// `repr(value)` of Python: `0.0001`, `1e-05`, `100000.0`, `1.5e+16`.
+fn python_float(value: f64) -> String {
+    let scientific = format!("{value:e}");
+    let parts = scientific.split_once('e');
+    match parts.and_then(|(digits, exponent)| Some((digits, exponent.parse::<i32>().ok()?))) {
+        Some((digits, exponent)) if !(-4..16).contains(&exponent) => {
+            format!("{digits}e{exponent:+03}")
+        }
+        _ => format!("{value:?}"),
     }
 }
 
-/// Compute the canonical SHA-256 hex digest of a `pyhf` JSON workspace value matching
-/// `pyhf.utils.digest(obj, algorithm="sha256")` (sorted keys, compact separators `","` / `":"`).
-fn pyhf_value_sha256(doc: &Value) -> Result<String, String> {
-    let canonical = canonicalize_json_value(doc);
-    let compact = serde_json::to_string(&canonical)
-        .map_err(|e| format!("pyhf_workspace_sha256: failed to serialize canonical JSON: {e}"))?;
-    Ok(crate::provenance::sha256_hex(compact.as_bytes()))
+/// Write a JSON value with marked numbers like `json.dumps(obj, sort_keys=True, ensure_ascii=False)`.
+fn write_python_json(out: &mut String, value: &Value) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(if i > 0 { ", " } else { "" });
+                write_python_json(out, item);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            for (i, (key, item)) in sorted.into_iter().enumerate() {
+                out.push_str(if i > 0 { ", " } else { "" });
+                *out += &format!("{}: ", Value::from(key.as_str()));
+                write_python_json(out, item);
+            }
+            out.push('}');
+        }
+        Value::String(text) if text.starts_with(NUMBER_MARK) => {
+            out.push_str(text.trim_start_matches(NUMBER_MARK));
+        }
+        _ => *out += &value.to_string(),
+    }
 }
 
 /// Compute the canonical SHA-256 hex digest of a `pyhf` JSON workspace string matching
 /// `pyhf.utils.digest(..., algorithm="sha256")` (`PHYS-12`).
 pub fn pyhf_workspace_sha256(workspace_json: &str) -> Result<String, String> {
-    let doc: Value = serde_json::from_str(workspace_json)
-        .map_err(|e| format!("pyhf_workspace_sha256: invalid JSON: {e}"))?;
-    pyhf_value_sha256(&doc)
+    let invalid = |e| format!("pyhf_workspace_sha256: invalid JSON: {e}");
+    let _: IgnoredAny = serde_json::from_str(workspace_json).map_err(invalid)?;
+    let doc = serde_json::from_str(&mark_numbers(workspace_json)).map_err(invalid)?;
+    let mut text = String::new();
+    write_python_json(&mut text, &doc);
+    Ok(crate::provenance::sha256_hex(text.as_bytes()))
 }
 
-/// Verify `metadata.digests.sha256` on a `pyhf` patchset/patch object against `base_doc` (`PHYS-12`).
-fn verify_patchset_digests(base_doc: &Value, patch_obj: &Value, ctx: &str) -> Result<(), String> {
+/// Verify `metadata.digests.sha256` on a `pyhf` patchset/patch object against `base_json` (`PHYS-12`).
+fn verify_patchset_digests(base_json: &str, patch_obj: &Value, ctx: &str) -> Result<(), String> {
     let Some(digests) = patch_obj
         .get("metadata")
         .and_then(|m| m.get("digests"))
@@ -264,7 +321,7 @@ fn verify_patchset_digests(base_doc: &Value, patch_obj: &Value, ctx: &str) -> Re
         return Ok(());
     }
     if let Some(expected) = digests.get("sha256").and_then(Value::as_str) {
-        let actual = pyhf_value_sha256(base_doc)?;
+        let actual = pyhf_workspace_sha256(base_json)?;
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(format!(
                 "{ctx}: base workspace SHA-256 digest mismatch (patchset metadata.digests.sha256 expects '{expected}', computed '{actual}'); pass verify_digest=false to override"
@@ -293,7 +350,7 @@ pub fn apply_pyhf_patch_with_options(
         .map_err(|e| format!("apply_pyhf_patch: invalid patch JSON: {e}"))?;
 
     if verify_digest && patch_val.is_object() {
-        verify_patchset_digests(&doc, &patch_val, "apply_pyhf_patch")?;
+        verify_patchset_digests(base_json, &patch_val, "apply_pyhf_patch")?;
     }
 
     let ops: &[Value] = if let Some(arr) = patch_val.as_array() {
@@ -308,7 +365,7 @@ pub fn apply_pyhf_patch_with_options(
             ));
         }
         if verify_digest {
-            verify_patchset_digests(&doc, &patches[0], "apply_pyhf_patch")?;
+            verify_patchset_digests(base_json, &patches[0], "apply_pyhf_patch")?;
         }
         patches[0]
             .get("patch")
@@ -330,7 +387,7 @@ pub fn apply_pyhf_patch_with_options(
 /// Apply an RFC 6902 `pyhf` JSON patch (or single-patch HEPData patch object) to a background-only
 /// `pyhf` workspace JSON string, returning the patched workspace JSON string.
 ///
-/// Verifies `metadata.digests.sha256` against canonicalized JSON when present; call
+/// Verifies `metadata.digests.sha256` against the text that `pyhf` hashes when present; call
 /// [`apply_pyhf_patch_with_options`] with `verify_digest = false` to explicitly opt out.
 pub fn apply_pyhf_patch(base_json: &str, patch_json: &str) -> Result<String, String> {
     apply_pyhf_patch_with_options(base_json, patch_json, true)
@@ -350,7 +407,7 @@ pub fn apply_pyhf_patchset_with_options(
     let ps: Value = serde_json::from_str(patchset_json)
         .map_err(|e| format!("apply_pyhf_patchset: invalid patchset JSON: {e}"))?;
     if verify_digest {
-        verify_patchset_digests(&doc, &ps, "apply_pyhf_patchset")?;
+        verify_patchset_digests(base_json, &ps, "apply_pyhf_patchset")?;
     }
     let patches = ps
         .get("patches")
@@ -370,7 +427,7 @@ pub fn apply_pyhf_patchset_with_options(
             format!("apply_pyhf_patchset: patch '{patch_name}' not found in patchset")
         })?;
     if verify_digest {
-        verify_patchset_digests(&doc, entry, "apply_pyhf_patchset")?;
+        verify_patchset_digests(base_json, entry, "apply_pyhf_patchset")?;
     }
     let ops = entry
         .get("patch")
@@ -387,7 +444,7 @@ pub fn apply_pyhf_patchset_with_options(
 /// Select a named signal patch (`metadata.name == patch_name`) from an ATLAS/HEPData `pyhf`
 /// `patchset.json` and apply it to `base_json`.
 ///
-/// Verifies `metadata.digests.sha256` against canonicalized JSON when present; call
+/// Verifies `metadata.digests.sha256` against the text that `pyhf` hashes when present; call
 /// [`apply_pyhf_patchset_with_options`] with `verify_digest = false` to explicitly opt out.
 pub fn apply_pyhf_patchset(
     base_json: &str,
