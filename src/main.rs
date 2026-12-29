@@ -2536,20 +2536,6 @@ fn plot_scan_cmd(args: &Args) -> Result<u8, String> {
 }
 
 /// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
-fn parse_native_gof_algo(raw: &str) -> Result<gof_extra::GofAlgorithm, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ks" | "kolmogorov" | "kolmogorovsmirnov" | "kolmogorov-smirnov" | "kolmogorov_smirnov" => {
-            Ok(gof_extra::GofAlgorithm::KolmogorovSmirnov)
-        }
-        "ad" | "anderson" | "andersondarling" | "anderson-darling" | "anderson_darling" => {
-            Ok(gof_extra::GofAlgorithm::AndersonDarling)
-        }
-        other => Err(format!(
-            "gof --algo '{other}': expected saturated, ks, or ad"
-        )),
-    }
-}
-
 fn gof_cmd(args: &Args) -> Result<u8, String> {
     let model = load_binned_model(args)?;
     let algo = args.get("--algo").unwrap_or("saturated");
@@ -2568,7 +2554,12 @@ fn gof_cmd(args: &Args) -> Result<u8, String> {
         }
         summary
     } else {
-        let algo = parse_native_gof_algo(algo)?;
+        let algo = combine_cli::parse_gof_extra_algo(algo).map_err(|_| {
+            format!(
+                "gof --algo '{}': expected saturated, ks, or ad",
+                algo.trim().to_ascii_lowercase()
+            )
+        })?;
         let opts = gof_extra::GofExtraOptions {
             n_toys: toys,
             seed,

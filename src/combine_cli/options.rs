@@ -12,7 +12,7 @@ use crate::fit::FitResult;
 use crate::model::Model;
 use crate::physics_model::{self, declarative::DeclarativeModel, PhysicsModelSpec};
 use crate::pyfmt::g;
-use crate::quirks::{self, QuirkCliAction, QuirkTracker, COMBINE_OPTIONS};
+use crate::quirks::{self, OptionKind, QuirkCliAction, QuirkTracker, COMBINE_OPTIONS};
 use crate::selector::{
     self, apply_combine_v11_config, split_top_level, ParamConfig, ParamRef, SelectorScope,
 };
@@ -25,21 +25,8 @@ use super::root_out::{file_name, mh, snapshot_companion_path};
 use super::toys_gof::is_valid_gof_algo;
 use super::wave4::{
     is_semantic_rtd_key, parse_ccc_group_spec, parse_prior_kind, parse_proposal_kind,
-    parse_semantic_rtd_int, runtime_define,
+    parse_semantic_rtd_int, runtime_define, KNOWN_OFF_BY_DEFAULT_DEFINES,
 };
-
-/// What boost reads an option's value as.
-#[derive(Clone, Copy)]
-enum Reads {
-    Whole,
-}
-
-/// Flags that take a value and change nothing here: this tool has no such knob. The value is still read as
-/// Combine reads it, and one that boost cannot read stops the run (`-vv` is `-v v`).
-const IGNORED_WITH_VALUE: [(&str, Reads); 2] = [
-    ("--cminDefaultMinimizerStrategy", Reads::Whole),
-    ("--verbose", Reads::Whole),
-];
 
 /// The short options Combine has with every method. A word that is one of them is not the value of the option
 /// before it: boost stops there ("the required argument for option '--name' is missing"), where it takes any
@@ -83,9 +70,6 @@ const MINIMIZERS: [(&str, &[&str]); 3] = [
     ),
 ];
 
-/// Flags without a value that change nothing here.
-const IGNORED_FLAGS: [&str; 2] = ["--keepFailures", "--cminPreScan"];
-
 /// Originating Combine CLI flag for structured parameter-selector validation errors (`REV-ARCH-06`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectorFlag {
@@ -117,6 +101,12 @@ impl SelectorFlag {
             Self::SaveSpecifiedIndex => "--saveSpecifiedIndex",
         }
     }
+
+    /// What is said of a name that this flag's selectors use and the model does not have.
+    pub(super) fn unknown(self, name: &str) -> String {
+        let name = name.to_string();
+        SelectorFlagError::UnknownParameter { flag: self, name }.to_string()
+    }
 }
 
 /// Typed parameter-selector error replacing brittle substring matching on internal error prose.
@@ -140,6 +130,14 @@ impl fmt::Display for SelectorFlagError {
 }
 
 impl std::error::Error for SelectorFlagError {}
+
+/// A `selector=value` of `--setParameters` or `--fixedPointPOIs`.
+pub(super) struct Setting {
+    pub(super) selector: String,
+    pub(super) value: f64,
+    /// As written on the command line.
+    text: String,
+}
 
 /// Parsed Combine CLI options across all 14 supported methods.
 #[derive(Default)]
@@ -181,18 +179,17 @@ pub(super) struct Options {
     pub(super) run: String,
     pub(super) no_fit_asimov: bool,
     pub(super) bypass_frequentist_fit: bool,
-    pub(super) set: Vec<(String, f64)>,
-    pub(super) set_parameters_raw: Vec<String>,
+    pub(super) set: Vec<Setting>,
+    /// The selectors of `--freezeParameters`.
     pub(super) freeze: Vec<String>,
-    pub(super) freeze_parameters_raw: Vec<String>,
     pub(super) float_parameters: Vec<String>,
     pub(super) freeze_nuisance_groups: Vec<String>,
     pub(super) freeze_with_attributes: Vec<String>,
     pub(super) float_all_nuisances: bool,
     pub(super) redefine_signal_pois: Vec<String>,
     pub(super) assign_flat_param_prior: bool,
+    /// `--setParameterRanges`: the selectors, and the ends of the range they are given.
     pub(super) ranges: Vec<(String, f64, f64)>,
-    pub(super) set_parameter_ranges_raw: Vec<String>,
     pub(super) r_min: Option<f64>,
     pub(super) r_max: Option<f64>,
     pub(super) save_workspace: bool,
@@ -201,13 +198,10 @@ pub(super) struct Options {
     pub(super) override_snapshot_mass: bool,
     pub(super) workspace_name: String,
     pub(super) dataset_name: Option<String>,
-    pub(super) cmin_discrete_min_tol: Option<f64>,
     pub(super) snapshot_loaded: bool,
     pub(super) algo: String,
     /// Whether an algorithm was given: MultiDimFit has one without (`none`), and none that is an empty word.
     pub(super) algo_given: bool,
-    /// Whether the algorithm was given as `--algorithm`, which is GoodnessOfFit's spelling alone.
-    pub(super) algo_long: bool,
     pub(super) points: usize,
     pub(super) points_given: bool,
     pub(super) align_edges: bool,
@@ -255,12 +249,10 @@ pub(super) struct Options {
     pub(super) keyword_values: Vec<(String, String)>,
     pub(super) track_parameters: Vec<String>,
     pub(super) track_errors: Vec<String>,
-    /// Physics models & channel masks (`-P`, `--physicsModel`, `--physics-model-file`, `--PO`, `--channel-masks`).
-    pub(super) p_flags: Vec<String>,
+    /// Physics models (`-P`, `--physicsModel`, `--physics-model-file`, `--PO`).
     pub(super) physics_model: Option<String>,
     pub(super) physics_model_file: Option<String>,
     pub(super) physics_options: Vec<String>,
-    pub(super) channel_masks: bool,
     /// Significance Wave 2 flags (`--uncapped`, `--pvalue`, `--signalForSignificance`, `--useMinos`).
     pub(super) uncapped: bool,
     pub(super) pvalue: bool,
@@ -435,15 +427,15 @@ fn real(flag: &str, name: &str, text: &str, single: bool) -> Read<f64> {
     }
 }
 
-/// A number Combine keeps as a `float`: the mass, an end of r's range, a confidence level, a signal strength.
+/// A number Combine keeps as a `float`: an end of r's range, a confidence level, a signal strength.
 /// `--rMax 0.3` is 0.30000001192092896, which counts where a search steps by a fraction of the range and compares
 /// r with its top, and `--cl 0.9999999` is 0.99999988, which leaves another tail than 1e-7; `--cl 0.99999998` is 1.
-fn float(flag: &str, name: &str, text: &str) -> Read<f64> {
-    real(flag, name, text, true)
+fn float(name: &str, text: &str) -> Read<f64> {
+    real(name, name, text, true)
 }
 
-fn single(flag: &str, text: &str) -> Read<f64> {
-    float(flag, flag, text)
+fn double(name: &str, text: &str) -> Read<f64> {
+    real(name, name, text, false)
 }
 
 /// A whole number of the command line, of the type Combine reads it into: what is no whole number, or one
@@ -463,17 +455,33 @@ fn truth(name: &str, text: &str) -> Result<bool, String> {
     }
 }
 
-/// The value of an option that changes nothing here, read as boost reads it for Combine: a whole number is an
-/// `int`.
-fn inert(name: &str, reads: Reads, text: &str) -> Result<(), String> {
-    let read = match reads {
-        Reads::Whole => text.parse::<i32>().is_ok(),
-    };
-    if read {
-        Ok(())
+/// An `int` of Combine's that has a use here from `least` up.
+fn count(name: &str, text: &str, least: i32) -> Read<usize> {
+    let n = whole::<i32>(name, text)?;
+    Ok(if n >= least {
+        Ok(n as usize)
     } else {
-        Err(invalid(name, text))
+        Err(format!("{name} {text}: out of range"))
+    })
+}
+
+/// An `unsigned int` of Combine's, into which boost reads `-1` as 4294967295, and `-0` as 0.
+fn unsigned(name: &str, text: &str) -> Read<usize> {
+    let negative = text
+        .strip_prefix('-')
+        .filter(|digits| digits.starts_with(|c: char| c.is_ascii_digit()))
+        .map(str::parse::<u32>);
+    match negative {
+        Some(Ok(0)) => Ok(Ok(0)),
+        Some(Ok(_)) => Ok(Err(format!("{name} {text}: out of range"))),
+        _ => Ok(Ok(whole::<u32>(name, text)? as usize)),
     }
+}
+
+/// The names of a comma-separated list.
+fn comma_list(text: &str) -> impl Iterator<Item = String> + '_ {
+    let names = text.split(',').map(str::trim);
+    names.filter(|name| !name.is_empty()).map(String::from)
 }
 
 /// boost's words for a long option that ends in its `=`: `--name=`.
@@ -496,47 +504,79 @@ fn range_end(flag: &str, text: &str) -> Result<f64, String> {
     }
 }
 
-/// Optional boolean flag value: accepts explicit `--flag 1`/`--flag=1`/`--flag 0` as well as bare `--flag`.
-fn optional_truth(
-    args: &[String],
-    i: &mut usize,
-    name: &str,
-    inline: &Option<String>,
-) -> Result<bool, String> {
-    if let Some(v) = inline {
-        return truth(name, v);
+/// Whether the word after `--do95` or `--startFromPreFit` is its value: both are taken without one as well.
+fn is_truth_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "1" | "0" | "on" | "off" | "yes" | "no" | "true" | "false"
+    )
+}
+
+/// Whether the word after `--getLimitFromGrid` is its value: the option is taken without one as well.
+fn is_grid_word(word: &str) -> bool {
+    !word.starts_with('-')
+        && (word.contains(',')
+            || word.contains(' ')
+            || word.ends_with(".json")
+            || word.ends_with(".root"))
+}
+
+/// For an option that is taken without a value as well, whether a word after it is its value.
+fn optional_value(name: &str) -> Option<fn(&str) -> bool> {
+    match name {
+        "--do95" | "--startFromPreFit" => Some(is_truth_word),
+        "--getLimitFromGrid" => Some(is_grid_word),
+        _ => None,
     }
-    if let Some(next) = args.get(*i + 1) {
-        if matches!(
-            next.to_ascii_lowercase().as_str(),
-            "1" | "0" | "on" | "off" | "yes" | "no" | "true" | "false"
-        ) {
-            *i += 1;
-            return truth(name, next);
-        }
-    }
-    Ok(true)
 }
 
 /// `--setParameters`: `selector=value` pairs separated by top-level commas (preserving braces in `rgx{...}` / `var{...}`).
-fn pairs(text: &str) -> Result<Vec<(String, f64)>, String> {
+fn pairs(text: &str) -> Result<Vec<Setting>, String> {
     // (a comma at the end names nothing, to Combine either)
     split_top_level(text, ',')?
         .into_iter()
         .filter(|p| !p.trim().is_empty())
         .map(|p| {
-            let (k, v) = p.split_once('=').ok_or(format!(
+            let (selector, value) = p.split_once('=').ok_or(format!(
                 "--setParameters {text}: expected name=value[,name=value...]"
             ))?;
-            let k = k.trim();
-            Ok((
-                k.to_string(),
-                number(&format!("--setParameters {k}="), v.trim()).map_err(|_| {
-                    format!("--setParameters {p}: not a number (the pairs are separated by commas)")
-                })?,
-            ))
+            let value = number("--setParameters", value.trim()).map_err(|_| {
+                format!("--setParameters {p}: not a number (the pairs are separated by commas)")
+            })?;
+            Ok(Setting {
+                selector: selector.trim().to_string(),
+                value,
+                text: p.trim().to_string(),
+            })
         })
         .collect()
+}
+
+/// `--setParameterRanges`: `selector=lo,hi` separated by top-level colons.
+fn ranges(text: &str) -> Result<Vec<(String, f64, f64)>, String> {
+    let mut ranges = Vec::new();
+    for part in split_top_level(text, ':')? {
+        let wrong = || format!("--setParameterRanges {text}: expected name=lo,hi[:name=lo,hi...]");
+        let (selector, range) = part.split_once('=').ok_or_else(wrong)?;
+        let (lo, hi) = range.split_once(',').ok_or_else(wrong)?;
+        let selector = selector.trim();
+        let flag = format!("--setParameterRanges {selector}=");
+        let (lo, hi) = (range_end(&flag, lo)?, range_end(&flag, hi)?);
+        if lo > hi {
+            return Err(format!("{flag}{lo},{hi}: not a range"));
+        }
+        ranges.push((selector.to_string(), lo, hi));
+    }
+    Ok(ranges)
+}
+
+/// `--gridPoints`: the points of each axis.
+fn grid_points(text: &str) -> Result<Vec<usize>, String> {
+    let point = |n: String| {
+        let n = n.parse::<usize>().ok().filter(|&n| n > 0);
+        n.ok_or_else(|| format!("--gridPoints {text}: expected comma-separated positive integers"))
+    };
+    comma_list(text).map(point).collect()
 }
 
 /// Pre-scan `args` to identify the active `-M` / `--method` (including unambiguous prefixes such as
@@ -568,30 +608,11 @@ fn prescan_method(args: &[String]) -> Option<String> {
                     };
                 }
                 if has_eq.is_none() && spec.takes_value() {
-                    if spec.long == "--do95" || spec.long == "--startFromPreFit" {
-                        if args.get(k + 1).is_some_and(|next| {
-                            matches!(
-                                next.to_ascii_lowercase().as_str(),
-                                "1" | "0" | "on" | "off" | "yes" | "no" | "true" | "false"
-                            )
-                        }) {
-                            k += 2;
-                            continue;
-                        }
-                    } else if spec.long == "--getLimitFromGrid" {
-                        if args.get(k + 1).is_some_and(|next| {
-                            !next.starts_with('-')
-                                && (next.contains(',')
-                                    || next.contains(' ')
-                                    || next.ends_with(".json")
-                                    || next.ends_with(".root"))
-                        }) {
-                            k += 2;
-                            continue;
-                        }
-                    } else {
-                        k += 2;
-                        continue;
+                    let next = args.get(k + 1);
+                    let taken = optional_value(spec.long)
+                        .is_none_or(|is_value| next.is_some_and(|next| is_value(next)));
+                    if taken {
+                        k += 1;
                     }
                 }
             }
@@ -781,7 +802,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
         continuation: true,
         ..Default::default()
     };
-    let mut seen: Vec<String> = Vec::new();
+    let mut seen: Vec<&'static str> = Vec::new();
     let mut i = 0;
     let mut options_over = false;
     let mut refused = Refused::default();
@@ -790,6 +811,9 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     let (mut minimizer, mut algorithm, mut fallbacks) =
         (String::from("Minuit2"), String::from("Migrad"), Vec::new());
     let mut tolerance_set = false;
+    // The values of `-P`, and whether the algorithm was given as `--algorithm`, which is GoodnessOfFit's spelling alone
+    let mut p_values: Vec<String> = Vec::new();
+    let mut algo_long = false;
     // MultiDimFit has an option `-P` of its own. Combine knows its method before it reads that method's options,
     // from a first reading of the command line with the options every method has.
     let detected_method = prescan_method(args);
@@ -841,506 +865,311 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
             let rest: String = letters.collect();
             (short, (!rest.is_empty()).then_some(rest))
         };
-        let (name, repeatable): (&str, bool) = if flag == "-P" {
-            ("-P", true)
-        } else if flag == "-g" && detected_method.as_deref() == Some("ChannelCompatibilityCheck") {
-            ("--group", true)
-        } else if flag == "--no-continuation" {
-            ("--no-continuation", false)
-        } else if flag == "--continuation" {
-            ("--continuation", false)
-        } else if flag.starts_with("--") {
-            let spec = quirks::resolve_long_option_for_method(
-                &flag,
-                detected_method.as_deref(),
-                COMBINE_OPTIONS,
-            )
-            .map_err(|e| e.to_string())?;
-            (spec.long, spec.is_repeatable())
-        } else {
-            match quirks::resolve_short_option(&flag, COMBINE_OPTIONS) {
-                Some(spec) => (spec.long, spec.is_repeatable()),
-                None => {
-                    return Err(format!(
-                        "{flag}: not supported; stopping rather than ignoring it"
-                    ))
-                }
+        let (name, kind) = match flag.as_str() {
+            "-P" => ("-P", OptionKind::MultiValue),
+            "-g" if detected_method.as_deref() == Some("ChannelCompatibilityCheck") => {
+                ("--group", OptionKind::MultiValue)
+            }
+            "--no-continuation" => ("--no-continuation", OptionKind::Flag),
+            "--continuation" => ("--continuation", OptionKind::BoolArg),
+            long if long.starts_with("--") => {
+                let method = detected_method.as_deref();
+                let spec = quirks::resolve_long_option_for_method(long, method, COMBINE_OPTIONS)
+                    .map_err(|e| e.to_string())?;
+                (spec.long, spec.kind)
+            }
+            short => {
+                let spec =
+                    quirks::resolve_short_option(short, COMBINE_OPTIONS).ok_or_else(|| {
+                        format!("{short}: not supported; stopping rather than ignoring it")
+                    })?;
+                (spec.long, spec.kind)
             }
         };
-        if seen.iter().any(|s| s == name) && !repeatable {
+        if seen.contains(&name) && kind != OptionKind::MultiValue {
             return Err(format!(
                 "option '{name}' cannot be specified more than once"
             ));
         }
-        seen.push(name.to_string());
-        let val = |i: &mut usize| inline.clone().map(Ok).unwrap_or_else(|| value(i, name));
-        // an option without a value takes none: `--toysFrequentist=0` stops Combine too
-        let bare = || {
+        seen.push(name);
+        // The option's value, empty where it has none, and what boost makes of it as a `bool`: true for an option
+        // without a value, which takes none (`--toysFrequentist=0` stops Combine too)
+        let text = if kind == OptionKind::Flag {
             if inline.is_some() {
-                Err(format!("option '{name}' does not take any arguments"))
-            } else {
-                Ok(true)
+                return Err(format!("option '{name}' does not take any arguments"));
             }
+            String::new()
+        } else if let Some(text) = inline {
+            text
+        } else if let Some(is_value) = optional_value(name) {
+            let next = args.get(i + 1).filter(|next| is_value(next));
+            i += usize::from(next.is_some());
+            next.cloned().unwrap_or_default()
+        } else {
+            value(&mut i, name)?
         };
+        let on = kind != OptionKind::BoolArg || truth(name, &text)?;
         match name {
-            "--help" => o.help = bare()?,
+            "--help" => o.help = on,
             "--method" => {
-                o.method = val(&mut i)?;
+                o.method = text;
                 o.method_given = true;
             }
-            "--quirks" => {
-                let text = val(&mut i)?;
-                match QuirkCliAction::parse(&text)? {
-                    QuirkCliAction::Mode(mode) => o.quirks = QuirkTracker::new(mode),
-                    QuirkCliAction::List => o.list_quirks = true,
-                }
-            }
-            "--combine-filenames" => o.combine_filenames = bare()?,
-            "--systematics" => o.systematics = truth(name, &val(&mut i)?)?,
-            "--minos" => o.minos = val(&mut i)?,
-            "--startFromPreFit" => {
-                o.start_from_prefit = optional_truth(args, &mut i, name, &inline)?;
-            }
+            "--quirks" => match QuirkCliAction::parse(&text)? {
+                QuirkCliAction::Mode(mode) => o.quirks = QuirkTracker::new(mode),
+                QuirkCliAction::List => o.list_quirks = true,
+            },
+            "--combine-filenames" => o.combine_filenames = on,
+            "--systematics" => o.systematics = on,
+            "--minos" => o.minos = text,
+            "--startFromPreFit" => o.start_from_prefit = on,
             "--stepSize" | "--setRobustFitTolerance" | "--setCrossingTolerance" => {
                 // Boost parses these as `float`, accepting spelled-out `inf`/`nan` and subnormal
                 // floats; Combine falls back to its default when non-finite or non-positive.
-                let text = val(&mut i)?;
                 let v = read_by_boost(&text, true).ok_or_else(|| invalid(name, &text))?;
-                if v.is_finite() && v > 0.0 {
-                    match name {
-                        "--stepSize" => o.step_size = Some(v),
-                        "--setRobustFitTolerance" => o.robust_fit_tolerance = Some(v),
-                        _ => o.crossing_tolerance = Some(v),
-                    }
+                let v = Some(v).filter(|v| v.is_finite() && *v > 0.0);
+                match name {
+                    "--stepSize" => o.step_size = v,
+                    "--setRobustFitTolerance" => o.robust_fit_tolerance = v,
+                    _ => o.crossing_tolerance = v,
                 }
             }
-            "--datacard" => o.card = val(&mut i)?,
-            "--dataset" => o.dataset_name = Some(val(&mut i)?),
-            "--name" => o.name = val(&mut i)?,
+            "--datacard" => o.card = text,
+            "--dataset" => o.dataset_name = Some(text),
+            "--name" => o.name = text,
             "--mass" => {
-                let text = val(&mut i)?;
-                let parsed = refused.keep(float("-m", name, &text)?);
-                o.mass = parsed as f32;
+                let mass = refused.keep(real("-m", name, &text, true)?);
+                o.mass = mass as f32;
                 o.mass_given = true;
-                o.mass_exact = text
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite())
-                    .or(Some(parsed));
+                let exact = text.parse::<f64>().ok().filter(|v| v.is_finite());
+                o.mass_exact = exact.or(Some(mass));
             }
-            "--toys" => o.toys = i64::from(whole::<i32>(name, &val(&mut i)?)?),
-            "--toysH" => {
-                let text = val(&mut i)?;
-                let n = whole::<i32>(name, &text)?;
-                o.toys_h = Some(
-                    refused.keep(
-                        usize::try_from(n)
-                            .ok()
-                            .filter(|&k| k > 0)
-                            .ok_or_else(|| format!("--toysH {text}: out of range")),
-                    ),
-                );
-            }
-            "--seed" => o.seed = whole(name, &val(&mut i)?)?,
+            "--toys" => o.toys = i64::from(whole::<i32>(name, &text)?),
+            "--toysH" => o.toys_h = Some(refused.keep(count(name, &text, 1)?)),
+            "--seed" => o.seed = whole(name, &text)?,
             "--cl" => {
-                o.cl = refused.keep(single(name, &val(&mut i)?)?);
+                o.cl = refused.keep(float(name, &text)?);
                 o.cl_given = true;
             }
-            "--expectSignal" => o.expect_signal = Some(refused.keep(single(name, &val(&mut i)?)?)),
-            "--run" => o.run = val(&mut i)?,
-            "--noFitAsimov" => o.no_fit_asimov = bare()?,
-            "--bypassFrequentistFit" => o.bypass_frequentist_fit = bare()?,
-            "-P" => o.p_flags.push(val(&mut i)?),
-            "--physicsModel" => o.physics_model = Some(val(&mut i)?),
-            "--physics-model-file" => o.physics_model_file = Some(val(&mut i)?),
-            "--PO" => o.physics_options.push(val(&mut i)?),
-            "--parameters" => {
-                let text = val(&mut i)?;
-                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    o.mdf_parameters.push(part.to_string());
-                }
-            }
-            "--channel-masks" => o.channel_masks = bare()?,
-            "--uncapped" => o.uncapped = truth(name, &val(&mut i)?)?,
-            "--pvalue" => o.pvalue = bare()?,
+            "--expectSignal" => o.expect_signal = Some(refused.keep(float(name, &text)?)),
+            "--run" => o.run = text,
+            "--noFitAsimov" => o.no_fit_asimov = on,
+            "--bypassFrequentistFit" => o.bypass_frequentist_fit = on,
+            "-P" => p_values.push(text),
+            "--physicsModel" => o.physics_model = Some(text),
+            "--physics-model-file" => o.physics_model_file = Some(text),
+            "--PO" => o.physics_options.push(text),
+            "--parameters" => o.mdf_parameters.extend(comma_list(&text)),
+            // (every model has its channel masks)
+            "--channel-masks" => {}
+            "--uncapped" => o.uncapped = on,
+            "--pvalue" => o.pvalue = on,
             "--signalForSignificance" => {
-                o.signal_for_significance = refused.keep(single(name, &val(&mut i)?)?);
+                o.signal_for_significance = refused.keep(float(name, &text)?);
                 o.signal_for_significance_given = true;
             }
-            "--useMinos" => o.use_minos = bare()?,
-            "--qtilde" => o.qtilde = truth(name, &val(&mut i)?)?,
-            "--rule" => o.rule = val(&mut i)?,
+            "--useMinos" => o.use_minos = on,
+            "--qtilde" => o.qtilde = on,
+            "--rule" => o.rule = text,
             "--signalStrengthForExpected" => {
-                o.signal_for_expected = refused.keep(single(name, &val(&mut i)?)?);
+                o.signal_for_expected = refused.keep(float(name, &text)?);
             }
-            "--singlePoint" => o.single_point = Some(refused.keep(single(name, &val(&mut i)?)?)),
+            "--singlePoint" => o.single_point = Some(refused.keep(float(name, &text)?)),
             "--getLimitFromGrid" => {
                 o.get_limit_from_grid_flag = true;
-                if let Some(v) = inline {
-                    o.get_limit_from_grid.push(v);
-                } else if let Some(next) = args.get(i + 1) {
-                    let looks_like_grid = !next.starts_with('-')
-                        && (next.contains(',')
-                            || next.contains(' ')
-                            || next.ends_with(".json")
-                            || next.ends_with(".root"));
-                    if looks_like_grid {
-                        i += 1;
-                        o.get_limit_from_grid.push(next.clone());
-                    }
+                if !text.is_empty() {
+                    o.get_limit_from_grid.push(text);
                 }
             }
-            "--floatOtherPOIs" => o.float_other_pois = truth(name, &val(&mut i)?)?,
-            "--fastScan" => o.fast_scan = bare()?,
-            "--skipInitialFit" => o.skip_initial_fit = bare()?,
+            "--floatOtherPOIs" => o.float_other_pois = on,
+            "--fastScan" => o.fast_scan = on,
+            "--skipInitialFit" => o.skip_initial_fit = on,
             "--fixedPointPOIs" => {
-                let text = val(&mut i)?;
-                o.fixed_point_pois = refused.keep(pairs(&text));
+                let point = refused.keep(pairs(&text)).into_iter();
+                o.fixed_point_pois = point.map(|set| (set.selector, set.value)).collect();
             }
-            "--fromfile" => o.from_file = Some(val(&mut i)?),
-            "--autoBoundsPOIs" => {
-                let text = val(&mut i)?;
-                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    o.auto_bounds_pois.push(part.to_string());
-                }
-            }
-            "--autoMaxPOIs" => {
-                let text = val(&mut i)?;
-                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    o.auto_max_pois.push(part.to_string());
-                }
-            }
-            "--gridPoints" => {
-                let text = val(&mut i)?;
-                let parsed: Result<Vec<usize>, String> = text
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|p| {
-                        p.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| {
-                            format!(
-                                "--gridPoints {text}: expected comma-separated positive integers"
-                            )
-                        })
-                    })
-                    .collect();
-                o.grid_points = refused.keep(parsed);
-            }
-            "--LHCmode" => o.lhc_mode = val(&mut i)?,
-            "--testStat" => o.test_stat = val(&mut i)?,
-            "--frequentist" => o.frequentist = bare()?,
-            "--generateNuisances" => o.generate_nuisances = Some(truth(name, &val(&mut i)?)?),
-            "--fitNuisances" => o.fit_nuisances = Some(truth(name, &val(&mut i)?)?),
+            "--fromfile" => o.from_file = Some(text),
+            "--autoBoundsPOIs" => o.auto_bounds_pois.extend(comma_list(&text)),
+            "--autoMaxPOIs" => o.auto_max_pois.extend(comma_list(&text)),
+            "--gridPoints" => o.grid_points = refused.keep(grid_points(&text)),
+            "--LHCmode" => o.lhc_mode = text,
+            "--testStat" => o.test_stat = text,
+            "--frequentist" => o.frequentist = on,
+            "--generateNuisances" => o.generate_nuisances = Some(on),
+            "--fitNuisances" => o.fit_nuisances = Some(on),
             "--fork" => {
-                let text = val(&mut i)?;
-                let n = whole::<i32>(name, &text)?;
-                o.fork = Some(refused.keep(
-                    usize::try_from(n).map_err(|_| format!("--fork {text}: must be non-negative")),
-                ));
+                let n = count(name, &text, 0)?;
+                let n = n.map_err(|_| format!("--fork {text}: must be non-negative"));
+                o.fork = Some(refused.keep(n));
             }
-            "--toysFrequentist" => o.toys_frequentist = bare()?,
-            "--toysNoSystematics" => o.toys_no_systematics = bare()?,
-            "--toysPriorPredictive" => o.toys_prior_predictive = bare()?,
-            "--clsAcc" => o.cls_acc = refused.keep(real(name, name, &val(&mut i)?, false)?),
-            "--fullBToys" => o.full_b_toys = bare()?,
-            "--saveHybridResult" => o.save_hybrid_result = bare()?,
-            "--saveGrid" => o.save_grid = Some(val(&mut i)?),
-            "--readHybridResults" => o.read_hybrid_results = bare()?,
-            "--grid" => o.grid_files.push(val(&mut i)?),
+            "--toysFrequentist" => o.toys_frequentist = on,
+            "--toysNoSystematics" => o.toys_no_systematics = on,
+            "--toysPriorPredictive" => o.toys_prior_predictive = on,
+            "--clsAcc" => o.cls_acc = refused.keep(double(name, &text)?),
+            "--fullBToys" => o.full_b_toys = on,
+            "--saveHybridResult" => o.save_hybrid_result = on,
+            "--saveGrid" => o.save_grid = Some(text),
+            "--readHybridResults" => o.read_hybrid_results = on,
+            "--grid" => o.grid_files.push(text),
             "--expectedFromGrid" => {
-                o.expected_from_grid = Some(refused.keep(single(name, &val(&mut i)?)?));
+                o.expected_from_grid = Some(refused.keep(float(name, &text)?));
             }
-            "--significance" => o.significance_flag = bare()?,
-            "--lowerLimit" => o.lower_limit = bare()?,
-            "--saveToys" => o.save_toys = bare()?,
-            "--toysFile" => o.toys_file = Some(val(&mut i)?),
-            "--pickToy" => {
-                let text = val(&mut i)?;
-                o.pick_toy = Some(whole::<usize>(name, &text)?);
-            }
-            "--setParameters" => {
-                let text = val(&mut i)?;
-                o.set = refused.keep(pairs(&text));
-                o.set_parameters_raw.push(text);
-            }
+            "--significance" => o.significance_flag = on,
+            "--lowerLimit" => o.lower_limit = on,
+            "--saveToys" => o.save_toys = on,
+            "--toysFile" => o.toys_file = Some(text),
+            "--pickToy" => o.pick_toy = Some(whole(name, &text)?),
+            "--setParameters" => o.set = refused.keep(pairs(&text)),
             "--freezeParameters" => {
-                let text = val(&mut i)?;
-                o.freeze = refused.keep(split_top_level(&text, ',').map(|parts| {
-                    parts
-                        .into_iter()
-                        .map(str::trim)
-                        .filter(|k| !k.is_empty())
-                        .map(String::from)
-                        .collect()
-                }));
-                o.freeze_parameters_raw.push(text);
+                o.freeze = refused.keep(selector_tokens(&[&text]).map(|t| Ok(t?.into())).collect());
             }
-            "--floatParameters" => o.float_parameters.push(val(&mut i)?),
-            "--freezeNuisanceGroups" => o.freeze_nuisance_groups.push(val(&mut i)?),
-            "--freezeWithAttributes" => o.freeze_with_attributes.push(val(&mut i)?),
-            "--floatAllNuisances" => o.float_all_nuisances = truth(name, &val(&mut i)?)?,
-            "--redefineSignalPOIs" => o.redefine_signal_pois.push(val(&mut i)?),
-            "--X-assign-flatParam-prior" => o.assign_flat_param_prior = bare()?,
-            "--setParameterRanges" => {
-                let text = val(&mut i)?;
-                let parse_ranges = || -> Result<Vec<(String, f64, f64)>, String> {
-                    let mut ranges = Vec::new();
-                    for part in split_top_level(&text, ':')? {
-                        let wrong = || {
-                            format!(
-                                "--setParameterRanges {text}: expected name=lo,hi[:name=lo,hi...]"
-                            )
-                        };
-                        let (k, r) = part.split_once('=').ok_or_else(wrong)?;
-                        let (a, b) = r.split_once(',').ok_or_else(wrong)?;
-                        let k = k.trim();
-                        let (a, b) = (
-                            range_end(&format!("--setParameterRanges {k}="), a)?,
-                            range_end(&format!("--setParameterRanges {k}="), b)?,
-                        );
-                        if a > b {
-                            return Err(format!("--setParameterRanges {k}={a},{b}: not a range"));
-                        }
-                        ranges.push((k.into(), a, b));
-                    }
-                    Ok(ranges)
-                };
-                o.ranges.extend(refused.keep(parse_ranges()));
-                o.set_parameter_ranges_raw.push(text);
-            }
-            "--rMin" => {
-                let v = refused.keep(single("--rMin", &val(&mut i)?)?);
-                o.r_min = Some(v);
-            }
-            "--rMax" => o.r_max = Some(refused.keep(single("--rMax", &val(&mut i)?)?)),
-            "--saveWorkspace" => o.save_workspace = bare()?,
-            "--snapshotName" => o.snapshot_name = val(&mut i)?,
-            "--snapshotFile" => o.snapshot_file = Some(val(&mut i)?),
-            "--overrideSnapshotMass" => o.override_snapshot_mass = bare()?,
-            "--workspaceName" => o.workspace_name = val(&mut i)?,
-            "--algo" => {
-                o.algo = val(&mut i)?;
+            "--floatParameters" => o.float_parameters.push(text),
+            "--freezeNuisanceGroups" => o.freeze_nuisance_groups.push(text),
+            "--freezeWithAttributes" => o.freeze_with_attributes.push(text),
+            "--floatAllNuisances" => o.float_all_nuisances = on,
+            "--redefineSignalPOIs" => o.redefine_signal_pois.push(text),
+            "--X-assign-flatParam-prior" => o.assign_flat_param_prior = on,
+            "--setParameterRanges" => o.ranges = refused.keep(ranges(&text)),
+            "--rMin" => o.r_min = Some(refused.keep(float(name, &text)?)),
+            "--rMax" => o.r_max = Some(refused.keep(float(name, &text)?)),
+            "--saveWorkspace" => o.save_workspace = on,
+            "--snapshotName" => o.snapshot_name = text,
+            "--snapshotFile" => o.snapshot_file = Some(text),
+            "--overrideSnapshotMass" => o.override_snapshot_mass = on,
+            "--workspaceName" => o.workspace_name = text,
+            "--algo" | "--algorithm" => {
+                o.algo = text;
                 o.algo_given = true;
-                o.algo_long = false;
-            }
-            "--algorithm" => {
-                o.algo = val(&mut i)?;
-                o.algo_given = true;
-                o.algo_long = true;
+                algo_long = name == "--algorithm";
             }
             "--points" => {
-                // (an `unsigned int`, into which boost reads `-1` as 4294967295, and `-0` as 0)
-                let text = val(&mut i)?;
+                o.points = refused.keep(unsigned(name, &text)?);
                 o.points_given = true;
-                match text
-                    .strip_prefix('-')
-                    .filter(|m| m.starts_with(|c: char| c.is_ascii_digit()))
-                    .map(str::parse::<u32>)
-                {
-                    Some(Ok(0)) => o.points = 0,
-                    Some(Ok(_)) => refused.say(format!("--points {text}: out of range")),
-                    _ => o.points = whole::<u32>(name, &text)? as usize,
-                }
             }
-            "--alignEdges" => o.align_edges = truth(name, &val(&mut i)?)?,
-            "--squareDistPoiStep" => o.square_dist_poi_step = bare()?,
-            "--firstPoint" => {
-                let text = val(&mut i)?;
-                match text
-                    .strip_prefix('-')
-                    .filter(|m| m.starts_with(|c: char| c.is_ascii_digit()))
-                    .map(str::parse::<u32>)
-                {
-                    Some(Ok(0)) => o.first_point = Some(0),
-                    Some(Ok(_)) => refused.say(format!("--firstPoint {text}: out of range")),
-                    _ => o.first_point = Some(whole::<u32>(name, &text)? as usize),
-                }
-            }
-            "--lastPoint" => {
-                let text = val(&mut i)?;
-                match text
-                    .strip_prefix('-')
-                    .filter(|m| m.starts_with(|c: char| c.is_ascii_digit()))
-                    .map(str::parse::<u32>)
-                {
-                    Some(Ok(0)) => o.last_point = Some(0),
-                    Some(Ok(_)) => refused.say(format!("--lastPoint {text}: out of range")),
-                    _ => o.last_point = Some(whole::<u32>(name, &text)? as usize),
-                }
-            }
-            "--saveNLL" => o.save_nll = bare()?,
-            "--saveInactivePOI" => o.save_inactive_poi = truth(name, &val(&mut i)?)?,
-            "--saveSpecifiedNuis" => o.save_specified_nuis.push(val(&mut i)?),
-            "--saveSpecifiedFunc" => o.save_specified_func.push(val(&mut i)?),
-            "--saveSpecifiedIndex" => o.save_specified_index.push(val(&mut i)?),
-            "--no-continuation" => o.continuation = !bare()?,
-            "--continuation" => o.continuation = truth(name, &val(&mut i)?)?,
-            "--fixedSignalStrength" => {
-                o.fixed_signal = Some(refused.keep(single(name, &val(&mut i)?)?))
-            }
-            "--skipSBFit" => o.skip_sb = bare()?,
-            "--skipBOnlyFit" => o.skip_b = bare()?,
-            "--saveShapes" => o.save_shapes = bare()?,
-            "--saveWithUncertainties" => o.with_uncertainties = bare()?,
-            // Keep `--do95` accepting both bare and `0|1` for backward compatibility with existing Wave 3 CLI invocations.
-            "--do95" => o.do95 = optional_truth(args, &mut i, name, &inline)?,
-            "--saveNormalizations" => o.save_normalizations = bare()?,
-            "--savePredictionsPerToy" => o.save_predictions_per_toy = bare()?,
-            "--initFromBonly" => o.init_from_bonly = bare()?,
+            "--alignEdges" => o.align_edges = on,
+            "--squareDistPoiStep" => o.square_dist_poi_step = on,
+            "--firstPoint" => o.first_point = Some(refused.keep(unsigned(name, &text)?)),
+            "--lastPoint" => o.last_point = Some(refused.keep(unsigned(name, &text)?)),
+            "--saveNLL" => o.save_nll = on,
+            "--saveInactivePOI" => o.save_inactive_poi = on,
+            "--saveSpecifiedNuis" => o.save_specified_nuis.push(text),
+            "--saveSpecifiedFunc" => o.save_specified_func.push(text),
+            "--saveSpecifiedIndex" => o.save_specified_index.push(text),
+            "--no-continuation" => o.continuation = false,
+            "--continuation" => o.continuation = on,
+            "--fixedSignalStrength" => o.fixed_signal = Some(refused.keep(float(name, &text)?)),
+            "--skipSBFit" => o.skip_sb = on,
+            "--skipBOnlyFit" => o.skip_b = on,
+            "--saveShapes" => o.save_shapes = on,
+            "--saveWithUncertainties" => o.with_uncertainties = on,
+            "--do95" => o.do95 = on,
+            "--saveNormalizations" => o.save_normalizations = on,
+            "--savePredictionsPerToy" => o.save_predictions_per_toy = on,
+            "--initFromBonly" => o.init_from_bonly = on,
             "--numToysForShapes" => {
-                // (an `int` in Combine, which makes no toy at all for a negative one)
-                let text = val(&mut i)?;
+                // (Combine makes no toy at all for a negative number)
+                o.shape_toys = refused.keep(count(name, &text, 0)?);
                 o.shape_toys_given = true;
-                o.shape_toys = refused.keep(
-                    usize::try_from(whole::<i32>(name, &text)?)
-                        .map_err(|_| format!("--numToysForShapes {text}: out of range")),
-                );
             }
-            "--robustHesse" => o.robust_hesse = truth(name, &val(&mut i)?)?,
+            "--robustHesse" => o.robust_hesse = on,
             "--robustHesseSave" => {
                 o.robust_hesse = true;
-                o.robust_hesse_save = Some(PathBuf::from(val(&mut i)?));
+                o.robust_hesse_save = Some(PathBuf::from(text));
             }
             "--robustHesseLoad" => {
                 o.robust_hesse = true;
-                o.robust_hesse_load = Some(PathBuf::from(val(&mut i)?));
+                o.robust_hesse_load = Some(PathBuf::from(text));
             }
-            "--robustFit" => o.robust_fit = truth(name, &val(&mut i)?)?,
+            "--robustFit" => o.robust_fit = on,
             "--cminDefaultMinimizerType" => {
-                minimizer = val(&mut i)?;
+                minimizer = text;
                 push_unique_str(&mut o.ignored_tuning_options, name);
             }
             "--cminDefaultMinimizerAlgo" => {
-                algorithm = val(&mut i)?;
+                algorithm = text;
                 push_unique_str(&mut o.ignored_tuning_options, name);
             }
             "--cminFallbackAlgo" => {
-                fallbacks.push(val(&mut i)?);
+                fallbacks.push(text);
                 push_unique_str(&mut o.ignored_tuning_options, name);
             }
-            "--deepest" => o.deepest = bare()?,
-            "--runawayScan" => o.runaway_scan = bare()?,
-            "--noRunawayScan" => o.no_scan = bare()?,
+            "--deepest" => o.deepest = on,
+            "--runawayScan" => o.runaway_scan = on,
+            "--noRunawayScan" => o.no_scan = on,
             "--X-rtd" => {
                 // (a value is what C's `atoi` reads of it, and of a define given again the last one counts)
-                let text = val(&mut i)?;
                 let (name, value) = text.split_once('=').unwrap_or((text.as_str(), "1"));
-                let parsed_val = if is_semantic_rtd_key(name) {
+                let semantic = is_semantic_rtd_key(name);
+                let value = if semantic {
                     parse_semantic_rtd_int(value)
                 } else {
                     atoi(value)
                 };
                 defines.retain(|(given, ..)| {
-                    if is_semantic_rtd_key(name) && is_semantic_rtd_key(given) {
+                    if semantic && is_semantic_rtd_key(given) {
                         !given.eq_ignore_ascii_case(name)
                     } else {
                         given != name
                     }
                 });
-                defines.push((name.to_string(), parsed_val, refused.at, text.clone()));
+                defines.push((name.to_string(), value, refused.at, text.clone()));
             }
-            "--prior" => o.prior = val(&mut i)?,
-            "--tries" => {
-                let text = val(&mut i)?;
-                let n = whole::<i32>(name, &text)?;
-                o.tries = Some(
-                    refused.keep(
-                        usize::try_from(n)
-                            .ok()
-                            .filter(|&k| k > 0)
-                            .ok_or_else(|| format!("--tries {text}: out of range")),
-                    ),
-                );
-            }
-            "--iterations" => {
-                let text = val(&mut i)?;
-                let n = whole::<i32>(name, &text)?;
-                o.iterations = Some(
-                    refused.keep(
-                        usize::try_from(n)
-                            .ok()
-                            .filter(|&k| k > 0)
-                            .ok_or_else(|| format!("--iterations {text}: out of range")),
-                    ),
-                );
-            }
-            "--burnInSteps" => {
-                let text = val(&mut i)?;
-                let n = whole::<i32>(name, &text)?;
-                o.burn_in_steps = Some(
-                    refused.keep(
-                        usize::try_from(n)
-                            .ok()
-                            .ok_or_else(|| format!("--burnInSteps {text}: out of range")),
-                    ),
-                );
-            }
-            "--proposal" => o.proposal = val(&mut i)?,
-            "--saveChain" => o.save_chain = bare()?,
-            "--group" => o.ccc_groups.push(val(&mut i)?),
-            "--keyword-value" => {
-                let text = val(&mut i)?;
-                match text.split_once('=') {
-                    Some((k, v)) if !k.is_empty() => {
-                        if matches!(k, "PROCESS" | "CHANNEL" | "SYSTEMATIC" | "MASS") {
-                            refused.say(format!(
-                                "--keyword-value {text}: '{k}' is a protected keyword (PROCESS, CHANNEL, SYSTEMATIC, MASS cannot be overridden)"
-                            ));
-                        } else if let Some(existing) =
-                            o.keyword_values.iter_mut().find(|(ek, _)| ek == k)
-                        {
-                            existing.1 = v.to_string();
-                        } else {
-                            o.keyword_values.push((k.to_string(), v.to_string()));
-                        }
-                    }
-                    _ => refused.say(format!("--keyword-value {text}: expected KEY=VAL")),
+            "--prior" => o.prior = text,
+            "--tries" => o.tries = Some(refused.keep(count(name, &text, 1)?)),
+            "--iterations" => o.iterations = Some(refused.keep(count(name, &text, 1)?)),
+            "--burnInSteps" => o.burn_in_steps = Some(refused.keep(count(name, &text, 0)?)),
+            "--proposal" => o.proposal = text,
+            "--saveChain" => o.save_chain = on,
+            "--group" => o.ccc_groups.push(text),
+            "--keyword-value" => match text.split_once('=') {
+                Some(("PROCESS" | "CHANNEL" | "SYSTEMATIC" | "MASS", _)) => {
+                    let k = text.split('=').next().unwrap_or_default();
+                    refused.say(format!(
+                        "--keyword-value {text}: '{k}' is a protected keyword (PROCESS, CHANNEL, SYSTEMATIC, MASS cannot be overridden)"
+                    ));
                 }
-            }
-            "--trackParameters" => o.track_parameters.push(val(&mut i)?),
-            "--trackErrors" => o.track_errors.push(val(&mut i)?),
-            "--rAbsAcc"
-            | "--rRelAcc"
-            | "--cminDefaultMinimizerTolerance"
-            | "--cminDiscreteMinTol" => {
-                // (doubles in Combine)
-                let v = refused.keep(real(name, name, &val(&mut i)?, false)?);
-                match name {
-                    "--rAbsAcc" => o.r_abs_acc = Some(v),
-                    "--rRelAcc" => o.r_rel_acc = Some(v),
-                    "--cminDiscreteMinTol" => {
-                        if v < 0.0 {
-                            refused.say(format!(
-                                "--cminDiscreteMinTol {}: must be non-negative",
-                                g(v, 6)
-                            ));
-                        } else {
-                            o.cmin_discrete_min_tol = Some(v);
-                        }
-                    }
-                    _ => {
-                        o.tolerance = v;
-                        tolerance_set = true;
+                Some((k, v)) if !k.is_empty() => {
+                    match o.keyword_values.iter_mut().find(|(known, _)| known == k) {
+                        Some(known) => known.1 = v.to_string(),
+                        None => o.keyword_values.push((k.to_string(), v.to_string())),
                     }
                 }
-            }
-            f if IGNORED_FLAGS.contains(&f) => {
-                bare()?;
-                push_unique_str(&mut o.ignored_tuning_options, f);
-            }
-            f => match IGNORED_WITH_VALUE.iter().find(|(known, _)| *known == f) {
-                Some((_, reads)) => {
-                    inert(f, *reads, &val(&mut i)?)?;
-                    if f != "--verbose" {
-                        push_unique_str(&mut o.ignored_tuning_options, f);
-                    }
-                }
-                None => {
-                    return Err(format!(
-                        "{f}: not supported; stopping rather than ignoring it"
-                    ))
-                }
+                _ => refused.say(format!("--keyword-value {text}: expected KEY=VAL")),
             },
+            "--trackParameters" => o.track_parameters.push(text),
+            "--trackErrors" => o.track_errors.push(text),
+            "--rAbsAcc" => o.r_abs_acc = Some(refused.keep(double(name, &text)?)),
+            "--rRelAcc" => o.r_rel_acc = Some(refused.keep(double(name, &text)?)),
+            "--cminDefaultMinimizerTolerance" => {
+                o.tolerance = refused.keep(double(name, &text)?);
+                tolerance_set = true;
+            }
+            "--cminDiscreteMinTol" => {
+                let v = refused.keep(double(name, &text)?);
+                if v < 0.0 {
+                    refused.say(format!(
+                        "--cminDiscreteMinTol {}: must be non-negative",
+                        g(v, 6)
+                    ));
+                }
+            }
+            // These change nothing here: this tool has no such knob. A value is still read as Combine reads it, and one
+            // that boost cannot read stops the run (`-vv` is `-v v`).
+            "--verbose" => {
+                whole::<i32>(name, &text)?;
+            }
+            "--cminDefaultMinimizerStrategy" => {
+                whole::<i32>(name, &text)?;
+                push_unique_str(&mut o.ignored_tuning_options, name);
+            }
+            "--keepFailures" | "--cminPreScan" => {
+                push_unique_str(&mut o.ignored_tuning_options, name);
+            }
+            _ => {
+                return Err(format!(
+                    "{name}: not supported; stopping rather than ignoring it"
+                ))
+            }
         }
         i += 1;
     }
@@ -1358,65 +1187,49 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     if o.method.is_empty() {
         o.method = "AsymptoticLimits".into();
     }
-    if !matches!(
-        o.method.as_str(),
-        "AsymptoticLimits" | "HybridNew" | "FeldmanCousins"
-    ) {
-        if o.r_abs_acc.is_some() {
-            push_unique_str(&mut o.ignored_tuning_options, "--rAbsAcc");
-        }
-        if o.r_rel_acc.is_some() {
-            push_unique_str(&mut o.ignored_tuning_options, "--rRelAcc");
-        }
-    }
-    let uses_robust_crossing = (matches!(o.method.as_str(), "FitDiagnostics" | "MaxLikelihoodFit")
-        && o.robust_fit)
-        || o.method == "MultiDimFit";
-    if o.step_size.is_some() && !uses_robust_crossing {
-        push_unique_str(&mut o.ignored_tuning_options, "--stepSize");
-    }
-    if o.robust_fit_tolerance.is_some() && !uses_robust_crossing {
-        push_unique_str(&mut o.ignored_tuning_options, "--setRobustFitTolerance");
-    }
-    if o.crossing_tolerance.is_some()
-        && !matches!(
-            o.method.as_str(),
-            "FitDiagnostics" | "MaxLikelihoodFit" | "MultiDimFit"
-        )
-    {
-        push_unique_str(&mut o.ignored_tuning_options, "--setCrossingTolerance");
-    }
-    if tolerance_set && o.method != "AsymptoticLimits" {
-        push_unique_str(
-            &mut o.ignored_tuning_options,
+    let method = o.method.as_str();
+    let has_limit = matches!(method, "AsymptoticLimits" | "HybridNew" | "FeldmanCousins");
+    let fit_diagnostics = matches!(method, "FitDiagnostics" | "MaxLikelihoodFit");
+    let has_crossing = fit_diagnostics || method == "MultiDimFit";
+    let has_robust_crossing = (fit_diagnostics && o.robust_fit) || method == "MultiDimFit";
+    let without_effect = [
+        (o.r_abs_acc.is_some() && !has_limit, "--rAbsAcc"),
+        (o.r_rel_acc.is_some() && !has_limit, "--rRelAcc"),
+        (o.step_size.is_some() && !has_robust_crossing, "--stepSize"),
+        (
+            o.robust_fit_tolerance.is_some() && !has_robust_crossing,
+            "--setRobustFitTolerance",
+        ),
+        (
+            o.crossing_tolerance.is_some() && !has_crossing,
+            "--setCrossingTolerance",
+        ),
+        (
+            tolerance_set && method != "AsymptoticLimits",
             "--cminDefaultMinimizerTolerance",
-        );
+        ),
+    ];
+    for (_, name) in without_effect.iter().filter(|(given, _)| *given) {
+        push_unique_str(&mut o.ignored_tuning_options, name);
     }
     // Disambiguate `-P`: on MultiDimFit a PhysicsModel name/path selects the physics model while any other `-P`
     // selects a scanned parameter (`--parameters`). On all other methods `-P` selects `--physicsModel`.
-    let raw_p = std::mem::take(&mut o.p_flags);
-    if o.method == "MultiDimFit" {
-        for p in raw_p {
-            if o.physics_model.is_none()
-                && o.physics_model_file.is_none()
-                && is_physics_model_arg(&p)
-            {
-                o.physics_model = Some(p);
-            } else {
-                for part in p.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    o.mdf_parameters.push(part.to_string());
-                }
-            }
-        }
-    } else {
-        if raw_p.len() > 1 {
-            return Err("option '-P' cannot be specified more than once".into());
-        }
-        if let Some(p) = raw_p.into_iter().next() {
+    if o.method != "MultiDimFit" && p_values.len() > 1 {
+        return Err("option '-P' cannot be specified more than once".into());
+    }
+    for p in p_values {
+        if o.method != "MultiDimFit" {
             if o.physics_model.is_some() {
                 return Err("option '--physicsModel' cannot be specified more than once".into());
             }
             o.physics_model = Some(p);
+        } else if o.physics_model.is_none()
+            && o.physics_model_file.is_none()
+            && is_physics_model_arg(&p)
+        {
+            o.physics_model = Some(p);
+        } else {
+            o.mdf_parameters.extend(comma_list(&p));
         }
     }
     if o.physics_model.is_some() && o.physics_model_file.is_some() {
@@ -1425,7 +1238,7 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
     if o.toys_frequentist && o.toys_no_systematics {
         refused.say("cannot combine --toysFrequentist and --toysNoSystematics".into());
     }
-    if o.algo_long && o.method != "GoodnessOfFit" {
+    if algo_long && o.method != "GoodnessOfFit" {
         return Err(format!(
             "unrecognised option '--algorithm' (-M {} takes --algo)",
             o.method
@@ -1463,21 +1276,14 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                     o.rtd_warnings.push(format!(
                         "combine: warning: --X-rtd {text}: Combine fitter-tuning flag has no effect in hep-combine (intervals use exact profile crossings)"
                     ));
-                } else {
-                    let silent_rtd = name == "MINIMIZER_no_analytic"
-                        || name.starts_with("DEBUG_")
-                        || name.starts_with("DBG_")
-                        || (!on
-                            && matches!(
-                                name.as_str(),
-                                "NO_INITIAL_SNAP"
-                                    | "SETPARAMETERS_AFTER_NLL"
-                                    | "PLTSO_FULL_RESCAN"
-                                    | "ADD_DISCRETE_FALLBACK"
-                            ));
-                    if !silent_rtd {
-                        push_unique_str(&mut o.ignored_tuning_options, &format!("--X-rtd {text}"));
-                    }
+                    continue;
+                }
+                let silent = name == "MINIMIZER_no_analytic"
+                    || name.starts_with("DEBUG_")
+                    || name.starts_with("DBG_")
+                    || (!on && KNOWN_OFF_BY_DEFAULT_DEFINES.contains(&name.as_str()));
+                if !silent {
+                    push_unique_str(&mut o.ignored_tuning_options, &format!("--X-rtd {text}"));
                 }
             }
             None => refused.say_at(
@@ -1522,12 +1328,7 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
                     o.run
                 ));
             }
-            if !o.rule.is_empty() {
-                if let Err(e) = parse_limit_rule(&o.rule) {
-                    return Some(e);
-                }
-            }
-            None
+            parse_limit_rule(&o.rule).err()
         }
         "MultiDimFit"
             if o.algo_given
@@ -1554,40 +1355,18 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
         "GoodnessOfFit" if !is_valid_gof_algo(algo) => Some(format!(
             "GoodnessOfFit --algo {algo:?}: Combine has saturated, KS and AD"
         )),
-        "BayesianSimple" | "BayesianToyMC" => {
-            if !o.prior.is_empty() {
-                if let Err(e) = parse_prior_kind(&o.prior) {
-                    return Some(e);
-                }
-            }
-            None
-        }
+        "BayesianSimple" | "BayesianToyMC" => parse_prior_kind(&o.prior).err(),
         "MarkovChainMC" => {
-            if !o.prior.is_empty() {
-                if let Err(e) = parse_prior_kind(&o.prior) {
-                    return Some(e);
-                }
-            }
-            if !o.proposal.is_empty() {
-                if let Err(e) = parse_proposal_kind(&o.proposal) {
-                    return Some(e);
-                }
-            }
-            None
+            let prior = parse_prior_kind(&o.prior).err();
+            prior.or_else(|| parse_proposal_kind(&o.proposal).err())
         }
         "ChannelCompatibilityCheck" => {
-            for grp in &o.ccc_groups {
-                if let Err(e) = parse_ccc_group_spec(grp) {
-                    return Some(e);
-                }
-            }
-            None
+            let mut groups = o.ccc_groups.iter();
+            groups.find_map(|group| parse_ccc_group_spec(group).err())
         }
         "HybridNew" => {
-            if !o.rule.is_empty() {
-                if let Err(e) = parse_hybrid_rule(&o.rule) {
-                    return Some(e);
-                }
+            if let Err(e) = parse_hybrid_rule(&o.rule) {
+                return Some(e);
             }
             if !o.test_stat.is_empty() {
                 if let Err(e) = TestStatKind::parse(&o.test_stat) {
@@ -1624,74 +1403,61 @@ fn read_snapshot_with_datacard(path: &Path) -> Result<(Snapshot, Option<String>)
     Ok((snap, datacard))
 }
 
-/// Locate and load any requested snapshot (`--snapshotName` / `--snapshotFile` / `-d *.snapshot.json` /
-/// `-d hepCombine*.root` with companion `.snapshot.json`), returning `(datacard_path, Option<Snapshot>)`.
-pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<Snapshot>), String> {
-    let want_snapshot = o.snapshot_file.is_some()
-        || !o.snapshot_name.is_empty()
-        || o.card.ends_with(".snapshot.json")
-        || o.card.ends_with(".root");
-    if !want_snapshot {
-        return Ok((o.card.clone(), None));
-    }
-    let snap_path = if let Some(file) = &o.snapshot_file {
-        PathBuf::from(file)
-    } else if o.card.ends_with(".snapshot.json") {
-        PathBuf::from(&o.card)
-    } else if o.card.ends_with(".root") {
-        snapshot_companion_path(Path::new(&o.card))
-    } else {
-        let mut candidates = vec![
-            snapshot_companion_path(Path::new(&o.card)),
-            PathBuf::from(&o.snapshot_name),
-            PathBuf::from(format!("{}.snapshot.json", o.snapshot_name)),
-            snapshot_companion_path(&file_name(o, &o.snapshot_name)),
-        ];
-        if o.name != "Test" {
-            let mut test_o = Options {
+/// The snapshot file `--snapshotName` asks for: one named after the card, after the snapshot, or as a run of this
+/// name (or of the default one) writes it, or else any here with that label.
+fn find_snapshot(o: &Options) -> Option<PathBuf> {
+    let name = o.snapshot_name.as_str();
+    let mut candidates = vec![
+        snapshot_companion_path(Path::new(&o.card)),
+        PathBuf::from(name),
+        PathBuf::from(format!("{name}.snapshot.json")),
+        snapshot_companion_path(&file_name(o, name)),
+    ];
+    if o.name != "Test" {
+        for (toys, seed) in [(o.toys, o.seed), (0, 123456)] {
+            let of_the_default_name = Options {
                 name: "Test".into(),
                 mass: o.mass,
-                toys: o.toys,
-                seed: o.seed,
+                toys,
+                seed,
                 combine_filenames: o.combine_filenames,
                 keyword_values: o.keyword_values.clone(),
                 ..Default::default()
             };
-            candidates.push(snapshot_companion_path(&file_name(
-                &test_o,
-                &o.snapshot_name,
-            )));
-            test_o.toys = 0;
-            test_o.seed = 123456;
-            candidates.push(snapshot_companion_path(&file_name(
-                &test_o,
-                &o.snapshot_name,
-            )));
+            let result = file_name(&of_the_default_name, name);
+            candidates.push(snapshot_companion_path(&result));
         }
-        let mut found = candidates.into_iter().find(|p| p.is_file());
-        if found.is_none() {
-            if let Ok(entries) = std::fs::read_dir(".") {
-                let mut paths: Vec<PathBuf> = entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.ends_with(".snapshot.json"))
-                    })
-                    .collect();
-                paths.sort();
-                for p in paths {
-                    if let Ok((s, _)) = read_snapshot_with_datacard(&p) {
-                        if s.label == o.snapshot_name {
-                            found = Some(p);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        found.ok_or_else(|| {
+    }
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let is_snapshot = |path: &PathBuf| {
+        let name = path.file_name().and_then(|n| n.to_str());
+        name.is_some_and(|n| n.ends_with(".snapshot.json"))
+    };
+    let here = std::fs::read_dir(".").ok()?.flatten().map(|e| e.path());
+    let mut here: Vec<PathBuf> = here.filter(is_snapshot).collect();
+    here.sort();
+    here.into_iter().find(|path| {
+        read_snapshot_with_datacard(path).is_ok_and(|(snapshot, _)| snapshot.label == name)
+    })
+}
+
+/// Locate and load any requested snapshot (`--snapshotName` / `--snapshotFile` / `-d *.snapshot.json` /
+/// `-d hepCombine*.root` with companion `.snapshot.json`), returning `(datacard_path, Option<Snapshot>)`.
+pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<Snapshot>), String> {
+    let card_is_snapshot = o.card.ends_with(".snapshot.json");
+    let card_is_result = o.card.ends_with(".root");
+    let snap_path = if let Some(file) = &o.snapshot_file {
+        PathBuf::from(file)
+    } else if card_is_snapshot {
+        PathBuf::from(&o.card)
+    } else if card_is_result {
+        snapshot_companion_path(Path::new(&o.card))
+    } else if o.snapshot_name.is_empty() {
+        return Ok((o.card.clone(), None));
+    } else {
+        find_snapshot(o).ok_or_else(|| {
             format!(
                 "--snapshotName '{}': no matching .snapshot.json found (pass -d <file>.root, -d <file>.snapshot.json, or --snapshotFile <path>)",
                 o.snapshot_name
@@ -1711,7 +1477,7 @@ pub(super) fn resolve_snapshot_and_card(o: &Options) -> Result<(String, Option<S
             snap.label
         ));
     }
-    let card_path = if o.card.ends_with(".snapshot.json") || o.card.ends_with(".root") {
+    let card_path = if card_is_snapshot || card_is_result {
         embedded_card.ok_or_else(|| {
             format!(
                 "{}: snapshot does not record its source datacard; pass -d <card.txt> --snapshotFile {}",
@@ -1809,12 +1575,14 @@ trait CombineOptionTarget {
     fn apply_r_min_max(&mut self, r_min: Option<f64>, r_max: Option<f64>) -> Result<(), String>;
     fn set_bounds(&mut self, p: TargetParam, lo: f64, hi: f64);
     fn set_initial(&mut self, p: TargetParam, val: f64, raw_sel: &str) -> Result<(), String>;
+    /// Make the parameters `names`, of which there is at least one and none twice, the POIs.
     fn redefine_pois(&mut self, names: &[String]) -> Result<(), String>;
+    /// What the selector `token` picks, among the nuisances `active_nuis` where they are given, and whether it is a
+    /// pattern, which may pick nothing. `safe_exclude_flat`: without the flat ones (quirk Q005).
     fn resolve_selector(
         &self,
         token: &str,
         active_nuis: Option<&[TargetParam]>,
-        scope_nuisances: bool,
         safe_exclude_flat: bool,
     ) -> Result<(Vec<TargetParam>, bool), String>;
     fn freeze_param(&mut self, p: TargetParam) -> Result<(), String>;
@@ -1836,26 +1604,6 @@ trait CombineOptionTarget {
     }
 }
 
-fn parse_bound_end(s: &str, context: &str) -> Result<f64, String> {
-    let t = s.trim();
-    match t.to_ascii_lowercase().as_str() {
-        "-inf" | "-infinity" => Ok(f64::NEG_INFINITY),
-        "inf" | "+inf" | "infinity" | "+infinity" => Ok(f64::INFINITY),
-        _ => match t.parse::<f64>() {
-            Ok(v) if !v.is_nan() => Ok(v),
-            _ => Err(format!("{context}: invalid bound '{t}'")),
-        },
-    }
-}
-
-fn parse_finite_param_val(s: &str, context: &str) -> Result<f64, String> {
-    let t = s.trim();
-    match t.parse::<f64>() {
-        Ok(v) if v.is_finite() => Ok(v),
-        _ => Err(format!("{context}: invalid number '{t}'")),
-    }
-}
-
 fn is_selector_pattern(token: &str) -> bool {
     token == "all"
         || token == "allConstrainedNuisances"
@@ -1863,6 +1611,48 @@ fn is_selector_pattern(token: &str) -> bool {
         || token.starts_with("var{")
         || token.contains('*')
         || token.contains('?')
+}
+
+/// The parameters that the selector `token` of `flag` picks, among the nuisances `active` where they are given.
+fn select<T: CombineOptionTarget>(
+    target: &T,
+    flag: SelectorFlag,
+    token: &str,
+    active: Option<&[TargetParam]>,
+    exclude_flat: bool,
+) -> Result<Vec<TargetParam>, String> {
+    let (hits, is_pattern) = target.resolve_selector(token, active, exclude_flat)?;
+    if !is_pattern && hits.is_empty() {
+        return Err(flag.unknown(token));
+    }
+    Ok(hits)
+}
+
+/// Freeze `hits`, and take them from the nuisances that later options act on.
+fn freeze<T: CombineOptionTarget>(
+    target: &mut T,
+    hits: Vec<TargetParam>,
+    active_nuis: &mut Vec<TargetParam>,
+) -> Result<(), String> {
+    for &p in &hits {
+        target.freeze_param(p)?;
+    }
+    let frozen: HashSet<TargetParam> = hits.into_iter().collect();
+    active_nuis.retain(|p| !frozen.contains(p));
+    Ok(())
+}
+
+/// The POIs of `--redefineSignalPOIs`, each once.
+pub(super) fn redefined_pois(o: &Options) -> Vec<String> {
+    let mut pois = Vec::new();
+    for name in o
+        .redefine_signal_pois
+        .iter()
+        .flat_map(|text| comma_list(text))
+    {
+        push_unique_str(&mut pois, &name);
+    }
+    pois
 }
 
 /// Apply all common Combine `v11.1.0` (+ PR `#1209`) options in exact canonical precedence order
@@ -1881,106 +1671,50 @@ fn apply_common_combine_options<T: CombineOptionTarget>(
     // Step 2: Optional backend-specific snapshot reload (binned Model only).
     after_r_bounds(target)?;
 
-    // Step 3: `--setParameterRanges` (colon-separated `selector=lo,hi` in exact left-to-right order).
-    for expr in &o.set_parameter_ranges_raw {
-        for part in split_top_level(expr, ':')? {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let (sel_expr, rhs) = trimmed.split_once('=').ok_or_else(|| {
-                format!("--setParameterRanges '{trimmed}': expected selector=lo,hi")
-            })?;
-            let (lo_s, hi_s) = rhs.split_once(',').ok_or_else(|| {
-                format!("--setParameterRanges '{trimmed}': expected selector=lo,hi")
-            })?;
-            let lo = parse_bound_end(lo_s, "--setParameterRanges")?;
-            let hi = parse_bound_end(hi_s, "--setParameterRanges")?;
-            if lo > hi {
-                return Err(format!(
-                    "--setParameterRanges '{trimmed}': lower bound {lo} exceeds upper bound {hi}"
-                ));
-            }
-            for raw_tok in split_top_level(sel_expr, ',')? {
-                let tok = raw_tok.trim();
-                if tok.is_empty() {
-                    continue;
-                }
-                let (hits, is_pat) = target.resolve_selector(tok, None, false, false)?;
-                if !is_pat && hits.is_empty() {
-                    return Err(SelectorFlagError::UnknownParameter {
-                        flag: SelectorFlag::SetParameterRanges,
-                        name: tok.to_string(),
-                    }
-                    .to_string());
-                }
-                for p in hits {
-                    target.set_bounds(p, lo, hi);
-                }
+    // Step 3: `--setParameterRanges` (in exact left-to-right order).
+    for (selectors, lo, hi) in &o.ranges {
+        for token in selector_tokens(&[selectors]) {
+            for p in select(
+                target,
+                SelectorFlag::SetParameterRanges,
+                token?,
+                None,
+                false,
+            )? {
+                target.set_bounds(p, *lo, *hi);
             }
         }
     }
 
-    // Step 4: `--setParameters` (comma-separated `selector=value`, including `mask_<ch>=0|1`,
+    // Step 4: `--setParameters` (including `mask_<ch>=0|1`,
     // glob `mask_CR_*=1`, regex `rgx{mask_...}=0|1`, discrete indices, and PR #1209 strict range checks).
-    let channel_names = target.channel_names();
-    for expr in &o.set_parameters_raw {
-        for part in split_top_level(expr, ',')? {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
+    for set in &o.set {
+        let (sel, val) = (set.selector.as_str(), set.value);
+        let is_regex = sel.starts_with("rgx{") || sel.starts_with("var{");
+        if let Some(channel) = sel.strip_prefix("mask_") {
+            if !is_regex && !target.has_literal_param(sel) {
+                target.apply_channel_mask(channel, val != 0.0, &set.text)?;
                 continue;
             }
-            let (sel, val_s) = trimmed
-                .split_once('=')
-                .ok_or_else(|| format!("--setParameters '{trimmed}': expected selector=value"))?;
-            let sel = sel.trim();
-            let val = parse_finite_param_val(val_s, "--setParameters")?;
-
-            let is_regex = sel.starts_with("rgx{") || sel.starts_with("var{");
-            if !is_regex && sel.starts_with("mask_") && !target.has_literal_param(sel) {
-                let pat = sel.strip_prefix("mask_").unwrap_or(sel);
-                target.apply_channel_mask(pat, val != 0.0, trimmed)?;
-                continue;
-            }
-
-            if let Some(pat) =
-                unwrap_selector_braced(sel, "rgx")?.or(unwrap_selector_braced(sel, "var")?)
-            {
-                let anchored = format!("^(?:{pat})$");
-                let re = regex::Regex::new(&anchored)
-                    .map_err(|e| format!("--setParameters invalid regex '{pat}': {e}"))?;
-                for ch in &channel_names {
-                    let mask_name = format!("mask_{ch}");
-                    if re.is_match(&mask_name) {
-                        target.apply_channel_mask(ch, val != 0.0, trimmed)?;
-                    }
+        }
+        if let Some(pat) =
+            unwrap_selector_braced(sel, "rgx")?.or(unwrap_selector_braced(sel, "var")?)
+        {
+            let re = regex::Regex::new(&format!("^(?:{pat})$"))
+                .map_err(|e| format!("--setParameters invalid regex '{pat}': {e}"))?;
+            for channel in target.channel_names() {
+                if re.is_match(&format!("mask_{channel}")) {
+                    target.apply_channel_mask(&channel, val != 0.0, &set.text)?;
                 }
             }
-
-            let (hits, is_pat) = target.resolve_selector(sel, None, false, false)?;
-            if !is_pat && hits.is_empty() {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::SetParameters,
-                    name: sel.to_string(),
-                }
-                .to_string());
-            }
-            for p in hits {
-                target.set_initial(p, val, sel)?;
-            }
+        }
+        for p in select(target, SelectorFlag::SetParameters, sel, None, false)? {
+            target.set_initial(p, val, sel)?;
         }
     }
 
     // Step 5: `--redefineSignalPOIs` + ensure all active POIs are floating (`Combine.cc:602-625`).
-    let mut redefined = Vec::new();
-    for item in &o.redefine_signal_pois {
-        for raw in item.split(',') {
-            let name = raw.trim();
-            if !name.is_empty() && !redefined.iter().any(|p| p == name) {
-                redefined.push(name.to_string());
-            }
-        }
-    }
+    let redefined = redefined_pois(o);
     if !redefined.is_empty() {
         target.redefine_pois(&redefined)?;
     }
@@ -1993,109 +1727,50 @@ fn apply_common_combine_options<T: CombineOptionTarget>(
     let mut active_nuis = target.all_nuisances();
 
     // Step 6a: `--floatParameters` (does not alter `active_nuis` for subsequent Steps 6b..6e).
-    for expr in &o.float_parameters {
-        for raw in split_top_level(expr, ',')? {
-            let tok = raw.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            let (hits, is_pat) = target.resolve_selector(tok, Some(&active_nuis), true, false)?;
-            if !is_pat && hits.is_empty() {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::FloatParameters,
-                    name: tok.to_string(),
-                }
-                .to_string());
-            }
-            for p in hits {
-                target.float_param(p)?;
-            }
+    for token in selector_tokens(&o.float_parameters) {
+        let flag = SelectorFlag::FloatParameters;
+        for p in select(target, flag, token?, Some(&active_nuis), false)? {
+            target.float_param(p)?;
         }
     }
 
     // Quirk Q005: `lnU`/`shapeU` membership in `allConstrainedNuisances`.
-    let has_all_constrained_freeze = o.freeze_parameters_raw.iter().any(|raw| {
-        split_top_level(raw, ',')
-            .map(|parts| parts.iter().any(|t| t.trim() == "allConstrainedNuisances"))
-            .unwrap_or(false)
-    });
-    let safe_exclude_flat = if has_all_constrained_freeze && target.has_flat_nuisance() {
-        if o.quirks.is_strict() {
-            o.quirks.emit("Q005");
-            false
-        } else {
-            true
-        }
-    } else {
-        false
-    };
+    const ALL_CONSTRAINED: &str = "allConstrainedNuisances";
+    let freezes_flat = o.freeze.iter().any(|t| t == ALL_CONSTRAINED) && target.has_flat_nuisance();
+    if freezes_flat && o.quirks.is_strict() {
+        o.quirks.emit("Q005");
+    }
+    let safe_exclude_flat = freezes_flat && !o.quirks.is_strict();
 
     // Hook before Step 6b (used by `DiscreteModel` to snapshot Q007 pre-freeze counts).
     target.before_freeze_hook(o);
 
     // Step 6b-0: `-S 0` / `--systematics 0` freezes all constrained nuisances (and BB-lite bins).
     if !o.systematics {
-        let (hits, _) = target.resolve_selector(
-            "allConstrainedNuisances",
-            Some(&active_nuis),
-            true,
-            !o.quirks.is_strict(),
-        )?;
-        for &p in &hits {
-            target.freeze_param(p)?;
-        }
-        let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
-        active_nuis.retain(|p| !frozen_set.contains(p));
+        let exclude_flat = !o.quirks.is_strict();
+        let (hits, _) =
+            target.resolve_selector(ALL_CONSTRAINED, Some(&active_nuis), exclude_flat)?;
+        freeze(target, hits, &mut active_nuis)?;
     }
 
-    // Step 6b: `--freezeParameters` (sets constant AND removes from `active_nuis`).
-    for expr in &o.freeze_parameters_raw {
-        for raw in split_top_level(expr, ',')? {
-            let tok = raw.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            let (hits, is_pat) =
-                target.resolve_selector(tok, Some(&active_nuis), true, safe_exclude_flat)?;
-            if !is_pat && hits.is_empty() {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::FreezeParameters,
-                    name: tok.to_string(),
-                }
-                .to_string());
-            }
-            for &p in &hits {
-                target.freeze_param(p)?;
-            }
-            let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
-            active_nuis.retain(|p| !frozen_set.contains(p));
-        }
+    // Steps 6b to 6d set constant AND remove from `active_nuis`.
+    // Step 6b: `--freezeParameters`.
+    for token in &o.freeze {
+        let flag = SelectorFlag::FreezeParameters;
+        let hits = select(target, flag, token, Some(&active_nuis), safe_exclude_flat)?;
+        freeze(target, hits, &mut active_nuis)?;
     }
 
-    // Step 6c: `--freezeNuisanceGroups` (sets constant AND removes from `active_nuis`).
-    for expr in &o.freeze_nuisance_groups {
-        for raw in split_top_level(expr, ',')? {
-            let tok = raw.trim();
-            if tok.is_empty() {
-                continue;
-            }
-            let hits = target.resolve_nuisance_group(tok, &active_nuis)?;
-            for &p in &hits {
-                target.freeze_param(p)?;
-            }
-            let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
-            active_nuis.retain(|p| !frozen_set.contains(p));
-        }
+    // Step 6c: `--freezeNuisanceGroups`.
+    for token in selector_tokens(&o.freeze_nuisance_groups) {
+        let hits = target.resolve_nuisance_group(token?, &active_nuis)?;
+        freeze(target, hits, &mut active_nuis)?;
     }
 
-    // Step 6d: `--freezeWithAttributes` (sets constant AND removes from `active_nuis`).
+    // Step 6d: `--freezeWithAttributes`.
     for expr in &o.freeze_with_attributes {
         let hits = target.resolve_with_attributes(expr, &active_nuis)?;
-        for &p in &hits {
-            target.freeze_param(p)?;
-        }
-        let frozen_set: HashSet<TargetParam> = hits.into_iter().collect();
-        active_nuis.retain(|p| !frozen_set.contains(p));
+        freeze(target, hits, &mut active_nuis)?;
     }
 
     // Step 6e: `--floatAllNuisances` (floats only remaining `active_nuis`; cannot undo earlier freezes).
@@ -2124,9 +1799,7 @@ fn apply_common_combine_options<T: CombineOptionTarget>(
         }
         target.float_param(TargetParam::Param(poi_idx))?;
     }
-
-    target.validate_target_bounds()?;
-    Ok(())
+    target.validate_target_bounds()
 }
 
 fn to_target_param(p: ParamRef) -> TargetParam {
@@ -2264,65 +1937,36 @@ impl CombineOptionTarget for Model {
     }
 
     fn redefine_pois(&mut self, names: &[String]) -> Result<(), String> {
-        let mut new_pois = Vec::with_capacity(names.len());
-        for name in names {
-            let Some(idx) = self.names.iter().position(|n| n == name) else {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::RedefineSignalPois,
-                    name: name.clone(),
-                }
-                .to_string());
-            };
-            if !new_pois.contains(&idx) {
-                new_pois.push(idx);
-            }
-        }
-        if !new_pois.is_empty() {
-            Model::redefine_pois(self, new_pois)?;
-        }
-        Ok(())
+        let index = |name: &String| {
+            let index = self.index(name);
+            index.ok_or_else(|| SelectorFlag::RedefineSignalPois.unknown(name))
+        };
+        let pois = names.iter().map(index).collect::<Result<_, _>>()?;
+        Model::redefine_pois(self, pois)
     }
 
     fn resolve_selector(
         &self,
         token: &str,
         active_nuis: Option<&[TargetParam]>,
-        scope_nuisances: bool,
         safe_exclude_flat: bool,
     ) -> Result<(Vec<TargetParam>, bool), String> {
-        let is_pat = is_selector_pattern(token);
-        if !is_pat {
-            return Ok((
-                selector::lookup_literal(self, token)
-                    .map(|p| vec![to_target_param(p)])
-                    .unwrap_or_default(),
-                false,
-            ));
+        if !is_selector_pattern(token) {
+            let literal = selector::lookup_literal(self, token).map(to_target_param);
+            return Ok((literal.into_iter().collect(), false));
         }
-        let scope = if scope_nuisances {
-            SelectorScope::Nuisances
-        } else {
-            SelectorScope::AllParams
-        };
-        let matched = match active_nuis {
+        let mut matched = match active_nuis {
             Some(active) => {
                 let refs = to_model_param_refs(active);
+                let scope = SelectorScope::Nuisances;
                 selector::resolve_selector_against(self, token, &refs, scope, true)?
             }
-            None => selector::resolve_selector(self, token, scope)?,
+            None => selector::resolve_selector(self, token, SelectorScope::AllParams)?,
         };
-        let filtered: Vec<TargetParam> = matched
-            .into_iter()
-            .filter(|p| {
-                if safe_exclude_flat && token == "allConstrainedNuisances" {
-                    !matches!(p, ParamRef::Param(k) if self.is_flat(*k))
-                } else {
-                    true
-                }
-            })
-            .map(to_target_param)
-            .collect();
-        Ok((filtered, true))
+        if safe_exclude_flat && token == "allConstrainedNuisances" {
+            matched.retain(|p| !matches!(p, ParamRef::Param(k) if self.is_flat(*k)));
+        }
+        Ok((matched.into_iter().map(to_target_param).collect(), true))
     }
 
     fn freeze_param(&mut self, p: TargetParam) -> Result<(), String> {
@@ -2450,16 +2094,11 @@ pub(super) fn prepared(
     if let Some(file) = &o.physics_model_file {
         let decl = DeclarativeModel::load(Path::new(file))?;
         decl.apply(&mut m)?;
-    } else if let Some(spec_name) = &o.physics_model {
-        let mut spec = PhysicsModelSpec::new(spec_name.clone(), o.physics_options.clone());
-        if let Some(mass_val) = o.mass_exact {
-            spec = spec.with_mass(mass_val);
-        }
-        physics_model::apply_physics_model(&mut m, &spec)?;
-    } else if !o.physics_options.is_empty() {
-        let mut spec = PhysicsModelSpec::new("default", o.physics_options.clone());
-        if let Some(mass_val) = o.mass_exact {
-            spec = spec.with_mass(mass_val);
+    } else if o.physics_model.is_some() || !o.physics_options.is_empty() {
+        let name = o.physics_model.as_deref().unwrap_or("default");
+        let mut spec = PhysicsModelSpec::new(name, o.physics_options.clone());
+        if let Some(mass) = o.mass_exact {
+            spec = spec.with_mass(mass);
         }
         physics_model::apply_physics_model(&mut m, &spec)?;
     }
@@ -2602,18 +2241,17 @@ pub(super) fn r_stranded(model: &Model, o: &Options) -> Result<(), String> {
 }
 
 /// The selectors of the comma-separated lists `exprs`; an unbalanced brace is an error where its list comes up.
-pub(super) fn selector_tokens(exprs: &[String]) -> impl Iterator<Item = Result<&str, String>> {
-    exprs
-        .iter()
-        .flat_map(|expr| match split_top_level(expr, ',') {
-            Ok(tokens) => tokens
-                .into_iter()
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .map(Ok)
-                .collect(),
-            Err(e) => vec![Err(e)],
-        })
+pub(super) fn selector_tokens<S: AsRef<str>>(
+    exprs: &[S],
+) -> impl Iterator<Item = Result<&str, String>> {
+    let tokens_of = |expr| match split_top_level(expr, ',') {
+        Ok(tokens) => {
+            let tokens = tokens.into_iter().map(str::trim);
+            tokens.filter(|token| !token.is_empty()).map(Ok).collect()
+        }
+        Err(e) => vec![Err(e)],
+    };
+    exprs.iter().flat_map(move |expr| tokens_of(expr.as_ref()))
 }
 
 /// The indices of the `names` that the selectors `exprs` of `flag` pick, each once, in the order picked.
@@ -2628,11 +2266,7 @@ pub(super) fn select_names(
         let (hits, is_pattern) = match_wave3_names(names, token)
             .map_err(|e| format!("{} {token}: {e}", flag.as_str()))?;
         if !is_pattern && hits.is_empty() {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag,
-                name: token.to_string(),
-            }
-            .to_string());
+            return Err(flag.unknown(token));
         }
         for hit in hits {
             if !picked.contains(&hit) {
@@ -2652,36 +2286,22 @@ pub(super) fn resolve_tracked(
     flag: SelectorFlag,
 ) -> Result<Vec<ParamRef>, String> {
     let mut out = Vec::new();
-    for expr in exprs {
-        for raw in split_top_level(expr, ',')? {
-            let token = raw.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let is_pattern = token.starts_with("rgx{")
-                || token.starts_with("var{")
-                || token == "all"
-                || token == "allConstrainedNuisances";
-            let matched = if is_pattern {
-                selector::resolve_selector(model, token, SelectorScope::AllParams)
-                    .map_err(|e| format!("{} {token}: {e}", flag.as_str()))?
-            } else {
-                let p = selector::lookup_literal(model, token).ok_or_else(|| {
-                    SelectorFlagError::UnknownParameter {
-                        flag,
-                        name: token.to_string(),
-                    }
-                    .to_string()
-                })?;
-                vec![p]
-            };
-            for p in matched {
-                if is_pattern && p.is_frozen(model) {
-                    continue;
-                }
-                if !out.contains(&p) {
-                    out.push(p);
-                }
+    for token in selector_tokens(exprs) {
+        let token = token?;
+        let is_pattern = token.starts_with("rgx{")
+            || token.starts_with("var{")
+            || token == "all"
+            || token == "allConstrainedNuisances";
+        let mut matched = if is_pattern {
+            selector::resolve_selector(model, token, SelectorScope::AllParams)
+                .map_err(|e| format!("{} {token}: {e}", flag.as_str()))?
+        } else {
+            vec![selector::lookup_literal(model, token).ok_or_else(|| flag.unknown(token))?]
+        };
+        matched.retain(|p| !(is_pattern && p.is_frozen(model)));
+        for p in matched {
+            if !out.contains(&p) {
+                out.push(p);
             }
         }
     }
@@ -2778,185 +2398,99 @@ pub(super) fn match_wave3_names(
 
 /// Refuse any Combine CLI options that the workspace / parametric path does not consume (`CLI-02`, `WS-02`, `CLI-22`).
 pub(super) fn validate_wave3_options(o: &Options) -> Result<(), String> {
-    if o.physics_model.is_some() {
-        return Err(
-            "--physicsModel / -P is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
+    const STOP: &str = "; stopping rather than ignoring it";
+    let bounds_define = o
+        .rtd_explicit_keys
+        .iter()
+        .find(|key| matches!(key.as_str(), "OPTIMIZE_BOUNDS" | "UNBOUND_GAUSSIANS"))
+        .map(|key| format!("--X-rtd {key}"));
+    let of_every_method = [
+        (o.physics_model.is_some(), "--physicsModel / -P", STOP),
+        (o.physics_model_file.is_some(), "--physics-model-file", STOP),
+        (!o.physics_options.is_empty(), "--PO", STOP),
+        (
+            !o.freeze_with_attributes.is_empty(),
+            "--freezeWithAttributes",
+            STOP,
+        ),
+        (o.save_workspace, "--saveWorkspace", STOP),
+        (
+            o.snapshot_file.is_some(),
+            "--snapshotFile",
+            " (use --snapshotName to load a RooWorkspace snapshot)",
+        ),
+        (o.override_snapshot_mass, "--overrideSnapshotMass", STOP),
+        (o.toys_file.is_some(), "--toysFile", STOP),
+        (o.pick_toy.is_some(), "--pickToy", STOP),
+        (
+            o.assign_flat_param_prior,
+            "--X-assign-flatParam-prior",
+            STOP,
+        ),
+        (o.no_analytic, "--X-rtd MINIMIZER_no_analytic", STOP),
+        (
+            bounds_define.is_some(),
+            bounds_define.as_deref().unwrap_or_default(),
+            STOP,
+        ),
+        (o.fast_scan, "--fastScan", STOP),
+        (o.robust_fit, "--robustFit", STOP),
+        (o.robust_hesse, "--robustHesse", STOP),
+    ];
+    let of_the_method: &[(bool, &str, &str)] = match o.method.as_str() {
+        "MultiDimFit" => &[
+            (o.skip_initial_fit, "MultiDimFit --skipInitialFit", STOP),
+            (
+                !o.auto_bounds_pois.is_empty(),
+                "MultiDimFit --autoBoundsPOIs",
+                STOP,
+            ),
+            (
+                !o.auto_max_pois.is_empty(),
+                "MultiDimFit --autoMaxPOIs",
+                STOP,
+            ),
+            (o.from_file.is_some(), "MultiDimFit --fromfile", STOP),
+        ],
+        "FitDiagnostics" | "MaxLikelihoodFit" => &[
+            (o.save_shapes, "FitDiagnostics --saveShapes", STOP),
+            (
+                o.with_uncertainties,
+                "FitDiagnostics --saveWithUncertainties",
+                STOP,
+            ),
+            (
+                o.save_normalizations,
+                "FitDiagnostics --saveNormalizations",
+                STOP,
+            ),
+            (
+                o.save_predictions_per_toy,
+                "FitDiagnostics --savePredictionsPerToy",
+                STOP,
+            ),
+            (
+                o.shape_toys_given,
+                "FitDiagnostics --numToysForShapes",
+                STOP,
+            ),
+            (o.init_from_bonly, "FitDiagnostics --initFromBonly", STOP),
+            (o.deepest, "FitDiagnostics --deepest", STOP),
+            (o.runaway_scan, "FitDiagnostics --runawayScan", STOP),
+        ],
+        "GenerateOnly" => &[(
+            o.save_toys,
+            "GenerateOnly --saveToys",
+            " (replayable event-level toys cannot be written to .toys.json yet); stopping rather than writing summary-only output",
+        )],
+        _ => &[],
+    };
+    match of_every_method.iter().chain(of_the_method).find(|r| r.0) {
+        Some((_, option, why)) => Err(format!(
+            "{option} is not supported on workspace or parametric datacard inputs{why}"
+        )),
+        None => Ok(()),
     }
-    if o.physics_model_file.is_some() {
-        return Err(
-            "--physics-model-file is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if !o.physics_options.is_empty() {
-        return Err(
-            "--PO is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if !o.freeze_with_attributes.is_empty() {
-        return Err(
-            "--freezeWithAttributes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.save_workspace {
-        return Err(
-            "--saveWorkspace is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.snapshot_file.is_some() {
-        return Err(
-            "--snapshotFile is not supported on workspace or parametric datacard inputs (use --snapshotName to load a RooWorkspace snapshot)"
-                .into(),
-        );
-    }
-    if o.override_snapshot_mass {
-        return Err(
-            "--overrideSnapshotMass is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.toys_file.is_some() {
-        return Err(
-            "--toysFile is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.pick_toy.is_some() {
-        return Err(
-            "--pickToy is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.assign_flat_param_prior {
-        return Err(
-            "--X-assign-flatParam-prior is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.no_analytic {
-        return Err(
-            "--X-rtd MINIMIZER_no_analytic is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    for key in &o.rtd_explicit_keys {
-        if key == "OPTIMIZE_BOUNDS" || key == "UNBOUND_GAUSSIANS" {
-            return Err(format!(
-                "--X-rtd {key} is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-            ));
-        }
-    }
-    if o.fast_scan {
-        return Err(
-            "--fastScan is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.robust_fit {
-        return Err(
-            "--robustFit is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    if o.robust_hesse {
-        return Err(
-            "--robustHesse is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                .into(),
-        );
-    }
-    match o.method.as_str() {
-        "MultiDimFit" => {
-            if o.skip_initial_fit {
-                return Err(
-                    "MultiDimFit --skipInitialFit is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if !o.auto_bounds_pois.is_empty() {
-                return Err(
-                    "MultiDimFit --autoBoundsPOIs is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if !o.auto_max_pois.is_empty() {
-                return Err(
-                    "MultiDimFit --autoMaxPOIs is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.from_file.is_some() {
-                return Err(
-                    "MultiDimFit --fromfile is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-        }
-        "FitDiagnostics" | "MaxLikelihoodFit" => {
-            if o.save_shapes {
-                return Err(
-                    "FitDiagnostics --saveShapes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.with_uncertainties {
-                return Err(
-                    "FitDiagnostics --saveWithUncertainties is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.save_normalizations {
-                return Err(
-                    "FitDiagnostics --saveNormalizations is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.save_predictions_per_toy {
-                return Err(
-                    "FitDiagnostics --savePredictionsPerToy is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.shape_toys_given {
-                return Err(
-                    "FitDiagnostics --numToysForShapes is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.init_from_bonly {
-                return Err(
-                    "FitDiagnostics --initFromBonly is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.deepest {
-                return Err(
-                    "FitDiagnostics --deepest is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-            if o.runaway_scan {
-                return Err(
-                    "FitDiagnostics --runawayScan is not supported on workspace or parametric datacard inputs; stopping rather than ignoring it"
-                        .into(),
-                );
-            }
-        }
-        "GenerateOnly" => {
-            if o.save_toys {
-                return Err(
-                    "GenerateOnly --saveToys is not supported on workspace or parametric datacard inputs (replayable event-level toys cannot be written to .toys.json yet); stopping rather than writing summary-only output"
-                        .into(),
-                );
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 struct DiscreteOptionTarget<'a> {
@@ -2967,6 +2501,17 @@ struct DiscreteOptionTarget<'a> {
 impl DiscreteOptionTarget<'_> {
     fn slot_names(&self) -> Vec<String> {
         self.dm.slots.iter().map(|s| s.index_name.clone()).collect()
+    }
+
+    /// Whether each continuous parameter is held.
+    fn held(&self) -> Vec<bool> {
+        let mut held = vec![false; self.dm.base.names.len()];
+        for &c in &self.dm.base.constant {
+            if let Some(held) = held.get_mut(c) {
+                *held = true;
+            }
+        }
+        held
     }
 }
 
@@ -3015,16 +2560,13 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
     }
 
     fn all_nuisances(&self) -> Vec<TargetParam> {
-        let mut out = Vec::new();
-        for idx in 0..self.dm.base.names.len() {
-            if !self.dm.base.pois.contains(&idx) {
-                out.push(TargetParam::Param(idx));
-            }
-        }
-        for s_idx in 0..self.dm.slots.len() {
-            out.push(TargetParam::DiscreteSlot(s_idx));
-        }
-        out
+        let base = &self.dm.base;
+        let params = (0..base.names.len()).filter(|k| !base.pois.contains(k));
+        let slots = 0..self.dm.slots.len();
+        params
+            .map(TargetParam::Param)
+            .chain(slots.map(TargetParam::DiscreteSlot))
+            .collect()
     }
 
     fn is_constant_param(&self, idx: usize) -> bool {
@@ -3096,22 +2638,11 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
     }
 
     fn redefine_pois(&mut self, names: &[String]) -> Result<(), String> {
-        let mut new_pois = Vec::with_capacity(names.len());
-        for name in names {
-            let Some(idx) = self.dm.base.index(name) else {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag: SelectorFlag::RedefineSignalPois,
-                    name: name.clone(),
-                }
-                .to_string());
-            };
-            if !new_pois.contains(&idx) {
-                new_pois.push(idx);
-            }
-        }
-        if !new_pois.is_empty() {
-            self.dm.base.pois = new_pois;
-        }
+        let index = |name: &String| {
+            let index = self.dm.base.index(name);
+            index.ok_or_else(|| SelectorFlag::RedefineSignalPois.unknown(name))
+        };
+        self.dm.base.pois = names.iter().map(index).collect::<Result<_, _>>()?;
         Ok(())
     }
 
@@ -3119,60 +2650,41 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
         &self,
         token: &str,
         active_nuis: Option<&[TargetParam]>,
-        scope_nuisances: bool,
         _safe_exclude_flat: bool,
     ) -> Result<(Vec<TargetParam>, bool), String> {
+        let base = &self.dm.base;
+        let is_active = |p: &TargetParam| active_nuis.is_none_or(|active| active.contains(p));
         if token == "allConstrainedNuisances" {
-            let constrained = self.dm.freeze_constrained_nuisances_keeping_discrete();
             let mut out = Vec::new();
-            for (name, _) in constrained {
-                if let Some(idx) = self.dm.base.index(&name) {
-                    let tp = TargetParam::Param(idx);
-                    if active_nuis.is_none_or(|a| a.contains(&tp)) && !out.contains(&tp) {
-                        out.push(tp);
+            for (name, _) in self.dm.freeze_constrained_nuisances_keeping_discrete() {
+                if let Some(p) = base.index(&name).map(TargetParam::Param) {
+                    if is_active(&p) && !out.contains(&p) {
+                        out.push(p);
                     }
                 }
             }
             return Ok((out, true));
         }
         if token == "all" {
-            let out: Vec<TargetParam> = if scope_nuisances {
-                match active_nuis {
-                    Some(active) => active
-                        .iter()
-                        .copied()
-                        .filter(|p| matches!(p, TargetParam::Param(_)))
-                        .collect(),
-                    None => (0..self.dm.base.names.len())
-                        .filter(|i| !self.dm.base.pois.contains(i))
-                        .map(TargetParam::Param)
-                        .collect(),
-                }
-            } else {
-                (0..self.dm.base.names.len())
-                    .map(TargetParam::Param)
-                    .collect()
+            // the continuous parameters: a discrete index has to be named
+            let out = match active_nuis {
+                Some(active) => active
+                    .iter()
+                    .copied()
+                    .filter(|p| matches!(p, TargetParam::Param(_)))
+                    .collect(),
+                None => (0..base.names.len()).map(TargetParam::Param).collect(),
             };
             return Ok((out, true));
         }
-        let slot_names = self.slot_names();
-        let (slot_hits, is_slot_pat) = match_wave3_names(&slot_names, token)?;
-        let (cont_hits, is_cont_pat) = match_wave3_names(&self.dm.base.names, token)?;
-        let is_pat = is_slot_pat || is_cont_pat;
-        let mut out = Vec::with_capacity(slot_hits.len() + cont_hits.len());
-        for s_idx in slot_hits {
-            let tp = TargetParam::DiscreteSlot(s_idx);
-            if !is_pat || active_nuis.is_none_or(|a| a.contains(&tp)) {
-                out.push(tp);
-            }
-        }
-        for idx in cont_hits {
-            let tp = TargetParam::Param(idx);
-            if !is_pat || active_nuis.is_none_or(|a| a.contains(&tp)) {
-                out.push(tp);
-            }
-        }
-        Ok((out, is_pat))
+        let (slots, _) = match_wave3_names(&self.slot_names(), token)?;
+        let (params, is_pattern) = match_wave3_names(&base.names, token)?;
+        let slots = slots.into_iter().map(TargetParam::DiscreteSlot);
+        let mut hits: Vec<TargetParam> = slots
+            .chain(params.into_iter().map(TargetParam::Param))
+            .collect();
+        hits.retain(|p| !is_pattern || is_active(p));
+        Ok((hits, is_pattern))
     }
 
     fn freeze_param(&mut self, p: TargetParam) -> Result<(), String> {
@@ -3218,77 +2730,39 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
         if group_name.is_empty() {
             return Err("--freezeNuisanceGroups: empty nuisance group name".into());
         }
-        if group_name == "POI" {
-            let pois: Vec<TargetParam> = self
-                .dm
-                .base
-                .pois
-                .iter()
-                .copied()
-                .map(TargetParam::Param)
-                .collect();
-            return if complement {
-                Ok(active_nuis
-                    .iter()
-                    .copied()
-                    .filter(|p| !pois.contains(p))
-                    .collect())
+        let base = &self.dm.base;
+        let members: HashSet<TargetParam> = if group_name == "POI" {
+            let pois = base.pois.iter().copied().map(TargetParam::Param);
+            if !complement {
+                return Ok(pois.collect());
+            }
+            pois.collect()
+        } else {
+            let names: Option<Vec<&String>> = if group_name == "autoMCStats" {
+                let bins = base.names.iter().filter(|n| n.starts_with("prop_bin"));
+                let bins: Vec<&String> = bins.collect();
+                (!bins.is_empty()).then_some(bins)
             } else {
-                Ok(pois)
+                let group = base.groups.iter().find(|(name, _)| name == group_name);
+                group.map(|(_, members)| members.iter().collect())
             };
-        }
-        let member_names: Vec<String> = if group_name == "autoMCStats" {
-            let props: Vec<String> = self
-                .dm
-                .base
-                .names
+            let names = names.ok_or_else(|| {
+                format!("--freezeNuisanceGroups: unknown nuisance group '{group_name}'")
+            })?;
+            let params = names.iter().filter_map(|n| base.index(n));
+            let slots = self.slot_names();
+            let slots = names
                 .iter()
-                .filter(|n| n.starts_with("prop_bin"))
-                .cloned()
-                .collect();
-            if props.is_empty() {
-                return Err(format!(
-                    "--freezeNuisanceGroups: unknown nuisance group '{group_name}'"
-                ));
-            }
-            props
-        } else if let Some((_, members)) = self
-            .dm
-            .base
-            .groups
-            .iter()
-            .find(|(gname, _)| gname == group_name)
-        {
-            members.clone()
-        } else {
-            return Err(format!(
-                "--freezeNuisanceGroups: unknown nuisance group '{group_name}'"
-            ));
+                .filter_map(|n| slots.iter().position(|slot| slot == *n));
+            params
+                .map(TargetParam::Param)
+                .chain(slots.map(TargetParam::DiscreteSlot))
+                .collect()
         };
-
-        let mut group_set: HashSet<TargetParam> = HashSet::new();
-        let slot_names = self.slot_names();
-        for m in &member_names {
-            if let Some(idx) = self.dm.base.index(m) {
-                group_set.insert(TargetParam::Param(idx));
-            }
-            if let Some(s_idx) = slot_names.iter().position(|s| s == m) {
-                group_set.insert(TargetParam::DiscreteSlot(s_idx));
-            }
-        }
-        if complement {
-            Ok(active_nuis
-                .iter()
-                .copied()
-                .filter(|p| !group_set.contains(p))
-                .collect())
-        } else {
-            Ok(active_nuis
-                .iter()
-                .copied()
-                .filter(|p| group_set.contains(p))
-                .collect())
-        }
+        let active = active_nuis.iter().copied();
+        Ok(active
+            .filter(|p| members.contains(p) != complement)
+            .collect())
     }
 
     fn resolve_with_attributes(
@@ -3301,16 +2775,9 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
 
     fn before_freeze_hook(&mut self, o: &Options) {
         if !self.dm.slots.is_empty()
-            && (!o.systematics
-                || !o.freeze_parameters_raw.is_empty()
-                || !o.freeze_nuisance_groups.is_empty())
+            && (!o.systematics || !o.freeze.is_empty() || !o.freeze_nuisance_groups.is_empty())
         {
-            let mut const_before = vec![false; self.dm.base.names.len()];
-            for &c in &self.dm.base.constant {
-                if c < const_before.len() {
-                    const_before[c] = true;
-                }
-            }
+            let const_before = self.held();
             self.q007_pre_freeze_counts = self
                 .dm
                 .slots
@@ -3335,12 +2802,7 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
         if self.q007_pre_freeze_counts.is_empty() {
             return;
         }
-        let mut const_after = vec![false; self.dm.base.names.len()];
-        for &c in &self.dm.base.constant {
-            if c < const_after.len() {
-                const_after[c] = true;
-            }
-        }
+        let const_after = self.held();
         let mut affected = false;
         let mut reduced_total = 0usize;
         for (s_idx, slot) in self.dm.slots.iter_mut().enumerate() {
@@ -3408,9 +2870,7 @@ impl CombineOptionTarget for DiscreteOptionTarget<'_> {
 pub(super) fn apply_wave3_combine_options(
     dm: &mut DiscreteModel,
     o: &Options,
-    _unique_redefined: &[String],
 ) -> Result<(), String> {
-    validate_wave3_options(o)?;
     let mut target = DiscreteOptionTarget {
         dm,
         q007_pre_freeze_counts: Vec::new(),
@@ -3425,37 +2885,22 @@ pub(super) fn resolve_wave3_tracked(
     flag: SelectorFlag,
 ) -> Result<Vec<usize>, String> {
     let mut out = Vec::new();
-    for expr in exprs {
-        for raw in split_top_level(expr, ',')? {
-            let token = raw.trim();
-            if token.is_empty() {
-                continue;
-            }
-            if token == "allConstrainedNuisances" {
-                for (name, _) in dm.freeze_constrained_nuisances_keeping_discrete() {
-                    if let Some(idx) = dm.base.index(&name) {
-                        if !dm.base.constant.contains(&idx) && !out.contains(&idx) {
-                            out.push(idx);
-                        }
-                    }
-                }
-                continue;
-            }
-            let (hits, is_pat) = match_wave3_names(&dm.base.names, token)?;
-            if !is_pat && hits.is_empty() {
-                return Err(SelectorFlagError::UnknownParameter {
-                    flag,
-                    name: token.to_string(),
-                }
-                .to_string());
-            }
-            for idx in hits {
-                if is_pat && dm.base.constant.contains(&idx) {
-                    continue;
-                }
-                if !out.contains(&idx) {
-                    out.push(idx);
-                }
+    for token in selector_tokens(exprs) {
+        let token = token?;
+        let (mut hits, is_pattern) = if token == "allConstrainedNuisances" {
+            let constrained = dm.freeze_constrained_nuisances_keeping_discrete();
+            let names = constrained.iter();
+            (names.filter_map(|(n, _)| dm.base.index(n)).collect(), true)
+        } else {
+            match_wave3_names(&dm.base.names, token)?
+        };
+        if !is_pattern && hits.is_empty() {
+            return Err(flag.unknown(token));
+        }
+        hits.retain(|k| !(is_pattern && dm.base.constant.contains(k)));
+        for idx in hits {
+            if !out.contains(&idx) {
+                out.push(idx);
             }
         }
     }

@@ -22,7 +22,7 @@ use crate::toys::{self, ToyDataset};
 
 use super::options::{
     eval_wave3_tracked, r_stranded, resolve_tracked, resolve_wave3_tracked, select_names,
-    selector_tokens, Options, SelectorFlag, SelectorFlagError,
+    selector_tokens, Options, SelectorFlag,
 };
 use super::root_out::{
     active_i_toy, add_branch, add_index_branches, add_keyword_branches, add_nll_branches,
@@ -267,11 +267,7 @@ fn validate_binned_specified_indices(exprs: &[String]) -> Result<(), String> {
             || token.contains('*')
             || token.contains('?');
         if !is_pattern {
-            return Err(SelectorFlagError::UnknownParameter {
-                flag: SelectorFlag::SaveSpecifiedIndex,
-                name: token.to_string(),
-            }
-            .to_string());
+            return Err(SelectorFlag::SaveSpecifiedIndex.unknown(token));
         }
     }
     Ok(())

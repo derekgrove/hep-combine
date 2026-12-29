@@ -43,8 +43,8 @@ pub use wave4::{
 };
 
 use options::{
-    apply_fit_bounds, load_card_with_keywords, parse, prepared, resolve_snapshot_and_card,
-    stranded, unknown_to_the_method, Options,
+    apply_fit_bounds, load_card_with_keywords, parse, prepared, redefined_pois,
+    resolve_snapshot_and_card, stranded, unknown_to_the_method, Options,
 };
 use root_out::mass_text;
 use wave4::{classify_input, run_wave3_combine, InputKind};
@@ -652,8 +652,8 @@ fn r_interval_with_opts(
 
 /// The signal strength a dataset is asked for at: `--expectSignal`, or `poi` of `--setParameters`, or 0.
 fn asked_signal(o: &Options, poi: &str) -> f64 {
-    let set = o.set.iter().rev().find(|(k, _)| k == poi);
-    o.expect_signal.or(set.map(|(_, v)| *v)).unwrap_or(0.0)
+    let set = o.set.iter().rev().find(|set| set.selector == poi);
+    o.expect_signal.or(set.map(|set| set.value)).unwrap_or(0.0)
 }
 
 /// The signal strength a dataset is generated at (`-t`): `--expectSignal`, without it the POI of `--setParameters`,
@@ -936,24 +936,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         return Ok(0);
     }
 
-    let mut unique_redefined: Vec<String> = Vec::new();
-    for raw in o
-        .redefine_signal_pois
-        .iter()
-        .flat_map(|item| item.split(','))
-    {
-        let name = raw.trim();
-        if !name.is_empty() && !unique_redefined.iter().any(|p| p == name) {
-            unique_redefined.push(name.to_string());
-        }
-    }
-
     let input_kind = classify_input(&o);
     if matches!(
         input_kind,
         InputKind::Workspace | InputKind::ParametricDatacard
     ) {
-        run_wave3_combine(&o, method, input_kind, &unique_redefined)?;
+        run_wave3_combine(&o, method, input_kind)?;
         return Ok(0);
     }
     let (card_path, snapshot) = resolve_snapshot_and_card(&o)?;
@@ -990,7 +978,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
     let fitted_asimov =
         o.toys == -1 && o.toys_frequentist && !o.bypass_frequentist_fit && o.toys_file.is_none();
     // r and its range are the ones text2workspace.py makes for a card without a physics model
-    let r_of_the_card = unique_redefined.is_empty()
+    let r_of_the_card = redefined_pois(&o).is_empty()
         && o.physics_model.is_none()
         && o.physics_model_file.is_none()
         && o.physics_options.is_empty()

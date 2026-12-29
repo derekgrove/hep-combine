@@ -594,7 +594,10 @@ fn saturated_test(
 /// is for the fits of the test statistic alone. A parameter the command line or the card holds is no
 /// nuisance of Combine's then, and its observable is not drawn.
 fn saturated_toys<'a>(model: &'a Model, o: &Options) -> Result<SaturatedToys<'a>, String> {
-    let value_set = |name: &str| o.set.iter().rev().find(|(k, _)| k == name).map(|(_, v)| *v);
+    let value_set = |name: &str| {
+        let set = o.set.iter().rev().find(|set| set.selector == name);
+        set.map(|set| set.value)
+    };
     if o.expect_signal.is_none() && value_set(&model.poi).is_none() {
         if o.quirks.is_strict() {
             o.quirks.emit("Q008");
@@ -1533,7 +1536,7 @@ pub(super) fn feldman_cousins(
     // When `--rMax` is not explicitly restricted, start the initial grid at `5.0` (when `r_min < 5.0`
     // and model bound exceeds `5.0`) so geometric auto-extension (`TOY-06`) expands seamlessly up to
     // `model.bounds[poi].1` while maintaining fine scan resolution.
-    let restricted = o.r_max.is_some() || !o.set_parameter_ranges_raw.is_empty();
+    let restricted = o.r_max.is_some() || !o.ranges.is_empty();
     let initial_r_max = if !restricted && r_min < 5.0 {
         r_max.min(5.0)
     } else {

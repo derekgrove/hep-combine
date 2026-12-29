@@ -515,11 +515,8 @@ pub(super) fn asymptotic(
                     .into(),
             );
         }
-        if let Some((k, _)) = o
-            .set
-            .iter()
-            .find(|(k, _)| model.names[..model.n_lnn].contains(k))
-        {
+        let mut set = o.set.iter().map(|set| &set.selector);
+        if let Some(k) = set.find(|k| model.names[..model.n_lnn].contains(k)) {
             return Err(format!(
                 "AsymptoticLimits --run blind or --noFitAsimov with --setParameters {k}: not supported yet"
             ));

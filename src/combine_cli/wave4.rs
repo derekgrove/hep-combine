@@ -21,7 +21,8 @@ use super::diagnostics::wave3_fit_diagnostics;
 use super::limits::{wave3_asymptotic_limits, wave3_significance};
 use super::multidim::wave3_multidimfit;
 use super::options::{
-    apply_wave3_combine_options, atoi, substitute_keywords, validate_wave3_options, Options,
+    apply_wave3_combine_options, atoi, redefined_pois, substitute_keywords, validate_wave3_options,
+    Options,
 };
 use super::root_out::{active_i_toy, mass_text, mh, snapshot_companion_path, Output, Source};
 use super::toys_gof::wave3_generate_only;
@@ -74,7 +75,7 @@ pub(super) fn parse_semantic_rtd_int(raw: &str) -> i32 {
 
 /// Known Combine runtime defines that are off by default in Combine and are accepted ONLY when
 /// explicitly set to `0` (`=0` / `=-0`); enabling them (`!= 0`) is refused.
-const KNOWN_OFF_BY_DEFAULT_DEFINES: [&str; 4] = [
+pub(super) const KNOWN_OFF_BY_DEFAULT_DEFINES: [&str; 4] = [
     "NO_INITIAL_SNAP",
     "SETPARAMETERS_AFTER_NLL",
     "PLTSO_FULL_RESCAN",
@@ -850,15 +851,12 @@ fn prepare_wave3_dataset(dm: DiscreteModel, o: &Options) -> Result<DiscreteModel
     dm.with_asimov_from(&dm.default_combo(), &dm.base.nominal(r))
 }
 
-fn compile_wave3_input(
-    o: &Options,
-    kind: InputKind,
-    unique_redefined: &[String],
-) -> Result<CompiledWorkspace, String> {
+fn compile_wave3_input(o: &Options, kind: InputKind) -> Result<CompiledWorkspace, String> {
+    let pois = redefined_pois(o);
     let compile_opts = CompileOptions {
         pdf_name: None,
         data_name: o.dataset_name.clone(),
-        pois: (!unique_redefined.is_empty()).then(|| unique_redefined.to_vec()),
+        pois: (!pois.is_empty()).then_some(pois),
         mass: o.mass_given.then(|| mh(o)),
         apply_snapshot: (!o.snapshot_name.is_empty() && o.snapshot_file.is_none())
             .then(|| o.snapshot_name.clone()),
@@ -889,12 +887,7 @@ fn compile_wave3_input(
 }
 
 /// Dispatch a Combine CLI invocation on a Wave 3 parametric workspace or hybrid datacard.
-pub(super) fn run_wave3_combine(
-    o: &Options,
-    method: &str,
-    kind: InputKind,
-    unique_redefined: &[String],
-) -> Result<(), String> {
+pub(super) fn run_wave3_combine(o: &Options, method: &str, kind: InputKind) -> Result<(), String> {
     let run: fn(&DiscreteModel, &Options) -> Result<(), String> = match method {
         "FitDiagnostics" => wave3_fit_diagnostics,
         "MultiDimFit" => wave3_multidimfit,
@@ -908,8 +901,8 @@ pub(super) fn run_wave3_combine(
         }
     };
     validate_wave3_options(o)?;
-    let compiled = compile_wave3_input(o, kind, unique_redefined)?;
+    let compiled = compile_wave3_input(o, kind)?;
     let mut dm = DiscreteModel::from_compiled(&compiled)?;
-    apply_wave3_combine_options(&mut dm, o, unique_redefined)?;
+    apply_wave3_combine_options(&mut dm, o)?;
     run(&prepare_wave3_dataset(dm, o)?, o)
 }
