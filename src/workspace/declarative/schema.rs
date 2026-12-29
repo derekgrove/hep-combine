@@ -1438,3 +1438,9 @@ pub(crate) fn scan_formula_ident(bytes: &[u8], start: usize) -> (usize, bool) {
     let is_call = look < len && bytes[look] == b'(';
     (i, is_call)
 }
+
+/// Whether formulas can refer to a parameter by its name. In others, `a-b` would be a difference.
+pub(crate) fn is_formula_ident(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && scan_formula_ident(name.as_bytes(), 0).0 == name.len()
+}

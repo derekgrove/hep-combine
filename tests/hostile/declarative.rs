@@ -324,6 +324,42 @@ fn root_tree_columns() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A formula would read the name `n-sig` as a difference, so that its placeholder must stay.
+#[test]
+fn hs3_names_that_are_no_identifiers() {
+    let text = r#"
+        [[parameter]]
+        name = "n"
+        initial = 7.0
+        [[parameter]]
+        name = "sig"
+        initial = 5.0
+        [[parameter]]
+        name = "n-sig"
+        initial = 3.0
+        [[formula]]
+        name = "sum"
+        expr = "10*@0 + @1"
+        dependents = ["n-sig", "n"]
+        [[formula]]
+        name = "power"
+        expr = "@0^2 + @1"
+        dependents = ["n-sig", "n"]
+    "#;
+    let written = export_hs3_json(&parse_declarative_toml(text, None).unwrap()).unwrap();
+    let graph = parse_hs3_json(&written, None).unwrap();
+    for (name, expected) in [("sum", 37.0), ("power", 16.0)] {
+        let formula = &graph.formulas[name];
+        let values: Vec<f64> = formula
+            .dependents
+            .iter()
+            .map(|name| graph.variables[name].value)
+            .collect();
+        let expr = hep_combine::formula::parse(&formula.expression).unwrap();
+        assert_eq!(expr.eval_value(&values), expected, "{formula:?}");
+    }
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {

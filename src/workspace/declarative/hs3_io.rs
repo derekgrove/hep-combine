@@ -20,8 +20,8 @@ use crate::workspace::graph::{
 use super::node_args::{func_args, pdf_args, ArgKind};
 use super::read_nodes::{parse_hs3_axis_names, read_function, read_pdf};
 use super::schema::{
-    comparison_symbol, logic_symbol, resolve_hs3_dist_kind, Dialect, FuncKind, Hs3DistKind,
-    PdfKind, HS3_VERSION,
+    comparison_symbol, is_formula_ident, logic_symbol, resolve_hs3_dist_kind, Dialect, FuncKind,
+    Hs3DistKind, PdfKind, HS3_VERSION,
 };
 use super::toml_io::{
     default_model_name, finalize_dataset, load_csv_dataset, load_root_tree_dataset,
@@ -1265,7 +1265,10 @@ fn format_portable_expr_named(expr: &Expr, dependents: &[String]) -> Option<Stri
     Some(match expr {
         Expr::Number(v) if v.is_sign_negative() => format!("({v})"),
         Expr::Number(v) => v.to_string(),
-        Expr::Arg(i) => dependents.get(*i)?.clone(),
+        Expr::Arg(i) => match dependents.get(*i)? {
+            name if is_formula_ident(name) => name.clone(),
+            _ => format!("@{i}"),
+        },
         Expr::Neg(e) => format!("(-({}))", text(e)?),
         Expr::Not(e) => format!("(!({}))", text(e)?),
         Expr::Binary('^', a, b) => format!("pow({}, {})", text(a)?, text(b)?),
@@ -1284,7 +1287,8 @@ fn format_portable_expr_named(expr: &Expr, dependents: &[String]) -> Option<Stri
 
 /// Rewrite positional `@0`, `@1`, ... placeholders to named dependent identifiers (and `^` to
 /// `pow(a, b)` when present) for portable HS3 `v0.2` / `pyhs3` compatibility while preserving
-/// exact round-trip idempotency for formulas without `^`.
+/// exact round-trip idempotency for formulas without `^`. Names that are no identifiers would
+/// change the meaning of the formula, so their placeholders stay.
 pub(super) fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String]) -> String {
     if expr.contains('^') {
         if let Ok(ast) = crate::formula::parse(expr) {
@@ -1299,6 +1303,7 @@ pub(super) fn rewrite_positional_to_named_hs3(expr: &str, dependents: &[String])
         let n_digits = piece.bytes().take_while(u8::is_ascii_digit).count();
         let (index, rest) = piece.split_at(n_digits);
         let name = index.parse().ok().and_then(|i: usize| dependents.get(i));
+        let name = name.filter(|name| is_formula_ident(name));
         match name {
             Some(name) => out += name,
             None => {
