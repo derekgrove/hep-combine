@@ -1397,14 +1397,11 @@ fn landau_table() -> &'static LandauTable {
 /// relative accuracy across `[-7.5, 1.5e6]` while preserving the smooth `PDF-08` saddle-point
 /// left-tail asymptotic for $\lambda < -7.5$.
 pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
-    if !lam.is_finite() {
-        return if lam.is_sign_positive() {
-            (0.0, 0.0, 1.0)
-        } else if lam.is_sign_negative() {
-            (0.0, 0.0, 0.0)
-        } else {
-            (f64::NAN, f64::NAN, f64::NAN)
-        };
+    if lam.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN);
+    }
+    if lam.is_infinite() {
+        return (0.0, 0.0, if lam > 0.0 { 1.0 } else { 0.0 });
     }
     if lam < -7.5 {
         return landau_deep_left_asymptotic(lam);
