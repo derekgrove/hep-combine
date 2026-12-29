@@ -7,6 +7,7 @@ use hep_combine::diagnostics::{
 };
 use hep_combine::fit::{find_minima_from, fit, minimize, FitResult};
 use hep_combine::impacts::{impacts, impacts_for_poi, profile_interval, ImpactApprox};
+use hep_combine::krylov::{fit_krylov, KrylovOptions};
 use hep_combine::lbfgs::{self, Options};
 use hep_combine::pulls::{compat_asym, diff_pull_asym, prior_of, PullValue};
 use hep_combine::robust_hesse::{
@@ -502,4 +503,19 @@ fn diagnostics_work_without_data_and_without_nuisance_parameters() {
             assert!(text.contains("fit_b"), "{what}");
         }
     }
+}
+
+/// The second derivative of `a^e` for `e` is NaN for a negative `a`. The Krylov fit then judges its steps by the NLL
+/// alone, instead of making them ever smaller.
+#[test]
+fn a_krylov_fit_goes_on_where_a_second_derivative_is_not_finite() {
+    let nuisances =
+        "lumi lnN 1.05 1.05\na extArg -2 [-5,5]\ne extArg 2 [0,5]\nf rateParam a s (@0^@1) a,e";
+    let model = counting("20", "1", "10", nuisances);
+    let fit = fit_krylov(&model, &[], None, &KrylovOptions::default(), &quiet).unwrap();
+    // r a² = 10 fits the data without a pull
+    let (r, a) = (fit.value("r").unwrap(), fit.value("a").unwrap());
+    assert!((r * a * a - 10.0).abs() < 1e-5, "r = {r}, a = {a}");
+    assert!(fit.value("lumi").unwrap().abs() < 1e-6);
+    assert!(fit.outer_iters < 60, "{} iterations", fit.outer_iters);
 }

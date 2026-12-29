@@ -369,7 +369,9 @@ impl<'a> Search<'a> {
         if !is_inside {
             (found.decrease, found.length) = self.quadratic_model(&trial);
         }
-        if found.decrease > 0.0 && found.length != 0.0 {
+        // A decrease of NaN (a second derivative that is not finite) says nothing: then only the NLL judges the step.
+        let is_spoilt = found.decrease <= 0.0 || found.length == 0.0;
+        if !is_spoilt {
             let is_newton = is_inside && found.end == End::Converged;
             return (found, trial, is_newton);
         }
