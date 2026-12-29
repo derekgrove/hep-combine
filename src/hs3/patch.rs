@@ -35,60 +35,36 @@ fn parse_rfc6901_array_index(tok: &str, ctx: &str) -> Result<usize, String> {
         .map_err(|_| format!("{ctx}: array index '{tok}' out of range"))
 }
 
-fn pointer_get<'a>(doc: &'a Value, tokens: &[String]) -> Result<&'a Value, String> {
+fn pointer_get<'a>(doc: &'a mut Value, tokens: &[String]) -> Result<&'a mut Value, String> {
     let mut cur = doc;
     for tok in tokens {
-        match cur {
-            Value::Object(map) => {
-                cur = map
-                    .get(tok)
-                    .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
-            }
+        cur = match cur {
+            Value::Object(map) => map
+                .get_mut(tok)
+                .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?,
             Value::Array(arr) => {
                 let idx = parse_rfc6901_array_index(tok, "JSON pointer")?;
-                cur = arr
-                    .get(idx)
-                    .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
+                arr.get_mut(idx)
+                    .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?
             }
             _ => {
                 return Err(format!(
                     "JSON pointer cannot traverse non-container at '{tok}'"
                 ));
             }
-        }
+        };
     }
     Ok(cur)
 }
 
-fn pointer_parent_mut<'a, 'b>(
+fn pointer_parent<'a, 'b>(
     doc: &'a mut Value,
     tokens: &'b [String],
 ) -> Result<(&'a mut Value, &'b str), String> {
     let (last, parents) = tokens
         .split_last()
         .ok_or_else(|| "JSON pointer cannot be empty for container mutation".to_string())?;
-    let mut cur = doc;
-    for tok in parents {
-        match cur {
-            Value::Object(map) => {
-                cur = map
-                    .get_mut(tok)
-                    .ok_or_else(|| format!("JSON pointer key '{tok}' not found"))?;
-            }
-            Value::Array(arr) => {
-                let idx = parse_rfc6901_array_index(tok, "JSON pointer")?;
-                cur = arr
-                    .get_mut(idx)
-                    .ok_or_else(|| format!("JSON pointer array index {idx} out of bounds"))?;
-            }
-            _ => {
-                return Err(format!(
-                    "JSON pointer cannot traverse non-container at '{tok}'"
-                ));
-            }
-        }
-    }
-    Ok((cur, last.as_str()))
+    Ok((pointer_get(doc, parents)?, last.as_str()))
 }
 
 fn patch_add(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
@@ -97,7 +73,7 @@ fn patch_add(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
         *doc = val;
         return Ok(());
     }
-    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    let (parent, key) = pointer_parent(doc, &tokens)?;
     match parent {
         Value::Object(map) => {
             map.insert(key.to_string(), val);
@@ -125,7 +101,7 @@ fn patch_add(doc: &mut Value, path: &str, val: Value) -> Result<(), String> {
 
 fn patch_remove(doc: &mut Value, path: &str) -> Result<Value, String> {
     let tokens = decode_json_pointer(path)?;
-    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    let (parent, key) = pointer_parent(doc, &tokens)?;
     match parent {
         Value::Object(map) => map
             .shift_remove(key)
@@ -152,7 +128,7 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
         *doc = val;
         return Ok(());
     }
-    let (parent, key) = pointer_parent_mut(doc, &tokens)?;
+    let (parent, key) = pointer_parent(doc, &tokens)?;
     match parent {
         Value::Object(map) => {
             if let Some(slot) = map.get_mut(key) {
@@ -179,59 +155,35 @@ fn patch_replace(doc: &mut Value, path: &str, val: Value) -> Result<(), String> 
 
 fn apply_rfc6902_ops(doc: &mut Value, ops: &[Value]) -> Result<(), String> {
     for (i, op_val) in ops.iter().enumerate() {
-        let op_obj = op_val
-            .as_object()
-            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] must be a JSON object"))?;
-        let op = op_obj
-            .get("op")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'op'"))?;
-        let path = op_obj
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'path'"))?;
+        if !op_val.is_object() {
+            return Err(format!("apply_pyhf_patch: op[{i}] must be a JSON object"));
+        }
+        let text = |key: &str| op_val[key].as_str();
+        let op = text("op").ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'op'"))?;
+        let path =
+            text("path").ok_or_else(|| format!("apply_pyhf_patch: op[{i}] missing 'path'"))?;
+        let missing = |key: &str| format!("apply_pyhf_patch: op[{i}] {op} missing '{key}'");
+        let value = || op_val.get("value").ok_or_else(|| missing("value"));
+        let from = || text("from").ok_or_else(|| missing("from"));
         match op {
-            "add" => {
-                let val = op_obj
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] add missing 'value'"))?;
-                patch_add(doc, path, val)?;
-            }
+            "add" => patch_add(doc, path, value()?.clone())?,
             "remove" => {
                 patch_remove(doc, path)?;
             }
-            "replace" => {
-                let val = op_obj
-                    .get("value")
-                    .cloned()
-                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] replace missing 'value'"))?;
-                patch_replace(doc, path, val)?;
-            }
+            "replace" => patch_replace(doc, path, value()?.clone())?,
             "move" => {
-                let from = op_obj
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] move missing 'from'"))?;
-                let moved = patch_remove(doc, from)?;
+                let moved = patch_remove(doc, from()?)?;
                 patch_add(doc, path, moved)?;
             }
             "copy" => {
-                let from = op_obj
-                    .get("from")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] copy missing 'from'"))?;
-                let tokens = decode_json_pointer(from)?;
+                let tokens = decode_json_pointer(from()?)?;
                 let copied = pointer_get(doc, &tokens)?.clone();
                 patch_add(doc, path, copied)?;
             }
             "test" => {
-                let expected = op_obj
-                    .get("value")
-                    .ok_or_else(|| format!("apply_pyhf_patch: op[{i}] test missing 'value'"))?;
+                let expected = value()?;
                 let tokens = decode_json_pointer(path)?;
-                let actual = pointer_get(doc, &tokens)?;
-                if actual != expected {
+                if pointer_get(doc, &tokens)? != expected {
                     return Err(format!("apply_pyhf_patch: op[{i}] test failed at '{path}'"));
                 }
             }
