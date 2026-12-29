@@ -452,7 +452,6 @@ impl Shares {
         let used = channel_params(&channel);
         let mut model = ParametricModel {
             channels: vec![channel],
-            formula_constraint_gobs: base.formula_constraint_gobs.clone(),
             ..without_terms(base)
         };
         for (constraint, &n) in base.constraints.iter().zip(&self.constraints) {
@@ -463,11 +462,15 @@ impl Shares {
                 model.constraints.push(part);
             }
         }
-        for (constraint, &n) in base.formula_constraints.iter().zip(&self.formulas) {
+        let gobs = base.formula_constraint_gobs.iter().copied();
+        let gobs = gobs.chain(std::iter::repeat(0.0));
+        let formulas = base.formula_constraints.iter().zip(gobs);
+        for ((constraint, gob), &n) in formulas.zip(&self.formulas) {
             if constraint.args.iter().all(|k| used.contains(k)) {
                 let mut part = constraint.clone();
                 part.sigma *= (n as f64).sqrt();
                 model.formula_constraints.push(part);
+                model.formula_constraint_gobs.push(gob);
             }
         }
         let mut offset = 0.0;

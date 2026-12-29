@@ -647,6 +647,46 @@ fn every_strategy_finds_the_lowest_of_all_combinations() {
 }
 
 #[test]
+fn branch_and_bound_keeps_the_observable_of_every_formula_constraint() {
+    // Two channels whose yields each have a formula constraint, centred at 0 and at 5, where the data are.
+    let mut base = ParametricModel::new();
+    let mut slots = Vec::new();
+    for (c, centre) in [0.0, 5.0].into_iter().enumerate() {
+        let shift = base
+            .add_param(format!("shift{c}"), 0.0, (-9.0, 9.0))
+            .unwrap();
+        let events = ParamRef::from_expr_str("100 + 10 * @0", vec![shift]).unwrap();
+        let x = even(100 + 50 * c);
+        let channel = unbinned(&format!("c{c}"), x, vec![component("b", uniform(), events)]);
+        base.add_channel(channel).unwrap();
+        base.add_formula_constraint(
+            format!("f{c}"),
+            formula::parse("@0").unwrap(),
+            vec![shift],
+            1.0,
+        )
+        .unwrap();
+        base.formula_constraint_gobs[c] = centre;
+        let candidates = vec![
+            DiscreteCandidate::new("flat", uniform()),
+            DiscreteCandidate::new("steep", exponential(ParamRef::Const(-9.0))),
+        ];
+        slots.push(DiscreteSlot::new(format!("i{c}"), c, 0, candidates));
+    }
+    let model = DiscreteModel::new(base, slots).unwrap();
+    let options = DiscreteFitOptions::default().with_audit_pruned_leaves(true);
+    let result = fit_discrete_bnb_audited(&model, &[], None, &options, &quiet).unwrap();
+    assert_eq!(result.fit.best_combo, [0, 0]);
+    assert_close(result.fit.best_fit.point[1], 5.0, 1e-4);
+    assert!(
+        !result.audit.fell_back_to_exhaustive,
+        "{:?}",
+        result.fit.warnings
+    );
+    assert!(result.audit.pruned_leaves > 0 && result.audit.certified);
+}
+
+#[test]
 fn an_audit_is_a_certificate_only_if_it_covers_everything() {
     let model = envelope(3);
     let audit = |max_leaves: Option<usize>| {
