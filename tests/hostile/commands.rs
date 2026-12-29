@@ -278,3 +278,30 @@ fn contour_refuses_a_range_that_is_none() {
         }
     }
 }
+
+/// Every command with `--fix` wants a number: `krylov-fit` held r at NaN and reported a fit that did not converge.
+#[test]
+fn a_parameter_is_fixed_at_a_finite_value() {
+    let scratch = Scratch::with(&[("card.txt", TWO_BIN_CARD), ("ws.toml", PEAK_WORKSPACE)]);
+    for command in [
+        "fit card.txt",
+        "krylov-fit card.txt",
+        "fast-scan card.txt",
+        "parametric-fit ws.toml",
+    ] {
+        for value in ["nan", "inf", "-inf"] {
+            scratch.refuses(
+                &format!("{command} --fix r={value}"),
+                "--fix r: value must be finite",
+            );
+        }
+        scratch.refuses(
+            &format!("{command} --fix r=1x"),
+            "--fix r: not a number: 1x",
+        );
+        scratch.refuses(
+            &format!("{command} --fix r"),
+            "--fix wants name=value, got r",
+        );
+    }
+}

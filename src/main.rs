@@ -4300,11 +4300,7 @@ fn load_nuisance_groups_toml(path: &str, model: &mut Model) -> Result<(), String
 fn krylov_fit_cmd(args: &Args) -> Result<u8, String> {
     let mut model = load_binned_model(args)?;
     apply_primary_poi_bounds(&mut model, args)?;
-    let mut fixed = Vec::new();
-    for item in args.all("--fix") {
-        let (name, raw) = split_fix(item)?;
-        fixed.push((name.to_string(), fix_value(name, raw)?));
-    }
+    let fixed = fixed_parameters(args)?;
     let opts = krylov::KrylovOptions {
         tolerance: args.number("--tol", 1e-6)?,
         max_outer_iter: args.number("--max-iter", 100)?,
