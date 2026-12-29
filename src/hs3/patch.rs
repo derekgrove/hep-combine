@@ -260,12 +260,34 @@ fn mark_numbers(json: &str) -> String {
 /// `repr(value)` of Python: `0.0001`, `1e-05`, `100000.0`, `1.5e+16`.
 fn python_float(value: f64) -> String {
     let scientific = format!("{value:e}");
-    let parts = scientific.split_once('e');
-    match parts.and_then(|(digits, exponent)| Some((digits, exponent.parse::<i32>().ok()?))) {
-        Some((digits, exponent)) if !(-4..16).contains(&exponent) => {
-            format!("{digits}e{exponent:+03}")
+    let exponent = scientific.split_once('e');
+    let exponent = exponent.and_then(|(_, exponent)| exponent.parse::<i32>().ok());
+    let is_scientific = exponent.is_some_and(|exponent| !(-4..16).contains(&exponent));
+    let shortest = if is_scientific {
+        scientific
+    } else {
+        format!("{value:?}")
+    };
+    // If two shortest notations are equally near, Python takes the one with an even last digit. Rust
+    // does so only for a given number of decimals: 1125899906842624.2(5), 2.980232238769531(25)e-08
+    let digits = shortest.split('e').next().unwrap_or_default();
+    let n_decimals = digits
+        .split_once('.')
+        .map_or(0, |(_, decimals)| decimals.len());
+    let nearest = if is_scientific {
+        format!("{value:.n_decimals$e}")
+    } else {
+        format!("{value:.n_decimals$}")
+    };
+    let is_exact = nearest.parse() == Ok(value);
+    let text = if is_exact { nearest } else { shortest };
+    match text.split_once('e') {
+        Some((digits, exponent)) => {
+            let size = exponent.trim_start_matches('-');
+            let sign = if size == exponent { '+' } else { '-' };
+            format!("{digits}e{sign}{size:0>2}")
         }
-        _ => format!("{value:?}"),
+        None => text,
     }
 }
 
