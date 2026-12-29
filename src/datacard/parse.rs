@@ -704,9 +704,11 @@ impl Body {
             None => (line.value(sigma)?, line.value(sigma)?),
             Some((down, up)) => match (down.strip_prefix('-'), up.strip_prefix('+')) {
                 (Some(down), Some(up)) => (line.value(down)?, line.value(up)?),
-                _ => return Err(line.error(format!(
+                _ => {
+                    return Err(line.error(format!(
                     "asymmetric param {name} sigma must use -down/+up sign prefixes, got '{sigma}'"
-                ))),
+                )))
+                }
             },
         };
         // a width of 0 or below gives a range that holds nothing (RooFit says so, and Combine goes on)

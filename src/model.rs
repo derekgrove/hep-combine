@@ -55,9 +55,7 @@ use crate::exotic_pdfs::ExoticConstraint;
 use crate::formula::Expr;
 
 use kernel::{gaussian_bb_free_x, DataView};
-pub(crate) use kernel::{
-    BbBinEval, BbBinSens, SparseYieldJacobian, YieldForward, YieldReverseScratch,
-};
+pub(crate) use kernel::{BbBinEval, BbBinSens, EvalScratch, SparseYieldJacobian, YieldForward};
 pub use kernel::{DualScratch, NllScratch};
 pub use scalar::{dh, h, Coefficients};
 pub(crate) use scalar::{eval_expr_grad_dual, Dual, YieldScalar};

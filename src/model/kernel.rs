@@ -297,10 +297,10 @@ fn data_bin_nll(mu: f64, n: f64, saturated: bool) -> f64 {
 
 /// The workspaces of one evaluation.
 #[derive(Debug, Clone, Default)]
-struct EvalScratch<S> {
-    fwd: YieldForward<S>,
-    rev: YieldReverseScratch<S>,
-    bb_eval: BbBinEval<S>,
+pub(crate) struct EvalScratch<S> {
+    pub(crate) fwd: YieldForward<S>,
+    pub(crate) rev: YieldReverseScratch<S>,
+    pub(crate) bb_eval: BbBinEval<S>,
 }
 
 impl<S: YieldScalar> EvalScratch<S> {
@@ -364,9 +364,10 @@ impl NllScratch {
 /// [`Model::eval_dual_with_data_and_scratch`]) (`PROP-07`).
 #[derive(Debug, Clone, Default)]
 pub struct DualScratch {
-    p_dual: Vec<Dual>,
-    eval: EvalScratch<Dual>,
-    grad_dual: Vec<Dual>,
+    /// The parameters, with their tangents.
+    pub(crate) p_dual: Vec<Dual>,
+    pub(crate) eval: EvalScratch<Dual>,
+    pub(crate) grad_dual: Vec<Dual>,
 }
 
 impl DualScratch {
@@ -378,11 +379,18 @@ impl DualScratch {
             grad_dual: Vec::with_capacity(model.names.len()),
         }
     }
+
+    /// Evaluate at `params`, with the derivatives along `v`.
+    pub(crate) fn set_point(&mut self, params: &[f64], v: &[f64]) {
+        self.p_dual.clear();
+        let duals = params.iter().zip(v).map(|(&p, &d)| Dual::new(p, d));
+        self.p_dual.extend(duals);
+    }
 }
 
 /// The data a likelihood is evaluated against: observed counts and global observables.
 #[derive(Clone, Copy)]
-pub(super) struct DataView<'a> {
+pub(crate) struct DataView<'a> {
     pub n_obs: &'a [f64],
     pub gobs: &'a [f64],
     pub bb_gobs: &'a [f64],
@@ -409,7 +417,7 @@ impl DataView<'_> {
 
 impl Model {
     /// This model's own data.
-    pub(super) fn data(&self) -> DataView<'_> {
+    pub(crate) fn data(&self) -> DataView<'_> {
         DataView {
             n_obs: &self.n_obs,
             gobs: &self.gobs,
@@ -1182,34 +1190,61 @@ impl Model {
         if params.len() != n_params || v.len() != n_params || !data.fits(self) {
             return (f64::NAN, zeros(), zeros());
         }
-        let infeasible = || (f64::INFINITY, zeros(), zeros());
 
+        scratch.set_point(params, v);
+        let nll = self
+            .eval_dual_bins(data, scratch)
+            .and_then(|nll| self.add_dual_constraints(nll, gobs, scratch));
+        let Some(nll) = nll else {
+            return (f64::INFINITY, zeros(), zeros());
+        };
+        let grad = scratch.grad_dual.iter().map(|g| g.v).collect();
+        let hvp = scratch.grad_dual.iter().map(|g| g.d).collect();
+        (nll, grad, hvp)
+    }
+
+    /// The part of the NLL from the bins at the point of `scratch`, and its gradient there. None where the bins have
+    /// none.
+    pub(crate) fn eval_dual_bins(
+        &self,
+        data: DataView<'_>,
+        scratch: &mut DualScratch,
+    ) -> Option<f64> {
         let DualScratch {
             p_dual,
             eval: EvalScratch { fwd, rev, bb_eval },
             grad_dual,
         } = scratch;
-        p_dual.clear();
-        p_dual.extend(params.iter().zip(v).map(|(&p, &d)| Dual::new(p, d)));
         self.eval_yield_forward_fast_into(p_dual, fwd);
-        let bins =
-            self.eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, n_obs, bb_gobs, false, bb_eval);
-        if bins.is_err() {
-            return infeasible();
-        }
-        let mut nll = bb_eval.nll;
-        refill(grad_dual, n_params, Dual::ZERO);
+        let (n_obs, bb_gobs) = (data.n_obs, data.bb_gobs);
+        self.eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, n_obs, bb_gobs, false, bb_eval)
+            .ok()?;
+        refill(grad_dual, p_dual.len(), Dual::ZERO);
         let (d_v, d_t) = (&bb_eval.d_nll_dv, &bb_eval.d_nll_dt);
         self.yield_reverse_pass_into(fwd, p_dual, d_v, d_t, rev, grad_dual);
+        Some(bb_eval.nll)
+    }
 
+    /// Add the constraints at the point of `scratch` to `nll` and to the gradient there. None if the sum is not finite.
+    pub(crate) fn add_dual_constraints(
+        &self,
+        mut nll: f64,
+        gobs: &[f64],
+        scratch: &mut DualScratch,
+    ) -> Option<f64> {
+        let DualScratch {
+            p_dual,
+            eval: EvalScratch { fwd, .. },
+            grad_dual,
+        } = scratch;
         let is_ignored = |k: usize| self.ignored_constraints.contains(&k);
         for &k in self.poisson.iter().filter(|&&k| !is_ignored(k)) {
-            let (value, g) = (params[k], gobs[k]);
+            let (value, g) = (p_dual[k].v, gobs[k]);
             if value > 0.0 {
                 nll += value - g * value.ln();
                 grad_dual[k] += Dual::ONE - Dual::constant(g) / p_dual[k];
             } else if g > 0.0 {
-                return infeasible();
+                return None;
             } else {
                 nll += value;
                 grad_dual[k] += Dual::ONE;
@@ -1239,19 +1274,14 @@ impl Model {
             if is_ignored(k) {
                 continue;
             }
-            let (term, slope, curvature) = ex.nll_grad_hess_with_gobs(params[k], gobs[k]);
+            let (term, slope, curvature) = ex.nll_grad_hess_with_gobs(p_dual[k].v, gobs[k]);
             if !term.is_finite() || !slope.is_finite() || !curvature.is_finite() {
-                return infeasible();
+                return None;
             }
             nll += term;
-            grad_dual[k] += Dual::new(slope, curvature * v[k]);
+            grad_dual[k] += Dual::new(slope, curvature * p_dual[k].d);
         }
-        if !nll.is_finite() {
-            return infeasible();
-        }
-        let grad = grad_dual.iter().map(|g| g.v).collect();
-        let hvp = grad_dual.iter().map(|g| g.d).collect();
-        (nll, grad, hvp)
+        nll.is_finite().then_some(nll)
     }
 
     /// Single shared reverse-mode adjoint pass in generic scalar `S` (`f64` for `model.rs`,

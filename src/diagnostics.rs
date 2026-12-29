@@ -50,7 +50,7 @@ pub use profiles::{
 };
 use profiles::{nuisance_intervals, poi_interval};
 pub(crate) use yields::{
-    bb_conditional_variance, validate_covariance, yields_detailed, YieldExtras,
+    bb_conditional_variance, validate_covariance, yields_detailed, DetailedYields, YieldExtras,
 };
 pub use yields::{
     effective_jacobian, jacobian, yields, BinYields, ChannelProcessCovariance, NormEntry,
@@ -227,13 +227,39 @@ pub struct FitDiagnosticsOptions {
 }
 
 impl FitDiagnosticsOptions {
-    fn yield_extras(&self) -> YieldExtras {
+    /// `allow_nan`: undefined uncertainties are NaN, not an error.
+    fn yield_extras(&self, allow_nan: bool) -> YieldExtras {
         YieldExtras {
             norms: self.save_normalizations,
             toy_predictions: self.save_predictions_per_toy,
+            allow_nan_covariance: allow_nan,
             ..YieldExtras::default()
         }
     }
+}
+
+/// The yields where the parameters of `model` start, at r = 1 (Combine's `preFitValue`).
+pub(crate) fn prefit_yields(
+    model: &Model,
+    options: &FitDiagnosticsOptions,
+) -> Result<DetailedYields, String> {
+    let point = model.with_value(&model.initial, &model.poi, 1.0)?;
+    let (toys, seed, extras) = (options.toys, options.seed, options.yield_extras(false));
+    let covariance = prior_covariance(model);
+    yields_detailed(model, &point, &covariance, toys, seed, true, 1.0, extras)
+}
+
+/// The yields at the minimum `point` of a fit. Uncertainties that are not defined are NaN, with a warning, or with
+/// `toys` an error.
+pub(crate) fn postfit_yields(
+    model: &Model,
+    point: &[f64],
+    covariance: &DMatrix<f64>,
+    options: &FitDiagnosticsOptions,
+) -> Result<DetailedYields, String> {
+    let (toys, seed, scale) = (options.toys, options.seed, options.cov_scale);
+    let extras = options.yield_extras(toys == 0);
+    yields_detailed(model, point, covariance, toys, seed, false, scale, extras)
 }
 
 impl Default for FitDiagnosticsOptions {
@@ -572,23 +598,18 @@ impl FitStage {
             ..
         } = options.base;
         let cov = full_covariance(model, &result) * scale;
-        let extras = YieldExtras {
-            allow_nan_covariance: toys == 0,
-            ..options.base.yield_extras()
-        };
-        let detail = yields_detailed(model, &result.point, &cov, toys, seed, false, scale, extras)
-            .map_err(|e| {
-                if result.converged {
-                    return format!("{label}: {e}");
-                }
-                let msg = format!(
-                    "{label}: fit did not converge ({}; EDM = {}); {e}",
-                    result.message,
-                    g(result.edm, 4)
-                );
-                log(&format!("  WARNING: {msg}"));
-                msg
-            })?;
+        let detail = postfit_yields(model, &result.point, &cov, &options.base).map_err(|e| {
+            if result.converged {
+                return format!("{label}: {e}");
+            }
+            let msg = format!(
+                "{label}: fit did not converge ({}; EDM = {}); {e}",
+                result.message,
+                g(result.edm, 4)
+            );
+            log(&format!("  WARNING: {msg}"));
+            msg
+        })?;
         let mut linearity = None;
         if let Some(reason) = &detail.cov_warning {
             result.converged = false;
@@ -694,17 +715,7 @@ pub fn fit_diagnostics_profiled(
         check_count(n)
             .map_err(|e| format!("fit_diagnostics: invalid observation in bin '{bin}': {e}"))?;
     }
-    // pre-fit: the parameters where the model starts, r = 1 (Combine's `preFitValue`)
-    let prefit = yields_detailed(
-        model,
-        &model.with_value(&model.initial, &model.poi, 1.0)?,
-        &prior_covariance(model),
-        base.toys,
-        base.seed,
-        true,
-        1.0,
-        base.yield_extras(),
-    )?;
+    let prefit = prefit_yields(model, base)?;
 
     let background_only = background_only_fixed(model);
     let mut result_b = background_only_fit(model, &background_only, "background-only fit", log)?;

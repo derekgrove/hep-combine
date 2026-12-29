@@ -25,6 +25,7 @@ use std::path::Path;
 
 use crate::fit::{fit, FitResult};
 use crate::hs3;
+use crate::likelihood::observables_moved_to;
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::quirks::{self, canonical_method_name, COMBINE_OPTIONS};
@@ -835,31 +836,9 @@ fn dataset(model: &Model, o: &Options) -> Result<Model, String> {
                 let at = model.with_value(&model.initial, &model.poi, r)?;
                 // --toysFrequentist without its fit: the global observables still move to the nuisances' values,
                 // which are the card's (a gmN parameter starts at N + 1, and its observable goes there from N)
-                let gobs = o.toys_frequentist.then(|| {
-                    let mut gobs = model.gobs.clone();
-                    for k in model
-                        .constraints
-                        .iter()
-                        .map(|c| c.index)
-                        .chain(model.poisson.iter().copied())
-                    {
-                        if !model.is_constraint_ignored(k) {
-                            gobs[k] = model.initial[k]
-                                .clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
-                        }
-                    }
-                    for ex in &model.exotic_constraints {
-                        let k = ex.param_idx();
-                        if !model.is_constraint_ignored(k) {
-                            if let Some(g_val) =
-                                ex.asimov_gobs_for_param(model.initial[k], model.gobs_bounds[k])
-                            {
-                                gobs[k] = g_val;
-                            }
-                        }
-                    }
-                    gobs
-                });
+                let gobs = o
+                    .toys_frequentist
+                    .then(|| observables_moved_to(model, &model.initial));
                 return Ok(model.with_data(Some(model.bin_yields(&at, true)), gobs, None));
             }
             let (mut asimov, fitted) = stats::asimov_fitted(model, r)?;

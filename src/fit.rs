@@ -30,7 +30,7 @@ mod finite_difference;
 mod metric;
 mod minimize;
 mod newton;
-mod problem;
+pub(crate) mod problem;
 mod rng;
 mod starts;
 mod stationary;

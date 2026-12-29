@@ -10,7 +10,7 @@ use crate::error::{EngineError, EngineResult};
 use crate::model::{Model, NllScratch};
 
 /// A model with some parameters held.
-pub(super) struct Held<'a> {
+pub(crate) struct Held<'a> {
     /// The model, with the bins' MC-statistical parameters among the held ones frozen.
     pub model: Cow<'a, Model>,
     /// The held parameters of `Model::names` with their values, the constant ones included.
@@ -86,7 +86,7 @@ impl<'a> Held<'a> {
 }
 
 /// The NLL and its gradient in the free parameters, with buffers for repeated evaluation (`PROP-07`).
-pub(super) struct FreeNll<'a> {
+pub(crate) struct FreeNll<'a> {
     pub model: &'a Model,
     pub free: &'a [usize],
     /// The bounds of the free parameters.

@@ -27,7 +27,7 @@ impl FreeNll<'_> {
     /// turned out to have a very different scale, once more from there with the scales that the curvature gives
     /// (`REV-19`). `offset` is subtracted from the NLL, to make the relative tolerance of `options` one on the
     /// difference.
-    pub fn descend(&mut self, x0: &[f64], options: &lbfgs::Options, offset: f64) -> Descent {
+    pub(super) fn descend(&mut self, x0: &[f64], options: &lbfgs::Options, offset: f64) -> Descent {
         let scales = natural_scales(self.model, self.free, x0, &self.bounds);
         let (first, curvature) = self.descend_scaled(x0, &scales, options, offset);
         if first.is_stationary || !first.value.is_finite() {
@@ -117,7 +117,7 @@ impl FreeNll<'_> {
     }
 
     /// L-BFGS-B from `x0` with the Hessian of a point nearby, in few evaluations.
-    pub fn descend_with_hessian(&mut self, x0: &[f64], hessian: &DMatrix<f64>) -> Descent {
+    pub(super) fn descend_with_hessian(&mut self, x0: &[f64], hessian: &DMatrix<f64>) -> Descent {
         let options = lbfgs::Options {
             max_evaluations: 120,
             ..lbfgs::Options::default()
@@ -138,7 +138,7 @@ impl FreeNll<'_> {
     }
 
     /// Whether `x` is a minimum, by the Hessian `hessian`.
-    pub fn is_stationary(
+    pub(super) fn is_stationary(
         &self,
         hessian: &DMatrix<f64>,
         x: &[f64],

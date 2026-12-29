@@ -32,7 +32,7 @@ pub(super) struct NewtonEnd {
 
 impl NewtonEnd {
     /// Whether the EDM is below `tolerance`, or below the rounding error of the NLL.
-    pub fn is_minimum(&self, tolerance: f64) -> bool {
+    pub(super) fn is_minimum(&self, tolerance: f64) -> bool {
         self.value.is_finite()
             && (0.0..at_least_rounding(tolerance, self.value)).contains(&self.edm)
     }
@@ -45,7 +45,7 @@ fn at_least_rounding(tolerance: f64, value: f64) -> f64 {
 
 impl FreeNll<'_> {
     /// Newton steps from `x`, along the bounds that hold a parameter, halved while they lead uphill.
-    pub fn newton(&mut self, mut x: Vec<f64>, goal: Goal, log: &dyn Fn(&str)) -> NewtonEnd {
+    pub(super) fn newton(&mut self, mut x: Vec<f64>, goal: Goal, log: &dyn Fn(&str)) -> NewtonEnd {
         let polished = if goal.polish {
             goal.tolerance.min(1e-14)
         } else {
@@ -134,7 +134,7 @@ impl FreeNll<'_> {
     }
 
     /// Make sure that the Hessian by finite differences at the end of Newton steps is known, and the EDM from it.
-    pub fn finish(&self, end: &mut NewtonEnd) {
+    pub(super) fn finish(&self, end: &mut NewtonEnd) {
         if end.hessian.is_none() && end.value.is_finite() {
             let hessian = self.hessian(&end.x);
             end.edm = self.edm(&hessian, &end.x, &end.gradient);

@@ -272,7 +272,8 @@ impl Parser<'_> {
                 self.bump_node()?;
                 Ok(Expr::Call(name, args))
             }
-            other => Err(format!("unexpected {:?}", other.map(|c| c as char))),
+            Some(other) => Err(format!("unexpected {:?}", other as char)),
+            None => Err("the formula ends too early".into()),
         }
     }
 }

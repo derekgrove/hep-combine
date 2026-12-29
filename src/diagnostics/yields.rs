@@ -161,7 +161,7 @@ pub(crate) struct DetailedYields {
     pub norms: Vec<NormEntry>,
     pub process_covariances: Vec<ChannelProcessCovariance>,
     pub toy_predictions: Vec<ToyPrediction>,
-    pub cov_valid: bool,
+    /// Why the uncertainties are NaN, if they are.
     pub cov_warning: Option<String>,
 }
 
@@ -172,7 +172,7 @@ pub(crate) struct YieldExtras {
     pub process_covariances: bool,
     pub toy_predictions: bool,
     /// When `true` and `toys == 0`, a non-finite or non-PSD covariance propagates `f64::NAN`
-    /// uncertainties (with `cov_valid = false` and `cov_warning = Some(...)`) instead of
+    /// uncertainties (with `cov_warning = Some(...)`) instead of
     /// returning `Err` immediately, allowing callers like `FitDiagnostics` to surface
     /// `converged = false`, explicit warnings, and `NaN` errors without blocking stationary
     /// flat-valley profile intervals while never turning `NaN` into `0.0` (`INF-01`).
@@ -359,7 +359,6 @@ pub(crate) fn yields_detailed(
         },
         process_covariances: around.process_covariances(&errors),
         toy_predictions,
-        cov_valid: cov_warning.is_none(),
         cov_warning,
     })
 }

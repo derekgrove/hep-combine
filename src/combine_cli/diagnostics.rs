@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::datacard::Datacard;
 use crate::diagnostics::{
     self, DetailedYields, Diagnostics, FitDiagnosticsOptions, FitEntry, NormEntry,
-    ProfileDiagnosticsOptions, ToyPredictions, YieldExtras, Yields,
+    ProfileDiagnosticsOptions, ToyPredictions, Yields,
 };
 use crate::discrete::DiscreteModel;
 use crate::fit::{fit, FitResult};
@@ -675,28 +675,6 @@ impl From<Diagnostics> for CliDiagnostics {
     }
 }
 
-fn yield_extras(options: &FitDiagnosticsOptions) -> YieldExtras {
-    YieldExtras {
-        norms: options.save_normalizations,
-        toy_predictions: options.save_predictions_per_toy,
-        ..YieldExtras::default()
-    }
-}
-
-/// The yields where the parameters of `model` start, at r = 1 (Combine's `preFitValue`).
-fn prefit_yields(model: &Model, options: &FitDiagnosticsOptions) -> Result<DetailedYields, String> {
-    diagnostics::yields_detailed(
-        model,
-        &model.with_value(&model.initial, &model.poi, 1.0)?,
-        &diagnostics::prior_covariance(model),
-        options.toys,
-        options.seed,
-        true,
-        1.0,
-        yield_extras(options),
-    )
-}
-
 /// The yields at the fit `res`.
 fn postfit_yields(
     model: &Model,
@@ -704,20 +682,7 @@ fn postfit_yields(
     options: &FitDiagnosticsOptions,
 ) -> Result<DetailedYields, String> {
     let covariance = diagnostics::full_covariance(model, res) * options.cov_scale;
-    let extras = YieldExtras {
-        allow_nan_covariance: options.toys == 0,
-        ..yield_extras(options)
-    };
-    diagnostics::yields_detailed(
-        model,
-        &res.point,
-        &covariance,
-        options.toys,
-        options.seed,
-        false,
-        options.cov_scale,
-        extras,
-    )
+    diagnostics::postfit_yields(model, &res.point, &covariance, options)
 }
 
 /// `--robustHesse`: give the fit `res` the covariance of `--robustHesseLoad`, or the one computed here, which
@@ -752,7 +717,7 @@ fn fit_diagnostics_skip_b(
         })?;
     }
     let prefit = if o.save_shapes || o.save_normalizations || o.save_predictions_per_toy {
-        Some(prefit_yields(model, options)?)
+        Some(diagnostics::prefit_yields(model, options)?)
     } else {
         None
     };
@@ -819,12 +784,8 @@ fn signal_fit(
         combine_warn_log(&format!("  WARNING: {msg}"));
         msg
     })?;
-    if !detail.cov_valid {
+    if let Some(reason) = &detail.cov_warning {
         res.converged = false;
-        let reason = detail
-            .cov_warning
-            .as_deref()
-            .unwrap_or("parameter covariance is non-finite (Hessian not positive definite)");
         combine_warn_log(&format!(
             "  WARNING: FitDiagnostics (fit_s): yield uncertainties are undefined (NaN): {reason}"
         ));
@@ -1067,7 +1028,7 @@ pub(super) fn fit_diagnostics(
             deeper.initial = point;
             let mut diag = run_fits(&deeper, o, &options)?;
             // pre-fit means the card's nominal point, wherever the fit started
-            let nominal = prefit_yields(&m, &options)?;
+            let nominal = diagnostics::prefit_yields(&m, &options)?;
             diag.prefit = Some(nominal.yields);
             diag.norm_prefit = o.save_normalizations.then_some(nominal.norms);
             diag
