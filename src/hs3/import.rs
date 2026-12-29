@@ -735,8 +735,13 @@ fn compile_hs3_expr(
         let index = param_index.get(name).copied();
         index.ok_or_else(|| format!("{unknown_ctx} unknown param '{name}'"))
     };
-    let args: Result<Vec<usize>, String> = params.iter().map(index_of).collect();
-    Ok((expr, args?))
+    let args = params
+        .iter()
+        .map(index_of)
+        .collect::<Result<Vec<usize>, _>>()?;
+    let checked = expr.check().and_then(|()| expr.check_args(args.len()));
+    checked.map_err(|e| format!("{ctx}: {e}"))?;
+    Ok((expr, args))
 }
 
 /// The explicit `"parameters"` of a function.

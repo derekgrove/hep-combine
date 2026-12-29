@@ -396,6 +396,24 @@ fn hs3_functions_that_grow_exponentially() {
     assert!(error.contains("'f"), "{error}");
 }
 
+#[test]
+fn hs3_functions_that_are_invalid() {
+    for (expression, expected) in [
+        ("f+1", "cyclic"),
+        ("@5*2", "@5"),
+        ("no_such_function(r)", "no_such_function"),
+        ("r*", "'f'"),
+        ("", "expression"),
+    ] {
+        let mut doc = card_hs3_nodes();
+        doc["functions"].as_array_mut().unwrap().push(json!({
+            "name": "f", "type": "generic_function", "expression": expression, "parameters": ["r"]
+        }));
+        let error = hs3_error(&doc);
+        assert!(error.contains(expected), "{expression}: {error}");
+    }
+}
+
 /// A workspace whose sample has no events in a bin gives finite numbers in both directions.
 #[test]
 fn pyhf_bins_without_events() {
