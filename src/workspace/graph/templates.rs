@@ -292,7 +292,7 @@ fn extract_grid_points(node: &Node) -> DecodeResult<Vec<Vec<f64>>> {
     let val = node.object.get("hpoints_");
     let is_flat = match val {
         None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::Doubles(_)) => true,
+        Some(Value::Doubles(points)) if !points.is_empty() => true,
         Some(Value::Array(items)) => matches!(
             items.first(),
             Some(Value::Float(_) | Value::Int(_) | Value::UInt(_))
