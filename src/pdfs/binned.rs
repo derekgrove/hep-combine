@@ -500,7 +500,7 @@ impl LeafPdf for HistPdf {
                     let &(a, b, fa, fb) = segments.draw(rng);
                     // Rationalized quadratic inverse CDF on linear segment (fa, fb)
                     let u = rng.uniform();
-                    let disc = (fa * fa * (1.0 - u) + fb * fb * u).max(0.0).sqrt();
+                    let disc = (fa * fa * (1.0 - u) + fb * fb * u).sqrt();
                     let denom = fa + disc;
                     let s = if denom > 0.0 {
                         (u * (fa + fb) / denom).clamp(0.0, 1.0)

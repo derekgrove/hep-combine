@@ -279,7 +279,7 @@ impl ParamRef {
                     let v = c_ref.eval_at(x, params) * (*err);
                     sum2 += v * v;
                 }
-                sum2.max(0.0).sqrt()
+                sum2.sqrt()
             }
             Self::HorizontalMorph(tbl, bin_idx) => tbl.eval_bin(*bin_idx, x, params),
             Self::PdfIntegralRatio {

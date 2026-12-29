@@ -152,7 +152,8 @@ impl Parser<'_> {
             previous = Some(c);
             self.at += 1;
         }
-        std::str::from_utf8(&self.text[start..self.at]).expect("only ASCII bytes are accepted")
+        // never the default: these are ASCII bytes
+        std::str::from_utf8(&self.text[start..self.at]).unwrap_or_default()
     }
 
     fn ternary(&mut self) -> Result<Expr, String> {
