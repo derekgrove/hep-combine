@@ -910,7 +910,15 @@ pub fn parse_with_options_typed(
             }
             // The first `bin` line names the channels; the second (after observation) names each cell's bin.
             if key == "bin" && cell_bins.is_none() && observation.is_none() && bins.is_none() {
-                bins = Some(words[1..].iter().map(|s| s.to_string()).collect());
+                let names: Vec<String> = words[1..].iter().map(|s| s.to_string()).collect();
+                if let Some(i) = (1..names.len()).find(|&i| names[..i].contains(&names[i])) {
+                    return Err(EngineError::parse_at(
+                        path,
+                        Some(line_no),
+                        format!("channel '{}' appears twice in the bin line", names[i]),
+                    ));
+                }
+                bins = Some(names);
                 continue;
             }
             if key == "observation" || key == "Observation" {
