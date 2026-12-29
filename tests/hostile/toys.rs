@@ -621,7 +621,7 @@ fn upcrossings_are_counted_in_the_order_of_the_masses() {
     let scan = LeeInput::new(masses.to_vec(), q0.to_vec()).expect("a scan");
     assert_eq!(scan.peak(), Some((200.0, 2.0)));
     assert!(lee_from_toy_scans(2.0, &[], 0.5).is_err());
-    assert!(lee_from_toy_scans(f64::INFINITY, &[scan.clone()], 0.5).is_err());
+    assert!(lee_from_toy_scans(f64::INFINITY, std::slice::from_ref(&scan), 0.5).is_err());
     assert!(lee_from_toy_scans(2.0, &[scan], -0.5).is_err());
 }
 

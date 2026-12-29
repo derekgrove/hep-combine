@@ -357,9 +357,9 @@ impl ToyGeneratorState {
             }
         }
         let mut bb_gobs = model.bb_gobs.clone();
-        for j in 0..model.bins.len() {
+        for (j, observable) in bb_gobs.iter_mut().enumerate() {
             if model.bb[j] && model.bb_frozen[j].is_none() {
-                bb_gobs[j] = draws.shift(j, self.bb_x_hat[j], model.bb_effective_bounds(j));
+                *observable = draws.shift(j, self.bb_x_hat[j], model.bb_effective_bounds(j));
             }
         }
         (gobs, bb_gobs)

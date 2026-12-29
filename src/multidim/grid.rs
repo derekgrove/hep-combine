@@ -162,12 +162,13 @@ pub(super) fn run_grid(scan: &Scan, log: &dyn Fn(&str)) -> EngineResult<Findings
         .map_or(total - 1, |last| last.min(total - 1));
     let complete = first == 0 && last + 1 == total;
     if first > last {
-        let mut found = Findings::default();
-        found.grid = Some(GridShape {
-            axes: lattice.into_axes(),
-            complete: false,
+        return Ok(Findings {
+            grid: Some(GridShape {
+                axes: lattice.into_axes(),
+                complete: false,
+            }),
+            ..Findings::default()
         });
-        return Ok(found);
     }
 
     let has_neighbours = ranges.len() == 1 || (ranges.len() == 2 && complete);
@@ -192,7 +193,7 @@ pub(super) fn run_grid(scan: &Scan, log: &dyn Fn(&str)) -> EngineResult<Findings
     ));
 
     // a part of a one-dimensional grid is a grid itself
-    let part = match &lattice.axes()[..] {
+    let part = match lattice.axes() {
         [axis] => Some(Lattice::new(vec![axis[first..=last].to_vec()])),
         _ => None,
     };

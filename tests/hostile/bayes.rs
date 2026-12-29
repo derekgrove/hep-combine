@@ -15,9 +15,12 @@ use statrs::function::gamma::gamma_lr;
 
 fn quiet(_: &str) {}
 
-/// Counting experiments, each `(channel, observed, signal, background)`, with nuisance parameters.
-fn counting(channels: &[(&str, f64, f64, f64)], nuisances: &str) -> Model {
-    let join = |of: &dyn Fn(&(&str, f64, f64, f64)) -> String| -> String {
+/// A counting experiment: `(channel, observed, signal, background)`.
+type Counts<'a> = (&'a str, f64, f64, f64);
+
+/// Counting experiments with nuisance parameters.
+fn counting(channels: &[Counts], nuisances: &str) -> Model {
+    let join = |of: &dyn Fn(&Counts) -> String| -> String {
         channels.iter().map(of).collect::<Vec<_>>().join(" ")
     };
     let text = format!(

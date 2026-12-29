@@ -144,7 +144,7 @@ pub fn bayesian_toy_mc(
     } else {
         // Without random numbers, the error is that of the grid: the difference to a grid with half of the points.
         let last = grid.len() - 1;
-        let is_kept = |i: &usize| i % 2 == 0 || *i == last;
+        let is_kept = |i: &usize| i.is_multiple_of(2) || *i == last;
         let half = |values: &[f64]| -> Vec<f64> {
             (0..=last).filter(is_kept).map(|i| values[i]).collect()
         };

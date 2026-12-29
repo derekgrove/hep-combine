@@ -6,6 +6,9 @@ use super::{refused, signal_cell_indices, SignalPointSpec, SignalRates};
 use crate::error::EngineResult;
 use crate::model::{LnNColumn, Model, ModelStructure, Template, TemplateMode};
 
+/// The kappas `(down, up)` of an lnN nuisance per signal cell, `None` where the model's own ones stay.
+type SignalKappas<'s> = &'s [Option<(f64, f64)>];
+
 /// A signal point checked against a model. Every list has one element per signal cell, in the order of
 /// [`signal_cell_indices`].
 pub(super) struct SignalYields<'s> {
@@ -13,8 +16,8 @@ pub(super) struct SignalYields<'s> {
     pub rates: Vec<f64>,
     /// Their relative MC errors, if the point has any of its own.
     errors: Option<&'s [f64]>,
-    /// The kappas `(down, up)` of some lnN nuisances (by their position), `None` where the model's own one stays.
-    kappas: Vec<(usize, &'s [Option<(f64, f64)>])>,
+    /// The kappas of some lnN nuisances, by their position.
+    kappas: Vec<(usize, SignalKappas<'s>)>,
 }
 
 impl<'s> SignalYields<'s> {

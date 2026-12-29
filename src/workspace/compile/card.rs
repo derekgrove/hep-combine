@@ -624,8 +624,9 @@ fn binned_part(card: &Datacard, bins: &[usize]) -> Datacard {
     out.shape_systs.retain(|s| !s.scales.is_empty());
     let asymmetric = card.shape_opt_asym.iter();
     out.shape_opt_asym = asymmetric
-        .filter_map(|((name, mut cell), kappas)| {
-            renumber(&mut cell).then(|| ((name.clone(), cell), *kappas))
+        .filter_map(|((name, cell), kappas)| {
+            let new_cell = kept.binary_search(cell).ok()?;
+            Some(((name.clone(), new_cell), *kappas))
         })
         .collect();
 

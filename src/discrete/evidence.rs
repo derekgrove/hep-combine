@@ -298,8 +298,8 @@ pub(super) fn laplace_evidence(
     } else {
         f64::NAN
     };
-    let mut is_exact =
-        !at_bound && !(log_box_probability.is_finite() && log_box_probability < -1e-3);
+    let is_cut = log_box_probability.is_finite() && log_box_probability < -1e-3;
+    let mut is_exact = !at_bound && !is_cut;
 
     // A parameter that the data hardly constrain within its bounds.
     let mut is_weak = false;
