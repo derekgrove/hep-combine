@@ -55,7 +55,9 @@ use crate::exotic_pdfs::ExoticConstraint;
 use crate::formula::Expr;
 
 use kernel::{gaussian_bb_free_x, DataView};
-pub(crate) use kernel::{BbBinEval, BbBinSens, EvalScratch, SparseYieldJacobian, YieldForward};
+pub(crate) use kernel::{
+    refill, BbBinEval, BbBinSens, EvalScratch, SparseYieldJacobian, YieldForward,
+};
 pub use kernel::{DualScratch, NllScratch};
 pub use scalar::{dh, h, Coefficients};
 pub(crate) use scalar::{eval_expr_grad_dual, Dual, YieldScalar};
@@ -1400,9 +1402,9 @@ impl Model {
 
     /// The expected yield of every cell at `params`.
     pub fn cell_yields(&self, params: &[f64]) -> Vec<f64> {
-        let coeffs = self.cell_coeffs(params);
-        self.cell_yields_from_coeffs(params, &coeffs)
-            .unwrap_or(coeffs)
+        let mut scratch = NllScratch::default();
+        let yields = self.yields_with_scratch(params, &mut scratch);
+        (0..self.cells.len()).map(|i| yields.cell(i)).collect()
     }
 
     /// The expected yield of every bin at `params` (without signal if `signal` is false).

@@ -9,23 +9,18 @@ use super::quadrature::ln_sum_exp;
 use super::spline::Spline;
 use super::{check_prior, free_nuisances, BayesianOptions, BayesianResult};
 use crate::fit::Rng;
-use crate::model::{sample_within, Model};
+use crate::model::{sample_within, Model, NllScratch};
 use crate::toys::derive_toy_seed;
 
 /// The NLL of the data alone, without the constraints, with the MC statistical parameters of the bins at `shifts`.
-fn data_nll(model: &Model, point: &[f64], shifts: &[f64]) -> f64 {
-    let coefficients = model.cell_coeffs(point);
-    let mc_errors = model.mc_error(&coefficients);
-    let yields = model
-        .cell_yields_from_coeffs(point, &coefficients)
-        .unwrap_or(coefficients);
-    let expected = model.sum_by_bin(yields.into_iter());
+fn data_nll(model: &Model, point: &[f64], shifts: &[f64], scratch: &mut NllScratch) -> f64 {
+    let yields = model.yields_with_scratch(point, scratch);
     let mut nll = 0.0;
-    for (bin, expected) in expected.into_iter().enumerate() {
+    for (bin, expected) in yields.bins.iter().enumerate() {
         if model.channel_mask[bin] {
             continue;
         }
-        let mu = expected + mc_errors[bin] * shifts[bin];
+        let mu = expected + yields.mc_error[bin] * shifts[bin];
         let n = model.n_obs[bin];
         if !mu.is_finite() || (n > 0.0 && mu <= 0.0) {
             return f64::INFINITY;
@@ -103,12 +98,13 @@ pub fn bayesian_toy_mc(
     let sum_of_batch = |batch: usize| -> Vec<f64> {
         let toys = first_toy(batch)..first_toy(batch + 1);
         let mut ln_likelihoods = vec![Vec::with_capacity(toys.len()); grid.len()];
+        let mut scratch = model.new_scratch();
         for toy in toys {
             let mut rng = Rng::new(derive_toy_seed(opts.seed, 0x4254_4D43_0000_0001, toy));
             let (mut point, shifts) = draw_nuisances(model, &nuisances, &mut rng);
             for (&r, ln_likelihoods) in grid.iter().zip(&mut ln_likelihoods) {
                 point[model.primary_poi()] = r;
-                ln_likelihoods.push(-data_nll(model, &point, &shifts));
+                ln_likelihoods.push(-data_nll(model, &point, &shifts, &mut scratch));
             }
         }
         let sum = |values: &Vec<f64>| ln_sum_exp(values.iter().copied());

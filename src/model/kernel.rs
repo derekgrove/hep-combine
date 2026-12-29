@@ -12,7 +12,7 @@ use super::{
 
 /// Fill `values` with `n` copies of `value`, reusing its memory.
 #[inline]
-fn refill<T: Clone>(values: &mut Vec<T>, n: usize, value: T) {
+pub(crate) fn refill<T: Clone>(values: &mut Vec<T>, n: usize, value: T) {
     values.clear();
     values.resize(n, value);
 }
@@ -112,6 +112,10 @@ impl Template {
         refill(&mut state.f, self.h0.len(), S::ZERO);
         state.morph_s_eff.clear();
         state.dh_dhraw.clear();
+        if WITH_STATE {
+            state.morph_s_eff.reserve(self.morphs.len());
+            state.dh_dhraw.reserve(self.h0.len());
+        }
         for m in &self.morphs {
             let x = params[m.param].scale_f64(m.scale);
             let (s, s_eff) = x.smooth_and_eff(m.region);
@@ -331,7 +335,19 @@ impl<S: YieldScalar> EvalScratch<S> {
         for per_bin in [&mut fwd.nu_b, &mut fwd.t2_b, &mut fwd.t_b] {
             per_bin.reserve(n_bins);
         }
-        bb_eval.reset(n_bins);
+        for per_bin in [
+            &mut bb_eval.x_b,
+            &mut bb_eval.d_nll_dv,
+            &mut bb_eval.d_nll_dt,
+        ] {
+            per_bin.reserve(n_bins);
+        }
+        for per_bin in [&mut bb_eval.bb_impact, &mut bb_eval.bb_gobs_sigma] {
+            per_bin.reserve(n_bins);
+        }
+        for per_bin in [&mut bb_eval.bb_active, &mut bb_eval.bb_pinned_zero] {
+            per_bin.reserve(n_bins);
+        }
         s
     }
 }
@@ -342,6 +358,23 @@ impl<S: YieldScalar> EvalScratch<S> {
 pub struct NllScratch {
     eval: EvalScratch<f64>,
     ye_vals: Vec<f64>,
+}
+
+/// The yields at one point, without the shifts of the bins' MC statistical parameters.
+pub(crate) struct PointYields<'a> {
+    /// Each cell's yield without its unit shape: what its MC error scales with.
+    pub coeffs: &'a [f64],
+    /// The unit shapes; None if all are 1.
+    shapes: Option<&'a [f64]>,
+    pub bins: &'a [f64],
+    /// T_b of every bin (0 for bins without a Barlow-Beeston-lite parameter).
+    pub mc_error: &'a [f64],
+}
+
+impl PointYields<'_> {
+    pub fn cell(&self, i: usize) -> f64 {
+        self.coeffs[i] * self.shapes.map_or(1.0, |shapes| shapes[i])
+    }
 }
 
 impl NllScratch {
@@ -657,14 +690,48 @@ impl Model {
     pub fn cell_coeffs(&self, params: &[f64]) -> Vec<f64> {
         let mut scratch = NllScratch::default();
         self.eval_coeffs(params, &mut scratch);
-        let mut coeffs = scratch.eval.fwd.nu_c;
-        for (coefficient, &rate) in coeffs.iter_mut().zip(&self.rate) {
-            // whatever a formula on the cell gives
+        self.clear_empty_cells(&mut scratch);
+        scratch.eval.fwd.nu_c
+    }
+
+    /// A cell without a rate has no yield, whatever a formula on it gives.
+    fn clear_empty_cells(&self, scratch: &mut NllScratch) {
+        for (coefficient, &rate) in scratch.eval.fwd.nu_c.iter_mut().zip(&self.rate) {
             if rate == 0.0 {
                 *coefficient = 0.0;
             }
         }
-        coeffs
+    }
+
+    /// The yields of the cells and the bins at `params`, in the memory of `scratch`.
+    pub(crate) fn yields_with_scratch<'s>(
+        &self,
+        params: &[f64],
+        scratch: &'s mut NllScratch,
+    ) -> PointYields<'s> {
+        self.eval_coeffs(params, scratch);
+        self.clear_empty_cells(scratch);
+        let has_shapes = self.eval_bins(params, scratch);
+        let fwd = &scratch.eval.fwd;
+        PointYields {
+            coeffs: &fwd.nu_c,
+            shapes: has_shapes.then_some(&fwd.shape),
+            bins: &fwd.nu_b,
+            mc_error: &fwd.t_b,
+        }
+    }
+
+    /// The yields and MC errors of the bins from the cells' coefficients in `scratch`. True if there are unit shapes
+    /// other than 1.
+    #[inline]
+    fn eval_bins(&self, params: &[f64], scratch: &mut NllScratch) -> bool {
+        let fwd = &mut scratch.eval.fwd;
+        let has_shapes = !self.templates.is_empty() || !self.cell_stats.is_empty();
+        if has_shapes {
+            self.eval_cell_shapes(params, &mut fwd.shape, &mut fwd.tmpl_buf);
+        }
+        self.sum_bins(fwd, has_shapes);
+        has_shapes
     }
 
     /// The unit shape of every cell at `params`: 1 unless the cell is in a template or has a per-process MC parameter.
@@ -686,25 +753,6 @@ impl Model {
                 None => shapes[s.cell] += params[s.param] * st.rel_err[s.cell],
             }
         }
-    }
-
-    /// Apply template shape morphing and per-process MC-stat factors to already
-    /// computed `coeffs` (`cell_coeffs(params)`). Returns `None` when the model has neither shape
-    /// templates nor per-process `cell_stats`, meaning `coeffs` are already the exact cell yields.
-    pub(crate) fn cell_yields_from_coeffs(
-        &self,
-        params: &[f64],
-        coeffs: &[f64],
-    ) -> Option<Vec<f64>> {
-        if self.templates.is_empty() && self.cell_stats.is_empty() {
-            return None;
-        }
-        let mut yields = Vec::new();
-        self.eval_cell_shapes(params, &mut yields, &mut TemplateForwardState::default());
-        for (shape, coefficient) in yields.iter_mut().zip(coeffs) {
-            *shape *= coefficient;
-        }
-        Some(yields)
     }
 
     // ---- Barlow-Beeston-lite bins ----
@@ -1021,12 +1069,8 @@ impl Model {
         scratch: &mut NllScratch,
     ) -> f64 {
         self.eval_coeffs(params, scratch);
+        self.eval_bins(params, scratch);
         let EvalScratch { fwd, bb_eval, .. } = &mut scratch.eval;
-        let has_shapes = !self.templates.is_empty() || !self.cell_stats.is_empty();
-        if has_shapes {
-            self.eval_cell_shapes(params, &mut fwd.shape, &mut fwd.tmpl_buf);
-        }
-        self.sum_bins(fwd, has_shapes);
         let (n_obs, bb_gobs) = (data.n_obs, data.bb_gobs);
         let bins =
             self.eval_bb_bins_scalar_into(&fwd.nu_b, &fwd.t_b, n_obs, bb_gobs, saturated, bb_eval);

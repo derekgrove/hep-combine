@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::fit::Rng;
 use crate::matrix::columns;
-use crate::model::{BbBinSens, Model};
+use crate::model::{refill, BbBinSens, Model, NllScratch};
 
 /// A value and its uncertainty.
 pub type Yield = [f64; 2];
@@ -425,6 +425,7 @@ impl Layout {
 }
 
 /// The yields of the cells at one point of the model, and how the bins' MC-statistical shifts add to them.
+#[derive(Default)]
 struct Prediction {
     cells: Vec<f64>,
     /// Each cell's share of its bin's shift, as CMSHistFuncWrapper shares it: proportional to its squared error.
@@ -438,46 +439,47 @@ struct Prediction {
 }
 
 impl Prediction {
-    fn new(model: &Model, layout: &Layout, params: &[f64]) -> Self {
-        let coeffs = model.cell_coeffs(params);
-        let mc_error = if layout.has_mc_stat {
-            model.mc_error(&coeffs)
-        } else {
-            vec![0.0; model.bins.len()]
-        };
-        let own = model.cell_yields_from_coeffs(params, &coeffs);
-        let cells = own.as_ref().unwrap_or(&coeffs);
-        let mut shares = vec![0.0; cells.len()];
-        let mut sums = [(); 3].map(|_| vec![(0.0, 0.0); mc_error.len()]);
-        for (b, in_bin) in layout.bin_cells.iter().enumerate() {
+    /// Go to another point, without shifts.
+    fn move_to(
+        &mut self,
+        model: &Model,
+        layout: &Layout,
+        params: &[f64],
+        scratch: &mut NllScratch,
+    ) {
+        let yields = model.yields_with_scratch(params, scratch);
+        let (n_cells, n_bins) = (yields.coeffs.len(), yields.bins.len());
+        self.cells.clear();
+        self.cells.extend((0..n_cells).map(|i| yields.cell(i)));
+        self.mc_error.clear();
+        self.mc_error.extend_from_slice(yields.mc_error);
+        refill(&mut self.shift, n_bins, 0.0);
+        refill(&mut self.shares, n_cells, 0.0);
+        for sum in &mut self.sums {
+            sum.clear();
+        }
+        for (in_bin, &mc_error) in layout.bin_cells.iter().zip(yields.mc_error) {
             let mut of_bin = [(0.0, 0.0); 3];
             for &i in in_bin {
-                let share = if mc_error[b] > 0.0 {
-                    (model.rel_err[i] * coeffs[i] / mc_error[b]).powi(2)
+                let share = if mc_error > 0.0 {
+                    (model.rel_err[i] * yields.coeffs[i] / mc_error).powi(2)
                 } else {
                     0.0
                 };
-                shares[i] = share;
+                self.shares[i] = share;
                 let kind = if model.is_signal[i] {
                     SIGNAL
                 } else {
                     BACKGROUND
                 };
                 for sum in [kind, TOTAL] {
-                    of_bin[sum].0 += cells[i];
+                    of_bin[sum].0 += self.cells[i];
                     of_bin[sum].1 += share;
                 }
             }
-            for (sum, value) in sums.iter_mut().zip(of_bin) {
-                sum[b] = value;
+            for (sum, value) in self.sums.iter_mut().zip(of_bin) {
+                sum.push(value);
             }
-        }
-        Prediction {
-            shift: vec![0.0; mc_error.len()],
-            cells: own.unwrap_or(coeffs),
-            shares,
-            mc_error,
-            sums,
         }
     }
 
@@ -603,7 +605,8 @@ impl<'a> Central<'a> {
         extras: YieldExtras,
     ) -> Self {
         let layout = Layout::new(model);
-        let mut at = Prediction::new(model, &layout, params);
+        let mut at = Prediction::default();
+        at.move_to(model, &layout, params, &mut model.new_scratch());
         let (mut mc_value, mut mc_width) = (Vec::new(), Vec::new());
         for (b, &(nu, _)) in at.sums[TOTAL].iter().enumerate() {
             let t = at.mc_error[b];
@@ -741,8 +744,9 @@ impl<'a> Central<'a> {
         let (model, layout, at) = (self.model, &self.layout, &self.at);
         let mut squares = Errors::filled(self, 0.0);
         let mut predictions = Vec::new();
+        let mut space = DrawSpace::default();
         for toy in toys {
-            let drawn = draws.prediction(toy);
+            let drawn = draws.prediction(toy, &mut space);
             let deviation = |sum: usize, b: usize| {
                 let (cells, shares) = at.sums[sum][b];
                 drawn.sum(sum, b) - cells - shares * at.shift[b]
@@ -929,6 +933,16 @@ struct Draws<'a> {
     mc_slopes: Vec<Vec<f64>>,
 }
 
+/// The memory of one draw after the other.
+#[derive(Default)]
+struct DrawSpace {
+    normal: Vec<f64>,
+    deviation: Vec<f64>,
+    point: Vec<f64>,
+    drawn: Prediction,
+    scratch: NllScratch,
+}
+
 impl<'a> Draws<'a> {
     fn new(around: &'a Central<'a>, cov: &DMatrix<f64>, seed: u64) -> Result<Self, String> {
         let (model, prefit) = (around.model, around.prefit);
@@ -962,7 +976,7 @@ impl<'a> Draws<'a> {
     }
 
     /// The yields of draw number `toy`.
-    fn prediction(&self, toy: usize) -> Prediction {
+    fn prediction<'s>(&self, toy: usize, space: &'s mut DrawSpace) -> &'s Prediction {
         let Central {
             model,
             params,
@@ -971,24 +985,33 @@ impl<'a> Draws<'a> {
             mc_width,
             ..
         } = self.around;
+        let DrawSpace {
+            normal,
+            deviation,
+            point,
+            drawn,
+            scratch,
+        } = space;
         let stream = self
             .seed
             .wrapping_mul(1_000_003)
             .wrapping_add(toy as u64 + 1);
         let mut rng = Rng::new(stream);
-        let normal: Vec<f64> = self.free.iter().map(|_| rng.normal(0.0, 1.0)).collect();
-        let mut deviation = vec![0.0; self.free.len()];
-        for (column, z) in columns(&self.factor).zip(&normal) {
+        normal.clear();
+        normal.extend(self.free.iter().map(|_| rng.normal(0.0, 1.0)));
+        refill(deviation, self.free.len(), 0.0);
+        for (column, z) in columns(&self.factor).zip(&*normal) {
             for (sum, f) in deviation.iter_mut().zip(column) {
                 *sum += f * z;
             }
         }
-        let mut point = params.to_vec();
+        point.clear();
+        point.extend_from_slice(params);
         let mut set = |k: usize, value: f64| {
             let (lo, hi) = model.bounds[k];
             point[k] = value.clamp(lo, hi);
         };
-        for (&k, by) in self.free.iter().zip(&deviation) {
+        for (&k, by) in self.free.iter().zip(&*deviation) {
             set(k, self.centre[k] + by);
         }
         // the gamma and flat draws have streams of their own, so that the others are the same with or without them
@@ -1007,13 +1030,13 @@ impl<'a> Draws<'a> {
         // FitterAlgoBase::optimizeBounds; a fit can end beyond 7). The bin's error is the one of this draw's yields,
         // and so is each process's share of the shift (CMSHistErrorPropagator computes both from the processes'
         // current normalisations).
-        let mut drawn = Prediction::new(model, layout, &point);
+        drawn.move_to(model, layout, point, scratch);
         if !layout.has_mc_stat {
             return drawn;
         }
         for (b, shift) in drawn.shift.iter_mut().enumerate() {
             let own = rng.normal(0.0, 1.0) * mc_width[b];
-            let slopes = self.mc_slopes[b].iter().zip(&deviation);
+            let slopes = self.mc_slopes[b].iter().zip(&*deviation);
             let followed: f64 = slopes.map(|(slope, by)| slope * by).sum();
             *shift = drawn.mc_error[b] * (mc_value[b] + followed + own);
         }
