@@ -466,16 +466,24 @@ pub fn poisson_observable_range(n: f64, p: f64) -> (f64, f64) {
     } else {
         (1.0, 2.0)
     };
-    let mut lo = n;
-    while lo > 0.0 && tmath_poisson(lo, n + 1.0) > p {
-        lo -= down;
+    let likely = |x: f64| tmath_poisson(x, n + 1.0) > p;
+    (
+        six_decimals(walk_while(likely, n, |x| x - down)),
+        six_decimals(walk_while(likely, n + 2.0, |x| x + up)),
+    )
+}
+
+/// The first of `x`, `step(x)`, `step(step(x))`, ... that is not `likely` or not positive.
+fn walk_while(likely: impl Fn(f64) -> bool, mut x: f64, step: impl Fn(f64) -> f64) -> f64 {
+    while x > 0.0 && likely(x) {
+        x = step(x);
     }
-    let mut hi = n + 2.0;
-    while tmath_poisson(hi, n + 1.0) > p {
-        hi += up;
-    }
-    let six = |v: f64| format!("{v:.6}").parse().unwrap_or(v);
-    (six(lo), six(hi))
+    x
+}
+
+/// `v` as it reads in a workspace written with six decimals.
+fn six_decimals(v: f64) -> f64 {
+    format!("{v:.6}").parse().unwrap_or(v)
 }
 
 /// The tail probability that ends the range of a gmN line's observable.
@@ -487,17 +495,12 @@ pub const MC_STAT_TAIL: f64 = BEYOND_7_SIGMA;
 /// 1.2, until the Poisson probability of N is 1e-12 or less, written into the workspace with six decimals. From 0
 /// for N = 0.
 pub fn gamma_parameter_range(n: f64) -> (f64, f64) {
-    let p = |mu: f64| tmath_poisson(n, mu);
-    let mut lo = if n > 0.0 { n + 1.0 } else { 0.0 };
-    while lo > 0.0 && p(lo) > 1e-12 {
-        lo *= 0.8;
-    }
-    let mut hi = n + 1.0;
-    while p(hi) > 1e-12 {
-        hi *= 1.2;
-    }
-    let six = |v: f64| format!("{v:.6}").parse().unwrap_or(v);
-    (six(lo), six(hi))
+    let likely = |mu: f64| tmath_poisson(n, mu) > 1e-12;
+    let lowest = if n > 0.0 { n + 1.0 } else { 0.0 };
+    (
+        six_decimals(walk_while(likely, lowest, |mu| mu * 0.8)),
+        six_decimals(walk_while(likely, n + 1.0, |mu| mu * 1.2)),
+    )
 }
 
 /// `TH1::GetBinErrorLow` and `TH1::GetBinErrorUp` of every bin of a histogram with `contents`, `Sumw2(false)` and
