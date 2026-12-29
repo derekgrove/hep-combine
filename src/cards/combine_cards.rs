@@ -16,10 +16,13 @@ use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 
-use crate::cards::nuisance_edit::{compile_fullmatch, NuisanceEdit};
+use super::nuisance_edit::{compile_fullmatch, extend_new, NuisanceEdit};
+use super::table::{
+    fmt_kappas, fmt_num, is_symmetric, kmax, process_ids, renumber, standard_process_ids,
+};
 use crate::datacard::{
-    self, AutoMcStats, Constr, Datacard, Discrete, Effect, Gamma, LogNormal, Param, RateFormula,
-    RateParam, ShapeSyst, ShapesLine,
+    self, AutoMcStats, Datacard, Effect, Gamma, LogNormal, Param, RateFormula, RateParam,
+    ShapeSyst, ShapesLine,
 };
 
 /// Options controlling multi-card combination (`combineCards.py` equivalents).
@@ -59,19 +62,15 @@ pub fn combine_cards(
     inputs: &[(Option<String>, PathBuf)],
     opts: &CombineCardsOptions,
 ) -> Result<Datacard, String> {
-    if inputs.is_empty() {
-        return Err("no input datacards specified".into());
-    }
-    let mut loaded: Vec<(Option<String>, Datacard)> = Vec::with_capacity(inputs.len());
+    let mut cards = Vec::with_capacity(inputs.len());
     for (label, path) in inputs {
-        let path_str = path.to_string_lossy();
-        let card = datacard::read_raw(&path_str).map_err(|e| e.0)?;
-        loaded.push((label.clone(), card));
+        let card = datacard::read_raw(&path.to_string_lossy()).map_err(|e| e.0)?;
+        cards.push((label.clone(), card));
     }
-    combine_datacards(&loaded, opts)
+    combine_datacards(&cards, opts)
 }
 
-/// Internal merged systematic representation during combination.
+/// A row of the combined systematics table.
 enum MergedSyst {
     LogNormal {
         flat: bool,
@@ -88,26 +87,152 @@ enum MergedSyst {
     },
 }
 
-fn compile_channel_filters(patterns: &[String], flag: &str) -> Result<Vec<Regex>, String> {
-    let mut out = Vec::with_capacity(patterns.len());
-    for pat in patterns {
-        if pat.is_empty() {
-            continue;
+impl MergedSyst {
+    fn kind(&self) -> &str {
+        match self {
+            MergedSyst::LogNormal { flat: true, .. } => "lnU",
+            MergedSyst::LogNormal { flat: false, .. } => "lnN",
+            MergedSyst::Gamma { .. } => "gmN",
+            MergedSyst::Shape { kind, .. } => kind,
         }
-        // Combine's isVetoed / isIncluded uses Python `re.match` (start-anchored).
-        let anchored = format!("^(?:{pat})");
-        let re = Regex::new(&anchored).map_err(|e| format!("invalid {flag} regex '{pat}': {e}"))?;
-        out.push(re);
     }
-    Ok(out)
+
+    /// Whether every entry of the row is `-`.
+    fn is_empty(&self) -> bool {
+        match self {
+            MergedSyst::LogNormal { effects, .. } => effects.is_empty(),
+            MergedSyst::Gamma { alphas, .. } => alphas.is_empty(),
+            MergedSyst::Shape { scales, .. } => scales.is_empty(),
+        }
+    }
+
+    /// Add the entries that the same systematic has in a later card. The error says how the two cards disagree.
+    fn merge(self, later: MergedSyst) -> Result<MergedSyst, String> {
+        use MergedSyst::{Gamma, LogNormal, Shape};
+        match (self, later) {
+            (
+                LogNormal { flat, mut effects },
+                LogNormal {
+                    flat: later_flat,
+                    effects: more,
+                },
+            ) if flat == later_flat => {
+                effects.extend(more);
+                effects.sort_by_key(|e| e.cell);
+                Ok(LogNormal { flat, effects })
+            }
+            (
+                Gamma { n, mut alphas },
+                Gamma {
+                    n: later_n,
+                    alphas: more,
+                },
+            ) => {
+                if !floats_close(n, later_n) {
+                    return Err(format!(
+                        "gmN N={later_n}, conflicting with N={n} in an earlier card"
+                    ));
+                }
+                alphas.extend(more);
+                alphas.sort_by_key(|(cell, _)| *cell);
+                Ok(Gamma { n, alphas })
+            }
+            (
+                Shape {
+                    kind,
+                    mut scales,
+                    mut asym,
+                },
+                Shape {
+                    kind: later_kind,
+                    scales: more,
+                    asym: more_asym,
+                },
+            ) if kind.trim_end_matches('?') == later_kind.trim_end_matches('?') => {
+                scales.extend(more);
+                scales.sort_by_key(|(cell, _)| *cell);
+                asym.extend(more_asym);
+                let kind = if later_kind.ends_with('?') {
+                    later_kind
+                } else {
+                    kind
+                };
+                Ok(Shape { kind, scales, asym })
+            }
+            // `lnN` in one card and `shape` in another make a `shape?`, which can be either in each channel.
+            (
+                LogNormal {
+                    flat: false,
+                    effects,
+                },
+                Shape {
+                    mut kind,
+                    mut scales,
+                    mut asym,
+                },
+            )
+            | (
+                Shape {
+                    mut kind,
+                    mut scales,
+                    mut asym,
+                },
+                LogNormal {
+                    flat: false,
+                    effects,
+                },
+            ) => {
+                if !kind.ends_with('?') {
+                    kind.push('?');
+                }
+                for e in effects {
+                    if is_symmetric(e.kappa_down, e.kappa_up) {
+                        scales.push((e.cell, e.kappa_up));
+                    } else {
+                        scales.push((e.cell, 1.0));
+                        asym.insert(e.cell, (e.kappa_down, e.kappa_up));
+                    }
+                }
+                scales.sort_by_key(|(cell, _)| *cell);
+                Ok(Shape { kind, scales, asym })
+            }
+            (earlier, later) => Err(format!(
+                "pdf '{}', conflicting with '{}' in an earlier card",
+                later.kind(),
+                earlier.kind()
+            )),
+        }
+    }
 }
 
-fn is_vetoed(b_in: &str, xc: &[Regex]) -> bool {
-    xc.iter().any(|re| re.is_match(b_in))
+/// The channels that `--xc` and `--ic` leave.
+struct ChannelFilter {
+    excluded: Vec<Regex>,
+    included: Vec<Regex>,
 }
 
-fn is_included(b_in: &str, ic: &[Regex]) -> bool {
-    ic.is_empty() || ic.iter().any(|re| re.is_match(b_in))
+impl ChannelFilter {
+    fn new(opts: &CombineCardsOptions) -> Result<Self, String> {
+        // Combine uses Python's `re.match`, which looks at the start of the name only.
+        let compile = |patterns: &[String], flag: &str| -> Result<Vec<Regex>, String> {
+            let patterns = patterns.iter().filter(|pattern| !pattern.is_empty());
+            patterns
+                .map(|pattern| {
+                    Regex::new(&format!("^(?:{pattern})"))
+                        .map_err(|e| format!("invalid {flag} regex '{pattern}': {e}"))
+                })
+                .collect()
+        };
+        Ok(ChannelFilter {
+            excluded: compile(&opts.xc, "--xc")?,
+            included: compile(&opts.ic, "--ic")?,
+        })
+    }
+
+    fn keeps(&self, name: &str) -> bool {
+        let any = |patterns: &[Regex]| patterns.iter().any(|re| re.is_match(name));
+        !any(&self.excluded) && (self.included.is_empty() || any(&self.included))
+    }
 }
 
 /// Lexically normalize `.` and `..` components of a path without touching the filesystem.
@@ -135,18 +260,15 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 /// Compute a relative path from `base_dir` to `target` without requiring either path to exist on disk.
 fn relative_path(target: &Path, base_dir: &Path) -> PathBuf {
-    let (t_abs, b_abs) = match (target.is_absolute(), base_dir.is_absolute()) {
-        (true, true) | (false, false) => (normalize_path(target), normalize_path(base_dir)),
-        (true, false) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            (normalize_path(target), normalize_path(&cwd.join(base_dir)))
-        }
-        (false, true) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            (normalize_path(&cwd.join(target)), normalize_path(base_dir))
-        }
+    let absolute = |path: &Path| {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        normalize_path(&cwd.join(path))
     };
-
+    let (t_abs, b_abs) = if target.is_absolute() == base_dir.is_absolute() {
+        (normalize_path(target), normalize_path(base_dir))
+    } else {
+        (absolute(target), absolute(base_dir))
+    };
     let t_comps: Vec<Component<'_>> = t_abs.components().collect();
     let b_comps: Vec<Component<'_>> = b_abs.components().collect();
 
@@ -160,18 +282,18 @@ fn relative_path(target: &Path, base_dir: &Path) -> PathBuf {
         return t_abs;
     }
 
-    let mut common = 0;
-    while common < t_comps.len() && common < b_comps.len() && t_comps[common] == b_comps[common] {
-        common += 1;
-    }
-
+    let common = t_comps
+        .iter()
+        .zip(&b_comps)
+        .take_while(|(t, b)| t == b)
+        .count();
     let mut rel = PathBuf::new();
     for comp in &b_comps[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            rel.push("..");
-        } else if matches!(comp, Component::ParentDir) {
-            // Cannot step down through an unknown parent; fall back to target path
-            return t_abs;
+        match comp {
+            Component::Normal(_) => rel.push(".."),
+            // Nothing is known about what lies below an unknown parent.
+            Component::ParentDir => return t_abs,
+            _ => {}
         }
     }
     for comp in &t_comps[common..] {
@@ -192,11 +314,7 @@ fn rebase_shape_file(file: &str, card_path: &str, out_dir: Option<&Path>) -> Str
     let card_dir = Path::new(card_path)
         .parent()
         .unwrap_or_else(|| Path::new(""));
-    let joined = if card_dir.as_os_str().is_empty() || card_dir == Path::new(".") {
-        normalize_path(Path::new(file))
-    } else {
-        normalize_path(&card_dir.join(file))
-    };
+    let joined = normalize_path(&card_dir.join(file));
     let final_path = match out_dir {
         Some(dir) => relative_path(&joined, dir),
         None => joined,
@@ -216,217 +334,171 @@ fn ranges_close(a: Option<(f64, f64)>, b: Option<(f64, f64)>) -> bool {
     }
 }
 
-fn is_symmetric_effect(e: &Effect) -> bool {
-    (e.kappa_down * e.kappa_up - 1.0).abs() <= 1e-12 * e.kappa_up.max(1.0)
+/// One input card and the part of it that goes into the combination.
+struct Input<'a> {
+    card: &'a Datacard,
+    /// Prefix of the new channel names, or `.` to keep the old ones.
+    label: String,
+    /// Old and new name of each retained channel.
+    bins: Vec<(String, String)>,
+    /// Processes with a cell in a retained channel.
+    processes: Vec<String>,
+    /// New index of each retained cell.
+    new_cells: HashMap<usize, usize>,
 }
 
-fn ensure_qmark(kind: &str) -> String {
-    if kind.ends_with('?') {
-        kind.to_string()
-    } else {
-        format!("{kind}?")
+impl Input<'_> {
+    fn has_one_channel(&self) -> bool {
+        self.card.bins.len() == 1
     }
-}
 
-fn convert_lnn_to_shape(
-    effects: Vec<Effect>,
-    kind: String,
-    extra_scales: Vec<(usize, f64)>,
-    extra_asym: HashMap<usize, (f64, f64)>,
-) -> MergedSyst {
-    let mut scales = Vec::with_capacity(effects.len() + extra_scales.len());
-    let mut asym = extra_asym;
-    for e in effects {
-        if is_symmetric_effect(&e) {
-            scales.push((e.cell, e.kappa_up));
+    fn prefixed(&self, channel: &str) -> String {
+        if self.label == "." {
+            channel.to_string()
         } else {
-            scales.push((e.cell, 1.0));
-            asym.insert(e.cell, (e.kappa_down, e.kappa_up));
+            format!("{}_{channel}", self.label)
         }
     }
-    scales.extend(extra_scales);
-    scales.sort_by_key(|(c, _)| *c);
-    MergedSyst::Shape {
-        kind: ensure_qmark(&kind),
-        scales,
-        asym,
+
+    fn new_channel_name(&self, bin: &str) -> String {
+        if self.has_one_channel() && self.label != "." {
+            self.label.clone()
+        } else {
+            self.prefixed(bin)
+        }
+    }
+
+    /// The pattern that picks, among the new channels, those that `pattern` picked in this card.
+    fn rewrite_channel_pattern(&self, pattern: &str) -> String {
+        if pattern == "*" {
+            let new_names: Vec<&str> = self.bins.iter().map(|(_, new)| new.as_str()).collect();
+            return any_of(&new_names);
+        }
+        if self.has_one_channel() {
+            let (old, new) = &self.bins[0];
+            return match compile_fullmatch(pattern, true) {
+                Ok(re) if re.is_match(old) => new.clone(),
+                _ => self.prefixed(pattern),
+            };
+        }
+        if self.label == "." {
+            return pattern.to_string();
+        }
+        let inner = pattern.trim_start_matches('^').trim_end_matches('$');
+        if inner.contains('|') {
+            self.prefixed(&format!("(?:{inner})"))
+        } else {
+            self.prefixed(inner)
+        }
+    }
+
+    /// Limit a `nuisance edit` to the channels and processes of this card.
+    fn rewrite_edit(&self, edit: &NuisanceEdit) -> NuisanceEdit {
+        let mut edit = edit.clone();
+        let (process, channel, options) = match &mut edit {
+            NuisanceEdit::Add {
+                process,
+                channel,
+                options,
+                ..
+            }
+            | NuisanceEdit::Drop {
+                process,
+                channel,
+                options,
+                ..
+            }
+            | NuisanceEdit::Rename {
+                process: Some(process),
+                channel: Some(channel),
+                options,
+                ..
+            }
+            | NuisanceEdit::Merge {
+                process,
+                channel,
+                options,
+                ..
+            }
+            | NuisanceEdit::Split {
+                process,
+                channel,
+                options,
+                ..
+            }
+            | NuisanceEdit::Flip {
+                process,
+                channel,
+                options,
+                ..
+            } => (process, channel, options),
+            NuisanceEdit::Rename { .. }
+            | NuisanceEdit::ChangePdf { .. }
+            | NuisanceEdit::Freeze { .. } => return edit,
+        };
+        // `*` never fails to match, but the list of names that replaces it can.
+        if process == "*" || channel == "*" {
+            extend_new(options, ["ifexists".to_string()]);
+        }
+        *channel = self.rewrite_channel_pattern(channel);
+        if process == "*" {
+            *process = any_of(&self.processes);
+        }
+        edit
+    }
+
+    /// The targets of a `rateParam` in the combined card.
+    fn rewrite_targets(&self, targets: &[(String, String)]) -> Vec<(String, String)> {
+        let new_name = |bin: &str| {
+            let mut bins = self.bins.iter();
+            bins.find(|(old, _)| old == bin).map(|(_, new)| new)
+        };
+        let mut rewritten = Vec::new();
+        for (bin_pattern, process_pattern) in targets {
+            let mut has_cell = false;
+            for (cell, (bin, process)) in self.card.cells.iter().enumerate() {
+                if self.new_cells.contains_key(&cell)
+                    && datacard::matches(bin_pattern, bin)
+                    && datacard::matches(process_pattern, process)
+                {
+                    has_cell = true;
+                    let new_bin = new_name(bin).expect("a retained cell is in a retained channel");
+                    extend_new(&mut rewritten, [(new_bin.clone(), process.clone())]);
+                }
+            }
+            // Like combineCards.py, keep a target that names a channel and a process without a cell there.
+            if !has_cell && !bin_pattern.contains('*') && !process_pattern.contains('*') {
+                let target =
+                    new_name(bin_pattern).map(|bin| (bin.clone(), process_pattern.clone()));
+                extend_new(&mut rewritten, target);
+            }
+        }
+        rewritten
     }
 }
 
-/// Rewrite a single `NuisanceEdit` from one input card to the combined card's channel & process scope.
-fn rewrite_edit(
-    edit: &NuisanceEdit,
-    singlebin: bool,
-    label_raw: &str,
-    orig_bins: &[String],
-    retained_bins: &[(String, String)],
-    retained_procs: &[String],
-) -> Option<NuisanceEdit> {
-    let rewrite_chan_proc =
-        |proc_pat: &str, chan_pat: &str, opts: &[String]| -> (String, String, Vec<String>) {
-            let mut new_opts = opts.to_vec();
-            let new_chan = if chan_pat == "*" {
-                if !new_opts.iter().any(|o| o == "ifexists") {
-                    new_opts.push("ifexists".into());
-                }
-                if retained_bins.len() == 1 {
-                    retained_bins[0].1.clone()
-                } else {
-                    let alts: Vec<&str> = retained_bins
-                        .iter()
-                        .map(|(_, bout)| bout.as_str())
-                        .collect();
-                    format!("({})", alts.join("|"))
-                }
-            } else if singlebin {
-                let b0 = &orig_bins[0];
-                let bout = &retained_bins[0].1;
-                if compile_fullmatch(chan_pat, true).is_ok_and(|re| re.is_match(b0)) {
-                    bout.clone()
-                } else if label_raw == "." {
-                    chan_pat.to_string()
-                } else {
-                    format!("{label_raw}_{chan_pat}")
-                }
-            } else if label_raw == "." {
-                chan_pat.to_string()
-            } else {
-                let inner = chan_pat.trim_start_matches('^').trim_end_matches('$');
-                if inner.contains('|') {
-                    format!("{label_raw}_(?:{inner})")
-                } else {
-                    format!("{label_raw}_{inner}")
-                }
-            };
-
-            let new_proc = if proc_pat == "*" {
-                if !new_opts.iter().any(|o| o == "ifexists") {
-                    new_opts.push("ifexists".into());
-                }
-                if retained_procs.len() == 1 {
-                    retained_procs[0].clone()
-                } else {
-                    format!("({})", retained_procs.join("|"))
-                }
-            } else {
-                proc_pat.to_string()
-            };
-
-            (new_proc, new_chan, new_opts)
-        };
-
-    match edit {
-        NuisanceEdit::ChangePdf { .. }
-        | NuisanceEdit::Freeze { .. }
-        | NuisanceEdit::Rename {
-            process: None,
-            channel: None,
-            ..
-        } => Some(edit.clone()),
-        NuisanceEdit::Add {
-            process,
-            channel,
-            name,
-            pdf,
-            gm_n,
-            value,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Add {
-                process: p,
-                channel: c,
-                name: name.clone(),
-                pdf: pdf.clone(),
-                gm_n: *gm_n,
-                value: value.clone(),
-                options: opts,
-            })
-        }
-        NuisanceEdit::Drop {
-            process,
-            channel,
-            name,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Drop {
-                process: p,
-                channel: c,
-                name: name.clone(),
-                options: opts,
-            })
-        }
-        NuisanceEdit::Rename {
-            process: Some(process),
-            channel: Some(channel),
-            old_name,
-            new_name,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Rename {
-                process: Some(p),
-                channel: Some(c),
-                old_name: old_name.clone(),
-                new_name: new_name.clone(),
-                options: opts,
-            })
-        }
-        NuisanceEdit::Rename { .. } => Some(edit.clone()),
-        NuisanceEdit::Merge {
-            process,
-            channel,
-            name1,
-            name2,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Merge {
-                process: p,
-                channel: c,
-                name1: name1.clone(),
-                name2: name2.clone(),
-                options: opts,
-            })
-        }
-        NuisanceEdit::Split {
-            process,
-            channel,
-            old_name,
-            new_name1,
-            new_name2,
-            value1,
-            value2,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Split {
-                process: p,
-                channel: c,
-                old_name: old_name.clone(),
-                new_name1: new_name1.clone(),
-                new_name2: new_name2.clone(),
-                value1: value1.clone(),
-                value2: value2.clone(),
-                options: opts,
-            })
-        }
-        NuisanceEdit::Flip {
-            process,
-            channel,
-            name,
-            options,
-        } => {
-            let (p, c, opts) = rewrite_chan_proc(process, channel, options);
-            Some(NuisanceEdit::Flip {
-                process: p,
-                channel: c,
-                name: name.clone(),
-                options: opts,
-            })
-        }
+/// A pattern that matches any of the names.
+fn any_of<S: AsRef<str>>(names: &[S]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names[..] {
+        [name] => name.to_string(),
+        _ => format!("({})", names.join("|")),
     }
+}
+
+/// The combination so far.
+struct Combiner {
+    out: Datacard,
+    /// Whether any input has `shapes` lines, so that the counting cards need them too.
+    has_shapes: bool,
+    /// Systematics rows by name, with their order of appearance.
+    rows: HashMap<String, MergedSyst>,
+    row_names: Vec<String>,
+    /// Whether each process is a signal, and the first channel that says so.
+    process_kinds: HashMap<String, (bool, String)>,
+    const_ext_args: HashSet<String>,
+    /// Global renames come after the edits of single cards.
+    global_renames: Vec<NuisanceEdit>,
 }
 
 /// Combine already-parsed [`Datacard`] values into a single combined [`Datacard`].
@@ -437,1210 +509,681 @@ pub fn combine_datacards(
     if inputs.is_empty() {
         return Err("no input datacards specified".into());
     }
-    let xc_res = compile_channel_filters(&opts.xc, "--xc")?;
-    let ic_res = compile_channel_filters(&opts.ic, "--ic")?;
-
-    let any_has_shapes = inputs.iter().any(|(_, c)| !c.shapes.is_empty());
-
-    let mut out_bins: Vec<String> = Vec::new();
-    let mut out_obs: Vec<f64> = Vec::new();
-    let mut out_cells: Vec<(String, String)> = Vec::new();
-    let mut out_rates: Vec<f64> = Vec::new();
-    let mut out_signals: HashSet<String> = HashSet::new();
-    let mut out_shapes: Vec<ShapesLine> = Vec::new();
-    let mut out_params: Vec<Param> = Vec::new();
-    let mut out_rate_params: Vec<RateParam> = Vec::new();
-    let mut out_formulas: Vec<RateFormula> = Vec::new();
-    type ExtArgEntry = (String, f64, Option<(f64, f64)>);
-    let mut out_ext_args: Vec<ExtArgEntry> = Vec::new();
-    let mut out_ext_const: HashMap<String, bool> = HashMap::new();
-    let mut out_constants: Vec<String> = Vec::new();
-    let mut out_frozen: Vec<String> = Vec::new();
-    let mut out_flat_params: Vec<String> = Vec::new();
-    let mut out_auto: Vec<AutoMcStats> = Vec::new();
-    let mut out_groups: Vec<(String, Vec<String>)> = Vec::new();
-    let mut out_constrs: Vec<Constr> = Vec::new();
-    let mut out_discretes: Vec<Discrete> = Vec::new();
-    let mut out_nofloat: HashSet<String> = HashSet::new();
-    let mut local_edits: Vec<NuisanceEdit> = Vec::new();
-    let mut global_renames: Vec<NuisanceEdit> = Vec::new();
-
-    let mut syst_order: Vec<String> = Vec::new();
-    let mut merged_systs: HashMap<String, MergedSyst> = HashMap::new();
-
-    // Signal/background consistency check across all cards: process -> (is_signal, first_channel)
-    let mut proc_kind: HashMap<String, (bool, String)> = HashMap::new();
-    let mut seen_out_bins: HashSet<String> = HashSet::new();
-
-    for (ich, (label_opt, card)) in inputs.iter().enumerate() {
-        let label_raw = match label_opt {
-            Some(l) => l.clone(),
-            None => format!("ch{}", ich + 1),
+    let filter = ChannelFilter::new(opts)?;
+    let path = match &opts.out_dir {
+        Some(dir) => dir.join("combined.txt").to_string_lossy().into_owned(),
+        None => "combined.txt".to_string(),
+    };
+    let mut combiner = Combiner {
+        out: empty_card(path),
+        has_shapes: inputs.iter().any(|(_, card)| !card.shapes.is_empty()),
+        rows: HashMap::new(),
+        row_names: Vec::new(),
+        process_kinds: HashMap::new(),
+        const_ext_args: HashSet::new(),
+        global_renames: Vec::new(),
+    };
+    for (i, (label, card)) in inputs.iter().enumerate() {
+        let label = label.clone().unwrap_or_else(|| format!("ch{}", i + 1));
+        let mut input = Input {
+            card,
+            label,
+            bins: Vec::new(),
+            processes: Vec::new(),
+            new_cells: HashMap::new(),
         };
-        if label_raw != "." && label_raw.starts_with(|c: char| c.is_ascii_digit()) {
-            return Err(format!(
-                "channel label '{label_raw}' starts with a digit, which Combine refuses"
-            ));
-        }
-        let singlebin = card.bins.len() == 1;
-
-        // Determine retained bins and map old_bin -> bout
-        let mut retained_bins: Vec<(String, String)> = Vec::new();
-        let mut bin_map: HashMap<String, String> = HashMap::new();
-        for (bi, b) in card.bins.iter().enumerate() {
-            let bout = if label_raw == "." {
-                b.clone()
-            } else if singlebin {
-                label_raw.clone()
-            } else {
-                format!("{label_raw}_{b}")
-            };
-            // CARD-06: match `--xc` and `--ic` ONLY against `b_in` (the label for single-bin cards,
-            // the input bin name for multi-bin cards), matching `combineCards.py:286, 301-334`.
-            let b_in = if singlebin && label_raw != "." {
-                label_raw.as_str()
-            } else {
-                b.as_str()
-            };
-            if is_vetoed(b_in, &xc_res) || !is_included(b_in, &ic_res) {
-                continue;
-            }
-            if bout.starts_with(|c: char| c.is_ascii_digit()) {
-                return Err(format!(
-                    "combined channel '{bout}' starts with a digit, which Combine refuses"
-                ));
-            }
-            if !seen_out_bins.insert(bout.clone()) {
-                return Err(format!(
-                    "duplicate channel name '{bout}' across input cards; supply distinct labels"
-                ));
-            }
-            out_bins.push(bout.clone());
-            out_obs.push(card.observation[bi]);
-            retained_bins.push((b.clone(), bout.clone()));
-            bin_map.insert(b.clone(), bout);
-        }
-
-        if retained_bins.is_empty() {
+        combiner.add_channels(&mut input, &filter)?;
+        if input.bins.is_empty() {
             continue;
         }
+        combiner.add_cells(&mut input)?;
+        combiner.add_shapes(&input, opts.out_dir.as_deref());
+        combiner.add_rows(&input)?;
+        combiner.add_parameters(card)?;
+        combiner.add_rate_params(&input)?;
+        combiner.add_auto_mc_stats(&input);
+        combiner.add_edits(&input);
+    }
+    if combiner.out.bins.is_empty() {
+        return Err("no channels remaining after --xc/--ic filtering".into());
+    }
+    Ok(combiner.finish(opts.prune_unused_systematics))
+}
 
-        // Build cells for retained bins (signals first, then backgrounds within each bin, matching combineCards.py)
-        let mut cell_remap: HashMap<usize, usize> = HashMap::new();
-        let mut retained_procs: Vec<String> = Vec::new();
-        for (old_bin, bout) in &retained_bins {
-            for pass_signal in [true, false] {
-                for (old_idx, (cb, cp)) in card.cells.iter().enumerate() {
-                    if cb != old_bin {
+fn empty_card(path: String) -> Datacard {
+    Datacard {
+        path,
+        bins: Vec::new(),
+        observation: Vec::new(),
+        cells: Vec::new(),
+        rates: Vec::new(),
+        signals: HashSet::new(),
+        shapes: Vec::new(),
+        lognormals: Vec::new(),
+        rate_params: Vec::new(),
+        params: Vec::new(),
+        auto_mc_stats: Vec::new(),
+        gammas: Vec::new(),
+        shape_systs: Vec::new(),
+        formulas: Vec::new(),
+        ext_args: Vec::new(),
+        constants: Vec::new(),
+        groups: Vec::new(),
+        systematics: Vec::new(),
+        first_kinds: Vec::new(),
+        constrs: Vec::new(),
+        discretes: Vec::new(),
+        nuisance_edits: Vec::new(),
+        frozen_nuisances: Vec::new(),
+        shape_rename_map: HashMap::new(),
+        param_rename_map: HashMap::new(),
+        flipped_shapes: HashSet::new(),
+        shape_opt_asym: HashMap::new(),
+        process_ids: Vec::new(),
+        flat_params: Vec::new(),
+        nofloat: HashSet::new(),
+        edits_applied: false,
+    }
+}
+
+impl Combiner {
+    fn add_channels(&mut self, input: &mut Input, filter: &ChannelFilter) -> Result<(), String> {
+        let starts_with_digit = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
+        let (card, label) = (input.card, &input.label);
+        if starts_with_digit(label) {
+            return Err(format!(
+                "channel label '{label}' starts with a digit, which Combine refuses"
+            ));
+        }
+        for (bin, &observation) in card.bins.iter().zip(&card.observation) {
+            // combineCards.py:286, 301-334 filter on the label of a single-channel card and on the input channel
+            // names of any other card.
+            let new_bin = input.new_channel_name(bin);
+            let filtered_name = if input.has_one_channel() {
+                &new_bin
+            } else {
+                bin
+            };
+            if !filter.keeps(filtered_name) {
+                continue;
+            }
+            if starts_with_digit(&new_bin) {
+                return Err(format!(
+                    "combined channel '{new_bin}' starts with a digit, which Combine refuses"
+                ));
+            }
+            if self.out.bins.contains(&new_bin) {
+                return Err(format!(
+                    "duplicate channel name '{new_bin}' across input cards; supply distinct labels"
+                ));
+            }
+            self.out.bins.push(new_bin.clone());
+            self.out.observation.push(observation);
+            input.bins.push((bin.clone(), new_bin));
+        }
+        Ok(())
+    }
+
+    /// Add the cells channel by channel, signals first, like combineCards.py.
+    fn add_cells(&mut self, input: &mut Input) -> Result<(), String> {
+        let card = input.card;
+        let kind = |is_signal| if is_signal { "signal" } else { "background" };
+        for (old_bin, new_bin) in &input.bins {
+            for is_signal in [true, false] {
+                for (cell, (bin, process)) in card.cells.iter().enumerate() {
+                    if bin != old_bin || card.signals.contains(process) != is_signal {
                         continue;
                     }
-                    let is_sig = card.signals.contains(cp);
-                    if is_sig != pass_signal {
-                        continue;
+                    let (was_signal, first_bin) = self
+                        .process_kinds
+                        .entry(process.clone())
+                        .or_insert_with(|| (is_signal, new_bin.clone()));
+                    if *was_signal != is_signal {
+                        return Err(format!(
+                            "process '{process}' is {} in channel '{new_bin}' and {} in channel '{first_bin}'",
+                            kind(is_signal),
+                            kind(*was_signal)
+                        ));
                     }
-                    if let Some(&(prev_sig, ref prev_bin)) = proc_kind.get(cp) {
-                        if prev_sig != is_sig {
-                            return Err(format!(
-                                "process '{cp}' is {} in channel '{bout}' and {} in channel '{prev_bin}'",
-                                if is_sig { "signal" } else { "background" },
-                                if prev_sig { "signal" } else { "background" }
-                            ));
-                        }
-                    } else {
-                        proc_kind.insert(cp.clone(), (is_sig, bout.clone()));
+                    if is_signal {
+                        self.out.signals.insert(process.clone());
                     }
-                    if is_sig {
-                        out_signals.insert(cp.clone());
-                    }
-                    if !retained_procs.contains(cp) {
-                        retained_procs.push(cp.clone());
-                    }
-                    let new_idx = out_cells.len();
-                    out_cells.push((bout.clone(), cp.clone()));
-                    out_rates.push(card.rates[old_idx]);
-                    cell_remap.insert(old_idx, new_idx);
+                    extend_new(&mut input.processes, [process.clone()]);
+                    input.new_cells.insert(cell, self.out.cells.len());
+                    self.out.cells.push((new_bin.clone(), process.clone()));
+                    self.out.rates.push(card.rates[cell]);
                 }
             }
         }
+        Ok(())
+    }
 
-        // Shapes lines (or FAKE synthesis when combining a counting card with a shape card)
-        if !card.shapes.is_empty() {
-            for (old_bin, bout) in &retained_bins {
-                let mut covered_procs: HashSet<&str> = HashSet::new();
-                for s in card.shapes.iter().filter(|l| l.channel == *old_bin) {
-                    covered_procs.insert(s.process.as_str());
-                    out_shapes.push(rewrite_shape_line(
-                        s,
-                        old_bin,
-                        bout,
-                        &card.path,
-                        opts.out_dir.as_deref(),
-                    ));
+    fn add_shapes(&mut self, input: &Input, out_dir: Option<&Path>) {
+        let lines = &input.card.shapes;
+        for (old_bin, new_bin) in &input.bins {
+            if lines.is_empty() {
+                if self.has_shapes {
+                    self.out.shapes.push(ShapesLine {
+                        process: "*".into(),
+                        channel: new_bin.clone(),
+                        file: "FAKE".into(),
+                        histogram: String::new(),
+                        systematic: None,
+                    });
                 }
-                for s in card.shapes.iter().filter(|l| l.channel == "*") {
-                    if covered_procs.contains(s.process.as_str()) {
-                        continue;
-                    }
-                    out_shapes.push(rewrite_shape_line(
-                        s,
-                        old_bin,
-                        bout,
-                        &card.path,
-                        opts.out_dir.as_deref(),
-                    ));
-                }
+                continue;
             }
-        } else if any_has_shapes {
-            for (_, bout) in &retained_bins {
-                out_shapes.push(ShapesLine {
-                    process: "*".into(),
-                    channel: bout.clone(),
-                    file: "FAKE".into(),
-                    histogram: String::new(),
-                    systematic: None,
+            let own: Vec<&ShapesLine> = lines.iter().filter(|l| l.channel == *old_bin).collect();
+            let is_overridden = |line: &ShapesLine| own.iter().any(|l| l.process == line.process);
+            let general = lines
+                .iter()
+                .filter(|l| l.channel == "*" && !is_overridden(l));
+            for line in own.iter().copied().chain(general) {
+                let in_channel = |text: &str| text.replace("$CHANNEL", old_bin);
+                let file = rebase_shape_file(&in_channel(&line.file), &input.card.path, out_dir);
+                let is_fake = file == "FAKE";
+                self.out.shapes.push(ShapesLine {
+                    process: line.process.clone(),
+                    channel: new_bin.clone(),
+                    file,
+                    histogram: if is_fake {
+                        String::new()
+                    } else {
+                        in_channel(&line.histogram)
+                    },
+                    systematic: line
+                        .systematic
+                        .as_ref()
+                        .filter(|_| !is_fake)
+                        .map(|name| in_channel(name)),
                 });
             }
         }
+    }
 
-        // Track nofloat nuisances
-        for nf in &card.nofloat {
-            out_nofloat.insert(nf.clone());
+    fn add_rows(&mut self, input: &Input) -> Result<(), String> {
+        let card = input.card;
+        let new_cell = |cell: usize| input.new_cells.get(&cell).copied();
+        for row in &card.lognormals {
+            let merged = MergedSyst::LogNormal {
+                flat: row.flat,
+                effects: renumber(&row.effects, new_cell),
+            };
+            self.add_row(card, &row.name, merged)?;
         }
-
-        // Merge table systematics: LogNormal (`lnN`/`lnU`)
-        for ln in &card.lognormals {
-            let remapped: Vec<Effect> = ln
-                .effects
-                .iter()
-                .filter_map(|e| {
-                    cell_remap.get(&e.cell).map(|&nc| Effect {
-                        cell: nc,
-                        kappa_down: e.kappa_down,
-                        kappa_up: e.kappa_up,
-                    })
-                })
-                .collect();
-            match merged_systs.remove(&ln.name) {
-                None => {
-                    syst_order.push(ln.name.clone());
-                    merged_systs.insert(
-                        ln.name.clone(),
-                        MergedSyst::LogNormal {
-                            flat: ln.flat,
-                            effects: remapped,
-                        },
-                    );
-                }
-                Some(MergedSyst::LogNormal { flat, mut effects }) if flat == ln.flat => {
-                    effects.extend(remapped);
-                    effects.sort_by_key(|e| e.cell);
-                    merged_systs.insert(ln.name.clone(), MergedSyst::LogNormal { flat, effects });
-                }
-                Some(MergedSyst::Shape { kind, scales, asym }) if !ln.flat => {
-                    // Promote shape + lnN -> shape?
-                    let promoted = convert_lnn_to_shape(remapped, kind, scales, asym);
-                    merged_systs.insert(ln.name.clone(), promoted);
-                }
-                Some(other) => {
-                    let other_kind = match other {
-                        MergedSyst::LogNormal { flat: true, .. } => "lnU".to_string(),
-                        MergedSyst::LogNormal { flat: false, .. } => "lnN".to_string(),
-                        MergedSyst::Gamma { .. } => "gmN".to_string(),
-                        MergedSyst::Shape { kind, .. } => kind,
-                    };
-                    let cur_kind = if ln.flat { "lnU" } else { "lnN" };
-                    return Err(format!(
-                        "systematic '{}' in '{}' has pdf '{cur_kind}', conflicting with '{other_kind}' in an earlier card",
-                        ln.name, card.path
-                    ));
-                }
-            }
+        for row in &card.gammas {
+            let merged = MergedSyst::Gamma {
+                n: row.n,
+                alphas: renumber(&row.alphas, new_cell),
+            };
+            self.add_row(card, &row.name, merged)?;
         }
-
-        // Merge table systematics: Gamma (`gmN`)
-        for g in &card.gammas {
-            let remapped: Vec<(usize, f64)> = g
-                .alphas
-                .iter()
-                .filter_map(|&(c, a)| cell_remap.get(&c).map(|&nc| (nc, a)))
-                .collect();
-            match merged_systs.remove(&g.name) {
-                None => {
-                    syst_order.push(g.name.clone());
-                    merged_systs.insert(
-                        g.name.clone(),
-                        MergedSyst::Gamma {
-                            n: g.n,
-                            alphas: remapped,
-                        },
-                    );
-                }
-                Some(MergedSyst::Gamma { n, mut alphas }) => {
-                    if !floats_close(n, g.n) {
-                        return Err(format!(
-                            "systematic '{}' in '{}' has gmN N={}, conflicting with N={n} in an earlier card",
-                            g.name, card.path, g.n
-                        ));
-                    }
-                    alphas.extend(remapped);
-                    alphas.sort_by_key(|(c, _)| *c);
-                    merged_systs.insert(g.name.clone(), MergedSyst::Gamma { n, alphas });
-                }
-                Some(other) => {
-                    let other_kind = match other {
-                        MergedSyst::LogNormal { flat: true, .. } => "lnU".to_string(),
-                        MergedSyst::LogNormal { flat: false, .. } => "lnN".to_string(),
-                        MergedSyst::Gamma { .. } => "gmN".to_string(),
-                        MergedSyst::Shape { kind, .. } => kind,
-                    };
-                    return Err(format!(
-                        "systematic '{}' in '{}' has pdf 'gmN', conflicting with '{other_kind}' in an earlier card",
-                        g.name, card.path
-                    ));
-                }
+        for row in &card.shape_systs {
+            let mut asym = HashMap::new();
+            for &(cell, _) in &row.scales {
+                let kappas = card.shape_opt_asym.get(&(row.name.clone(), cell));
+                asym.extend(new_cell(cell).zip(kappas.copied()));
             }
+            let merged = MergedSyst::Shape {
+                kind: row.kind.clone(),
+                scales: renumber(&row.scales, new_cell),
+                asym,
+            };
+            self.add_row(card, &row.name, merged)?;
         }
+        self.out.nofloat.extend(card.nofloat.iter().cloned());
+        Ok(())
+    }
 
-        // Merge table systematics: Shape (`shape*`)
-        for ss in &card.shape_systs {
-            let mut remapped_scales = Vec::new();
-            let mut remapped_asym = HashMap::new();
-            for &(c, sc) in &ss.scales {
-                if let Some(&nc) = cell_remap.get(&c) {
-                    remapped_scales.push((nc, sc));
-                    if let Some(&asym) = card.shape_opt_asym.get(&(ss.name.clone(), c)) {
-                        remapped_asym.insert(nc, asym);
-                    }
-                }
+    fn add_row(&mut self, card: &Datacard, name: &str, row: MergedSyst) -> Result<(), String> {
+        let row = match self.rows.remove(name) {
+            Some(earlier) => earlier
+                .merge(row)
+                .map_err(|e| format!("systematic '{name}' in '{}' has {e}", card.path))?,
+            None => {
+                self.row_names.push(name.to_string());
+                row
             }
-            match merged_systs.remove(&ss.name) {
-                None => {
-                    syst_order.push(ss.name.clone());
-                    merged_systs.insert(
-                        ss.name.clone(),
-                        MergedSyst::Shape {
-                            kind: ss.kind.clone(),
-                            scales: remapped_scales,
-                            asym: remapped_asym,
-                        },
-                    );
-                }
-                Some(MergedSyst::Shape {
-                    kind,
-                    mut scales,
-                    mut asym,
-                }) => {
-                    let base_old = kind.trim_end_matches('?');
-                    let base_new = ss.kind.trim_end_matches('?');
-                    if base_old != base_new {
-                        return Err(format!(
-                            "systematic '{}' in '{}' has pdf '{}', conflicting with '{kind}' in an earlier card",
-                            ss.name, card.path, ss.kind
-                        ));
-                    }
-                    let merged_kind = if kind.ends_with('?') || ss.kind.ends_with('?') {
-                        format!("{base_old}?")
-                    } else {
-                        kind
-                    };
-                    scales.extend(remapped_scales);
-                    scales.sort_by_key(|(c, _)| *c);
-                    asym.extend(remapped_asym);
-                    merged_systs.insert(
-                        ss.name.clone(),
-                        MergedSyst::Shape {
-                            kind: merged_kind,
-                            scales,
-                            asym,
-                        },
-                    );
-                }
-                Some(MergedSyst::LogNormal {
-                    flat: false,
-                    effects,
-                }) => {
-                    // Promote lnN + shape -> shape?
-                    let promoted = convert_lnn_to_shape(
-                        effects,
-                        ss.kind.clone(),
-                        remapped_scales,
-                        remapped_asym,
-                    );
-                    merged_systs.insert(ss.name.clone(), promoted);
-                }
-                Some(other) => {
-                    let other_kind = match other {
-                        MergedSyst::LogNormal { flat: true, .. } => "lnU".to_string(),
-                        MergedSyst::LogNormal { flat: false, .. } => "lnN".to_string(),
-                        MergedSyst::Gamma { .. } => "gmN".to_string(),
-                        MergedSyst::Shape { kind, .. } => kind,
-                    };
-                    return Err(format!(
-                        "systematic '{}' in '{}' has pdf '{}', conflicting with '{other_kind}' in an earlier card",
-                        ss.name, card.path, ss.kind
-                    ));
-                }
-            }
-        }
+        };
+        self.rows.insert(name.to_string(), row);
+        Ok(())
+    }
 
-        // Deduplicate & validate `param` definitions (fixes combineCards.py's a[1] != a[1] bug!)
+    /// Add the lines that define one parameter for the whole card. Two cards may share a name only if they agree.
+    fn add_parameters(&mut self, card: &Datacard) -> Result<(), String> {
+        let out = &mut self.out;
+        let path = &card.path;
         for p in &card.params {
-            if let Some(prev) = out_params.iter().find(|x| x.name == p.name) {
-                if !floats_close(prev.mean, p.mean)
-                    || !floats_close(prev.sigma_down, p.sigma_down)
-                    || !floats_close(prev.sigma_up, p.sigma_up)
-                    || !ranges_close(prev.range, p.range)
-                {
-                    return Err(format!(
-                        "conflicting param definition for '{}' in '{}': ({}, {}/{}, {:?}) vs ({}, {}/{}, {:?})",
-                        p.name,
-                        card.path,
-                        prev.mean,
-                        prev.sigma_down,
-                        prev.sigma_up,
-                        prev.range,
-                        p.mean,
-                        p.sigma_down,
-                        p.sigma_up,
-                        p.range
-                    ));
-                }
-            } else {
-                out_params.push(p.clone());
+            let Some(earlier) = out.params.iter().find(|x| x.name == p.name) else {
+                out.params.push(p.clone());
+                continue;
+            };
+            // combineCards.py compares a value with itself here and never sees a conflict.
+            let agree = floats_close(earlier.mean, p.mean)
+                && floats_close(earlier.sigma_down, p.sigma_down)
+                && floats_close(earlier.sigma_up, p.sigma_up)
+                && ranges_close(earlier.range, p.range);
+            if !agree {
+                let values = |p: &Param| {
+                    format!(
+                        "({}, {}/{}, {:?})",
+                        p.mean, p.sigma_down, p.sigma_up, p.range
+                    )
+                };
+                return Err(format!(
+                    "conflicting param definition for '{}' in '{path}': {} vs {}",
+                    p.name,
+                    values(earlier),
+                    values(p)
+                ));
             }
         }
-
-        // Deduplicate & validate `extArg` definitions
-        for (name, val, range) in &card.ext_args {
+        for (name, value, range) in &card.ext_args {
             let is_const = card.constants.contains(name) && !card.frozen_nuisances.contains(name);
-            if let Some(prev) = out_ext_args.iter().find(|(n, ..)| n == name) {
-                let prev_const = out_ext_const.get(name).copied().unwrap_or(false);
-                if !floats_close(prev.1, *val)
-                    || !ranges_close(prev.2, *range)
-                    || prev_const != is_const
-                {
-                    return Err(format!(
-                        "conflicting extArg definition for '{name}' in '{}': value/range/const mismatch",
-                        card.path
-                    ));
+            let Some(earlier) = out.ext_args.iter().find(|(n, ..)| n == name) else {
+                out.ext_args.push((name.clone(), *value, *range));
+                if is_const {
+                    self.const_ext_args.insert(name.clone());
+                    extend_new(&mut out.constants, [name.clone()]);
                 }
-            } else {
-                out_ext_args.push((name.clone(), *val, *range));
-                out_ext_const.insert(name.clone(), is_const);
-                if is_const && !out_constants.contains(name) {
-                    out_constants.push(name.clone());
-                }
+                continue;
+            };
+            if !floats_close(earlier.1, *value)
+                || !ranges_close(earlier.2, *range)
+                || self.const_ext_args.contains(name) != is_const
+            {
+                return Err(format!(
+                    "conflicting extArg definition for '{name}' in '{path}': value/range/const mismatch"
+                ));
             }
         }
-
-        // `flatParam` deduplication
-        for fp in &card.flat_params {
-            if !out_flat_params.contains(fp) {
-                out_flat_params.push(fp.clone());
-            }
-        }
-
-        // `discrete` uniqueness check across cards (matching combineCards.py:297-301)
+        extend_new(&mut out.flat_params, card.flat_params.iter().cloned());
         for d in &card.discretes {
-            if out_discretes.iter().any(|x| x.name == d.name) {
+            // The same rule as combineCards.py:297-301.
+            if out.discretes.iter().any(|x| x.name == d.name) {
                 return Err(format!(
                     "cannot correlate discrete nuisance '{}' across cards; rename it in one",
                     d.name
                 ));
             }
-            out_discretes.push(d.clone());
+            out.discretes.push(d.clone());
         }
-
-        // `constr` deduplication & conflict check
         for c in &card.constrs {
-            if let Some(prev) = out_constrs.iter().find(|x| x.name == c.name) {
-                if prev.formula != c.formula
-                    || prev.args != c.args
-                    || !floats_close(prev.delta, c.delta)
-                {
-                    return Err(format!(
-                        "conflicting constr definition for '{}' in '{}'",
-                        c.name, card.path
-                    ));
-                }
-            } else {
-                out_constrs.push(c.clone());
-            }
-        }
-
-        // Rewrite `rateParam` targets scoped to this card's retained bins & processes
-        for rp in &card.rate_params {
-            let rewritten = rewrite_rate_targets(&rp.targets, card, &bin_map, &cell_remap);
-            if rewritten.is_empty() {
+            let Some(earlier) = out.constrs.iter().find(|x| x.name == c.name) else {
+                out.constrs.push(c.clone());
                 continue;
-            }
-            if let Some(existing) = out_rate_params.iter_mut().find(|r| r.name == rp.name) {
-                for t in rewritten {
-                    if !existing.targets.contains(&t) {
-                        existing.targets.push(t);
-                    }
-                }
-            } else {
-                out_rate_params.push(RateParam {
-                    name: rp.name.clone(),
-                    targets: rewritten,
-                    initial: rp.initial,
-                    bounds: rp.bounds,
-                });
-            }
-        }
-
-        // Rewrite `rateParam` formulas scoped to this card's retained bins & processes
-        for f in &card.formulas {
-            let rewritten = rewrite_rate_targets(&f.targets, card, &bin_map, &cell_remap);
-            if rewritten.is_empty() {
-                continue;
-            }
-            if let Some(existing) = out_formulas.iter_mut().find(|x| x.name == f.name) {
-                if existing.text != f.text || existing.args != f.args {
-                    return Err(format!(
-                        "conflicting rateParam formula for '{}' in '{}': '{} ({})' vs '{} ({})'",
-                        f.name,
-                        card.path,
-                        existing.text,
-                        existing.args.join(","),
-                        f.text,
-                        f.args.join(",")
-                    ));
-                }
-                for t in rewritten {
-                    if !existing.targets.contains(&t) {
-                        existing.targets.push(t);
-                    }
-                }
-            } else {
-                out_formulas.push(RateFormula {
-                    name: f.name.clone(),
-                    targets: rewritten,
-                    text: f.text.clone(),
-                    expr: f.expr.clone(),
-                    args: f.args.clone(),
-                });
-            }
-        }
-
-        // Rewrite `autoMCStats` per retained channel (last matching rule in card wins, as Combine does)
-        for (old_bin, bout) in &retained_bins {
-            if let Some(a) = card
-                .auto_mc_stats
-                .iter()
-                .rev()
-                .find(|a| datacard::matches(&a.channel, old_bin))
+            };
+            if earlier.formula != c.formula
+                || earlier.args != c.args
+                || !floats_close(earlier.delta, c.delta)
             {
-                out_auto.push(AutoMcStats {
-                    channel: bout.clone(),
-                    threshold: a.threshold,
-                    include_signal: a.include_signal,
-                    hist_mode: a.hist_mode,
+                return Err(format!(
+                    "conflicting constr definition for '{}' in '{path}'",
+                    c.name
+                ));
+            }
+        }
+        for (name, members) in &card.groups {
+            match out.groups.iter_mut().find(|(n, _)| n == name) {
+                Some((_, earlier)) => extend_new(earlier, members.iter().cloned()),
+                None => out.groups.push((name.clone(), members.clone())),
+            }
+        }
+        let frozen = &card.frozen_nuisances;
+        extend_new(&mut out.frozen_nuisances, frozen.iter().cloned());
+        extend_new(&mut out.constants, frozen.iter().cloned());
+        Ok(())
+    }
+
+    fn add_rate_params(&mut self, input: &Input) -> Result<(), String> {
+        let out = &mut self.out;
+        for rp in &input.card.rate_params {
+            let targets = input.rewrite_targets(&rp.targets);
+            match out.rate_params.iter_mut().find(|r| r.name == rp.name) {
+                _ if targets.is_empty() => {}
+                Some(earlier) => extend_new(&mut earlier.targets, targets),
+                None => out.rate_params.push(RateParam {
+                    targets,
+                    ..rp.clone()
+                }),
+            }
+        }
+        for f in &input.card.formulas {
+            let targets = input.rewrite_targets(&f.targets);
+            match out.formulas.iter_mut().find(|x| x.name == f.name) {
+                _ if targets.is_empty() => {}
+                Some(earlier) if earlier.text != f.text || earlier.args != f.args => {
+                    let text = |f: &RateFormula| format!("'{} ({})'", f.text, f.args.join(","));
+                    return Err(format!(
+                        "conflicting rateParam formula for '{}' in '{}': {} vs {}",
+                        f.name,
+                        input.card.path,
+                        text(earlier),
+                        text(f)
+                    ));
+                }
+                Some(earlier) => extend_new(&mut earlier.targets, targets),
+                None => out.formulas.push(RateFormula {
+                    targets,
+                    ..f.clone()
+                }),
+            }
+        }
+        Ok(())
+    }
+
+    /// Give each channel the last `autoMCStats` line that matches it, the one Combine uses.
+    fn add_auto_mc_stats(&mut self, input: &Input) {
+        for (old_bin, new_bin) in &input.bins {
+            let mut lines = input.card.auto_mc_stats.iter().rev();
+            if let Some(line) = lines.find(|a| datacard::matches(&a.channel, old_bin)) {
+                self.out.auto_mc_stats.push(AutoMcStats {
+                    channel: new_bin.clone(),
+                    ..line.clone()
                 });
             }
         }
+    }
 
-        // Merge `group` definitions
-        for (gname, members) in &card.groups {
-            if let Some(existing) = out_groups.iter_mut().find(|(g, _)| g == gname) {
-                for m in members {
-                    if !existing.1.contains(m) {
-                        existing.1.push(m.clone());
-                    }
-                }
+    fn add_edits(&mut self, input: &Input) {
+        if input.card.edits_applied {
+            return;
+        }
+        for edit in &input.card.nuisance_edits {
+            let edit = input.rewrite_edit(edit);
+            if edit.is_global_rename() {
+                extend_new(&mut self.global_renames, [edit]);
             } else {
-                out_groups.push((gname.clone(), members.clone()));
-            }
-        }
-
-        // Preserve any already-frozen nuisances on in-memory input cards
-        for fn_name in &card.frozen_nuisances {
-            if !out_frozen.contains(fn_name) {
-                out_frozen.push(fn_name.clone());
-            }
-            if !out_constants.contains(fn_name) {
-                out_constants.push(fn_name.clone());
-            }
-        }
-
-        // Rewrite `nuisance edit` directives scoped to this card's retained channels/processes
-        if !card.edits_applied {
-            for edit in &card.nuisance_edits {
-                if let Some(rewritten) = rewrite_edit(
-                    edit,
-                    singlebin,
-                    &label_raw,
-                    &card.bins,
-                    &retained_bins,
-                    &retained_procs,
-                ) {
-                    if rewritten.is_global_rename() {
-                        if !global_renames.contains(&rewritten) {
-                            global_renames.push(rewritten);
-                        }
-                    } else if !local_edits.contains(&rewritten) {
-                        local_edits.push(rewritten);
-                    }
-                }
+                extend_new(&mut self.out.nuisance_edits, [edit]);
             }
         }
     }
 
-    if out_bins.is_empty() {
-        return Err("no channels remaining after --xc/--ic filtering".into());
-    }
+    fn finish(self, prune_unused: bool) -> Datacard {
+        let mut out = self.out;
+        out.nuisance_edits.extend(self.global_renames);
+        out.edits_applied = out.nuisance_edits.is_empty();
 
-    // Collect combined deferred `nuisance edit` directives (local edits first, global renames last)
-    let mut out_edits = local_edits;
-    out_edits.extend(global_renames);
-
-    // Names referenced by deferred `nuisance edit` directives (protected from PR #1238 pre-edit pruning)
-    let edit_referenced: HashSet<String> = out_edits
-        .iter()
-        .flat_map(|e| match e {
-            NuisanceEdit::Add { name, .. } => vec![name.clone()],
-            NuisanceEdit::Drop { name, .. } => vec![name.clone()],
-            NuisanceEdit::Rename {
-                old_name, new_name, ..
-            } => vec![old_name.clone(), new_name.clone()],
-            NuisanceEdit::ChangePdf { name, .. } => vec![name.clone()],
-            NuisanceEdit::Merge { name1, name2, .. } => vec![name1.clone(), name2.clone()],
-            NuisanceEdit::Split {
-                old_name,
-                new_name1,
-                new_name2,
-                ..
-            } => {
-                vec![old_name.clone(), new_name1.clone(), new_name2.clone()]
+        // Like combineCards.py:425 since PR #1238, drop a row only when all its entries are `-`: a row that acts on
+        // a cell of rate zero stays. So does a row that a later edit may fill or needs to find.
+        let edits = out.nuisance_edits.iter();
+        let edited: HashSet<&str> = edits.flat_map(NuisanceEdit::mentioned_names).collect();
+        let mut pruned: HashSet<String> = HashSet::new();
+        let mut rows = self.rows;
+        for name in self.row_names {
+            let row = rows.remove(&name).expect("every listed row is stored");
+            if prune_unused && row.is_empty() && !edited.contains(name.as_str()) {
+                pruned.insert(name);
+                continue;
             }
-            NuisanceEdit::Freeze { name, .. } => vec![name.clone()],
-            NuisanceEdit::Flip { name, .. } => vec![name.clone()],
-        })
-        .collect();
-
-    // PR #1238 unused-systematic pruning (also cleans up `groups`)
-    let mut pruned: HashSet<String> = HashSet::new();
-    let mut out_lognormals = Vec::new();
-    let mut out_gammas = Vec::new();
-    let mut out_shape_systs = Vec::new();
-    let mut out_shape_opt_asym: HashMap<(String, usize), (f64, f64)> = HashMap::new();
-    let mut out_systematics: Vec<String> = Vec::new();
-    let mut out_first_kinds: Vec<String> = Vec::new();
-
-    for name in syst_order {
-        let Some(syst) = merged_systs.remove(&name) else {
-            continue;
-        };
-        // Match Combine (`combineCards.py:425`): prune a systematic only when every entry over
-        // retained cells is `-` (do NOT drop nuisances / `lnN` on zero-rate processes, e.g. `gmN 0`,
-        // `REV-PHYS-03`).
-        let is_empty = match &syst {
-            MergedSyst::LogNormal { effects, .. } => effects.is_empty(),
-            MergedSyst::Gamma { alphas, .. } => alphas.is_empty(),
-            MergedSyst::Shape { scales, asym, .. } => scales.is_empty() && asym.is_empty(),
-        };
-        if opts.prune_unused_systematics && is_empty && !edit_referenced.contains(&name) {
-            pruned.insert(name.clone());
-            out_nofloat.remove(&name);
-            continue;
-        }
-        match syst {
-            MergedSyst::LogNormal { flat, effects } => {
-                let kind = if flat { "lnU" } else { "lnN" };
-                out_systematics.push(name.clone());
-                out_first_kinds.push(kind.into());
-                out_lognormals.push(LogNormal {
+            out.systematics.push(name.clone());
+            out.first_kinds.push(row.kind().to_string());
+            match row {
+                MergedSyst::LogNormal { flat, effects } => out.lognormals.push(LogNormal {
                     name,
                     effects,
                     flat,
-                });
-            }
-            MergedSyst::Gamma { n, alphas } => {
-                out_systematics.push(name.clone());
-                out_first_kinds.push("gmN".into());
-                out_gammas.push(Gamma { name, n, alphas });
-            }
-            MergedSyst::Shape { kind, scales, asym } => {
-                out_systematics.push(name.clone());
-                out_first_kinds.push(kind.clone());
-                for (c, pair) in asym {
-                    out_shape_opt_asym.insert((name.clone(), c), pair);
-                }
-                out_shape_systs.push(ShapeSyst { name, kind, scales });
-            }
-        }
-    }
-
-    for p in &out_params {
-        if !out_systematics.contains(&p.name) {
-            out_systematics.push(p.name.clone());
-            out_first_kinds.push("param".into());
-        }
-    }
-
-    if !pruned.is_empty() {
-        for (_, members) in &mut out_groups {
-            members.retain(|m| !pruned.contains(m));
-        }
-        out_groups.retain(|(_, members)| !members.is_empty());
-        out_frozen.retain(|n| !pruned.contains(n));
-        out_constants.retain(|n| !pruned.contains(n));
-    }
-
-    // Sort `shapes` deterministically by (channel, process)
-    out_shapes.sort_by(|a, b| {
-        a.channel
-            .cmp(&b.channel)
-            .then_with(|| a.process.cmp(&b.process))
-    });
-
-    // Compute aligned process IDs (exact combineCards.py convention: signals <= 0 ending at 0, backgrounds >= 1)
-    let out_process_ids = compute_process_ids(&out_cells, &out_signals);
-
-    let edits_applied = out_edits.is_empty();
-    let combined_path = match &opts.out_dir {
-        Some(dir) => dir.join("combined.txt").to_string_lossy().into_owned(),
-        None => "combined.txt".to_string(),
-    };
-
-    Ok(Datacard {
-        path: combined_path,
-        bins: out_bins,
-        observation: out_obs,
-        cells: out_cells,
-        rates: out_rates,
-        signals: out_signals,
-        shapes: out_shapes,
-        lognormals: out_lognormals,
-        rate_params: out_rate_params,
-        params: out_params,
-        auto_mc_stats: out_auto,
-        gammas: out_gammas,
-        shape_systs: out_shape_systs,
-        formulas: out_formulas,
-        ext_args: out_ext_args,
-        constants: out_constants,
-        groups: out_groups,
-        systematics: out_systematics,
-        first_kinds: out_first_kinds,
-        constrs: out_constrs,
-        discretes: out_discretes,
-        nuisance_edits: out_edits,
-        frozen_nuisances: out_frozen,
-        shape_rename_map: HashMap::new(),
-        param_rename_map: HashMap::new(),
-        flipped_shapes: HashSet::new(),
-        shape_opt_asym: out_shape_opt_asym,
-        process_ids: out_process_ids,
-        flat_params: out_flat_params,
-        nofloat: out_nofloat,
-        edits_applied,
-    })
-}
-
-fn rewrite_shape_line(
-    s: &ShapesLine,
-    old_bin: &str,
-    bout: &str,
-    card_path: &str,
-    out_dir: Option<&Path>,
-) -> ShapesLine {
-    let file_sub = s.file.replace("$CHANNEL", old_bin);
-    let rebased = rebase_shape_file(&file_sub, card_path, out_dir);
-    let histogram = if rebased == "FAKE" {
-        String::new()
-    } else {
-        s.histogram.replace("$CHANNEL", old_bin)
-    };
-    let systematic = if rebased == "FAKE" {
-        None
-    } else {
-        s.systematic
-            .as_ref()
-            .map(|t| t.replace("$CHANNEL", old_bin))
-    };
-    ShapesLine {
-        process: s.process.clone(),
-        channel: bout.to_string(),
-        file: rebased,
-        histogram,
-        systematic,
-    }
-}
-
-fn rewrite_rate_targets(
-    targets: &[(String, String)],
-    card: &Datacard,
-    bin_map: &HashMap<String, String>,
-    cell_remap: &HashMap<usize, usize>,
-) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (bp, pp) in targets {
-        let mut matched_cell = false;
-        for (old_idx, (cb, cp)) in card.cells.iter().enumerate() {
-            if !cell_remap.contains_key(&old_idx) {
-                continue;
-            }
-            if datacard::matches(bp, cb) && datacard::matches(pp, cp) {
-                matched_cell = true;
-                let bout = &bin_map[cb];
-                let pair = (bout.clone(), cp.clone());
-                if !out.contains(&pair) {
-                    out.push(pair);
+                }),
+                MergedSyst::Gamma { n, alphas } => out.gammas.push(Gamma { name, n, alphas }),
+                MergedSyst::Shape { kind, scales, asym } => {
+                    let asym = asym.into_iter();
+                    out.shape_opt_asym
+                        .extend(asym.map(|(cell, kappas)| ((name.clone(), cell), kappas)));
+                    out.shape_systs.push(ShapeSyst { name, kind, scales });
                 }
             }
         }
-        // Preserve exact (bin, proc) lines where bin is retained and process exists in the card
-        // even if that bin has no cell for that process (same as combineCards.py).
-        if !matched_cell && !bp.contains('*') && !pp.contains('*') {
-            if let Some(bout) = bin_map.get(bp) {
-                let pair = (bout.clone(), pp.clone());
-                if !out.contains(&pair) {
-                    out.push(pair);
-                }
+        for p in &out.params {
+            if !out.systematics.contains(&p.name) {
+                out.systematics.push(p.name.clone());
+                out.first_kinds.push("param".into());
             }
         }
+        if !pruned.is_empty() {
+            for (_, members) in &mut out.groups {
+                members.retain(|m| !pruned.contains(m));
+            }
+            out.groups.retain(|(_, members)| !members.is_empty());
+            out.nofloat.retain(|n| !pruned.contains(n));
+            out.frozen_nuisances.retain(|n| !pruned.contains(n));
+            out.constants.retain(|n| !pruned.contains(n));
+        }
+        out.shapes
+            .sort_by(|a, b| (&a.channel, &a.process).cmp(&(&b.channel, &b.process)));
+        out.process_ids = standard_process_ids(&out.cells, &out.signals);
+        out
     }
-    out
 }
 
-/// Compute Combine's standard aligned process IDs (`signals <= 0` ending at `0`, `backgrounds >= 1`).
-fn compute_process_ids(cells: &[(String, String)], signals: &HashSet<String>) -> Vec<i64> {
-    let mut sig_names: Vec<&str> = Vec::new();
-    let mut bkg_names: Vec<&str> = Vec::new();
-    for (_, p) in cells {
-        if signals.contains(p) {
-            if !sig_names.contains(&p.as_str()) {
-                sig_names.push(p.as_str());
-            }
-        } else if !bkg_names.contains(&p.as_str()) {
-            bkg_names.push(p.as_str());
-        }
+/// A line of columns: the label and each value padded to their widths.
+fn aligned(label: &str, label_width: usize, values: &[String], widths: &[usize]) -> String {
+    let mut line = format!("{label:<label_width$}");
+    for (value, &width) in values.iter().zip(widths) {
+        let _ = write!(line, "  {value:<width$}");
     }
-    let n_sig = sig_names.len() as i64;
-    cells
-        .iter()
-        .map(|(_, p)| {
-            if let Some(idx) = sig_names.iter().position(|&s| s == p) {
-                (idx as i64) - n_sig + 1
-            } else {
-                let idx = bkg_names.iter().position(|&b| b == p).unwrap();
-                (idx as i64) + 1
+    line
+}
+
+/// The rows of the systematics table as text, in the order of `card.systematics`: the name and kind, then one column
+/// per cell.
+fn table_rows(card: &Datacard) -> Vec<(String, Vec<String>)> {
+    let mut places: HashMap<&str, usize> = HashMap::new();
+    for (i, name) in card.systematics.iter().enumerate() {
+        places.entry(name).or_insert(i);
+    }
+    let row = |name: &str, kind: &str, entries: Vec<(usize, String)>| {
+        let nofloat = if card.nofloat.contains(name) {
+            "[nofloat]"
+        } else {
+            ""
+        };
+        let mut columns = vec!["-".to_string(); card.cells.len()];
+        for (cell, text) in entries {
+            if let Some(column) = columns.get_mut(cell) {
+                *column = text;
             }
-        })
+        }
+        let place = places.get(name).copied().unwrap_or(usize::MAX);
+        (place, format!("{name}{nofloat}  {kind}"), columns)
+    };
+    let mut rows = Vec::new();
+    for LogNormal {
+        name,
+        effects,
+        flat,
+    } in &card.lognormals
+    {
+        let entries = effects.iter();
+        let entries = entries.map(|e| (e.cell, fmt_kappas(e.kappa_down, e.kappa_up)));
+        rows.push(row(
+            name,
+            if *flat { "lnU" } else { "lnN" },
+            entries.collect(),
+        ));
+    }
+    for Gamma { name, n, alphas } in &card.gammas {
+        let entries = alphas.iter().map(|&(cell, alpha)| (cell, fmt_num(alpha)));
+        let kind = format!("gmN  {}", n.round() as i64);
+        rows.push(row(name, &kind, entries.collect()));
+    }
+    for ShapeSyst { name, kind, scales } in &card.shape_systs {
+        let entries = scales.iter().map(|&(cell, scale)| {
+            match card.shape_opt_asym.get(&(name.clone(), cell)) {
+                Some((down, up)) => (cell, format!("{}/{}", fmt_num(*down), fmt_num(*up))),
+                None => (cell, fmt_num(scale)),
+            }
+        });
+        rows.push(row(name, kind, entries.collect()));
+    }
+    rows.sort_by_key(|(place, ..)| *place);
+    rows.into_iter()
+        .map(|(_, title, columns)| (title, columns))
         .collect()
-}
-
-/// Format a floating-point number cleanly for Combine datacards with exact round-trip precision.
-fn fmt_num(x: f64) -> String {
-    if x == 0.0 {
-        return "0".into();
-    }
-    let ax = x.abs();
-    if !(1e-4..1e12).contains(&ax) {
-        format!("{x:e}")
-    } else {
-        format!("{x}")
-    }
 }
 
 /// Serialize a [`Datacard`] into a clean, column-aligned Combine ASCII datacard string that
 /// round-trips identically through [`crate::datacard::parse`] and Combine's `text2workspace.py`.
 pub fn format_datacard(card: &Datacard) -> String {
-    let mut out = String::new();
-    let n_bins = card.bins.len();
-    let n_procs = card.processes().len();
-
-    let pending_edits: Vec<String> = if !card.edits_applied {
+    // Edits that were applied leave only their frozen parameters to repeat.
+    let edits: Vec<String> = if card.edits_applied {
+        let frozen = card.frozen_nuisances.iter();
+        frozen
+            .map(|n| format!("nuisance edit freeze {n}"))
+            .collect()
+    } else {
         card.nuisance_edits
             .iter()
             .map(NuisanceEdit::to_line)
             .collect()
-    } else {
-        card.frozen_nuisances
-            .iter()
-            .map(|n| format!("nuisance edit freeze {n}"))
-            .collect()
     };
+    let range_text = |range: Option<(f64, f64)>| match range {
+        Some((lo, hi)) => format!(" [{},{}]", fmt_num(lo), fmt_num(hi)),
+        None => String::new(),
+    };
+    let separator = "-".repeat(100);
 
-    let n_kmax = card.lognormals.len()
-        + card.gammas.len()
-        + card.shape_systs.len()
-        + card.params.len()
-        + card.constrs.len();
-
-    let _ = writeln!(out, "imax {n_bins}  number of channels");
-    if n_procs > 0 {
-        let _ = writeln!(out, "jmax {}  number of backgrounds", n_procs - 1);
+    let jmax = match card.processes().len() {
+        0 => "*".to_string(),
+        n => (n - 1).to_string(),
+    };
+    let kmax = if edits.is_empty() {
+        kmax(card).to_string()
     } else {
-        let _ = writeln!(out, "jmax *  number of backgrounds");
-    }
-    if pending_edits.is_empty() {
-        let _ = writeln!(out, "kmax {n_kmax}  number of nuisance parameters");
-    } else {
-        let _ = writeln!(out, "kmax *  number of nuisance parameters");
-    }
-    let sep = "-".repeat(100);
-    let _ = writeln!(out, "{sep}");
+        "*".to_string()
+    };
+    let mut lines = vec![
+        format!("imax {}  number of channels", card.bins.len()),
+        format!("jmax {jmax}  number of backgrounds"),
+        format!("kmax {kmax}  number of nuisance parameters"),
+        separator.clone(),
+    ];
 
-    // Shapes block
     if !card.shapes.is_empty() {
-        let pw = card
-            .shapes
-            .iter()
-            .map(|s| s.process.len())
-            .max()
-            .unwrap_or(1);
-        let cw = card
-            .shapes
-            .iter()
-            .map(|s| s.channel.len())
-            .max()
-            .unwrap_or(1);
+        let width = |len: fn(&ShapesLine) -> usize| card.shapes.iter().map(len).max().unwrap_or(1);
+        let (process_width, channel_width) =
+            (width(|s| s.process.len()), width(|s| s.channel.len()));
         for s in &card.shapes {
-            if s.file == "FAKE" {
-                let _ = writeln!(out, "shapes {:<pw$} {:<cw$} FAKE", s.process, s.channel);
-            } else if let Some(syst) = &s.systematic {
-                let _ = writeln!(
-                    out,
-                    "shapes {:<pw$} {:<cw$} {} {} {}",
-                    s.process, s.channel, s.file, s.histogram, syst
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "shapes {:<pw$} {:<cw$} {} {}",
-                    s.process, s.channel, s.file, s.histogram
-                );
+            let mut line = format!(
+                "shapes {:<process_width$} {:<channel_width$} {}",
+                s.process, s.channel, s.file
+            );
+            if s.file != "FAKE" {
+                for histogram in [Some(&s.histogram), s.systematic.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    line.push(' ');
+                    line.push_str(histogram);
+                }
             }
+            lines.push(line);
         }
-        let _ = writeln!(out, "{sep}");
+        lines.push(separator.clone());
     }
 
-    // Observation block
-    let obs_strs: Vec<String> = card.observation.iter().map(|&v| fmt_num(v)).collect();
-    let obs_widths: Vec<usize> = card
+    let observations: Vec<String> = card.observation.iter().map(|&v| fmt_num(v)).collect();
+    let widths: Vec<usize> = card
         .bins
         .iter()
-        .zip(&obs_strs)
-        .map(|(b, o)| b.len().max(o.len()).max(5))
+        .zip(&observations)
+        .map(|(bin, observation)| bin.len().max(observation.len()).max(5))
         .collect();
-    let _ = write!(out, "{:<12}", "bin");
-    for (b, &w) in card.bins.iter().zip(&obs_widths) {
-        let _ = write!(out, "  {b:<w$}");
-    }
-    let _ = writeln!(out);
-    let _ = write!(out, "{:<12}", "observation");
-    for (o, &w) in obs_strs.iter().zip(&obs_widths) {
-        let _ = write!(out, "  {o:<w$}");
-    }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "{sep}");
+    lines.push(aligned("bin", 12, &card.bins, &widths));
+    lines.push(aligned("observation", 12, &observations, &widths));
+    lines.push(separator.clone());
 
-    // Process / rate / systematic table
-    let pids: Vec<i64> = if card.process_ids.len() == card.cells.len() {
-        card.process_ids.clone()
-    } else {
-        compute_process_ids(&card.cells, &card.signals)
-    };
-    let pid_strs: Vec<String> = pids.iter().map(|id| id.to_string()).collect();
-    let rate_strs: Vec<String> = card.rates.iter().map(|&r| fmt_num(r)).collect();
-
-    // Build systematic rows in deterministic `card.systematics` order (then any extras) in O(S) (`CARD-18`)
-    let mut syst_rows: Vec<(String, Vec<String>)> =
-        Vec::with_capacity(card.lognormals.len() + card.gammas.len() + card.shape_systs.len());
-    let mut emitted_lnn = vec![false; card.lognormals.len()];
-    let mut emitted_gamma = vec![false; card.gammas.len()];
-    let mut emitted_shape = vec![false; card.shape_systs.len()];
-
-    let mut lnn_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.lognormals.len());
-    for (i, ln) in card.lognormals.iter().enumerate() {
-        lnn_by_name.entry(ln.name.as_str()).or_default().push(i);
-    }
-    let mut gamma_by_name: HashMap<&str, Vec<usize>> = HashMap::with_capacity(card.gammas.len());
-    for (i, g) in card.gammas.iter().enumerate() {
-        gamma_by_name.entry(g.name.as_str()).or_default().push(i);
-    }
-    let mut shape_by_name: HashMap<&str, Vec<usize>> =
-        HashMap::with_capacity(card.shape_systs.len());
-    for (i, ss) in card.shape_systs.iter().enumerate() {
-        shape_by_name.entry(ss.name.as_str()).or_default().push(i);
-    }
-
-    let push_lnn = |ln: &LogNormal, rows: &mut Vec<(String, Vec<String>)>| {
-        let name = if card.nofloat.contains(&ln.name) {
-            format!("{}[nofloat]", ln.name)
-        } else {
-            ln.name.clone()
-        };
-        let kind = if ln.flat { "lnU" } else { "lnN" };
-        let header = format!("{name}  {kind}");
-        let mut cols = vec!["-".to_string(); card.cells.len()];
-        for e in &ln.effects {
-            if e.cell < cols.len() {
-                cols[e.cell] = if is_symmetric_effect(e) {
-                    fmt_num(e.kappa_up)
-                } else {
-                    format!("{}/{}", fmt_num(e.kappa_down), fmt_num(e.kappa_up))
-                };
-            }
-        }
-        rows.push((header, cols));
-    };
-
-    let push_gamma = |g: &Gamma, rows: &mut Vec<(String, Vec<String>)>| {
-        let name = if card.nofloat.contains(&g.name) {
-            format!("{}[nofloat]", g.name)
-        } else {
-            g.name.clone()
-        };
-        let header = format!("{name}  gmN  {}", g.n.round() as i64);
-        let mut cols = vec!["-".to_string(); card.cells.len()];
-        for &(cell, alpha) in &g.alphas {
-            if cell < cols.len() {
-                cols[cell] = fmt_num(alpha);
-            }
-        }
-        rows.push((header, cols));
-    };
-
-    let push_shape = |ss: &ShapeSyst, rows: &mut Vec<(String, Vec<String>)>| {
-        let name = if card.nofloat.contains(&ss.name) {
-            format!("{}[nofloat]", ss.name)
-        } else {
-            ss.name.clone()
-        };
-        let header = format!("{name}  {}", ss.kind);
-        let mut cols = vec!["-".to_string(); card.cells.len()];
-        for &(cell, sc) in &ss.scales {
-            if cell < cols.len() {
-                if let Some(&(kd, ku)) = card.shape_opt_asym.get(&(ss.name.clone(), cell)) {
-                    cols[cell] = format!("{}/{}", fmt_num(kd), fmt_num(ku));
-                } else {
-                    cols[cell] = fmt_num(sc);
-                }
-            }
-        }
-        rows.push((header, cols));
-    };
-
-    for sname in &card.systematics {
-        if let Some(indices) = lnn_by_name.get(sname.as_str()) {
-            for &i in indices {
-                if !emitted_lnn[i] {
-                    emitted_lnn[i] = true;
-                    push_lnn(&card.lognormals[i], &mut syst_rows);
-                }
-            }
-        }
-        if let Some(indices) = gamma_by_name.get(sname.as_str()) {
-            for &i in indices {
-                if !emitted_gamma[i] {
-                    emitted_gamma[i] = true;
-                    push_gamma(&card.gammas[i], &mut syst_rows);
-                }
-            }
-        }
-        if let Some(indices) = shape_by_name.get(sname.as_str()) {
-            for &i in indices {
-                if !emitted_shape[i] {
-                    emitted_shape[i] = true;
-                    push_shape(&card.shape_systs[i], &mut syst_rows);
-                }
-            }
+    let (cell_bins, cell_processes): (Vec<String>, Vec<String>) =
+        card.cells.iter().cloned().unzip();
+    let ids: Vec<String> = process_ids(card).iter().map(i64::to_string).collect();
+    let rates: Vec<String> = card.rates.iter().map(|&r| fmt_num(r)).collect();
+    let head = [
+        ("bin", cell_bins),
+        ("process", cell_processes),
+        ("process", ids),
+        ("rate", rates),
+    ];
+    let rows = table_rows(card);
+    let title_width = rows.iter().map(|(title, _)| title.len()).max();
+    let title_width = title_width.unwrap_or(0).max(10);
+    let mut widths = vec![4; card.cells.len()];
+    let columns = head.iter().map(|(_, columns)| columns);
+    for columns in columns.chain(rows.iter().map(|(_, columns)| columns)) {
+        for (width, text) in widths.iter_mut().zip(columns) {
+            *width = text.len().max(*width);
         }
     }
-    for (i, ln) in card.lognormals.iter().enumerate() {
-        if !emitted_lnn[i] {
-            emitted_lnn[i] = true;
-            push_lnn(ln, &mut syst_rows);
-        }
+    for (title, columns) in &head {
+        lines.push(aligned(title, title_width, columns, &widths));
     }
-    for (i, g) in card.gammas.iter().enumerate() {
-        if !emitted_gamma[i] {
-            emitted_gamma[i] = true;
-            push_gamma(g, &mut syst_rows);
-        }
-    }
-    for (i, ss) in card.shape_systs.iter().enumerate() {
-        if !emitted_shape[i] {
-            emitted_shape[i] = true;
-            push_shape(ss, &mut syst_rows);
-        }
+    lines.push(separator);
+    for (title, columns) in &rows {
+        lines.push(aligned(title, title_width, columns, &widths));
     }
 
-    // Column widths across process block + all systematic rows
-    let hmax = syst_rows
-        .iter()
-        .map(|(h, _)| h.len())
-        .max()
-        .unwrap_or(10)
-        .max(10);
-    let mut col_widths: Vec<usize> = (0..card.cells.len())
-        .map(|i| {
-            card.cells[i]
-                .0
-                .len()
-                .max(card.cells[i].1.len())
-                .max(pid_strs[i].len())
-                .max(rate_strs[i].len())
-                .max(4)
-        })
-        .collect();
-    for (_, cols) in &syst_rows {
-        for (i, c) in cols.iter().enumerate() {
-            col_widths[i] = col_widths[i].max(c.len());
-        }
-    }
-
-    let write_row = |out: &mut String, label: &str, vals: &[String]| {
-        let _ = write!(out, "{label:<hmax$}");
-        for (v, &w) in vals.iter().zip(&col_widths) {
-            let _ = write!(out, "  {v:<w$}");
-        }
-        let _ = writeln!(out);
-    };
-
-    let cell_bins: Vec<String> = card.cells.iter().map(|(b, _)| b.clone()).collect();
-    let cell_procs: Vec<String> = card.cells.iter().map(|(_, p)| p.clone()).collect();
-    write_row(&mut out, "bin", &cell_bins);
-    write_row(&mut out, "process", &cell_procs);
-    write_row(&mut out, "process", &pid_strs);
-    write_row(&mut out, "rate", &rate_strs);
-    let _ = writeln!(out, "{sep}");
-
-    for (hdr, cols) in &syst_rows {
-        write_row(&mut out, hdr, cols);
-    }
-
-    // `param` lines
     for p in &card.params {
         let sigma = if floats_close(p.sigma_down, p.sigma_up) {
             fmt_num(p.sigma_up)
         } else {
             format!("-{}/+{}", fmt_num(p.sigma_down), fmt_num(p.sigma_up))
         };
-        if let Some((lo, hi)) = p.range {
-            let _ = writeln!(
-                out,
-                "{} param {} {} [{},{}]",
-                p.name,
-                fmt_num(p.mean),
-                sigma,
-                fmt_num(lo),
-                fmt_num(hi)
-            );
-        } else {
-            let _ = writeln!(out, "{} param {} {}", p.name, fmt_num(p.mean), sigma);
-        }
+        let (mean, range) = (fmt_num(p.mean), range_text(p.range));
+        lines.push(format!("{} param {mean} {sigma}{range}", p.name));
     }
-
-    // `flatParam` lines
-    for fp in &card.flat_params {
-        let _ = writeln!(out, "{fp} flatParam");
+    for name in &card.flat_params {
+        lines.push(format!("{name} flatParam"));
     }
-
-    // Numeric `rateParam` lines (emitted BEFORE `extArg` and formula `rateParam`, per Combine PR #1047)
+    // Combine (PR #1047) needs the numeric `rateParam` lines first, then `extArg`, then the formulas that use both.
     for rp in &card.rate_params {
-        for (bp, pp) in &rp.targets {
-            if let Some((lo, hi)) = rp.bounds {
-                let _ = writeln!(
-                    out,
-                    "{} rateParam {} {} {} [{},{}]",
-                    rp.name,
-                    bp,
-                    pp,
-                    fmt_num(rp.initial),
-                    fmt_num(lo),
-                    fmt_num(hi)
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{} rateParam {} {} {}",
-                    rp.name,
-                    bp,
-                    pp,
-                    fmt_num(rp.initial)
-                );
-            }
+        let (initial, range) = (fmt_num(rp.initial), range_text(rp.bounds));
+        for (bin, process) in &rp.targets {
+            lines.push(format!(
+                "{} rateParam {bin} {process} {initial}{range}",
+                rp.name
+            ));
         }
     }
-
-    // `discrete` lines
     for d in &card.discretes {
-        let _ = writeln!(out, "{} discrete", d.name);
+        lines.push(format!("{} discrete", d.name));
     }
-
-    // `extArg` lines
-    for (name, val, range) in &card.ext_args {
-        if let Some((lo, hi)) = range {
-            let _ = writeln!(
-                out,
-                "{name} extArg {} [{},{}]",
-                fmt_num(*val),
-                fmt_num(*lo),
-                fmt_num(*hi)
-            );
-        } else if card.constants.contains(name) && !card.frozen_nuisances.contains(name) {
-            let _ = writeln!(out, "{name} extArg {} [const]", fmt_num(*val));
-        } else {
-            let _ = writeln!(out, "{name} extArg {}", fmt_num(*val));
-        }
+    for (name, value, range) in &card.ext_args {
+        let is_const = card.constants.contains(name) && !card.frozen_nuisances.contains(name);
+        let end = match range {
+            None if is_const => " [const]".to_string(),
+            range => range_text(*range),
+        };
+        lines.push(format!("{name} extArg {}{end}", fmt_num(*value)));
     }
-
-    // Formula `rateParam` lines (emitted AFTER numeric `rateParam` and `extArg`)
     for f in &card.formulas {
         let args = f.args.join(",");
-        for (bp, pp) in &f.targets {
-            let _ = writeln!(
-                out,
-                "{} rateParam {} {} {} {}",
-                f.name, bp, pp, f.text, args
-            );
+        for (bin, process) in &f.targets {
+            lines.push(format!(
+                "{} rateParam {bin} {process} {} {args}",
+                f.name, f.text
+            ));
         }
     }
-
-    // `constr` lines
     for c in &card.constrs {
-        if c.args.is_empty() {
-            let _ = writeln!(out, "{} constr {} {}", c.name, c.formula, fmt_num(c.delta));
-        } else {
-            let _ = writeln!(
-                out,
-                "{} constr {} {} {}",
-                c.name,
-                c.formula,
-                c.args.join(","),
-                fmt_num(c.delta)
-            );
+        let mut words = vec![c.name.clone(), "constr".into(), c.formula.clone()];
+        if !c.args.is_empty() {
+            words.push(c.args.join(","));
         }
+        words.push(fmt_num(c.delta));
+        lines.push(words.join(" "));
     }
-
-    // `group` lines
-    for (gname, members) in &card.groups {
+    for (name, members) in &card.groups {
         if !members.is_empty() {
-            let _ = writeln!(out, "{gname} group = {}", members.join(" "));
+            lines.push(format!("{name} group = {}", members.join(" ")));
         }
     }
-
-    // `autoMCStats` lines
     for a in &card.auto_mc_stats {
-        let _ = writeln!(
-            out,
+        lines.push(format!(
             "{} autoMCStats {} {} {}",
             a.channel,
             fmt_num(a.threshold),
-            if a.include_signal { 1 } else { 0 },
+            u8::from(a.include_signal),
             a.hist_mode
-        );
+        ));
     }
-
-    // Pending `nuisance edit` lines (or `nuisance edit freeze` for applied frozen nuisances)
-    for line in &pending_edits {
-        let _ = writeln!(out, "{line}");
-    }
-
-    out
+    lines.extend(edits);
+    lines.join("\n") + "\n"
 }
