@@ -250,31 +250,40 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             EngineError::Io {
-                path: Some(p),
+                path: Some(context),
                 message,
-            } => {
-                if message.starts_with(p) {
-                    f.write_str(message)
-                } else {
-                    write!(f, "{p}: {message}")
-                }
+            }
+            | EngineError::ShapeError {
+                path: Some(context),
+                message,
+            }
+            | EngineError::WorkspaceError { context, message }
+            | EngineError::InvalidArgument { context, message }
+            | EngineError::NonFinite { context, message }
+            | EngineError::NonConvergence { context, message }
+            | EngineError::SingularHessian { context, message }
+            | EngineError::OutOfDomain { context, message } => {
+                fmt_with_context(f, context, message)
             }
             EngineError::Io {
                 path: None,
                 message,
-            } => f.write_str(message),
+            }
+            | EngineError::ShapeError {
+                path: None,
+                message,
+            }
+            | EngineError::Parse {
+                path: None,
+                line: None,
+                message,
+            }
+            | EngineError::Internal { message } => f.write_str(message),
             EngineError::Parse {
                 path: Some(p),
                 line: Some(l),
                 message,
-            } => {
-                let prefix = format!("{p}:{l}");
-                if message.starts_with(&prefix) {
-                    f.write_str(message)
-                } else {
-                    write!(f, "{p}:{l}: {message}")
-                }
-            }
+            } => fmt_with_context(f, &format!("{p}:{l}"), message),
             EngineError::Parse {
                 path: Some(p),
                 line: None,
@@ -291,28 +300,6 @@ impl fmt::Display for EngineError {
                 line: Some(l),
                 message,
             } => write!(f, "line {l}: {message}"),
-            EngineError::Parse {
-                path: None,
-                line: None,
-                message,
-            } => f.write_str(message),
-            EngineError::ShapeError {
-                path: Some(p),
-                message,
-            } => {
-                if message.starts_with(p) {
-                    f.write_str(message)
-                } else {
-                    write!(f, "{p}: {message}")
-                }
-            }
-            EngineError::ShapeError {
-                path: None,
-                message,
-            } => f.write_str(message),
-            EngineError::WorkspaceError { context, message } => {
-                fmt_with_context(f, context, message)
-            }
             EngineError::Unsupported { feature, message } => {
                 if message.is_empty() {
                     write!(f, "unsupported {feature}")
@@ -326,13 +313,6 @@ impl fmt::Display for EngineError {
                     write!(f, "unsupported {feature}: {message}")
                 }
             }
-            EngineError::InvalidArgument { context, message }
-            | EngineError::NonFinite { context, message }
-            | EngineError::NonConvergence { context, message }
-            | EngineError::SingularHessian { context, message }
-            | EngineError::OutOfDomain { context, message } => {
-                fmt_with_context(f, context, message)
-            }
             EngineError::SubintervalLimit { rtol, message } => {
                 if message.is_empty() {
                     write!(
@@ -343,7 +323,6 @@ impl fmt::Display for EngineError {
                     f.write_str(message)
                 }
             }
-            EngineError::Internal { message } => f.write_str(message),
         }
     }
 }
@@ -490,139 +469,114 @@ impl CombineError {
         if let Some(prefixed) = classify_tagged_prefix(&msg) {
             return prefixed;
         }
-        let diag = sanitize_for_classification(&msg);
+        let diag = sanitize_diagnostic_text(&msg);
+        let says = |phrases: &[&str]| has_diagnostic_phrase(&diag, phrases);
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "no such file",
-                "failed to open",
-                "cannot open",
-                "cannot read",
-                "cannot write",
-                "cannot create",
-                "permission denied",
-                "os error 2",
-                "is a directory",
-            ],
-        ) {
+        if says(&[
+            "no such file",
+            "failed to open",
+            "cannot open",
+            "cannot read",
+            "cannot write",
+            "cannot create",
+            "permission denied",
+            "os error 2",
+            "is a directory",
+        ]) {
             return CombineError::Io {
                 path: None,
                 message: msg,
             };
         }
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "not supported",
-                "unsupported",
-                "has no roomultipdf",
-                "built without the plots feature",
-            ],
-        ) {
+        if says(&[
+            "not supported",
+            "unsupported",
+            "has no roomultipdf",
+            "built without the plots feature",
+        ]) {
             return CombineError::Unsupported(msg);
         }
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "unknown parameter",
-                "unknown poi",
-                "unknown nuisance",
-                "unknown channel",
-                "unknown group",
-                "not found in model",
-                "no such parameter",
-            ],
-        ) {
-            let kind = if contains_word_phrase(&diag, "unknown poi") {
-                "poi"
-            } else if contains_word_phrase(&diag, "unknown nuisance") {
-                "nuisance"
-            } else if contains_word_phrase(&diag, "unknown channel") {
-                "channel"
-            } else if contains_word_phrase(&diag, "unknown group") {
-                "group"
-            } else {
-                "parameter"
-            };
-            let extracted = extract_quoted_name(&msg).unwrap_or_else(|| msg.clone());
+        if says(&[
+            "unknown parameter",
+            "unknown poi",
+            "unknown nuisance",
+            "unknown channel",
+            "unknown group",
+            "not found in model",
+            "no such parameter",
+        ]) {
+            let kind = ["poi", "nuisance", "channel", "group"]
+                .into_iter()
+                .find(|kind| says(&[&format!("unknown {kind}")]))
+                .unwrap_or("parameter");
             return CombineError::UnknownName {
                 kind,
-                name: extracted,
+                name: extract_quoted_name(&msg).unwrap_or(msg),
             };
         }
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "malformed root",
-                "invalid root",
-                "corrupt root",
-                "corrupted root",
-                "unreadable root",
-                "root file",
-                "rooworkspace",
-                "tstreamerinfo",
-                "no histogram",
-                "invalid histogram",
-                "corrupt histogram",
-                "malformed histogram",
-                "3d histogram",
-                "data_obs histogram",
-            ],
-        ) {
+        if says(&[
+            "malformed root",
+            "invalid root",
+            "corrupt root",
+            "corrupted root",
+            "unreadable root",
+            "root file",
+            "rooworkspace",
+            "tstreamerinfo",
+            "no histogram",
+            "invalid histogram",
+            "corrupt histogram",
+            "malformed histogram",
+            "3d histogram",
+            "data_obs histogram",
+        ]) {
             return CombineError::RootData(msg);
         }
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "invalid json",
-                "expected json",
-                "invalid toml",
-                "toml parse",
-                "failed to parse toml",
-                "declarative toml",
-                "missing or invalid",
-                "invalid poi bounds",
-                "must be in (0, 1)",
-                "must be finite",
-                "must be >=",
-                "must be > 0",
-                "invalid schema",
-                "schema error",
-                "schema validation",
-                "unknown top-level declarative workspace key",
-            ],
-        ) {
+        if says(&[
+            "invalid json",
+            "expected json",
+            "invalid toml",
+            "toml parse",
+            "failed to parse toml",
+            "declarative toml",
+            "missing or invalid",
+            "invalid poi bounds",
+            "must be in (0, 1)",
+            "must be finite",
+            "must be >=",
+            "must be > 0",
+            "invalid schema",
+            "schema error",
+            "schema validation",
+            "unknown top-level declarative workspace key",
+        ]) {
             return CombineError::Schema(msg);
         }
 
-        if has_any_phrase(
-            &diag,
-            &[
-                "nan",
-                "non-finite",
-                "singular matrix",
-                "singular hessian",
-                "singular covariance",
-                "is singular",
-                "near-singular",
-                "not converged",
-                "did not converge",
-                "failed to bracket",
-                "bracketing failed",
-                "cannot bracket",
-                "could not bracket",
-                "numerical underflow",
-                "hessian inversion",
-                "hessian failed",
-                "indefinite hessian",
-                "non-positive-definite",
-            ],
-        ) {
+        if says(&[
+            "nan",
+            "non-finite",
+            "singular matrix",
+            "singular hessian",
+            "singular covariance",
+            "is singular",
+            "near-singular",
+            "not converged",
+            "did not converge",
+            "failed to bracket",
+            "bracketing failed",
+            "cannot bracket",
+            "could not bracket",
+            "numerical underflow",
+            "hessian inversion",
+            "hessian failed",
+            "indefinite hessian",
+            "non-positive-definite",
+        ]) {
             return CombineError::Numerical(msg);
         }
 
@@ -633,56 +587,28 @@ impl CombineError {
 /// Deterministic prefix decoder for `[<kind>] <message>` strings produced by
 /// [`EngineError::tagged_string`], immune to any embedded user paths or parameter names.
 fn classify_tagged_prefix(msg: &str) -> Option<CombineError> {
-    if let Some(rest) = msg.strip_prefix("[io] ") {
-        return Some(CombineError::Io {
+    let (kind, message) = msg.strip_prefix('[')?.split_once("] ")?;
+    let message = message.to_string();
+    Some(match kind {
+        "io" => CombineError::Io {
             path: None,
-            message: rest.to_string(),
-        });
-    }
-    if let Some(rest) = msg.strip_prefix("[parse] ") {
-        return Some(CombineError::Datacard(DatacardError(rest.to_string())));
-    }
-    if let Some(rest) = msg
-        .strip_prefix("[shape] ")
-        .or_else(|| msg.strip_prefix("[workspace] "))
-    {
-        return Some(CombineError::RootData(rest.to_string()));
-    }
-    if let Some(rest) = msg.strip_prefix("[unsupported] ") {
-        return Some(CombineError::Unsupported(rest.to_string()));
-    }
-    if let Some(rest) = msg.strip_prefix("[invalid_argument] ") {
-        return Some(CombineError::Schema(rest.to_string()));
-    }
-    if let Some(rest) = msg
-        .strip_prefix("[non_finite] ")
-        .or_else(|| msg.strip_prefix("[non_convergence] "))
-        .or_else(|| msg.strip_prefix("[singular_hessian] "))
-        .or_else(|| msg.strip_prefix("[out_of_domain] "))
-        .or_else(|| msg.strip_prefix("[subinterval_limit] "))
-    {
-        return Some(CombineError::Numerical(rest.to_string()));
-    }
-    if let Some(rest) = msg.strip_prefix("[internal] ") {
-        return Some(CombineError::Other(rest.to_string()));
-    }
-    None
+            message,
+        },
+        "parse" => CombineError::Datacard(DatacardError(message)),
+        "shape" | "workspace" => CombineError::RootData(message),
+        "unsupported" => CombineError::Unsupported(message),
+        "invalid_argument" => CombineError::Schema(message),
+        "non_finite" | "non_convergence" | "singular_hessian" | "out_of_domain"
+        | "subinterval_limit" => CombineError::Numerical(message),
+        "internal" => CombineError::Other(message),
+        _ => return None,
+    })
 }
 
 /// Mask out quoted user identifiers (`'...'`, `"..."`, `` `...` ``) and path-like tokens
 /// (containing `/`, `\`, or common file extensions) so user names and paths cannot trigger false
 /// classifications.
 pub(crate) fn sanitize_diagnostic_text(msg: &str) -> String {
-    sanitize_for_classification(msg)
-}
-
-/// Check whether `sanitized` (produced by [`sanitize_diagnostic_text`]) contains any word-bounded
-/// diagnostic phrase from `phrases`.
-pub(crate) fn has_diagnostic_phrase(sanitized: &str, phrases: &[&str]) -> bool {
-    has_any_phrase(sanitized, phrases)
-}
-
-fn sanitize_for_classification(msg: &str) -> String {
     // Pass 1: replace properly closed quoted spans `'...'`, `"..."`, and `` `...` `` with spaces,
     // without treating English contractions/possessives (`can't`, `model's`) as opening quotes.
     let chars: Vec<char> = msg.chars().collect();
@@ -691,10 +617,7 @@ fn sanitize_for_classification(msg: &str) -> String {
     while i < chars.len() {
         let ch = chars[i];
         let is_open_quote = match ch {
-            '\'' => {
-                let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
-                !prev_alnum
-            }
+            '\'' => i == 0 || !chars[i - 1].is_ascii_alphanumeric(),
             '"' | '`' => true,
             _ => false,
         };
@@ -745,8 +668,10 @@ fn is_path_like_token(token: &str) -> bool {
         .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
 }
 
-fn has_any_phrase(haystack: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|&p| contains_word_phrase(haystack, p))
+/// Check whether `sanitized` (produced by [`sanitize_diagnostic_text`]) contains any word-bounded
+/// diagnostic phrase from `phrases`.
+pub(crate) fn has_diagnostic_phrase(sanitized: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|&p| contains_word_phrase(sanitized, p))
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -777,12 +702,7 @@ fn extract_quoted_name(msg: &str) -> Option<String> {
     let start = msg.find('\'')?;
     let rest = &msg[start + 1..];
     let end = rest.find('\'')?;
-    let candidate = &rest[..end];
-    if candidate.is_empty() {
-        None
-    } else {
-        Some(candidate.to_string())
-    }
+    (end > 0).then(|| rest[..end].to_string())
 }
 
 impl fmt::Display for CombineError {
@@ -819,13 +739,12 @@ impl std::error::Error for CombineError {
 
 impl Serialize for CombineError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut extra_fields = 0usize;
-        match self {
-            CombineError::Io { path: Some(_), .. } => extra_fields = 1,
-            CombineError::UnknownName { .. } => extra_fields = 2,
-            _ => {}
-        }
-        let mut map = serializer.serialize_map(Some(2 + extra_fields))?;
+        let fields = match self {
+            CombineError::Io { path: Some(_), .. } => 3,
+            CombineError::UnknownName { .. } => 4,
+            _ => 2,
+        };
+        let mut map = serializer.serialize_map(Some(fields))?;
         map.serialize_entry("kind", self.kind())?;
         map.serialize_entry("message", &self.to_string())?;
         match self {

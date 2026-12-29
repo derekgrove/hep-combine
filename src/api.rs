@@ -101,20 +101,6 @@ pub struct BinnedModel {
     mass: String,
 }
 
-fn hash_shape_paths(paths: &[std::path::PathBuf]) -> Result<Vec<InputDigest>, CombineError> {
-    let mut digests = Vec::with_capacity(paths.len());
-    for p in paths {
-        let digest = sha256_file(p)?;
-        digests.push(InputDigest {
-            path: p.display().to_string(),
-            sha256: digest,
-        });
-    }
-    digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
-    digests.dedup_by(|a, b| a.path == b.path);
-    Ok(digests)
-}
-
 impl BinnedModel {
     /// Load a CMS Combine binned datacard from `path`, expanding ROOT shapes with `$MASS = mass`
     /// when needed, hashing all opened ROOT shape files (`CLI-15`), and retaining unexpanded card
@@ -128,7 +114,7 @@ impl BinnedModel {
         let card = datacard::parse_typed(&path_str, &text)?;
 
         let (expanded, opened_files) = shapes::expand_with_files_typed(&card, mass, &crate::quiet)?;
-        let shape_files = hash_shape_paths(&opened_files)?;
+        let shape_files = InputDigest::of_files(&opened_files)?;
         let Some((expanded, mc, extra)) = expanded else {
             let model = Model::new(&card, None)?;
             return Ok(Self {
@@ -202,7 +188,7 @@ impl BinnedModel {
         let source_sha256 = self.sha256_of_pruned(&raw, &report);
         match shapes::expand_with_files_typed(&raw, &self.mass, &crate::quiet) {
             Ok((Some((expanded, mc, extra)), opened_files)) => {
-                let shape_files = hash_shape_paths(&opened_files)?;
+                let shape_files = InputDigest::of_files(&opened_files)?;
                 let model = Model::build(&expanded, Some(&mc), Some(extra.clone()))?;
                 let pruned = Self {
                     raw_card: Some(raw),

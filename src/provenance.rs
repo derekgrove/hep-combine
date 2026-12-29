@@ -127,22 +127,18 @@ impl Sha256 {
             self.block_len += take;
             data = &data[take..];
             if self.block_len == 64 {
-                let blk = self.block;
-                compress(&mut self.state, &blk);
+                compress(&mut self.state, &self.block);
                 self.block_len = 0;
             }
         }
 
-        while data.len() >= 64 {
-            let mut blk = [0u8; 64];
-            blk.copy_from_slice(&data[..64]);
-            compress(&mut self.state, &blk);
-            data = &data[64..];
+        let (blocks, rest) = data.as_chunks::<64>();
+        for block in blocks {
+            compress(&mut self.state, block);
         }
-
-        if !data.is_empty() {
-            self.block[..data.len()].copy_from_slice(data);
-            self.block_len = data.len();
+        if !rest.is_empty() {
+            self.block[..rest.len()].copy_from_slice(rest);
+            self.block_len = rest.len();
         }
     }
 
@@ -152,26 +148,18 @@ impl Sha256 {
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
 
+        // The bit length needs the last 8 bytes; without room for it, it goes into a further block.
+        self.block[self.block_len..].fill(0);
         if self.block_len > 56 {
-            for b in &mut self.block[self.block_len..] {
-                *b = 0;
-            }
-            let blk = self.block;
-            compress(&mut self.state, &blk);
-            self.block = [0u8; 64];
-            self.block_len = 0;
-        }
-
-        for b in &mut self.block[self.block_len..56] {
-            *b = 0;
+            compress(&mut self.state, &self.block);
+            self.block.fill(0);
         }
         self.block[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let blk = self.block;
-        compress(&mut self.state, &blk);
+        compress(&mut self.state, &self.block);
 
         let mut out = [0u8; 32];
-        for (i, &word) in self.state.iter().enumerate() {
-            out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        for (bytes, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state) {
+            *bytes = word.to_be_bytes();
         }
         out
     }
@@ -184,8 +172,8 @@ impl Sha256 {
 
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks_exact(4).enumerate() {
-        w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -220,24 +208,13 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         a = temp1.wrapping_add(temp2);
     }
 
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
+    for (word, mixed) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *word = word.wrapping_add(mixed);
+    }
 }
 
 fn encode_hex(digest: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &byte in digest {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Compute the 32-byte FIPS 180-4 SHA-256 digest of `data`.
@@ -280,6 +257,26 @@ pub struct InputDigest {
     pub path: String,
     /// Lowercase 64-character FIPS 180-4 SHA-256 digest of the file bytes.
     pub sha256: String,
+}
+
+impl InputDigest {
+    /// The digests of the files at `paths`, sorted by path and each path once.
+    pub(crate) fn of_files(paths: &[PathBuf]) -> Result<Vec<Self>, CombineError> {
+        let mut digests = Vec::with_capacity(paths.len());
+        for path in paths {
+            digests.push(Self {
+                path: path.display().to_string(),
+                sha256: sha256_file(path)?,
+            });
+        }
+        Ok(Self::sorted_by_path(digests))
+    }
+
+    fn sorted_by_path(mut digests: Vec<Self>) -> Vec<Self> {
+        digests.sort_by(|a, b| (&a.path, &a.sha256).cmp(&(&b.path, &b.sha256)));
+        digests.dedup_by(|a, b| a.path == b.path);
+        digests
+    }
 }
 
 /// Deterministic, self-describing run provenance metadata attached to API and CLI JSON results
@@ -346,25 +343,13 @@ impl RunProvenance {
     /// Hash each external shape file path in `paths` with FIPS 180-4 SHA-256 and record them
     /// deterministically (sorted and deduplicated by path) on [`Self::shape_files`] (`CLI-15`).
     pub fn with_shape_files(mut self, paths: &[PathBuf]) -> Result<Self, CombineError> {
-        let mut digests = Vec::with_capacity(paths.len());
-        for p in paths {
-            let sha256 = sha256_file(p)?;
-            digests.push(InputDigest {
-                path: p.display().to_string(),
-                sha256,
-            });
-        }
-        digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
-        digests.dedup_by(|a, b| a.path == b.path);
-        self.shape_files = digests;
+        self.shape_files = InputDigest::of_files(paths)?;
         Ok(self)
     }
 
     /// Attach precomputed external shape file digests (sorted and deduplicated by path).
-    pub fn with_shape_file_digests(mut self, mut digests: Vec<InputDigest>) -> Self {
-        digests.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.sha256.cmp(&b.sha256)));
-        digests.dedup_by(|a, b| a.path == b.path);
-        self.shape_files = digests;
+    pub fn with_shape_file_digests(mut self, digests: Vec<InputDigest>) -> Self {
+        self.shape_files = InputDigest::sorted_by_path(digests);
         self
     }
 
