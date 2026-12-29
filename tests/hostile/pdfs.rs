@@ -3,6 +3,7 @@
 use hep_combine::fit::Rng;
 use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
+use hep_combine::root_math::{gamma_parameter_range, poisson_observable_range, GMN_TAIL};
 
 fn gaussian(obs_idx: usize, mean: ParamRef, sigma: ParamRef) -> Pdf {
     Pdf::Gaussian(Gaussian {
@@ -109,5 +110,15 @@ fn vertical_interpolation_of_a_nan_nuisance_is_the_floor_not_the_nominal_shape()
                 "algorithm {quadratic_algo}, theta {theta}"
             );
         }
+    }
+}
+
+#[test]
+fn ranges_of_tiny_and_huge_counts_end() {
+    let (lo, hi) = gamma_parameter_range(0.01);
+    assert!(lo == 0.0 && hi > 1.01 && hi < 100.0, "[{lo}, {hi}]");
+    for n in [1e34, 1e100] {
+        let (lo, hi) = poisson_observable_range(n, GMN_TAIL);
+        assert!(lo <= n && n <= hi, "{n:e}: [{lo:e}, {hi:e}]");
     }
 }

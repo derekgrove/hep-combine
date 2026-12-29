@@ -473,10 +473,15 @@ pub fn poisson_observable_range(n: f64, p: f64) -> (f64, f64) {
     )
 }
 
-/// The first of `x`, `step(x)`, `step(step(x))`, ... that is not `likely` or not positive.
+/// The first of `x`, `step(x)`, `step(step(x))`, ... that is not `likely` or not positive, or where rounding ends the
+/// walk: far beyond 2^53 a step of sqrt(x) no longer changes x, and the smallest denormal times 0.8 is itself.
 fn walk_while(likely: impl Fn(f64) -> bool, mut x: f64, step: impl Fn(f64) -> f64) -> f64 {
     while x > 0.0 && likely(x) {
-        x = step(x);
+        let next = step(x);
+        if next == x {
+            break;
+        }
+        x = next;
     }
     x
 }
