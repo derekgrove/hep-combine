@@ -135,223 +135,352 @@ fn gl16_integrate(a: f64, b: f64, n_panels: usize, f: impl Fn(f64) -> f64) -> f6
     total
 }
 
+/// Where the standard normal density peaks on `[a, b]`.
+fn std_normal_mode(a: f64, b: f64) -> f64 {
+    0.0_f64.max(a).min(b)
+}
+
+/// Standard normal density at `z` relative to that at `z0`, without underflow far from 0 and
+/// without cancellation close to `z0`.
+fn std_normal_ratio(z: f64, z0: f64) -> f64 {
+    (-0.5 * (z - z0) * (z + z0)).exp()
+}
+
 /// Overflow- and underflow-free normalized NLL $-\ln p_{\text{trG}}(x)$ for `TruncatedGauss`
 /// inside its valid support `lo <= val <= hi`, using the exact Mills-ratio log form in the far
 /// tails (`a >= 5` or `b <= -5`) and mode-shifted GL16 for ultra-narrow windows (`EXT-41`).
 fn trunc_gauss_nll(mean: f64, sigma: f64, lo: f64, hi: f64, val: f64) -> f64 {
-    let a = (lo - mean) / sigma;
-    let b = (hi - mean) / sigma;
-    let d = (val - mean) / sigma;
-
-    // Right tail `5 <= a < b`: factor out `phi(a)` so `-0.5*a^2` cancels with `0.5*d^2` exactly.
-    if a >= 5.0 {
-        let delta = 0.5 * (b - a) * (b + a);
-        let log_z_rel = if delta < 1e-4 {
-            gl16_integrate(a, b, 2, |z| (-0.5 * (z - a) * (z + a)).exp()).ln()
-        } else {
-            let ma = mills_ratio(a);
-            let mb = mills_ratio(b);
-            (ma - (-delta).exp() * mb).max(f64::MIN_POSITIVE).ln()
-        };
-        return 0.5 * (d - a) * (d + a) + sigma.ln() + log_z_rel;
-    }
-    // Left tail `a < b <= -5`: reflect `z -> -z` into the positive tail.
+    let mut a = (lo - mean) / sigma;
+    let mut b = (hi - mean) / sigma;
+    let mut d = (val - mean) / sigma;
     if b <= -5.0 {
-        let a2 = -b;
-        let b2 = -a;
-        let d2 = -d;
-        let delta = 0.5 * (b2 - a2) * (b2 + a2);
-        let log_z_rel = if delta < 1e-4 {
-            gl16_integrate(a2, b2, 2, |z| (-0.5 * (z - a2) * (z + a2)).exp()).ln()
-        } else {
-            let ma = mills_ratio(a2);
-            let mb = mills_ratio(b2);
-            (ma - (-delta).exp() * mb).max(f64::MIN_POSITIVE).ln()
-        };
-        return 0.5 * (d2 - a2) * (d2 + a2) + sigma.ln() + log_z_rel;
+        // Reflect the left tail `z -> -z` into the right one.
+        (a, b, d) = (-b, -a, -d);
     }
-    // Ultra-narrow window in the central region (e.g. `sigma = 1e8` on `[-1, 1]`): avoid erf cancellation.
-    if b - a < 1e-3 {
-        let z0 = 0.0_f64.clamp(a, b);
-        let log_z_rel = gl16_integrate(a, b, 2, |z| (-0.5 * (z - z0) * (z + z0)).exp()).ln();
-        return 0.5 * (d - z0) * (d + z0) + sigma.ln() + log_z_rel;
+    // Central region: the exact mass from `erf`.
+    let narrow = b - a < 1e-3;
+    if a < 5.0 && !narrow {
+        let z_mass = normal_interval_mass(a, b);
+        if !(z_mass > 0.0 && z_mass.is_finite()) {
+            return f64::INFINITY;
+        }
+        return 0.5 * d * d + 0.5 * (2.0 * PI).ln() + sigma.ln() + z_mass.ln();
     }
-    let z_mass = normal_interval_mass(a, b);
-    if !(z_mass > 0.0 && z_mass.is_finite()) {
-        return f64::INFINITY;
-    }
-    0.5 * d * d + 0.5 * (2.0 * PI).ln() + sigma.ln() + z_mass.ln()
+    // Factor out the density at the mode `z0`, so that `-0.5*z0^2` cancels with `0.5*d^2` exactly.
+    let z0 = std_normal_mode(a, b);
+    let delta = 0.5 * (b - a) * (b + a);
+    let log_z_rel = if a >= 5.0 && delta >= 1e-4 {
+        let mass = mills_ratio(a) - (-delta).exp() * mills_ratio(b);
+        mass.max(f64::MIN_POSITIVE).ln()
+    } else {
+        // Ultra-narrow window (e.g. `sigma = 1e8` on `[-1, 1]`): avoid the cancellation.
+        gl16_integrate(a, b, 2, |z| std_normal_ratio(z, z0)).ln()
+    };
+    0.5 * (d - z0) * (d + z0) + sigma.ln() + log_z_rel
 }
 
 /// Exact overflow- and cancellation-free `(mean, variance)` of standard normal truncated to `[a, b]`.
 fn std_trunc_gauss_mean_var(a: f64, b: f64) -> (f64, f64) {
-    // Shift by the mode `z0 = 0.clamp(a, b)` so `g(z) = exp(-0.5*(z - z0)*(z + z0))` peaks at 1.0
-    // and never underflows even at `a = 1000`, while avoiding catastrophic cancellation when `b - a << 1`.
-    let z0 = 0.0_f64.clamp(a, b);
+    // Shift by the mode so the integrand peaks at 1.0 and never underflows even at `a = 1000`,
+    // while avoiding catastrophic cancellation when `b - a << 1`.
+    let z0 = std_normal_mode(a, b);
+    // Beyond this distance from an edge in the tail the density is negligible.
+    let tail_span = |edge: f64| 84.0 / (edge + (edge * edge + 84.0).sqrt());
     let (eff_lo, eff_hi) = if a > 0.0 {
-        let span = 84.0 / (a + (a * a + 84.0).sqrt());
-        (a, b.min(a + span))
+        (a, b.min(a + tail_span(a)))
     } else if b < 0.0 {
-        let ab = -b;
-        let span = 84.0 / (ab + (ab * ab + 84.0).sqrt());
-        (a.max(b - span), b)
+        (a.max(b - tail_span(-b)), b)
     } else {
         (a.max(-10.0), b.min(10.0))
     };
-    let n_pan = 4usize;
-    let m0 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
-        (-0.5 * (z - z0) * (z + z0)).exp()
-    });
-    let m1 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
-        (z - z0) * (-0.5 * (z - z0) * (z + z0)).exp()
-    });
-    let dz_mean = m1 / m0;
-    let m2 = gl16_integrate(eff_lo, eff_hi, n_pan, |z| {
-        let t = (z - z0) - dz_mean;
-        t * t * (-0.5 * (z - z0) * (z + z0)).exp()
+    let moment = |power: &dyn Fn(f64) -> f64| {
+        gl16_integrate(eff_lo, eff_hi, 4, |z| {
+            power(z - z0) * std_normal_ratio(z, z0)
+        })
+    };
+    let m0 = moment(&|_| 1.0);
+    let dz_mean = moment(&|dz| dz) / m0;
+    let m2 = moment(&|dz| {
+        let t = dz - dz_mean;
+        t * t
     });
     (z0 + dz_mean, (m2 / m0).max(0.0))
 }
 
-/// Exact normalized NLL, analytic gradient, exact second derivative, inverse-CDF sampler, and
-/// variance shared by Combine's two-sided double-Fermi–Dirac windows (`dFD` and `dFD2`).
-fn double_fd_nll_grad_hess(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64, f64) {
-    if !(lo.is_finite() && hi.is_finite() && hi >= lo && width > 0.0 && width.is_finite()) {
-        return (f64::INFINITY, 0.0, 0.0);
-    }
-    let delta = (hi - lo) / width;
-    let log_z = if delta < 1e-8 {
-        width.ln() + (1.0 + 0.5 * delta + delta * delta / 12.0).ln()
-    } else {
-        (hi - lo).ln() - (-(-delta).exp_m1()).ln()
-    };
-    let t_lo = (lo - val) / width;
-    let t_hi = (val - hi) / width;
-    let nll = softplus(t_lo) + softplus(t_hi) + log_z;
-    let grad = (sigmoid(t_hi) - sigmoid(t_lo)) / width;
-    let hess = (sigmoid_deriv(t_hi) + sigmoid_deriv(t_lo)) / (width * width);
-    (nll, grad, hess)
-}
+/// NLL with its derivatives outside the support, and for invalid parameters.
+const OUTSIDE: (f64, f64, f64) = (f64::INFINITY, 0.0, 0.0);
 
-fn double_fd_nll_and_grad(lo: f64, hi: f64, width: f64, val: f64) -> (f64, f64) {
-    let (nll, grad, _) = double_fd_nll_grad_hess(lo, hi, width, val);
-    (nll, grad)
-}
-
-fn double_fd_cdf(lo: f64, hi: f64, width: f64, x: f64) -> f64 {
-    if !x.is_finite() {
-        return if x.is_sign_negative() { 0.0 } else { 1.0 };
-    }
-    let delta = (hi - lo) / width;
-    if delta < 1e-8 {
-        return sigmoid((x - 0.5 * (lo + hi)) / width);
-    }
-    ((softplus((x - lo) / width) - softplus((x - hi) / width)) / delta).clamp(0.0, 1.0)
-}
-
-fn double_fd_icdf(lo: f64, hi: f64, width: f64, u: f64) -> f64 {
-    let u = u.clamp(1e-15, 1.0 - 1e-15);
-    let delta = (hi - lo) / width;
-    if delta < 1e-8 {
-        return 0.5 * (lo + hi) + width * (u / (1.0 - u)).ln();
-    }
-    let log_num = log_expm1(u * delta);
-    let log_den = (-(-((1.0 - u) * delta)).exp_m1())
-        .max(f64::MIN_POSITIVE)
-        .ln();
-    lo + width * (log_num - log_den)
-}
-
-fn double_fd_sample(lo: f64, hi: f64, width: f64, rng: &mut Rng) -> f64 {
-    if !(width > 0.0 && hi >= lo && lo.is_finite() && hi.is_finite()) {
-        return f64::NAN;
-    }
-    let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-    double_fd_icdf(lo, hi, width, u)
-}
-
-/// Exact inverse-CDF sample from the double-Fermi–Dirac density on `(lo, hi, width)` truncated to
-/// `[clip_lo, clip_hi]` (used for Combine's `dFD` frequentist global observable `n_In` sampling).
-fn double_fd_sample_truncated(
+/// Combine's two-sided double-Fermi–Dirac windows (`dFD` and `dFD2`): flat between `lo` and `hi`,
+/// with edges of the given width.
+#[derive(Clone, Copy)]
+struct FermiWindow {
     lo: f64,
     hi: f64,
     width: f64,
-    clip_lo: f64,
-    clip_hi: f64,
-    rng: &mut Rng,
-) -> f64 {
-    if !(width > 0.0 && hi >= lo && lo.is_finite() && hi.is_finite()) {
-        return f64::NAN;
+}
+
+impl FermiWindow {
+    /// The window of `dFD`, one unit to each side of `center`.
+    fn around(center: f64, width: f64) -> Self {
+        Self {
+            lo: center - 1.0,
+            hi: center + 1.0,
+            width,
+        }
     }
-    if clip_lo >= clip_hi {
-        return clip_lo;
+
+    fn is_valid(&self) -> bool {
+        let Self { lo, hi, width } = *self;
+        lo.is_finite() && hi.is_finite() && hi >= lo && width > 0.0 && width.is_finite()
     }
-    let u_lo = double_fd_cdf(lo, hi, width, clip_lo);
-    let u_hi = double_fd_cdf(lo, hi, width, clip_hi);
-    let span = u_hi - u_lo;
-    if span > 1e-12 {
-        let u = (u_lo + span * rng.uniform()).clamp(1e-15, 1.0 - 1e-15);
-        return double_fd_icdf(lo, hi, width, u).clamp(clip_lo, clip_hi);
+
+    fn center(&self) -> f64 {
+        0.5 * (self.lo + self.hi)
     }
-    // Extreme tail where the entire `[clip_lo, clip_hi]` window sits far outside `[lo, hi]`:
-    // the density is asymptotically exponential with rate `1/width`.
-    if clip_lo >= hi && clip_lo.is_finite() {
-        let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-        if clip_hi.is_finite() {
-            let d = (clip_hi - clip_lo) / width;
-            let x = clip_lo - width * (-u * (-(-d).exp_m1())).ln_1p();
+
+    /// Length of the window in units of the edge width. Below [`Self::LOGISTIC`] the density is
+    /// a logistic distribution to the last digits.
+    fn delta(&self) -> f64 {
+        (self.hi - self.lo) / self.width
+    }
+
+    const LOGISTIC: f64 = 1e-8;
+
+    /// Exact normalized NLL, analytic gradient and exact second derivative.
+    fn nll_grad_hess(&self, val: f64) -> (f64, f64, f64) {
+        if !self.is_valid() {
+            return OUTSIDE;
+        }
+        let Self { lo, hi, width } = *self;
+        let delta = self.delta();
+        let log_z = if delta < Self::LOGISTIC {
+            width.ln() + (1.0 + 0.5 * delta + delta * delta / 12.0).ln()
+        } else {
+            (hi - lo).ln() - (-(-delta).exp_m1()).ln()
+        };
+        let t_lo = (lo - val) / width;
+        let t_hi = (val - hi) / width;
+        let nll = softplus(t_lo) + softplus(t_hi) + log_z;
+        let grad = (sigmoid(t_hi) - sigmoid(t_lo)) / width;
+        let hess = (sigmoid_deriv(t_hi) + sigmoid_deriv(t_lo)) / (width * width);
+        (nll, grad, hess)
+    }
+
+    fn cdf(&self, x: f64) -> f64 {
+        if !x.is_finite() {
+            return if x.is_sign_negative() { 0.0 } else { 1.0 };
+        }
+        let delta = self.delta();
+        if delta < Self::LOGISTIC {
+            return sigmoid((x - self.center()) / self.width);
+        }
+        let below = softplus((x - self.lo) / self.width);
+        let above = softplus((x - self.hi) / self.width);
+        ((below - above) / delta).clamp(0.0, 1.0)
+    }
+
+    fn inverse_cdf(&self, u: f64) -> f64 {
+        let u = u.clamp(1e-15, 1.0 - 1e-15);
+        let delta = self.delta();
+        if delta < Self::LOGISTIC {
+            return self.center() + self.width * (u / (1.0 - u)).ln();
+        }
+        let log_num = log_expm1(u * delta);
+        let log_den = (-(-((1.0 - u) * delta)).exp_m1())
+            .max(f64::MIN_POSITIVE)
+            .ln();
+        self.lo + self.width * (log_num - log_den)
+    }
+
+    fn sample(&self, rng: &mut Rng) -> f64 {
+        if !self.is_valid() {
+            return f64::NAN;
+        }
+        self.inverse_cdf(rng.uniform())
+    }
+
+    /// Exact sample from the density truncated to `[clip_lo, clip_hi]` (used for Combine's `dFD`
+    /// frequentist global observable `n_In`).
+    fn sample_within(&self, clip_lo: f64, clip_hi: f64, rng: &mut Rng) -> f64 {
+        if !self.is_valid() {
+            return f64::NAN;
+        }
+        if clip_lo >= clip_hi {
+            return clip_lo;
+        }
+        let u_lo = self.cdf(clip_lo);
+        let span = self.cdf(clip_hi) - u_lo;
+        if span > 1e-12 {
+            let x = self.inverse_cdf(u_lo + span * rng.uniform());
             return x.clamp(clip_lo, clip_hi);
         }
-        return clip_lo - width * (1.0 - u).ln();
-    }
-    if clip_hi <= lo && clip_hi.is_finite() {
-        let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-        if clip_lo.is_finite() {
-            let d = (clip_hi - clip_lo) / width;
-            let x = clip_hi + width * (-u * (-(-d).exp_m1())).ln_1p();
-            return x.clamp(clip_lo, clip_hi);
+        // Extreme tail where the entire `[clip_lo, clip_hi]` window sits far outside `[lo, hi]`:
+        // the density falls exponentially with rate `1/width` from the closer end.
+        let mut depth = || {
+            let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
+            let d = (clip_hi - clip_lo) / self.width;
+            if d.is_finite() {
+                -(self.width * (-u * (-(-d).exp_m1())).ln_1p())
+            } else {
+                -(self.width * (1.0 - u).ln())
+            }
+        };
+        if clip_lo >= self.hi && clip_lo.is_finite() {
+            return (clip_lo + depth()).clamp(clip_lo, clip_hi);
         }
-        return clip_hi + width * (1.0 - u).ln();
+        if clip_hi <= self.lo && clip_hi.is_finite() {
+            return (clip_hi - depth()).clamp(clip_lo, clip_hi);
+        }
+        if clip_lo.is_finite() && clip_hi.is_finite() {
+            clip_lo + (clip_hi - clip_lo) * rng.uniform()
+        } else {
+            self.sample(rng).clamp(clip_lo, clip_hi)
+        }
     }
-    if clip_lo.is_finite() && clip_hi.is_finite() {
-        clip_lo + (clip_hi - clip_lo) * rng.uniform()
-    } else {
-        double_fd_sample(lo, hi, width, rng).clamp(clip_lo, clip_hi)
+
+    fn variance(&self) -> f64 {
+        let width = self.width;
+        let half_w = 0.5 * (self.hi - self.lo);
+        if half_w <= 1e-12 * width {
+            // Pure logistic limit: Var = (pi^2 / 3) * width^2
+            return (PI * PI / 3.0) * width * width;
+        }
+        // Split `[0, half_w + 40*width]` around the sharp transition `y = half_w` so even ultra-sharp
+        // windows (`width = 1e-6`, `half_w = 1.0`) achieve 15-digit exact variance (exact 1/3).
+        let edge_span = 40.0 * width;
+        let inner = (half_w - edge_span).max(0.0);
+        let outer = half_w + edge_span;
+        let integrand = |y: f64| {
+            let (nll, _, _) = self.nll_grad_hess(self.center() + y);
+            y * y * density_from_nll(nll)
+        };
+        let mut half_var = gl16_integrate(0.0, inner, 2, integrand);
+        half_var += gl16_integrate(inner, half_w, 4, integrand);
+        half_var += gl16_integrate(half_w, outer, 4, integrand);
+        2.0 * half_var
     }
 }
 
-/// Exact log-normalization $\ln \int_{\mathrm{lo}}^{\mathrm{hi}} \frac{\lambda^{g - 1}}{\Gamma(g)}\,\mathrm{d}g$
-/// for Combine's `gmM` `RooGamma(x, g, theta, 0)` global observable density with $\lambda = x / \theta > 0$.
-fn gmm_gobs_mode_and_log_norm(lambda: f64, lo: f64, hi: f64) -> (f64, f64) {
-    let log_lam = lambda.ln();
-    let ell = |g: f64| (g - 1.0) * log_lam - ln_gamma(g);
-    let dell = |g: f64| log_lam - digamma(g);
-    let g_star = if dell(lo) <= 0.0 {
-        lo
-    } else if dell(hi) >= 0.0 {
-        hi
+fn density_from_nll(nll: f64) -> f64 {
+    if nll.is_finite() {
+        (-nll).exp()
     } else {
-        let (mut a, mut b) = (lo, hi);
+        0.0
+    }
+}
+
+/// Combine's `gmM` `RooGamma(x, g, theta, 0)` as the density of the global observable
+/// $g \in [\mathrm{lo}, \mathrm{hi}]$, proportional to $\lambda^{g - 1} / \Gamma(g)$ with
+/// $\lambda = x / \theta > 0$.
+struct GammaObservable {
+    log_lam: f64,
+    lo: f64,
+    hi: f64,
+    mode: f64,
+    /// [`Self::log_density`] at the mode.
+    max: f64,
+    /// Rough width of the peak.
+    sigma: f64,
+}
+
+impl GammaObservable {
+    fn new(lambda: f64, lo: f64, hi: f64) -> Self {
+        let mut density = Self {
+            log_lam: lambda.ln(),
+            lo,
+            hi,
+            mode: lo,
+            max: 0.0,
+            sigma: 0.0,
+        };
+        density.mode = density.find_mode();
+        density.max = density.log_density(density.mode);
+        density.sigma = density.mode.max(1.0).sqrt();
+        density
+    }
+
+    /// Logarithm of the unnormalized density.
+    fn log_density(&self, g: f64) -> f64 {
+        (g - 1.0) * self.log_lam - ln_gamma(g)
+    }
+
+    fn slope(&self, g: f64) -> f64 {
+        self.log_lam - digamma(g)
+    }
+
+    fn find_mode(&self) -> f64 {
+        if self.slope(self.lo) <= 0.0 {
+            return self.lo;
+        }
+        if self.slope(self.hi) >= 0.0 {
+            return self.hi;
+        }
+        let (mut a, mut b) = (self.lo, self.hi);
         for _ in 0..60 {
             let mid = 0.5 * (a + b);
-            if dell(mid) > 0.0 {
+            if self.slope(mid) > 0.0 {
                 a = mid;
             } else {
                 b = mid;
             }
         }
         0.5 * (a + b)
-    };
-    let ell_max = ell(g_star);
-    let sigma = g_star.max(1.0).sqrt();
-    let eff_lo = lo.max(g_star - 12.0 * sigma);
-    let eff_hi = hi.min(g_star + 12.0 * sigma);
-    let integral = if eff_hi > eff_lo {
-        gl16_integrate(eff_lo, eff_hi, 8, |g| (ell(g) - ell_max).exp())
-    } else {
-        0.0
-    };
-    (g_star, ell_max + integral.max(f64::MIN_POSITIVE).ln())
+    }
+
+    /// Exact log-normalization $\ln \int_{\mathrm{lo}}^{\mathrm{hi}} \frac{\lambda^{g - 1}}{\Gamma(g)}\,\mathrm{d}g$.
+    fn log_norm(&self) -> f64 {
+        let eff_lo = self.lo.max(self.mode - 12.0 * self.sigma);
+        let eff_hi = self.hi.min(self.mode + 12.0 * self.sigma);
+        let relative = |g: f64| (self.log_density(g) - self.max).exp();
+        let integral = gl16_integrate(eff_lo, eff_hi, 8, relative);
+        self.max + integral.max(f64::MIN_POSITIVE).ln()
+    }
+}
+
+/// The tangent at `at` to a log density, the lowest one on `[lo, hi]`.
+struct Tangent {
+    at: f64,
+    height: f64,
+    slope: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl Tangent {
+    fn value(&self, g: f64) -> f64 {
+        self.height + self.slope * (g - self.at)
+    }
+
+    /// Integral of `exp(value - shift)` over `[lo, hi]`.
+    fn integral(&self, shift: f64) -> f64 {
+        let len = self.hi - self.lo;
+        if len <= 0.0 {
+            return 0.0;
+        }
+        let at_lo = self.value(self.lo) - shift;
+        let at_hi = self.value(self.hi) - shift;
+        let rise = self.slope * len;
+        if rise.abs() < 1e-7 {
+            (0.5 * (at_lo + at_hi)).exp() * len * (1.0 + rise * rise / 24.0)
+        } else {
+            at_lo.max(at_hi).exp() * (-(-rise.abs()).exp_m1()) / self.slope.abs()
+        }
+    }
+
+    /// The point of `[lo, hi]` with the fraction `u` of that integral below it.
+    fn quantile(&self, u: f64) -> f64 {
+        let Self { lo, hi, slope, .. } = *self;
+        let len = hi - lo;
+        let rise = slope * len;
+        let g = if rise.abs() < 1e-7 {
+            lo + len * (u + 0.5 * rise * u * (u - 1.0))
+        } else if rise > 0.0 {
+            hi + (-(1.0 - u) * (-(-rise).exp_m1())).ln_1p() / slope
+        } else {
+            lo - (-u * (-rise.exp_m1())).ln_1p() / (-slope)
+        };
+        g.clamp(lo, hi)
+    }
 }
 
 /// Exact log-concave piecewise-exponential tangent-envelope rejection sampler for Combine's `gmM`
@@ -367,176 +496,75 @@ fn sample_gmm_gobs(lambda: f64, lo: f64, hi: f64, rng: &mut Rng) -> f64 {
     if !(lambda > 0.0 && lambda.is_finite()) {
         return lo;
     }
-    let log_lam = lambda.ln();
-    let ell = |g: f64| (g - 1.0) * log_lam - ln_gamma(g);
-    let dell = |g: f64| log_lam - digamma(g);
+    let density = GammaObservable::new(lambda, lo, hi);
+    let mode = density.mode;
+    let sigma = density.sigma;
 
-    let g_star = if dell(lo) <= 0.0 {
-        lo
-    } else if dell(hi) >= 0.0 {
-        hi
-    } else {
-        let (mut a, mut b) = (lo, hi);
-        for _ in 0..60 {
-            let mid = 0.5 * (a + b);
-            if dell(mid) > 0.0 {
-                a = mid;
-            } else {
-                b = mid;
-            }
-        }
-        0.5 * (a + b)
-    };
-    let ell_max = ell(g_star);
-    let shifted = |g: f64| ell(g) - ell_max;
-    let sigma = g_star.max(1.0).sqrt();
-
-    let raw_knots = [
+    let mut knots = vec![
         lo,
-        g_star - 2.5 * sigma,
-        g_star - 1.0 * sigma,
-        g_star,
-        g_star + 1.0 * sigma,
-        g_star + 2.5 * sigma,
+        mode - 2.5 * sigma,
+        mode - 1.0 * sigma,
+        mode,
+        mode + 1.0 * sigma,
+        mode + 2.5 * sigma,
         hi,
     ];
-    let mut knots: Vec<f64> = Vec::with_capacity(raw_knots.len());
-    for &t in &raw_knots {
-        if t >= lo && t <= hi && t.is_finite() {
-            knots.push(t);
-        }
-    }
+    knots.retain(|&t| t >= lo && t <= hi);
     knots.sort_by(f64::total_cmp);
     // Keep strictly increasing knots with strictly decreasing slopes so tangent intersections exist.
     let min_gap = 1e-9 * (hi - lo).max(1.0);
-    let mut uniq: Vec<(f64, f64, f64)> = Vec::with_capacity(knots.len());
-    for t in knots {
-        let y = shifted(t);
-        let s = dell(t);
-        if let Some(&(prev_t, _, prev_s)) = uniq.last() {
-            if t - prev_t <= min_gap || prev_s - s <= 1e-12 {
-                continue;
-            }
+    let mut hull: Vec<Tangent> = Vec::with_capacity(knots.len());
+    for at in knots {
+        let slope = density.slope(at);
+        let is_new = |last: &Tangent| at - last.at > min_gap && last.slope - slope > 1e-12;
+        if hull.last().is_none_or(is_new) {
+            hull.push(Tangent {
+                at,
+                height: density.log_density(at) - density.max,
+                slope,
+                lo,
+                hi,
+            });
         }
-        uniq.push((t, y, s));
     }
-    if uniq.is_empty() {
-        return g_star;
-    }
-
-    // Build segment intervals `[a_k, b_k]` where tangent `k` is the lowest (tightest) upper hull.
-    let m = uniq.len();
-    let mut breaks = Vec::with_capacity(m + 1);
-    breaks.push(lo);
-    for k in 0..m - 1 {
-        let (t0, y0, s0) = uniq[k];
-        let (t1, y1, s1) = uniq[k + 1];
-        let z = ((y1 - s1 * t1) - (y0 - s0 * t0)) / (s0 - s1);
-        breaks.push(z.clamp(t0, t1));
-    }
-    breaks.push(hi);
-
-    // Compute exact normalized segment weights without overflow by subtracting `global_hmax`.
-    let mut seg_hmax = f64::NEG_INFINITY;
-    for k in 0..m {
-        let (t, y, s) = uniq[k];
-        let ha = y + s * (breaks[k] - t);
-        let hb = y + s * (breaks[k + 1] - t);
-        seg_hmax = seg_hmax.max(ha).max(hb);
+    // Each tangent is the lowest one between its intersections with its neighbours.
+    for k in 1..hull.len() {
+        let (t0, t1) = (&hull[k - 1], &hull[k]);
+        let crossing = ((t1.height - t1.slope * t1.at) - (t0.height - t0.slope * t0.at))
+            / (t0.slope - t1.slope);
+        let crossing = crossing.clamp(t0.at, t1.at);
+        hull[k - 1].hi = crossing;
+        hull[k].lo = crossing;
     }
 
-    let mut weights = Vec::with_capacity(m);
-    let mut total_w = 0.0_f64;
-    for k in 0..m {
-        let (t, y, s) = uniq[k];
-        let a = breaks[k];
-        let b = breaks[k + 1];
-        let len = b - a;
-        let w = if len <= 0.0 {
-            0.0
-        } else {
-            let ha = y + s * (a - t) - seg_hmax;
-            let hb = y + s * (b - t) - seg_hmax;
-            let ds = s * len;
-            if ds.abs() < 1e-7 {
-                (0.5 * (ha + hb)).exp() * len * (1.0 + ds * ds / 24.0)
-            } else {
-                let hm = ha.max(hb);
-                hm.exp() * (-(-ds.abs()).exp_m1()) / s.abs()
-            }
-        };
-        weights.push(w);
-        total_w += w;
-    }
+    // Exact segment weights, without overflow by subtracting the highest point of the hull.
+    let ends = hull.iter().flat_map(|t| [t.value(t.lo), t.value(t.hi)]);
+    let top = ends.fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = hull.iter().map(|t| t.integral(top)).collect();
+    let total_w: f64 = weights.iter().sum();
     if !(total_w > 0.0 && total_w.is_finite()) {
-        return g_star;
+        return mode;
     }
 
     for _ in 0..10_000 {
         let u_seg = rng.uniform() * total_w;
         let mut acc = 0.0_f64;
-        let mut chosen = m - 1;
-        for (k, &w) in weights.iter().enumerate() {
+        let chosen = weights.iter().position(|&w| {
             acc += w;
-            if acc >= u_seg {
-                chosen = k;
-                break;
-            }
-        }
-        let (t, y, s) = uniq[chosen];
-        let a = breaks[chosen];
-        let b = breaks[chosen + 1];
-        let len = b - a;
-        if len <= 0.0 {
+            acc >= u_seg
+        });
+        let tangent = &hull[chosen.unwrap_or(hull.len() - 1)];
+        if tangent.hi <= tangent.lo {
             continue;
         }
-        let u = rng.uniform().clamp(1e-15, 1.0 - 1e-15);
-        let ds = s * len;
-        let g_cand = if ds.abs() < 1e-7 {
-            (a + len * (u + 0.5 * ds * u * (u - 1.0))).clamp(a, b)
-        } else if ds > 0.0 {
-            (b + (-(1.0 - u) * (-(-ds).exp_m1())).ln_1p() / s).clamp(a, b)
-        } else {
-            let d = -ds;
-            (a - (-u * (-(-d).exp_m1())).ln_1p() / (-s)).clamp(a, b)
-        };
-        let hull = y + s * (g_cand - t);
-        let log_acc = shifted(g_cand) - hull;
+        let g = tangent.quantile(rng.uniform().clamp(1e-15, 1.0 - 1e-15));
+        let log_acc = density.log_density(g) - density.max - tangent.value(g);
         let v = rng.uniform().max(1e-300);
         if v.ln() <= log_acc {
-            return g_cand.clamp(lo, hi);
+            return g;
         }
     }
-    g_star
-}
-
-fn double_fd_variance(lo: f64, hi: f64, width: f64) -> f64 {
-    let half_w = 0.5 * (hi - lo);
-    let mu = 0.5 * (lo + hi);
-    if half_w <= 1e-12 * width {
-        // Pure logistic limit: Var = (pi^2 / 3) * width^2
-        return (PI * PI / 3.0) * width * width;
-    }
-    // Split `[0, half_w + 40*width]` around the sharp transition `y = half_w` so even ultra-sharp
-    // windows (`width = 1e-6`, `half_w = 1.0`) achieve 15-digit exact variance (exact 1/3).
-    let edge_span = 40.0 * width;
-    let inner = (half_w - edge_span).max(0.0);
-    let outer = half_w + edge_span;
-    let pdf_sym = |y: f64| {
-        let (nll, _) = double_fd_nll_and_grad(lo, hi, width, mu + y);
-        if nll.is_finite() {
-            (-nll).exp()
-        } else {
-            0.0
-        }
-    };
-    let mut half_var = 0.0_f64;
-    if inner > 0.0 {
-        half_var += gl16_integrate(0.0, inner, 2, |y| y * y * pdf_sym(y));
-    }
-    half_var += gl16_integrate(inner, half_w, 4, |y| y * y * pdf_sym(y));
-    half_var += gl16_integrate(half_w, outer, 4, |y| y * y * pdf_sym(y));
-    2.0 * half_var
+    mode
 }
 
 /// Exact standard-normal tail sampler on `[a, b]` using Robert (1995) exponential rejection
@@ -696,26 +724,34 @@ impl ExoticConstraint {
         })
     }
 
+    fn header(&self) -> (&str, usize) {
+        match self {
+            ExoticConstraint::GammaMult {
+                name, param_idx, ..
+            }
+            | ExoticConstraint::TruncatedGauss {
+                name, param_idx, ..
+            }
+            | ExoticConstraint::Uniform {
+                name, param_idx, ..
+            }
+            | ExoticConstraint::FermiDirac {
+                name, param_idx, ..
+            }
+            | ExoticConstraint::DoubleFermiDirac {
+                name, param_idx, ..
+            } => (name, *param_idx),
+        }
+    }
+
     /// Constraint name.
     pub fn name(&self) -> &str {
-        match self {
-            ExoticConstraint::GammaMult { name, .. }
-            | ExoticConstraint::TruncatedGauss { name, .. }
-            | ExoticConstraint::Uniform { name, .. }
-            | ExoticConstraint::FermiDirac { name, .. }
-            | ExoticConstraint::DoubleFermiDirac { name, .. } => name,
-        }
+        self.header().0
     }
 
     /// Index of the constrained parameter in `Model::names`.
     pub fn param_idx(&self) -> usize {
-        match self {
-            ExoticConstraint::GammaMult { param_idx, .. }
-            | ExoticConstraint::TruncatedGauss { param_idx, .. }
-            | ExoticConstraint::Uniform { param_idx, .. }
-            | ExoticConstraint::FermiDirac { param_idx, .. }
-            | ExoticConstraint::DoubleFermiDirac { param_idx, .. } => *param_idx,
-        }
+        self.header().1
     }
 
     /// Short Combine directive identifier (`"gmM"`, `"trG"`, `"unif"`, `"dFD"`, `"dFD2"`).
@@ -733,8 +769,8 @@ impl ExoticConstraint {
     pub fn support(&self) -> (f64, f64) {
         match *self {
             ExoticConstraint::GammaMult { .. } => (0.0, f64::INFINITY),
-            ExoticConstraint::TruncatedGauss { lo, hi, .. } => (lo, hi),
-            ExoticConstraint::Uniform { lo, hi, .. } => (lo, hi),
+            ExoticConstraint::TruncatedGauss { lo, hi, .. }
+            | ExoticConstraint::Uniform { lo, hi, .. } => (lo, hi),
             ExoticConstraint::FermiDirac { .. } | ExoticConstraint::DoubleFermiDirac { .. } => {
                 (f64::NEG_INFINITY, f64::INFINITY)
             }
@@ -743,96 +779,52 @@ impl ExoticConstraint {
 
     /// Validate that all hyperparameters are finite and well-defined.
     pub fn validate(&self) -> Result<(), String> {
+        let require = |ok: bool, problem: String| {
+            if ok {
+                Ok(())
+            } else {
+                let (name, kind) = (self.name(), self.kind_str());
+                Err(format!("exotic constraint '{name}' ({kind}): {problem}"))
+            }
+        };
+        let finite =
+            |what: &str, v: f64| require(v.is_finite(), format!("{what} must be finite, got {v}"));
+        let positive = |what: &str, v: f64| {
+            let ok = v > 0.0 && v.is_finite();
+            require(ok, format!("{what} must be finite and > 0, got {v}"))
+        };
+        let range = |relation: &str, ok: bool, lo: f64, hi: f64| {
+            let problem = format!("require finite lo {relation} hi, got [{lo}, {hi}]");
+            require(lo.is_finite() && hi.is_finite() && ok, problem)
+        };
         match *self {
             ExoticConstraint::GammaMult {
-                ref name,
                 shape_k,
                 scale_theta,
                 ..
             } => {
-                if !(shape_k > 0.0 && shape_k.is_finite()) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (gmM): shape_k must be finite and > 0, got {shape_k}"
-                    ));
-                }
-                if !(scale_theta > 0.0 && scale_theta.is_finite()) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (gmM): scale_theta must be finite and > 0, got {scale_theta}"
-                    ));
-                }
-                Ok(())
+                positive("shape_k", shape_k)?;
+                positive("scale_theta", scale_theta)
             }
             ExoticConstraint::TruncatedGauss {
-                ref name,
                 mean,
                 sigma,
                 lo,
                 hi,
                 ..
             } => {
-                if !mean.is_finite() {
-                    return Err(format!(
-                        "exotic constraint '{name}' (trG): mean must be finite, got {mean}"
-                    ));
-                }
-                if !(sigma > 0.0 && sigma.is_finite()) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (trG): sigma must be finite and > 0, got {sigma}"
-                    ));
-                }
-                if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (trG): require finite lo < hi, got [{lo}, {hi}]"
-                    ));
-                }
-                Ok(())
+                finite("mean", mean)?;
+                positive("sigma", sigma)?;
+                range("<", lo < hi, lo, hi)
             }
-            ExoticConstraint::Uniform {
-                ref name, lo, hi, ..
-            } => {
-                if !(lo.is_finite() && hi.is_finite() && hi > lo) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (unif): require finite lo < hi, got [{lo}, {hi}]"
-                    ));
-                }
-                Ok(())
+            ExoticConstraint::Uniform { lo, hi, .. } => range("<", lo < hi, lo, hi),
+            ExoticConstraint::FermiDirac { center, width, .. } => {
+                finite("center", center)?;
+                positive("width", width)
             }
-            ExoticConstraint::FermiDirac {
-                ref name,
-                center,
-                width,
-                ..
-            } => {
-                if !center.is_finite() {
-                    return Err(format!(
-                        "exotic constraint '{name}' (dFD): center must be finite, got {center}"
-                    ));
-                }
-                if !(width > 0.0 && width.is_finite()) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (dFD): width must be finite and > 0, got {width}"
-                    ));
-                }
-                Ok(())
-            }
-            ExoticConstraint::DoubleFermiDirac {
-                ref name,
-                lo,
-                hi,
-                width,
-                ..
-            } => {
-                if !(lo.is_finite() && hi.is_finite() && hi >= lo) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (dFD2): require finite lo <= hi, got [{lo}, {hi}]"
-                    ));
-                }
-                if !(width > 0.0 && width.is_finite()) {
-                    return Err(format!(
-                        "exotic constraint '{name}' (dFD2): width must be finite and > 0, got {width}"
-                    ));
-                }
-                Ok(())
+            ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
+                range("<=", lo <= hi, lo, hi)?;
+                positive("width", width)
             }
         }
     }
@@ -950,14 +942,14 @@ impl ExoticConstraint {
     /// `RooGenericPdf` `dFD` normalization over the nuisance parameter `val`.
     pub fn nll_grad_hess_with_gobs(&self, val: f64, gobs: f64) -> (f64, f64, f64) {
         if !val.is_finite() {
-            return (f64::INFINITY, 0.0, 0.0);
+            return OUTSIDE;
         }
         match *self {
             ExoticConstraint::GammaMult { scale_theta, .. } => {
                 if !(gobs > 0.0 && gobs.is_finite() && scale_theta > 0.0 && scale_theta.is_finite())
                     || val <= 0.0
                 {
-                    return (f64::INFINITY, 0.0, 0.0);
+                    return OUTSIDE;
                 }
                 let nll = -(gobs - 1.0) * val.ln()
                     + val / scale_theta
@@ -977,11 +969,11 @@ impl ExoticConstraint {
                     || val < lo
                     || val > hi
                 {
-                    return (f64::INFINITY, 0.0, 0.0);
+                    return OUTSIDE;
                 }
                 let nll = trunc_gauss_nll(gobs, sigma, lo, hi, val);
                 if !nll.is_finite() {
-                    return (f64::INFINITY, 0.0, 0.0);
+                    return OUTSIDE;
                 }
                 let inv_s2 = 1.0 / (sigma * sigma);
                 let grad = (val - gobs) * inv_s2;
@@ -989,18 +981,15 @@ impl ExoticConstraint {
             }
             ExoticConstraint::Uniform { lo, hi, .. } => {
                 if !(lo.is_finite() && hi.is_finite() && hi > lo) || val < lo || val > hi {
-                    return (f64::INFINITY, 0.0, 0.0);
+                    return OUTSIDE;
                 }
                 ((hi - lo).ln(), 0.0, 0.0)
             }
             ExoticConstraint::FermiDirac { width, .. } => {
-                if !(gobs.is_finite() && width > 0.0 && width.is_finite()) {
-                    return (f64::INFINITY, 0.0, 0.0);
-                }
-                double_fd_nll_grad_hess(gobs - 1.0, gobs + 1.0, width, val)
+                FermiWindow::around(gobs, width).nll_grad_hess(val)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                double_fd_nll_grad_hess(lo, hi, width, val)
+                FermiWindow { lo, hi, width }.nll_grad_hess(val)
             }
         }
     }
@@ -1033,12 +1022,7 @@ impl ExoticConstraint {
 
     /// Normalized probability density $p(\text{val}) = \exp(-\mathrm{NLL}(\text{val}))$.
     pub fn pdf(&self, val: f64) -> f64 {
-        let (nll, _) = self.nll_and_grad(val);
-        if nll.is_finite() {
-            (-nll).exp()
-        } else {
-            0.0
-        }
+        density_from_nll(self.nll_and_grad(val).0)
     }
 
     /// Draw an exact independent sample of the nuisance parameter from $p(\theta \mid \text{gobs})$
@@ -1066,13 +1050,10 @@ impl ExoticConstraint {
                 lo + (hi - lo) * rng.uniform()
             }
             ExoticConstraint::FermiDirac { width, .. } => {
-                if !(width > 0.0 && gobs.is_finite()) {
-                    return f64::NAN;
-                }
-                double_fd_sample(gobs - 1.0, gobs + 1.0, width, rng)
+                FermiWindow::around(gobs, width).sample(rng)
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                double_fd_sample(lo, hi, width, rng)
+                FermiWindow { lo, hi, width }.sample(rng)
             }
         }
     }
@@ -1118,14 +1099,7 @@ impl ExoticConstraint {
                 if !(width > 0.0 && width.is_finite() && param_val.is_finite()) {
                     return None;
                 }
-                Some(double_fd_sample_truncated(
-                    param_val - 1.0,
-                    param_val + 1.0,
-                    width,
-                    g_lo,
-                    g_hi,
-                    rng,
-                ))
+                Some(FermiWindow::around(param_val, width).sample_within(g_lo, g_hi, rng))
             }
             ExoticConstraint::Uniform { .. } | ExoticConstraint::DoubleFermiDirac { .. } => None,
         }
@@ -1156,8 +1130,8 @@ impl ExoticConstraint {
                 {
                     return 0.0;
                 }
-                let (_, log_z0) = gmm_gobs_mode_and_log_norm(lam0, g_lo, g_hi);
-                let (_, log_zq) = gmm_gobs_mode_and_log_norm(lamq, g_lo, g_hi);
+                let log_z0 = GammaObservable::new(lam0, g_lo, g_hi).log_norm();
+                let log_zq = GammaObservable::new(lamq, g_lo, g_hi).log_norm();
                 (gobs - 1.0) * (lam0.ln() - lamq.ln()) - (log_z0 - log_zq)
             }
             ExoticConstraint::TruncatedGauss { sigma, lo, hi, .. } => {
@@ -1168,17 +1142,12 @@ impl ExoticConstraint {
                 nllq - nll0
             }
             ExoticConstraint::FermiDirac { width, .. } => {
-                let (nll0, _) = double_fd_nll_and_grad(param_0 - 1.0, param_0 + 1.0, width, gobs);
-                let (nllq, _) = double_fd_nll_and_grad(param_q - 1.0, param_q + 1.0, width, gobs);
-                let mut delta = nllq - nll0;
+                let window_0 = FermiWindow::around(param_0, width);
+                let window_q = FermiWindow::around(param_q, width);
+                let mut delta = window_q.nll_grad_hess(gobs).0 - window_0.nll_grad_hess(gobs).0;
                 if g_lo.is_finite() || g_hi.is_finite() {
-                    let z0 = (double_fd_cdf(param_0 - 1.0, param_0 + 1.0, width, g_hi)
-                        - double_fd_cdf(param_0 - 1.0, param_0 + 1.0, width, g_lo))
-                    .max(1e-300);
-                    let zq = (double_fd_cdf(param_q - 1.0, param_q + 1.0, width, g_hi)
-                        - double_fd_cdf(param_q - 1.0, param_q + 1.0, width, g_lo))
-                    .max(1e-300);
-                    delta -= z0.ln() - zq.ln();
+                    let ln_mass = |w: &FermiWindow| (w.cdf(g_hi) - w.cdf(g_lo)).max(1e-300).ln();
+                    delta -= ln_mass(&window_0) - ln_mass(&window_q);
                 }
                 delta
             }
@@ -1202,14 +1171,12 @@ impl ExoticConstraint {
                 hi,
                 ..
             } => {
-                let a = (lo - mean) / sigma;
-                let b = (hi - mean) / sigma;
-                let (zm, _) = std_trunc_gauss_mean_var(a, b);
+                let (zm, _) = std_trunc_gauss_mean_var((lo - mean) / sigma, (hi - mean) / sigma);
                 mean + sigma * zm
             }
-            ExoticConstraint::Uniform { lo, hi, .. } => 0.5 * (lo + hi),
+            ExoticConstraint::Uniform { lo, hi, .. }
+            | ExoticConstraint::DoubleFermiDirac { lo, hi, .. } => 0.5 * (lo + hi),
             ExoticConstraint::FermiDirac { center, .. } => center,
-            ExoticConstraint::DoubleFermiDirac { lo, hi, .. } => 0.5 * (lo + hi),
         }
     }
 
@@ -1228,17 +1195,15 @@ impl ExoticConstraint {
                 hi,
                 ..
             } => {
-                let a = (lo - mean) / sigma;
-                let b = (hi - mean) / sigma;
-                let (_, zv) = std_trunc_gauss_mean_var(a, b);
+                let (_, zv) = std_trunc_gauss_mean_var((lo - mean) / sigma, (hi - mean) / sigma);
                 sigma * sigma * zv
             }
             ExoticConstraint::Uniform { lo, hi, .. } => (hi - lo).powi(2) / 12.0,
             ExoticConstraint::FermiDirac { center, width, .. } => {
-                double_fd_variance(center - 1.0, center + 1.0, width)
+                FermiWindow::around(center, width).variance()
             }
             ExoticConstraint::DoubleFermiDirac { lo, hi, width, .. } => {
-                double_fd_variance(lo, hi, width)
+                FermiWindow { lo, hi, width }.variance()
             }
         }
     }
@@ -1311,13 +1276,26 @@ pub fn attach_linear_yield_scaling(
             model.bounds[param_idx] = (new_lo, new_hi);
         }
     }
-    // Parameter is now used by formulas; ensure it is not stranded in `constant` if it was unused.
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Joint model evaluation & ML fitting with exotic constraints
 // ---------------------------------------------------------------------------
+
+/// Validate `exotics`, whose parameters have to be among the `n_params` of the model.
+fn check_exotics(exotics: &[ExoticConstraint], n_params: usize, ctx: &str) -> Result<(), String> {
+    for ex in exotics {
+        ex.validate()?;
+        let (name, param_idx) = ex.header();
+        if param_idx >= n_params {
+            return Err(format!(
+                "{ctx}: constraint '{name}' targets param_idx {param_idx}, but model has {n_params} parameters"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Evaluate `model.nll_and_grad(params)` augmented by all exotic constraints in `exotics`.
 ///
@@ -1334,17 +1312,7 @@ pub fn evaluate_with_exotics(
             params.len()
         ));
     }
-    for ex in exotics {
-        ex.validate()?;
-        if ex.param_idx() >= params.len() {
-            return Err(format!(
-                "evaluate_with_exotics: constraint '{}' targets param_idx {}, but model has {} parameters",
-                ex.name(),
-                ex.param_idx(),
-                params.len()
-            ));
-        }
-    }
+    check_exotics(exotics, params.len(), "evaluate_with_exotics")?;
     let (mut nll, mut grad) = model.nll_and_grad(params);
     if !nll.is_finite() {
         return Ok((f64::INFINITY, vec![0.0; params.len()]));
@@ -1373,17 +1341,7 @@ pub fn fit_with_exotics(
     fixed: &[(String, f64)],
     log: &dyn Fn(&str),
 ) -> Result<FitResult, String> {
-    for ex in exotics {
-        ex.validate()?;
-        if ex.param_idx() >= model.names.len() {
-            return Err(format!(
-                "fit_with_exotics: constraint '{}' targets param_idx {}, but model has {} parameters",
-                ex.name(),
-                ex.param_idx(),
-                model.names.len()
-            ));
-        }
-    }
+    check_exotics(exotics, model.names.len(), "fit_with_exotics")?;
     for (name, _) in fixed {
         if !model.names.contains(name) {
             return Err(format!(
@@ -1522,16 +1480,9 @@ impl SemanticRtdConfig {
                     model.bounds[c.index] = unbounded;
                 }
             }
-            for k in 0..model.names.len() {
-                if model.is_gaussian_nuisance(k) {
-                    model.bounds[k] = unbounded;
-                }
-            }
-            model.bb_range = None;
-            for b in &mut model.bb_bounds {
-                *b = None;
-            }
-        } else if self.optimize_bounds {
+            model.bb_bounds.fill(None);
+        }
+        if self.unbound_gaussians || self.optimize_bounds {
             for k in 0..model.names.len() {
                 if model.is_gaussian_nuisance(k) {
                     model.bounds[k] = unbounded;
@@ -1595,14 +1546,9 @@ impl SemanticRtdConfig {
         if !self.long_name || extras.is_empty() {
             return base;
         }
-        let mut out = base;
-        for (k, v) in extras {
-            out.push('.');
-            out.push_str(k);
-            out.push('_');
-            out.push_str(v);
-        }
-        out
+        extras
+            .iter()
+            .fold(base, |tag, (k, v)| format!("{tag}.{k}_{v}"))
     }
 
     /// Serialize this configuration to JSON.
