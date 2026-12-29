@@ -2,6 +2,7 @@
 
 use hep_combine::exotic_pdfs::ExoticConstraint;
 use hep_combine::fit::Rng;
+use hep_combine::names::{masses, parse_mass_token};
 use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
 use hep_combine::root_math::{gamma_parameter_range, poisson_observable_range, GMN_TAIL};
@@ -169,4 +170,30 @@ fn constraints_accept_a_user_range_outside_their_support() {
             }
         }
     }
+}
+
+#[test]
+fn signal_names_without_masses_are_an_error() {
+    assert_eq!(masses("TChiWZ_300_292p5"), Ok((300.0, 292.5)));
+    for name in [
+        "",
+        "_",
+        "signal",
+        "S_300",
+        "S_300_",
+        "S_3p_2",
+        "S_-300_100",
+        "nan",
+        "inf",
+        "1e999",
+    ] {
+        let result = masses(name);
+        assert!(result.is_err(), "{name:?}: {result:?}");
+    }
+    for token in [
+        "", "p5", "29p", "2p9p5", ".5", "29.", "-1", "1e5", "nan", "٣",
+    ] {
+        assert_eq!(parse_mass_token(token), None, "{token:?}");
+    }
+    assert_eq!(parse_mass_token(&"9".repeat(400)), None);
 }

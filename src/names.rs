@@ -40,8 +40,8 @@ pub fn masses(name: &str) -> Result<(f64, f64), String> {
             });
         }
     }
-    let k = name
-        .parse::<f64>()
-        .map_err(|_| format!("{name}: no masses in the name"))? as i64;
+    // Rust reads the names "nan" and "inf" as numbers.
+    let key = name.parse::<f64>().ok().filter(|key| key.is_finite());
+    let k = key.ok_or_else(|| format!("{name}: no masses in the name"))? as i64;
     Ok(((k / 10000) as f64, (k % 10000) as f64))
 }
