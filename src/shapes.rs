@@ -820,7 +820,7 @@ pub fn expand_typed(
     // the effects and factors of each old cell apply to all its new cells
     for l in &mut out.lognormals {
         let spread = |e: &Effect| {
-            let effect = e.clone();
+            let effect = *e;
             let cells = parts[e.cell].cells.clone();
             cells.map(move |cell| Effect { cell, ..effect })
         };
