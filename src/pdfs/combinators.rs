@@ -6,9 +6,9 @@
 use crate::error::EngineError;
 use crate::fit::Rng;
 
-use super::analytic::domain_1d;
 use super::binned::WeightedSegments;
 use super::generic::{dedup_features, quad_error_to_engine};
+use super::leaf::domain_1d;
 use super::special::{
     adaptive_integrate_vec_typed, graded_mesh_edges_params, smooth_step_and_theta_deriv, QuadConfig,
 };
@@ -149,7 +149,7 @@ impl AddPdf {
             AddMode::Fractions { recursive: true } => {
                 // Every fraction with what the fractions before it have left over.
                 let fractions = self.coeffs.len();
-                with_small_buf(2 * fractions, |buf| {
+                with_small_buf::<16, _>(2 * fractions, |buf| {
                     let (f_vals, remainders) = buf.split_at_mut(fractions);
                     let mut rem = 1.0_f64;
                     for (k, c) in self.coeffs.iter().enumerate() {
@@ -290,7 +290,7 @@ impl AddPdf {
         eval: impl FnMut(&Pdf, &mut [f64]) -> Result<f64, String>,
     ) -> Result<f64, String> {
         let (weights, total_yield) = self.component_weights(x, params)?;
-        with_small_buf(self.pdfs.len(), |densities| {
+        with_small_buf::<16, _>(self.pdfs.len(), |densities| {
             let total = self.weighted_sum(&weights, densities, grad_out, eval)?;
             self.accum_coeff_grads(x, params, densities, total, total_yield, grad_out);
             Ok(total)

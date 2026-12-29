@@ -5,10 +5,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::analytic::domain_1d;
 use super::binned::find_bin;
 use super::combinators::ProdFactorGroup;
 use super::fft_conv::CachedFftEntry;
+use super::leaf::domain_1d;
 use super::params::{match_analytic_leaf, ParamFields};
 use super::special::exp_integral_and_deriv;
 use super::{

@@ -4,12 +4,14 @@
 //! (active parameters, observables, constant norm, conditioning observables, hoisting) are all
 //! built on it.
 
+use super::leaf::{self, domain_1d, Draws, LeafPdf, ShapePdf};
 use super::{
     Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall,
     ExpPdf, Exponential, Gamma, Gaussian, Johnson, Landau, Laurent, Lognormal, ModZPdf,
     Novosibirsk, ParamRef, ParametricHistPdf, Pdf, Poisson, PowerLaw, PowerLawPdf, SumExp,
     SumTwoExpPdf, Voigtian,
 };
+use crate::fit::Rng;
 
 /// The parameter references held by a value, in declaration order.
 pub(crate) trait ParamFields: Sized {
@@ -84,7 +86,86 @@ macro_rules! param_fields {
     )+};
 }
 
-param_fields! {
+/// For PDFs whose parameters are single [`ParamRef`]s: [`ParamFields`], and with the functions of
+/// [`ShapePdf`] the value, integral and [`LeafPdf`] in terms of the global parameters.
+macro_rules! shape_pdfs {
+    ($($pdf:ident { $($param:ident),+ $(; $($other:ident),+)? })+) => {
+        param_fields! { $($pdf { $($param),+ $(; $($other),+)? })+ }
+        $(
+            impl $pdf {
+                /// Unnormalized density at `x[obs_idx]`, accumulating its gradient into `grad_out`
+                /// unless that is empty.
+                #[inline]
+                pub fn eval_unnorm_and_grad(
+                    &self,
+                    x: &[f64],
+                    params: &[f64],
+                    grad_out: &mut [f64],
+                ) -> f64 {
+                    let refs = [$(&self.$param),+];
+                    leaf::shape_value(self, self.obs_idx, refs, x, params, grad_out)
+                }
+
+                /// Integral over `domain[obs_idx]` with the parameters conditioned on `cond_x`,
+                /// accumulating its gradient into `grad_out` unless that is empty.
+                pub fn integral_and_grad_at(
+                    &self,
+                    cond_x: &[f64],
+                    domain: &[(f64, f64)],
+                    params: &[f64],
+                    grad_out: &mut [f64],
+                ) -> Result<f64, String> {
+                    let range = domain_1d(domain, self.obs_idx)?;
+                    let refs = [$(&self.$param),+];
+                    leaf::shape_integral(self, range, refs, cond_x, params, grad_out)
+                }
+            }
+
+            impl LeafPdf for $pdf {
+                fn obs_idx(&self) -> usize {
+                    self.obs_idx
+                }
+
+                fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+                    self.hints_for([$(self.$param.eval_at(cond_x, params)),+])
+                }
+
+                fn features(
+                    &self,
+                    cond_x: &[f64],
+                    domain: &[(f64, f64)],
+                    params: &[f64],
+                ) -> Vec<(f64, f64)> {
+                    let p = [$(self.$param.eval_at(cond_x, params)),+];
+                    leaf::shape_features(self, p, domain_1d(domain, self.obs_idx).ok())
+                }
+
+                fn breakpoints(
+                    &self,
+                    cond_x: &[f64],
+                    domain: &[(f64, f64)],
+                    params: &[f64],
+                ) -> Vec<f64> {
+                    let p = [$(self.$param.eval_at(cond_x, params)),+];
+                    self.breakpoints_for(p, domain_1d(domain, self.obs_idx).ok())
+                }
+
+                fn sample_1d(
+                    &self,
+                    cond_x: &[f64],
+                    (lo, hi): (f64, f64),
+                    params: &[f64],
+                    n: usize,
+                    rng: &mut Rng,
+                ) -> Draws {
+                    self.draws(lo, hi, [$(self.$param.eval_at(cond_x, params)),+], n, rng)
+                }
+            }
+        )+
+    };
+}
+
+shape_pdfs! {
     Gaussian { mean, sigma }
     CrystalBall { mean, sigma, alpha, n }
     DoubleCrystalBall { mean, sigma, alpha_l, n_l, alpha_r, n_r }
@@ -93,12 +174,7 @@ param_fields! {
     Landau { mpv, sigma }
     Argus { m0, c, p }
     Exponential { lambda }
-    SumExp { terms }
     PowerLaw { alpha }
-    Bernstein { coeffs; x_min, x_max, squared_coeffs }
-    Chebychev { coeffs; x_min, x_max }
-    Laurent { coeffs; powers }
-    Dijet { params; sqrt_s }
     BifurGauss { mean, sigma_l, sigma_r }
     Gamma { gamma, beta, mu }
     Poisson { mean; no_rounding, protect_negative }
@@ -107,8 +183,16 @@ param_fields! {
     Johnson { mu, lambda, gamma, delta; mass_threshold }
     ExpPdf { a1, offset }
     PowerLawPdf { exponent, offset }
-    ModZPdf { a, b, c, m, w, bern_coeffs; xmin, xmax }
     SumTwoExpPdf { a1, a2, f; norm_domain }
+}
+
+param_fields! {
+    SumExp { terms }
+    Bernstein { coeffs; x_min, x_max, squared_coeffs }
+    Chebychev { coeffs; x_min, x_max }
+    Laurent { coeffs; powers }
+    Dijet { params; sqrt_s }
+    ModZPdf { a, b, c, m, w, bern_coeffs; xmin, xmax }
     ParametricHistPdf { bin_yields; bin_edges, min_bin_yield }
 }
 

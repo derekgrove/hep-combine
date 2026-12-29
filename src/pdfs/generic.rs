@@ -4,7 +4,7 @@
 use crate::error::{EngineError, EngineResult};
 use crate::formula::{Expr, ExprScratch};
 
-use super::analytic::domain_1d;
+use super::leaf::domain_1d;
 use super::special::{
     adaptive_integrate_vec_typed, adaptive_integrate_vec_typed_min_panels,
     graded_mesh_edges_params, QuadConfig, QuadError,

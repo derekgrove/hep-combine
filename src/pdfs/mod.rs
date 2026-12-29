@@ -5,10 +5,12 @@
 //! - [`special`]: pure-Rust Faddeeva $w(z)$ and $w'(z)$, `erf`/`erfc`/`erfcx`, exact steepest-descent
 //!   Landau density/derivative/CDF, smooth exponential integrals, and 32/64-pt Gauss–Legendre +
 //!   adaptive Gauss–Kronrod G7/K15 quadrature.
-//! - [`analytic`]: 14 core 1D analytic PDFs ([`Gaussian`], [`CrystalBall`], [`DoubleCrystalBall`],
-//!   [`Voigtian`], [`BreitWigner`], [`Landau`], [`Argus`], [`Exponential`], [`SumExp`], [`PowerLaw`],
-//!   [`Bernstein`], [`Chebychev`], [`Laurent`], [`Dijet`]) with closed-form or adaptive normalization
-//!   integrals and exact analytic parameter gradients.
+//! - [`analytic`]: 1D densities with a fixed number of parameters ([`Gaussian`], [`CrystalBall`],
+//!   [`Voigtian`], [`Exponential`], ...), as functions of the parameter values that `leaf` chains
+//!   to the global parameters, with closed-form or adaptive normalization integrals.
+//! - `series`: sums over coefficients ([`SumExp`], [`Bernstein`], [`Chebychev`], [`Laurent`],
+//!   [`Dijet`]) and [`Uniform`].
+//! - `hist2d`: [`FastVerticalInterpHist2DPdf`].
 //! - `binned`: [`HistPdf`], [`ParametricShapeBinPdf`] and [`ParametricHistPdf`].
 //! - [`combinators`]: [`AddPdf`], [`ProdPdf`] and [`VerticalInterpPdf`].
 //! - `generic`: [`GenericPdf`], formula densities normalized numerically after a peak search.
@@ -22,15 +24,17 @@ mod binned;
 pub mod combinators;
 pub mod fft_conv;
 pub(crate) mod generic;
+mod hist2d;
+mod leaf;
 mod params;
 mod prepared;
+mod series;
 pub mod special;
 
 pub use analytic::{
-    Argus, Bernstein, BifurGauss, BreitWigner, Chebychev, CrystalBall, Dijet, DoubleCrystalBall,
-    ExpPdf, Exponential, FastVerticalInterpHist2DPdf, Gamma, Gaussian, Johnson, Landau, Laurent,
-    Lognormal, ModZPdf, Novosibirsk, Poisson, PowerLaw, PowerLawPdf, SumExp, SumTwoExpPdf, Uniform,
-    Voigtian,
+    Argus, BifurGauss, BreitWigner, CrystalBall, DoubleCrystalBall, ExpPdf, Exponential, Gamma,
+    Gaussian, Johnson, Landau, Lognormal, ModZPdf, Novosibirsk, Poisson, PowerLaw, PowerLawPdf,
+    SumTwoExpPdf, Voigtian,
 };
 pub use binned::{HistInterpolation, HistPdf, ParametricHistPdf, ParametricShapeBinPdf};
 pub use combinators::{AddMode, AddPdf, ProdFactor, ProdPdf, VerticalInterpPdf};
@@ -40,7 +44,9 @@ pub use fft_conv::{
 };
 
 pub use generic::{GenericArg, GenericPdf};
+pub use hist2d::FastVerticalInterpHist2DPdf;
 pub use prepared::{PreparedPdf, PreparedScratch};
+pub use series::{Bernstein, Chebychev, Dijet, Laurent, SumExp, Uniform};
 
 use std::sync::Arc;
 
@@ -51,8 +57,8 @@ use crate::morph::{
     Spline1DKind,
 };
 
-use analytic::domain_1d;
 use binned::{check_increasing, normalized_bins};
+use leaf::{domain_1d, LeafPdf};
 use params::{match_analytic_leaf, ParamFields, PdfInput};
 use special::smooth_step_and_theta_deriv;
 
@@ -810,10 +816,10 @@ fn value_or_nan(values: &[f64], idx: usize) -> f64 {
     values.get(idx).copied().unwrap_or(f64::NAN)
 }
 
-/// Run `f` on a zeroed buffer of `n` values that only touches the heap above 16 values.
+/// Run `f` on a zeroed buffer of `n` values that only touches the heap above `STACK` values.
 #[inline]
-fn with_small_buf<R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
-    let mut stack_buf = [0.0_f64; 16];
+fn with_small_buf<const STACK: usize, R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    let mut stack_buf = [0.0_f64; STACK];
     let mut heap_buf;
     let buf: &mut [f64] = if n <= stack_buf.len() {
         &mut stack_buf[..n]
@@ -827,7 +833,7 @@ fn with_small_buf<R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
 /// Evaluate `expr` with `n_args` arguments, the `k`-th being `arg(k)`.
 #[inline]
 fn eval_expr(expr: &Expr, n_args: usize, arg: impl Fn(usize) -> f64) -> f64 {
-    with_small_buf(n_args, |args| {
+    with_small_buf::<16, _>(n_args, |args| {
         for (k, slot) in args.iter_mut().enumerate() {
             *slot = arg(k);
         }
@@ -845,11 +851,11 @@ fn for_each_expr_partial(
     scratch: &mut ExprScratch,
     mut chain: impl FnMut(usize, f64, &mut ExprScratch),
 ) -> f64 {
-    with_small_buf(n_args, |args| {
+    with_small_buf::<16, _>(n_args, |args| {
         for (k, slot) in args.iter_mut().enumerate() {
             *slot = arg(k);
         }
-        with_small_buf(n_args, |partials| {
+        with_small_buf::<16, _>(n_args, |partials| {
             let value = expr.eval_grad_into(args, scratch, partials);
             for (k, &partial) in partials.iter().enumerate() {
                 if partial != 0.0 {
@@ -1212,7 +1218,7 @@ impl ParamRef {
                     }
                 }
             }
-            Self::QuadSum(terms) => with_small_buf(terms.len(), |vals| {
+            Self::QuadSum(terms) => with_small_buf::<16, _>(terms.len(), |vals| {
                 let mut sum2 = 0.0_f64;
                 for (val, (c_ref, err)) in vals.iter_mut().zip(terms) {
                     *val = c_ref.eval_at(x, params);
@@ -1462,7 +1468,7 @@ impl Pdf {
     /// into `grad_out` (pass `&mut []` to skip gradient work).
     pub fn eval_unnorm_and_grad(&self, x: &[f64], params: &[f64], grad_out: &mut [f64]) -> f64 {
         match_analytic_leaf!(self, p => p.eval_unnorm_and_grad(x, params, grad_out), {
-            Pdf::Uniform(p) => p.eval_unnorm_and_grad(x, params, grad_out),
+            Pdf::Uniform(p) => p.eval_unnorm(x),
             Pdf::Generic(p) => p.eval_unnorm_and_grad(x, params, grad_out),
             Pdf::Hist(p) => p.eval_unnorm(x),
             Pdf::Add(p) => p.eval_unnorm_and_grad(x, params, grad_out),
@@ -1493,7 +1499,7 @@ impl Pdf {
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
         match_analytic_leaf!(self, p => p.integral_and_grad_at(cond_x, domain, params, grad_out), {
-            Pdf::Uniform(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
+            Pdf::Uniform(p) => p.integral(domain),
             Pdf::Generic(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
             Pdf::Hist(p) => p.integral(domain),
             Pdf::Add(p) => p.integral_and_grad_at(cond_x, domain, params, grad_out),
@@ -1884,61 +1890,50 @@ impl Pdf {
         if !lo.is_finite() || !hi.is_finite() || hi <= lo {
             return Err(format!("invalid 1D sampling interval [{lo}, {hi}]"));
         }
-        match self {
-            Self::Gaussian(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::BifurGauss(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Uniform(p) => p.sample_1d(lo, hi, n, rng),
-            Self::BreitWigner(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Exponential(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::PowerLaw(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Lognormal(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Novosibirsk(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Johnson(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::ExpPdf(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::PowerLawPdf(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::Hist(p) => p.sample_1d(lo, hi, n, rng),
-            Self::ParametricHist(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::FftConv(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            Self::SumTwoExp(p) => p.sample_1d(cond_x, lo, hi, params, n, rng),
-            _ => {
-                let oi = self.primary_1d_obs()?;
-                let max_obs = cond_x.len().max(oi + 1);
-                let mut x_buf = vec![0.0_f64; max_obs];
-                for (i, &v) in cond_x.iter().enumerate() {
-                    x_buf[i] = v;
-                }
-                let hints = self.sampling_hints(cond_x, params);
-                sample_1d_rejection(lo, hi, &hints, n, rng, |xv| {
-                    x_buf[oi] = xv;
-                    match self {
-                        Self::ModZ(p) => {
-                            let bern_range = Some(p.bernstein_range_or((lo, hi)));
-                            p.eval_at_range(&x_buf, params, bern_range, &mut [])
-                        }
-                        _ => self.eval_unnorm(&x_buf, params),
-                    }
-                })
+        if let Self::Uniform(_) = self {
+            return Ok(Uniform::sample_1d((lo, hi), n, rng));
+        }
+        if let Some(leaf) = self.as_leaf() {
+            if let Some(draws) = leaf.sample_1d(cond_x, (lo, hi), params, n, rng)? {
+                return Ok(draws);
             }
         }
+        let oi = self.primary_1d_obs()?;
+        let mut x_buf = cond_x.to_vec();
+        x_buf.resize(cond_x.len().max(oi + 1), 0.0);
+        let hints = self.sampling_hints(cond_x, params);
+        sample_1d_rejection(lo, hi, &hints, n, rng, |xv| {
+            x_buf[oi] = xv;
+            match self {
+                Self::ModZ(p) => {
+                    let bern_range = Some(p.bernstein_range_or((lo, hi)));
+                    p.eval_at_range(&x_buf, params, bern_range, &mut [])
+                }
+                _ => self.eval_unnorm(&x_buf, params),
+            }
+        })
+    }
+
+    /// The density itself for the kinds in a single observable that do not contain other
+    /// components of the tree.
+    fn as_leaf(&self) -> Option<&dyn LeafPdf> {
+        match_analytic_leaf!(self, p => Some(p), {
+            Pdf::Hist(p) => Some(p),
+            Pdf::ParametricHist(p) => Some(p),
+            Pdf::FftConv(p) => Some(p.as_ref()),
+            Pdf::ModZ(p) => Some(p),
+            Pdf::SumTwoExp(p) => Some(p),
+            _ => None,
+        })
     }
 
     /// The single observable this PDF integrates over by itself, whatever it is conditioned on;
     /// `None` for multi-dimensional, generic, and wrapping kinds.
     pub(crate) fn own_obs(&self) -> Option<usize> {
-        match_analytic_leaf!(self, p => Some(p.obs_idx), {
-            Pdf::Hist(p) => Some(p.obs_idx),
-            Pdf::ParametricHist(p) => Some(p.obs_idx),
-            Pdf::FftConv(p) => Some(p.obs_idx),
-            Pdf::ModZ(p) => Some(p.obs_idx),
-            Pdf::SumTwoExp(p) => Some(p.obs_idx),
-            Pdf::VerticalInterp(p) => Some(p.obs_idx),
-            Pdf::Uniform(_)
-            | Pdf::Generic(_)
-            | Pdf::Add(_)
-            | Pdf::Prod(_)
-            | Pdf::ParametricShapeBin(_)
-            | Pdf::FastVerticalInterpHist2D(_) => None,
-        })
+        match self {
+            Self::VerticalInterp(p) => Some(p.obs_idx),
+            _ => self.as_leaf().map(LeafPdf::obs_idx),
+        }
     }
 
     /// Primary 1D observable index for leaf PDFs.
@@ -1976,29 +1971,11 @@ impl Pdf {
 
     /// Peak / breakpoint hints for adaptive quadrature and piecewise-majorant rejection sampling.
     pub(crate) fn sampling_hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        if let Some(leaf) = self.as_leaf() {
+            return leaf.hints(cond_x, params);
+        }
         match self {
-            Self::Gaussian(p) => p.hints(cond_x, params),
-            Self::BifurGauss(p) => p.hints(cond_x, params),
-            Self::Gamma(p) => p.hints(cond_x, params),
-            Self::Poisson(p) => p.hints(cond_x, params),
-            Self::CrystalBall(p) => p.hints(cond_x, params),
-            Self::DoubleCrystalBall(p) => p.hints(cond_x, params),
-            Self::Voigtian(p) => p.hints(cond_x, params),
-            Self::Landau(p) => p.hints(cond_x, params),
-            Self::Argus(p) => p.hints(cond_x, params),
-            Self::BreitWigner(p) => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let w = p.width.eval_at(cond_x, params).abs();
-                vec![mu - 4.0 * w, mu - w, mu, mu + w, mu + 4.0 * w]
-            }
-            Self::Hist(p) => p.breakpoints_at(p.obs_idx),
-            Self::ParametricHist(p) => p.bin_edges.clone(),
             Self::ParametricShapeBin(p) => p.bin_edges.clone(),
-            Self::FftConv(p) => p.hints(cond_x, &[], params),
-            Self::ModZ(p) => p.hints(cond_x, params),
-            Self::Lognormal(p) => p.hints(cond_x, params),
-            Self::Novosibirsk(p) => p.hints(cond_x, params),
-            Self::Johnson(p) => p.hints(cond_x, params),
             Self::VerticalInterp(p) => {
                 let mut h = p.nominal.sampling_hints(cond_x, params);
                 for (_, up, dn) in &p.morphs {
@@ -2070,204 +2047,13 @@ impl Pdf {
         params: &[f64],
         out: &mut Vec<(f64, f64)>,
     ) {
-        let dom_range = domain
-            .get(obs_idx)
-            .copied()
-            .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && hi > lo);
+        if let Some(leaf) = self.as_leaf() {
+            if leaf.obs_idx() == obs_idx {
+                out.extend(leaf.features(cond_x, domain, params));
+            }
+            return;
+        }
         match self {
-            Self::Gaussian(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                if mu.is_finite() && s.is_finite() && s > 0.0 {
-                    out.push((mu, s));
-                }
-            }
-            Self::BifurGauss(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let sl = p.sigma_l.eval_at(cond_x, params).abs();
-                let sr = p.sigma_r.eval_at(cond_x, params).abs();
-                let s = sl.min(sr);
-                if mu.is_finite() && s.is_finite() && s > 0.0 {
-                    out.push((mu, s));
-                }
-            }
-            Self::Gamma(p) if p.obs_idx == obs_idx => {
-                let gamma = p.gamma.eval_at(cond_x, params);
-                let beta = p.beta.eval_at(cond_x, params).abs();
-                let mu = p.mu.eval_at(cond_x, params);
-                if gamma.is_finite()
-                    && gamma > 0.0
-                    && beta.is_finite()
-                    && beta > 0.0
-                    && mu.is_finite()
-                {
-                    let mode = mu + (gamma - 1.0).max(0.0) * beta;
-                    let s = beta * gamma.sqrt();
-                    if mode.is_finite() && s.is_finite() && s > 0.0 {
-                        out.push((mode, s));
-                    }
-                }
-            }
-            Self::Poisson(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                if mu.is_finite() && mu >= 0.0 {
-                    let s = mu.sqrt().max(1.0);
-                    out.push((mu, s));
-                }
-            }
-            Self::CrystalBall(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                if mu.is_finite() && s.is_finite() && s > 0.0 {
-                    out.push((mu, s));
-                }
-            }
-            Self::DoubleCrystalBall(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                if mu.is_finite() && s.is_finite() && s > 0.0 {
-                    out.push((mu, s));
-                }
-            }
-            Self::Voigtian(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let w = p.width.eval_at(cond_x, params).abs();
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                let scale = (s * s + 0.25 * w * w).sqrt();
-                if mu.is_finite() && scale.is_finite() && scale > 0.0 {
-                    out.push((mu, scale));
-                }
-            }
-            Self::BreitWigner(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let h = 0.5 * p.width.eval_at(cond_x, params).abs();
-                if mu.is_finite() && h.is_finite() && h > 0.0 {
-                    out.push((mu, h));
-                }
-            }
-            Self::Landau(p) if p.obs_idx == obs_idx => {
-                let mpv = p.mpv.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                if mpv.is_finite() && s.is_finite() && s > 0.0 {
-                    out.push((mpv, s));
-                }
-            }
-            Self::Argus(p) if p.obs_idx == obs_idx => {
-                let m0 = p.m0.eval_at(cond_x, params);
-                let c = p.c.eval_at(cond_x, params);
-                if m0.is_finite() && m0 > 0.0 && c.is_finite() {
-                    let s = (m0 / (2.0 * c.abs().max(10.0))).min(0.05 * m0);
-                    if s > 0.0 {
-                        out.push((m0, s));
-                    }
-                }
-            }
-            Self::Exponential(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let lam = p.lambda.eval_at(cond_x, params);
-                    let range = hi - lo;
-                    if lam.is_finite() && lam != 0.0 {
-                        let s = 1.0 / lam.abs();
-                        if s < 0.05 * range {
-                            let edge = if lam < 0.0 { lo } else { hi };
-                            out.push((edge, s));
-                        }
-                    }
-                }
-            }
-            Self::SumExp(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let range = hi - lo;
-                    for (_, lam_ref) in &p.terms {
-                        let lam = lam_ref.eval_at(cond_x, params);
-                        if lam.is_finite() && lam != 0.0 {
-                            let s = 1.0 / lam.abs();
-                            if s < 0.05 * range {
-                                let edge = if lam < 0.0 { lo } else { hi };
-                                out.push((edge, s));
-                            }
-                        }
-                    }
-                }
-            }
-            Self::PowerLaw(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let alpha = p.alpha.eval_at(cond_x, params);
-                    let range = hi - lo;
-                    if alpha.is_finite() && alpha.abs() > 1.0 {
-                        let edge = if alpha < 0.0 { lo } else { hi };
-                        let s = edge.abs().max(1e-3 * range) / alpha.abs();
-                        if s > 0.0 && s < 0.05 * range {
-                            out.push((edge, s));
-                        }
-                    }
-                }
-            }
-            Self::Lognormal(p) if p.obs_idx == obs_idx => {
-                let m0 = p.m0.eval_at(cond_x, params);
-                let k = p.k.eval_at(cond_x, params);
-                let (mu, sig) = if p.use_standard_parametrization {
-                    (m0, k)
-                } else if m0 > 0.0 && k > 0.0 {
-                    (m0.ln(), k.ln().abs())
-                } else {
-                    (f64::NAN, f64::NAN)
-                };
-                if mu.is_finite() && sig.is_finite() && sig > 0.0 {
-                    let mode = (mu - sig * sig).exp();
-                    let scale = (mode * sig).max(1e-9);
-                    if mode.is_finite() && scale.is_finite() {
-                        out.push((mode, scale));
-                    }
-                }
-            }
-            Self::Novosibirsk(p) if p.obs_idx == obs_idx => {
-                let pk = p.peak.eval_at(cond_x, params);
-                let w = p.width.eval_at(cond_x, params).abs();
-                if pk.is_finite() && w.is_finite() && w > 0.0 {
-                    out.push((pk, w));
-                }
-            }
-            Self::Johnson(p) if p.obs_idx == obs_idx => {
-                let mu = p.mu.eval_at(cond_x, params);
-                let lam = p.lambda.eval_at(cond_x, params).abs();
-                let gam = p.gamma.eval_at(cond_x, params);
-                let del = p.delta.eval_at(cond_x, params).abs();
-                if mu.is_finite() && lam.is_finite() && lam > 0.0 && gam.is_finite() && del > 0.0 {
-                    let med = mu + lam * (-gam / del).sinh();
-                    let scale = (lam / del).max(1e-9);
-                    if med.is_finite() && scale.is_finite() {
-                        out.push((med, scale));
-                    }
-                }
-            }
-            Self::ExpPdf(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let lam = p.a1.eval_at(cond_x, params);
-                    let range = hi - lo;
-                    if lam.is_finite() && lam != 0.0 {
-                        let s = 1.0 / lam.abs();
-                        if s < 0.05 * range {
-                            let edge = if lam < 0.0 { lo } else { hi };
-                            out.push((edge, s));
-                        }
-                    }
-                }
-            }
-            Self::PowerLawPdf(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let alpha = p.exponent.eval_at(cond_x, params);
-                    let x0 = p.offset.eval_at(cond_x, params);
-                    let range = hi - lo;
-                    if alpha.is_finite() && x0.is_finite() && alpha.abs() > 1.0 {
-                        let edge = if alpha < 0.0 { lo } else { hi };
-                        let s = (edge - x0).abs().max(1e-3 * range) / alpha.abs();
-                        if s > 0.0 && s < 0.05 * range {
-                            out.push((edge, s));
-                        }
-                    }
-                }
-            }
             Self::VerticalInterp(p) if p.obs_idx == obs_idx => {
                 p.nominal
                     .collect_features_at(obs_idx, cond_x, domain, params, out);
@@ -2276,43 +2062,8 @@ impl Pdf {
                     dn.collect_features_at(obs_idx, cond_x, domain, params, out);
                 }
             }
-            Self::Hist(p) => {
-                out.extend(p.features_at(obs_idx));
-            }
-            Self::ParametricHist(p) => {
-                out.extend(p.features_at(obs_idx, cond_x, params));
-            }
-            Self::FftConv(p) => {
-                out.extend(p.features_at(obs_idx, cond_x, domain, params));
-            }
             Self::FastVerticalInterpHist2D(p) => {
                 out.extend(p.features_at(obs_idx, cond_x, params));
-            }
-            Self::ModZ(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    out.extend(p.features_on(cond_x, lo, hi, params));
-                } else {
-                    let m = p.m.eval_at(cond_x, params);
-                    let w = p.w.eval_at(cond_x, params).abs();
-                    if m.is_finite() && w.is_finite() && w > 0.0 {
-                        out.push((m, w));
-                    }
-                }
-            }
-            Self::SumTwoExp(p) if p.obs_idx == obs_idx => {
-                if let Some((lo, hi)) = dom_range {
-                    let range = hi - lo;
-                    for lam_ref in [&p.a1, &p.a2] {
-                        let lam = lam_ref.eval_at(cond_x, params);
-                        if lam.is_finite() && lam != 0.0 {
-                            let s = 1.0 / lam.abs();
-                            if s < 0.05 * range {
-                                let edge = if lam < 0.0 { lo } else { hi };
-                                out.push((edge, s));
-                            }
-                        }
-                    }
-                }
             }
             Self::Generic(p) => {
                 let (feats, _) = p.features_and_breakpoints_at(obs_idx, cond_x, domain, params);
@@ -2366,47 +2117,13 @@ impl Pdf {
         params: &[f64],
         out: &mut Vec<f64>,
     ) {
+        if let Some(leaf) = self.as_leaf() {
+            if leaf.obs_idx() == obs_idx {
+                out.extend(leaf.breakpoints(cond_x, domain, params));
+            }
+            return;
+        }
         match self {
-            Self::CrystalBall(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                let a = p.alpha.eval_at(cond_x, params);
-                out.push(mu - a * s);
-                out.push(mu);
-            }
-            Self::DoubleCrystalBall(p) if p.obs_idx == obs_idx => {
-                let mu = p.mean.eval_at(cond_x, params);
-                let s = p.sigma.eval_at(cond_x, params).abs();
-                let al = p.alpha_l.eval_at(cond_x, params).abs();
-                let ar = p.alpha_r.eval_at(cond_x, params).abs();
-                out.push(mu - al * s);
-                out.push(mu);
-                out.push(mu + ar * s);
-            }
-            Self::Argus(p) if p.obs_idx == obs_idx => {
-                let m0 = p.m0.eval_at(cond_x, params);
-                out.push(0.0);
-                out.push(m0);
-            }
-            Self::BifurGauss(p) if p.obs_idx == obs_idx => {
-                out.push(p.mean.eval_at(cond_x, params));
-            }
-            Self::Gamma(p) if p.obs_idx == obs_idx => {
-                out.push(p.mu.eval_at(cond_x, params));
-            }
-            Self::Johnson(p) if p.obs_idx == obs_idx => {
-                if p.mass_threshold.is_finite() {
-                    out.push(p.mass_threshold);
-                }
-            }
-            Self::Novosibirsk(p) if p.obs_idx == obs_idx => {
-                let pk = p.peak.eval_at(cond_x, params);
-                let w = p.width.eval_at(cond_x, params);
-                let t = p.tail.eval_at(cond_x, params);
-                if pk.is_finite() && w.is_finite() && w > 0.0 && t.is_finite() && t.abs() > 1e-12 {
-                    out.push(pk + w / t);
-                }
-            }
             Self::VerticalInterp(p) if p.obs_idx == obs_idx => {
                 p.nominal
                     .collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
@@ -2414,25 +2131,6 @@ impl Pdf {
                     up.collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
                     dn.collect_breakpoints_at(obs_idx, cond_x, domain, params, out);
                 }
-            }
-            Self::Poisson(p) if p.obs_idx == obs_idx && !p.no_rounding => {
-                if let Some(&(lo, hi)) = domain.get(obs_idx) {
-                    if lo.is_finite() && hi.is_finite() && hi > lo {
-                        let k0 = lo.max(0.0).ceil() as i64;
-                        let k1 = hi.floor() as i64;
-                        if k1 >= k0 && (k1 - k0) <= 256 {
-                            for k in k0..=k1 {
-                                out.push(k as f64);
-                            }
-                        }
-                    }
-                }
-            }
-            Self::Hist(p) => {
-                out.extend(p.breakpoints_at(obs_idx));
-            }
-            Self::ParametricHist(p) => {
-                out.extend(p.breakpoints_at(obs_idx));
             }
             Self::FastVerticalInterpHist2D(p) => {
                 out.extend(p.breakpoints_at(obs_idx));

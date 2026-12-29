@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::ops::{Add, Mul, Sub};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use super::analytic::domain_1d;
+use super::leaf::{domain_1d, Draws, LeafPdf};
 use super::{sorted_unique, zeros_if, Pdf, PreparedPdf, PreparedScratch};
 use crate::fit::Rng;
 
@@ -1705,58 +1705,57 @@ impl FftConvPdf {
             return Vec::new();
         }
         let f_phys = self.physics.features_at(obs_idx, cond_x, domain, params);
-        let res_dom = if let Some(&(lo, hi)) = domain.get(obs_idx) {
-            let mut d = domain.to_vec();
-            let half = 0.5 * (hi - lo) * (1.0 + self.buffer_fraction);
-            d[obs_idx] = (-half, half);
-            d
-        } else {
-            domain.to_vec()
-        };
+        let mut res_dom = domain.to_vec();
+        if let Some(range) = res_dom.get_mut(obs_idx) {
+            let half = 0.5 * (range.1 - range.0) * (1.0 + self.buffer_fraction);
+            *range = (-half, half);
+        }
         let f_res = self
             .resolution
             .features_at(obs_idx, cond_x, &res_dom, params);
 
-        let mut out = Vec::new();
-        if f_phys.is_empty() {
-            for (cr, sr) in f_res {
-                let c = cr + self.shift2;
-                if c.is_finite() && sr.is_finite() && sr > 0.0 {
-                    out.push((c, sr));
-                }
-            }
-            return out;
-        }
-        if f_res.is_empty() {
-            for (cp, sp) in f_phys {
-                let c = cp + self.shift1;
-                if c.is_finite() && sp.is_finite() && sp > 0.0 {
-                    out.push((c, sp));
-                }
-            }
-            return out;
-        }
-        for &(cp, sp) in &f_phys {
-            for &(cr, sr) in &f_res {
-                let centre = cp + cr + self.shift1 + self.shift2;
-                let scale = sp.hypot(sr);
-                if centre.is_finite() && scale.is_finite() && scale > 0.0 {
-                    out.push((centre, scale));
-                }
-            }
-        }
-        out
+        // Without features of its own, a factor only shifts those of the other one.
+        let sums: Vec<(f64, f64)> = if f_phys.is_empty() {
+            f_res.iter().map(|&(c, s)| (c + self.shift2, s)).collect()
+        } else if f_res.is_empty() {
+            f_phys.iter().map(|&(c, s)| (c + self.shift1, s)).collect()
+        } else {
+            let pairs = f_phys
+                .iter()
+                .flat_map(|phys| f_res.iter().map(move |res| (phys, res)));
+            pairs
+                .map(|(&(cp, sp), &(cr, sr))| (cp + cr + self.shift1 + self.shift2, sp.hypot(sr)))
+                .collect()
+        };
+        let valid = |(c, s): &(f64, f64)| c.is_finite() && s.is_finite() && *s > 0.0;
+        sums.into_iter().filter(valid).collect()
+    }
+}
+
+impl LeafPdf for FftConvPdf {
+    fn obs_idx(&self) -> usize {
+        self.obs_idx
     }
 
-    pub fn hints(&self, cond_x: &[f64], domain: &[(f64, f64)], params: &[f64]) -> Vec<f64> {
-        let mut out = Vec::new();
-        for (c, s) in self.features_at(self.obs_idx, cond_x, domain, params) {
-            out.push(c - 3.0 * s);
-            out.push(c - s);
-            out.push(c);
-            out.push(c + s);
-            out.push(c + 3.0 * s);
-        }
-        out
+    fn hints(&self, cond_x: &[f64], params: &[f64]) -> Vec<f64> {
+        let features = self.features(cond_x, &[], params).into_iter();
+        features
+            .flat_map(|(c, s)| [c - 3.0 * s, c - s, c, c + s, c + 3.0 * s])
+            .collect()
+    }
+
+    fn features(&self, cond_x: &[f64], domain: &[(f64, f64)], params: &[f64]) -> Vec<(f64, f64)> {
+        self.features_at(self.obs_idx, cond_x, domain, params)
+    }
+
+    fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        (lo, hi): (f64, f64),
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Draws {
+        self.sample_1d(cond_x, lo, hi, params, n, rng).map(Some)
     }
 }

@@ -5,7 +5,7 @@
 
 use crate::fit::Rng;
 
-use super::analytic::domain_1d;
+use super::leaf::{domain_1d, Draws, LeafPdf};
 use super::special::gauss_legendre_32;
 use super::{
     add_scaled, normalized_value_and_grad, positive_norm, value_or_nan, zeros_if, ParamRef, Pdf,
@@ -39,16 +39,20 @@ pub(super) fn check_increasing(what: &str, edges: &[f64]) -> Result<(), String> 
 /// The uppermost edge belongs to the last bin.
 #[inline]
 pub(super) fn find_bin(edges: &[f64], x: f64) -> Option<usize> {
-    let n_bins = edges.len() - 1;
-    if !x.is_finite() || x < edges[0] || x > edges[n_bins] {
+    let last_bin = edges.len().checked_sub(2)?;
+    if !x.is_finite() || x < edges[0] || x > edges[last_bin + 1] {
         return None;
     }
     let above = edges.partition_point(|&e| e <= x);
-    Some(above.saturating_sub(1).min(n_bins - 1))
+    Some(above.saturating_sub(1).min(last_bin))
 }
 
 /// `(bin, lo, hi)` of the part of every bin inside `[lo, hi]`, without empty parts.
-fn bins_within(edges: &[f64], lo: f64, hi: f64) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
+pub(super) fn bins_within(
+    edges: &[f64],
+    lo: f64,
+    hi: f64,
+) -> impl Iterator<Item = (usize, f64, f64)> + '_ {
     edges.windows(2).enumerate().filter_map(move |(b, w)| {
         let (a, c) = (lo.max(w[0]), hi.min(w[1]));
         (c > a).then_some((b, a, c))
@@ -144,8 +148,13 @@ pub(super) fn normalized_bins(
     Ok((probs, grads))
 }
 
-/// Peak features `(bin_center, bin_width)` for bins carrying significant density.
-fn density_features(edges: &[f64], densities: &[f64]) -> Vec<(f64, f64)> {
+/// Peak features `(bin_center, bin_width)`: the local maxima of at least 10% of the highest
+/// density, and with `narrow_bins` also the bins that high and narrower than 1/16 of the range.
+pub(super) fn density_features(
+    edges: &[f64],
+    densities: &[f64],
+    narrow_bins: bool,
+) -> Vec<(f64, f64)> {
     let finite = densities.iter().copied().filter(|d| d.is_finite());
     let max_d = finite.fold(0.0_f64, f64::max);
     if max_d <= 0.0 {
@@ -158,7 +167,7 @@ fn density_features(edges: &[f64], densities: &[f64]) -> Vec<(f64, f64)> {
         let w = edges[b + 1] - edges[b];
         let is_local_peak =
             (b == 0 || d >= densities[b - 1]) && (b + 1 == n_bins || d >= densities[b + 1]);
-        if d >= 0.1 * max_d && (is_local_peak || w < range / 16.0) {
+        if d >= 0.1 * max_d && (is_local_peak || (narrow_bins && w < range / 16.0)) {
             features.push((0.5 * (edges[b] + edges[b + 1]), w));
         }
     }
@@ -424,15 +433,60 @@ impl HistPdf {
         Ok(sum)
     }
 
-    /// Exact inverse-CDF (or piecewise majorant rejection for `Polynomial`) sampling on `[lo, hi]`.
-    pub fn sample_1d(&self, lo: f64, hi: f64, n: usize, rng: &mut Rng) -> Result<Vec<f64>, String> {
+    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear/Polynomial).
+    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
+        if self.obs_idx != obs_idx {
+            return Vec::new();
+        }
+        let mut bps = self.bin_edges.clone();
+        if self.interpolation != HistInterpolation::PiecewiseConstant {
+            bps.extend((0..self.bin_contents.len()).map(|i| self.bin_center(i)));
+        }
+        bps
+    }
+}
+
+impl LeafPdf for HistPdf {
+    fn obs_idx(&self) -> usize {
+        self.obs_idx
+    }
+
+    fn hints(&self, _cond_x: &[f64], _params: &[f64]) -> Vec<f64> {
+        self.breakpoints_at(self.obs_idx)
+    }
+
+    fn features(
+        &self,
+        _cond_x: &[f64],
+        _domain: &[(f64, f64)],
+        _params: &[f64],
+    ) -> Vec<(f64, f64)> {
+        let n_bins = self.bin_contents.len();
+        let densities: Vec<f64> = (0..n_bins).map(|i| self.bin_density(i)).collect();
+        density_features(&self.bin_edges, &densities, true)
+    }
+
+    fn breakpoints(&self, _cond_x: &[f64], _domain: &[(f64, f64)], _params: &[f64]) -> Vec<f64> {
+        self.breakpoints_at(self.obs_idx)
+    }
+
+    fn sample_1d(
+        &self,
+        _cond_x: &[f64],
+        (lo, hi): (f64, f64),
+        _params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Draws {
         self.validate()?;
         let no_mass = "HistPdf has zero probability mass on sampling domain";
         match self.interpolation {
             HistInterpolation::PiecewiseConstant => {
                 let parts = bins_within(&self.bin_edges, lo, hi)
                     .map(|(i, a, b)| ((a, b), self.bin_density(i) * (b - a)));
-                Ok(WeightedSegments::new(parts, no_mass)?.sample_uniform(n, rng))
+                Ok(Some(
+                    WeightedSegments::new(parts, no_mass)?.sample_uniform(n, rng),
+                ))
             }
             HistInterpolation::Linear => {
                 let parts = self.knot_intervals_within(lo, hi).map(|(a, b, interval)| {
@@ -455,7 +509,7 @@ impl HistPdf {
                     };
                     out.push(a + s * (b - a));
                 }
-                Ok(out)
+                Ok(Some(out))
             }
             HistInterpolation::Polynomial(order) => {
                 // Piecewise-majorant rejection sampling over polynomial segments.
@@ -486,31 +540,9 @@ impl HistPdf {
                         out.push(xv);
                     }
                 }
-                Ok(out)
+                Ok(Some(out))
             }
         }
-    }
-
-    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
-    pub(crate) fn features_at(&self, obs_idx: usize) -> Vec<(f64, f64)> {
-        if self.obs_idx != obs_idx {
-            return Vec::new();
-        }
-        let n_bins = self.bin_contents.len();
-        let densities: Vec<f64> = (0..n_bins).map(|i| self.bin_density(i)).collect();
-        density_features(&self.bin_edges, &densities)
-    }
-
-    /// Exact discontinuity / kink breakpoints (`bin_edges`, plus `bin_centers` for Linear/Polynomial).
-    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
-        if self.obs_idx != obs_idx {
-            return Vec::new();
-        }
-        let mut bps = self.bin_edges.clone();
-        if self.interpolation != HistInterpolation::PiecewiseConstant {
-            bps.extend((0..self.bin_contents.len()).map(|i| self.bin_center(i)));
-        }
-        bps
     }
 }
 
@@ -839,42 +871,25 @@ impl ParametricHistPdf {
         n: usize,
         rng: &mut Rng,
     ) -> Result<Vec<Vec<f64>>, String> {
-        self.validate()?;
-        let (lo, hi) = domain_1d(domain, self.obs_idx)?;
+        let range = domain_1d(domain, self.obs_idx)?;
         let mut out = vec![vec![0.0; n]; domain.len()];
-        out[self.obs_idx] = self.sample_1d(&[], lo, hi, params, n, rng)?;
+        if let Some(draws) = self.sample_1d(&[], range, params, n, rng)? {
+            out[self.obs_idx] = draws;
+        }
         Ok(out)
     }
+}
 
-    pub fn sample_1d(
-        &self,
-        cond_x: &[f64],
-        lo: f64,
-        hi: f64,
-        params: &[f64],
-        n: usize,
-        rng: &mut Rng,
-    ) -> Result<Vec<f64>, String> {
-        self.validate()?;
-        let parts = bins_within(&self.bin_edges, lo, hi).map(|(b, a, c)| {
-            let width = self.bin_edges[b + 1] - self.bin_edges[b];
-            let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
-            ((a, c), yb * ((c - a) / width))
-        });
-        let no_mass = "ParametricHistPdf has zero probability mass on domain";
-        Ok(WeightedSegments::new(parts, no_mass)?.sample_uniform(n, rng))
+impl LeafPdf for ParametricHistPdf {
+    fn obs_idx(&self) -> usize {
+        self.obs_idx
     }
 
-    /// Peak features `(bin_center, bin_width)` for bins carrying significant density.
-    pub(crate) fn features_at(
-        &self,
-        obs_idx: usize,
-        cond_x: &[f64],
-        params: &[f64],
-    ) -> Vec<(f64, f64)> {
-        if self.obs_idx != obs_idx {
-            return Vec::new();
-        }
+    fn hints(&self, _cond_x: &[f64], _params: &[f64]) -> Vec<f64> {
+        self.bin_edges.clone()
+    }
+
+    fn features(&self, cond_x: &[f64], _domain: &[(f64, f64)], params: &[f64]) -> Vec<(f64, f64)> {
         let densities: Vec<f64> = (0..self.bin_yields.len())
             .map(|b| {
                 let w = self.bin_edges[b + 1] - self.bin_edges[b];
@@ -886,14 +901,30 @@ impl ParametricHistPdf {
                 }
             })
             .collect();
-        density_features(&self.bin_edges, &densities)
+        density_features(&self.bin_edges, &densities, true)
     }
 
-    pub(crate) fn breakpoints_at(&self, obs_idx: usize) -> Vec<f64> {
-        if self.obs_idx == obs_idx {
-            self.bin_edges.clone()
-        } else {
-            Vec::new()
-        }
+    fn breakpoints(&self, _cond_x: &[f64], _domain: &[(f64, f64)], _params: &[f64]) -> Vec<f64> {
+        self.bin_edges.clone()
+    }
+
+    fn sample_1d(
+        &self,
+        cond_x: &[f64],
+        (lo, hi): (f64, f64),
+        params: &[f64],
+        n: usize,
+        rng: &mut Rng,
+    ) -> Draws {
+        self.validate()?;
+        let parts = bins_within(&self.bin_edges, lo, hi).map(|(b, a, c)| {
+            let width = self.bin_edges[b + 1] - self.bin_edges[b];
+            let yb = self.eval_bin_yield_and_accum(b, cond_x, params, 1.0, &mut []);
+            ((a, c), yb * ((c - a) / width))
+        });
+        let no_mass = "ParametricHistPdf has zero probability mass on domain";
+        Ok(Some(
+            WeightedSegments::new(parts, no_mass)?.sample_uniform(n, rng),
+        ))
     }
 }
