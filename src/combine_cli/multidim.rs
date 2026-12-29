@@ -17,7 +17,7 @@ use crate::pyfmt::g;
 use crate::quirks::QuirkTracker;
 use crate::roots::brentq;
 use crate::selector::ParamRef;
-use crate::stats::{self, norm_sf};
+use crate::stats;
 use crate::toys::{self, ToyDataset};
 
 use super::options::{
@@ -1077,6 +1077,11 @@ impl WorkspaceScan<'_> {
         self.indices.iter().map(|&k| at.fit.point[k]).collect()
     }
 
+    /// The p-value of a point; 0 where its fit has no NLL.
+    fn quantile(&self, delta_nll: f64) -> f32 {
+        multidim::chi2_pvalue(2.0 * delta_nll, self.names.len()) as f32
+    }
+
     fn push(&mut self, pois: Vec<f64>, delta_nll: f64, quantile: f32, at: &WorkspaceFit) {
         self.rows.push(ScanRow {
             pois,
@@ -1116,8 +1121,8 @@ impl WorkspaceScan<'_> {
             g(delta_nll, 6),
             g(2.0 * delta_nll, 6)
         );
-        let quantile = 2.0 * norm_sf((2.0 * delta_nll).max(0.0).sqrt());
-        self.push(self.poi_values(&at), delta_nll, quantile as f32, &at);
+        let quantile = self.quantile(delta_nll);
+        self.push(self.poi_values(&at), delta_nll, quantile, &at);
         Ok(())
     }
 
@@ -1300,10 +1305,11 @@ impl WorkspaceScan<'_> {
     }
 
     fn push_scanned(&mut self, x: f64, delta_2nll: f64, combo: Vec<usize>) {
+        let delta_nll = 0.5 * delta_2nll;
         self.rows.push(ScanRow {
             pois: vec![x],
-            delta_nll: 0.5 * delta_2nll,
-            quantile: (2.0 * norm_sf(delta_2nll.max(0.0).sqrt())) as f32,
+            delta_nll,
+            quantile: self.quantile(delta_nll),
             combo,
             extras: Vec::new(),
         });
@@ -1371,20 +1377,13 @@ impl WorkspaceScan<'_> {
             .map(|at| at.nll)
             .filter(|nll| nll.is_finite())
             .fold(self.best_nll, f64::min);
-        let n_pois = self.names.len();
-        let floating = self.fitter.floating;
         for (point, at) in points.into_iter().zip(&fits) {
-            let delta_nll = (at.nll - self.best_nll).max(0.0);
-            if n_pois == 1 && !floating && !at.nll.is_finite() {
-                self.push(point, f64::NAN, f32::NAN, at);
+            let delta_nll = if at.nll.is_finite() {
+                at.nll - self.best_nll
             } else {
-                let quantile = if n_pois == 1 || floating {
-                    2.0 * norm_sf((2.0 * delta_nll).sqrt())
-                } else {
-                    multidim::chi2_pvalue(2.0 * delta_nll, n_pois)
-                };
-                self.push(point, delta_nll, quantile as f32, at);
-            }
+                f64::NAN
+            };
+            self.push(point, delta_nll, self.quantile(delta_nll), at);
         }
         Ok(())
     }
