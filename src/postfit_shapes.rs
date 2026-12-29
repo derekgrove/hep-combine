@@ -767,9 +767,7 @@ fn condition_model_point_and_cov(
 
         let s_x_sq: Vec<f64> = active_bb
             .iter()
-            .map(|&(b, _)| {
-                bb_conditional_variance(model, b, nu_b[b], x_hat[b], t_hat[b], false, 1.0)
-            })
+            .map(|&(b, _)| bb_conditional_variance(model, b, nu_b[b], t_hat[b], false, 1.0))
             .collect();
 
         let dim = n + k_bb;

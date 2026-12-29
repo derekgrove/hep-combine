@@ -1262,6 +1262,8 @@ fn arch05_static_hygiene_audit_enforced_across_src() {
             || rel == "src/fit.rs"
             || rel == "src/likelihood.rs"
             || rel == "src/diagnostics.rs"
+            || rel.starts_with("src/diagnostics/")
+            || rel == "src/profile_scan.rs"
             || rel == "src/parametric.rs"
             || rel == "src/discrete.rs"
             || rel.starts_with("src/toys/")

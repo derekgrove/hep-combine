@@ -15,189 +15,10 @@ use serde_json::{json, Map, Value};
 
 use crate::fit::{fit, minimize, FitResult, Metric, MinimizeResult};
 use crate::krylov::exact_hessian;
-use crate::likelihood::should_retry_from_best;
 use crate::model::Model;
+use crate::profile_scan::{lower, ProfileScan};
 use crate::pulls::{prior_of, PriorKind};
 use crate::pyfmt::g;
-use crate::roots::brentq;
-
-/// The profile NLL in one parameter, remembering every solution and reusing the global curvature metric.
-struct Scan<'a> {
-    model: &'a Model,
-    k: usize,
-    best: &'a FitResult,
-    metric: Option<&'a Metric>,
-    /// Each value fitted so far, its NLL, and the full parameter vector there.
-    solutions: Vec<(f64, f64, Vec<f64>)>,
-}
-
-impl<'a> Scan<'a> {
-    fn new(model: &'a Model, k: usize, best: &'a FitResult, metric: Option<&'a Metric>) -> Self {
-        Scan {
-            model,
-            k,
-            best,
-            metric,
-            solutions: vec![(best.point[k], best.nll, best.point.clone())],
-        }
-    }
-
-    /// The conditional fit with the parameter held at `value`: warm-started from the nearest
-    /// solution so far with cached Hessian preconditioning, and double-checked from the global
-    /// best fit only when convergence/continuity heuristics indicate a possible anomaly (`PERF-03`).
-    fn at(&mut self, value: f64) -> Result<MinimizeResult, String> {
-        if let Some((_, nll, point)) = self.solutions.iter().find(|s| s.0 == value) {
-            return Ok(MinimizeResult {
-                point: point.clone(),
-                nll: *nll,
-                evaluations: 0,
-                converged: true,
-                at_bound: Vec::new(),
-                warnings: Vec::new(),
-            });
-        }
-        let mut near = &self.solutions[0];
-        for solution in &self.solutions {
-            if (solution.0 - value).abs() < (near.0 - value).abs() {
-                near = solution;
-            }
-        }
-        let best = self.best;
-        let fixed = [(self.model.names[self.k].clone(), value)];
-        let mut res = minimize(self.model, &fixed, Some(&near.2), self.metric)?;
-        if near.0 != best.point[self.k] {
-            let cached: Vec<(f64, f64)> = self.solutions.iter().map(|s| (s.0, s.1)).collect();
-            if should_retry_from_best(
-                value,
-                Some(res.nll),
-                res.converged,
-                best.point[self.k],
-                best.nll,
-                &cached,
-            ) {
-                let retry = minimize(self.model, &fixed, Some(&best.point), self.metric)?;
-                res = lower(res, retry);
-            }
-        }
-        if res.nll.is_finite() {
-            self.solutions.push((value, res.nll, res.point.clone()));
-        }
-        Ok(res)
-    }
-
-    /// The value on one side (`direction` -1 or +1) where NLL - NLL_min = `level`, or the parameter's bound if it is
-    /// reached first: steps of `step`, quadratic-guided tight bracketing, then Brent's method inside the bracket.
-    fn crossing(&mut self, direction: f64, step: f64, level: f64) -> Result<f64, String> {
-        let (lo, hi) = self.model.bounds[self.k];
-        let x0 = self.best.point[self.k];
-        let min_nll = self.best.nll;
-        if !min_nll.is_finite() {
-            return Err(format!("impacts: the NLL of the best fit is {min_nll}"));
-        }
-        let (mut inner, mut outer) = (x0, x0 + direction * step);
-        for _ in 0..40 {
-            outer = outer.max(lo).min(hi);
-            let nll = self.at(outer)?.nll;
-            let rise = nll - min_nll;
-            if !nll.is_finite() {
-                (inner, outer) = self.bracket_before_wall(inner, outer, level)?;
-                return self.crossing_between(inner, outer, level);
-            }
-            if rise - level > 0.0 {
-                if inner == x0 {
-                    (inner, outer) = self.tighten(inner, outer, rise, level)?;
-                }
-                return self.crossing_between(inner, outer, level);
-            }
-            if outer == lo || outer == hi {
-                return Ok(outer);
-            }
-            let factor = if rise > 0.05 * level {
-                ((level / rise).sqrt() * 1.03).clamp(1.03, 2.0)
-            } else {
-                2.0
-            };
-            (inner, outer) = (outer, x0 + factor * (outer - x0));
-        }
-        Ok(outer)
-    }
-
-    /// A bracket of the crossing when the NLL at `wall` is infinite: halves the way from `inside` until the NLL is
-    /// finite and above the level. Both ends are the last finite value if the NLL stays below it up to the wall.
-    fn bracket_before_wall(
-        &mut self,
-        mut inside: f64,
-        mut wall: f64,
-        level: f64,
-    ) -> Result<(f64, f64), String> {
-        for _ in 0..40 {
-            let middle = 0.5 * (inside + wall);
-            let nll = self.at(middle)?.nll;
-            if !nll.is_finite() {
-                wall = middle;
-            } else if nll - self.best.nll - level > 0.0 {
-                return Ok((inside, middle));
-            } else {
-                inside = middle;
-            }
-        }
-        Ok((inside, inside))
-    }
-
-    /// The bracket from the best fit to `outer`, where the NLL has risen by `rise`, narrowed by one probe just inside
-    /// the crossing of a parabola.
-    fn tighten(
-        &mut self,
-        x0: f64,
-        outer: f64,
-        rise: f64,
-        level: f64,
-    ) -> Result<(f64, f64), String> {
-        let (lo, hi) = self.model.bounds[self.k];
-        let fraction = ((level / rise).sqrt() * 0.97).clamp(0.1, 0.99);
-        let probe = (x0 + (outer - x0) * fraction).clamp(lo, hi);
-        if (probe - x0).abs() <= 1e-9 || (outer - probe).abs() <= 1e-9 {
-            return Ok((x0, outer));
-        }
-        let excess = self.at(probe)?.nll - self.best.nll - level;
-        Ok(if !excess.is_finite() {
-            (x0, outer)
-        } else if excess < 0.0 {
-            (probe, outer)
-        } else if excess > 0.0 {
-            (x0, probe)
-        } else {
-            (probe, probe)
-        })
-    }
-
-    /// Brent's method between two values, one on each side of the level.
-    fn crossing_between(&mut self, a: f64, b: f64, level: f64) -> Result<f64, String> {
-        if a == b {
-            return Ok(a);
-        }
-        let min_nll = self.best.nll;
-        let mut failure: Option<String> = None;
-        let mut excess = |value: f64| match self.at(value) {
-            Ok(res) => res.nll - min_nll - level,
-            Err(e) => {
-                failure.get_or_insert(e);
-                f64::NAN
-            }
-        };
-        let root = brentq(&mut excess, a.min(b), a.max(b), 1e-6, 1e-6, 100);
-        failure.map_or(root, Err)
-    }
-}
-
-/// The result of two minimizations with the lower NLL, the first unless the second is better.
-fn lower(first: MinimizeResult, second: MinimizeResult) -> MinimizeResult {
-    if second.nll.is_finite() && (!first.nll.is_finite() || second.nll < first.nll) {
-        second
-    } else {
-        first
-    }
-}
 
 /// The error of `name` in a fit, if it has a usable one.
 fn usable_error(fit: &FitResult, name: &str) -> Option<f64> {
@@ -231,7 +52,7 @@ pub fn profile_interval(
         }
     });
     let metric = Metric::from_model(model, &best.point, &[]);
-    let mut scan = Scan::new(model, k, best, metric.as_ref());
+    let mut scan = ProfileScan::new(model, k, best, metric.as_ref());
     let down = scan.crossing(-1.0, step, delta_nll)?;
     let up = scan.crossing(1.0, step, delta_nll)?;
     Ok([down, x0, up])
@@ -599,7 +420,7 @@ impl Study {
     fn run(&self, approx: ImpactApprox, log: &dyn Fn(&str)) -> Result<Vec<Impacts>, String> {
         match approx {
             ImpactApprox::Profile => self.profiled(log),
-            ImpactApprox::Hesse | ImpactApprox::Robust => self.from_fit_covariance(log),
+            ImpactApprox::Hesse | ImpactApprox::Robust => self.with_fit_covariance(log),
             ImpactApprox::LinearExact => self.linear_exact(log),
             ImpactApprox::LinearNewton => Ok(self.linear_newton(log)?.0),
         }
@@ -609,7 +430,7 @@ impl Study {
     fn profiled(&self, log: &dyn Fn(&str)) -> Result<Vec<Impacts>, String> {
         let interval = |k: usize, _: &mut LinearImpactStats| -> Result<Interval, String> {
             let step = usable_error(&self.best, &self.model.names[k]).unwrap_or(1.0);
-            let mut scan = Scan::new(&self.model, k, &self.best, self.metric.as_ref());
+            let mut scan = ProfileScan::new(&self.model, k, &self.best, self.metric.as_ref());
             let lo = scan.crossing(-1.0, step, 0.5)?;
             let hi = scan.crossing(1.0, step, 0.5)?;
             Ok([(lo, scan.at(lo)?.point), (hi, scan.at(hi)?.point)])
@@ -618,7 +439,7 @@ impl Study {
     }
 
     /// Fast linearized impacts from the covariance of the fit, without conditional refits.
-    fn from_fit_covariance(&self, log: &dyn Fn(&str)) -> Result<Vec<Impacts>, String> {
+    fn with_fit_covariance(&self, log: &dyn Fn(&str)) -> Result<Vec<Impacts>, String> {
         let mut row = vec![0; self.model.names.len()];
         for (i, name) in self.best.names.iter().enumerate() {
             if let Some(k) = self.model.index(name) {
@@ -918,7 +739,7 @@ struct Evaluated {
     grad: Vec<f64>,
 }
 
-/// Profile likelihoods by Newton steps with the exact Hessian at the best fit, handing over to L-BFGS-B and [`Scan`]
+/// Profile likelihoods by Newton steps with the exact Hessian at the best fit, handing over to L-BFGS-B and [`ProfileScan`]
 /// where these do not converge cleanly (bounds, kinks).
 struct NewtonProfile<'a> {
     model: &'a Model,
@@ -1097,10 +918,10 @@ impl NewtonProfile<'_> {
         } else {
             usable_error(self.best, &self.model.names[k]).unwrap_or(1.0)
         };
-        let mut scan = Scan::new(self.model, k, self.best, self.metric);
+        let mut scan = ProfileScan::new(self.model, k, self.best, self.metric);
         let value = scan.crossing(direction, step, CROSSING_LEVEL)?;
         let res = scan.at(value)?;
-        stats.fallback_evals += res.evaluations + scan.solutions.len();
+        stats.fallback_evals += res.evaluations + scan.n_solutions();
         Ok((value, res.point))
     }
 

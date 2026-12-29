@@ -1761,6 +1761,18 @@ impl SparseYieldJacobian {
         }
     }
 
+    /// The post-fit Barlow–Beeston-lite sensitivity of every bin, for the yields the Jacobian was made at.
+    pub(crate) fn mc_stat(&self, model: &Model) -> Vec<BbBinSens> {
+        let of_bin =
+            |(b, (&nu, &t)): (usize, (&f64, &f64))| model.bb_bin_sensitivity(b, nu, t, false);
+        self.nu_b
+            .iter()
+            .zip(&self.t_b)
+            .enumerate()
+            .map(of_bin)
+            .collect()
+    }
+
     /// Assemble the dense `(n_cells x n_params)` exact analytic Jacobian for `diagnostics::jacobian`
     /// (`prefit = true`) or `diagnostics::effective_jacobian` (`prefit = false`, including exact
     /// profiled BB-lite Schur derivatives for both `GaussianBbLite` and `GammaBbLite`).

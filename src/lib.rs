@@ -83,6 +83,7 @@ pub mod physics_model;
 pub mod plots;
 #[doc(hidden)]
 pub mod postfit_shapes;
+mod profile_scan;
 #[doc(hidden)]
 pub mod provenance;
 #[doc(hidden)]
