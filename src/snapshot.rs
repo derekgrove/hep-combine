@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
@@ -23,7 +24,6 @@ use crate::selector::{
     active_nuisances, resolve_group, resolve_selector_against, ParamRef, SelectorScope,
 };
 
-/// Schema identifier stored in `Snapshot::format`.
 /// Format identifier written into every snapshot JSON document.
 pub const SNAPSHOT_FORMAT: &str = "hep_combine_snapshot_v1";
 /// Legacy format identifier accepted on read for backward compatibility.
@@ -70,16 +70,21 @@ pub struct Snapshot {
     pub channel_mask: Vec<bool>,
 }
 
-fn bound_end_to_json(v: f64) -> Value {
-    if v.is_finite() {
-        json!(v)
-    } else {
-        Value::Null
+fn check_format(format: &str) -> Result<(), String> {
+    if format == SNAPSHOT_FORMAT || format == LEGACY_SNAPSHOT_FORMAT {
+        return Ok(());
     }
+    Err(format!(
+        "snapshot: unsupported format '{format}' (expected '{SNAPSHOT_FORMAT}')"
+    ))
 }
 
-fn bound_pair_to_json((lo, hi): (f64, f64)) -> Value {
-    json!([bound_end_to_json(lo), bound_end_to_json(hi)])
+/// `what` is what the arrays are of: a parameter or a bin.
+fn check_lengths(what: &str, n: usize, lengths: &[usize]) -> Result<(), String> {
+    if lengths.iter().all(|&length| length == n) {
+        return Ok(());
+    }
+    Err(format!("snapshot: {what} arrays have mismatched lengths"))
 }
 
 fn parse_bound_end(v: &Value, default_inf: f64, field: &str) -> Result<f64, String> {
@@ -100,112 +105,101 @@ fn parse_bound_end(v: &Value, default_inf: f64, field: &str) -> Result<f64, Stri
 }
 
 fn parse_bound_pair(v: &Value, field: &str) -> Result<(f64, f64), String> {
-    let arr = v
-        .as_array()
-        .filter(|a| a.len() == 2)
-        .ok_or_else(|| format!("snapshot: expected [lo, hi] pair in '{field}'"))?;
-    let lo = parse_bound_end(&arr[0], f64::NEG_INFINITY, field)?;
-    let hi = parse_bound_end(&arr[1], f64::INFINITY, field)?;
-    Ok((lo, hi))
+    let ends = v.as_array().map(Vec::as_slice);
+    let Some([lo, hi]) = ends else {
+        return Err(format!("snapshot: expected [lo, hi] pair in '{field}'"));
+    };
+    let lo = parse_bound_end(lo, f64::NEG_INFINITY, field)?;
+    Ok((lo, parse_bound_end(hi, f64::INFINITY, field)?))
 }
 
-fn req_array<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, String> {
-    obj.get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("snapshot: missing or invalid array '{key}'"))
+/// `null` as `None`.
+fn parse_optional<T>(
+    v: &Value,
+    parse: impl Fn(&Value) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    (!v.is_null()).then(|| parse(v)).transpose()
 }
 
-fn parse_string_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
-    req_array(obj, key)?
-        .iter()
-        .map(|v| {
+/// The fields of a snapshot's JSON object.
+struct Fields<'a>(&'a Map<String, Value>);
+
+impl Fields<'_> {
+    /// `None` for a field that is `null` or not there.
+    fn number(&self, key: &str) -> Result<Option<f64>, String> {
+        let value = self.0.get(key).unwrap_or(&Value::Null);
+        parse_optional(value, |v| {
+            v.as_f64()
+                .ok_or_else(|| format!("snapshot: invalid '{key}'"))
+        })
+    }
+
+    fn array<T>(
+        &self,
+        key: &str,
+        parse: impl Fn(&Value) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let entries = self.0.get(key).and_then(Value::as_array);
+        let entries =
+            entries.ok_or_else(|| format!("snapshot: missing or invalid array '{key}'"))?;
+        entries.iter().map(parse).collect()
+    }
+
+    fn strings(&self, key: &str) -> Result<Vec<String>, String> {
+        self.array(key, |v| {
             v.as_str()
                 .map(String::from)
                 .ok_or_else(|| format!("snapshot: expected string in '{key}'"))
         })
-        .collect()
-}
+    }
 
-fn parse_f64_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<f64>, String> {
-    req_array(obj, key)?
-        .iter()
-        .map(|v| {
+    fn numbers(&self, key: &str) -> Result<Vec<f64>, String> {
+        self.array(key, |v| {
             v.as_f64()
                 .ok_or_else(|| format!("snapshot: expected finite number in '{key}'"))
         })
-        .collect()
-}
+    }
 
-fn parse_bool_vec(obj: &Map<String, Value>, key: &str) -> Result<Vec<bool>, String> {
-    req_array(obj, key)?
-        .iter()
-        .map(|v| {
+    fn flags(&self, key: &str) -> Result<Vec<bool>, String> {
+        self.array(key, |v| {
             v.as_bool()
                 .ok_or_else(|| format!("snapshot: expected bool in '{key}'"))
         })
-        .collect()
+    }
+
+    /// What `read` gives for `key`, or `default` without such a field.
+    fn or<T>(
+        &self,
+        key: &str,
+        default: Vec<T>,
+        read: impl Fn(&Self, &str) -> Result<Vec<T>, String>,
+    ) -> Result<Vec<T>, String> {
+        if self.0.contains_key(key) {
+            read(self, key)
+        } else {
+            Ok(default)
+        }
+    }
 }
 
 impl Snapshot {
-    /// Capture a snapshot from `model` and a completed `fit_result` (with `mass = None`).
-    pub fn capture(model: &Model, fit_result: &FitResult, label: impl Into<String>) -> Self {
-        Self::capture_with_mass(model, fit_result, label, None)
-    }
-
-    /// Capture a snapshot from `model`, `fit_result`, `label`, and optional `mass`.
-    pub fn capture_with_mass(
+    /// The settings of `model` with the point, the frozen parameters and the NLL of the caller.
+    fn of_model(
         model: &Model,
-        fit_result: &FitResult,
-        label: impl Into<String>,
+        label: String,
         mass: Option<f64>,
+        nll: f64,
+        values: Vec<f64>,
+        frozen: Vec<bool>,
+        bb_values: Vec<f64>,
     ) -> Self {
-        let values = fit_result.point.clone();
-        let free_set: HashSet<&str> = fit_result.names.iter().map(String::as_str).collect();
-        let frozen: Vec<bool> = (0..model.names.len())
-            .map(|k| model.constant.contains(&k) || !free_set.contains(model.names[k].as_str()))
-            .collect();
-        let nu_c = model.cell_coeffs(&values);
-        let nu_b = model.sum_by_bin(model.cell_yields(&values).into_iter());
-        let (bb_values, _) = model.bb_profile(&nu_c, &nu_b);
+        let names_of = |indices: &[usize]| {
+            let names = indices.iter().map(|&k| model.names[k].clone());
+            names.collect::<Vec<String>>()
+        };
         Snapshot {
             format: SNAPSHOT_FORMAT.to_string(),
-            label: label.into(),
-            mass,
-            nll: fit_result.nll,
-            names: model.names.clone(),
-            values,
-            bounds: model.bounds.clone(),
-            frozen,
-            gobs: model.gobs.clone(),
-            bins: model.bins.clone(),
-            bb_names: model.bb_names.clone(),
-            bb_values,
-            bb_gobs: model.bb_gobs.clone(),
-            bb_bounds: model.bb_bounds.clone(),
-            bb_frozen: model.bb_frozen.clone(),
-            pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-            ignored_constraints: model
-                .ignored_constraints
-                .iter()
-                .map(|&k| model.names[k].clone())
-                .collect(),
-            channel_mask: model.channel_mask.clone(),
-        }
-    }
-
-    /// Capture the current pre-fit / working state of `model` without running a fit (Combine's `"clean"` snapshot).
-    pub fn capture_state(model: &Model, label: impl Into<String>, mass: Option<f64>) -> Self {
-        let values = model.initial.clone();
-        let frozen: Vec<bool> = (0..model.names.len())
-            .map(|k| model.constant.contains(&k))
-            .collect();
-        let bb_values: Vec<f64> = (0..model.bins.len())
-            .map(|b| model.bb_frozen[b].unwrap_or(model.bb_initial[b]))
-            .collect();
-        let nll = model.nll(&values);
-        Snapshot {
-            format: SNAPSHOT_FORMAT.to_string(),
-            label: label.into(),
+            label,
             mass,
             nll,
             names: model.names.clone(),
@@ -219,14 +213,41 @@ impl Snapshot {
             bb_gobs: model.bb_gobs.clone(),
             bb_bounds: model.bb_bounds.clone(),
             bb_frozen: model.bb_frozen.clone(),
-            pois: model.pois.iter().map(|&k| model.names[k].clone()).collect(),
-            ignored_constraints: model
-                .ignored_constraints
-                .iter()
-                .map(|&k| model.names[k].clone())
-                .collect(),
+            pois: names_of(&model.pois),
+            ignored_constraints: names_of(&model.ignored_constraints),
             channel_mask: model.channel_mask.clone(),
         }
+    }
+
+    /// Capture a snapshot from `model`, `fit_result`, `label`, and optional `mass`.
+    pub fn capture_with_mass(
+        model: &Model,
+        fit_result: &FitResult,
+        label: impl Into<String>,
+        mass: Option<f64>,
+    ) -> Self {
+        let values = fit_result.point.clone();
+        let free: HashSet<&str> = fit_result.names.iter().map(String::as_str).collect();
+        let names = model.names.iter().enumerate();
+        let frozen = names
+            .map(|(k, name)| model.constant.contains(&k) || !free.contains(name.as_str()))
+            .collect();
+        let bin_yields = model.bin_yields(&values, true);
+        let (bb_values, _) = model.bb_profile(&model.cell_coeffs(&values), &bin_yields);
+        let nll = fit_result.nll;
+        Self::of_model(model, label.into(), mass, nll, values, frozen, bb_values)
+    }
+
+    /// Capture the current pre-fit / working state of `model` without running a fit (Combine's `"clean"` snapshot).
+    pub fn capture_state(model: &Model, label: impl Into<String>, mass: Option<f64>) -> Self {
+        let values = model.initial.clone();
+        let frozen = (0..model.names.len()).map(|k| model.constant.contains(&k));
+        let frozen = frozen.collect();
+        let shifts = model.bb_frozen.iter().zip(&model.bb_initial);
+        let bb_values = shifts.map(|(frozen, &initial)| frozen.unwrap_or(initial));
+        let bb_values = bb_values.collect();
+        let nll = model.nll(&values);
+        Self::of_model(model, label.into(), mass, nll, values, frozen, bb_values)
     }
 
     /// Capture a snapshot from `model` and `fit_result`, rejecting non-finite parameter or
@@ -236,18 +257,7 @@ impl Snapshot {
         fit_result: &FitResult,
         label: impl Into<String>,
     ) -> Result<Self, String> {
-        Self::try_capture_with_mass(model, fit_result, label, None)
-    }
-
-    /// Capture a snapshot from `model`, `fit_result`, `label`, and optional `mass`, rejecting
-    /// non-finite parameter or global-observable values (`CARD-16`).
-    pub fn try_capture_with_mass(
-        model: &Model,
-        fit_result: &FitResult,
-        label: impl Into<String>,
-        mass: Option<f64>,
-    ) -> Result<Self, String> {
-        let snap = Self::capture_with_mass(model, fit_result, label, mass);
+        let snap = Self::capture_with_mass(model, fit_result, label, None);
         snap.validate()?;
         Ok(snap)
     }
@@ -270,42 +280,35 @@ impl Snapshot {
     /// Note that `bounds` / `bb_bounds` may legitimately contain `±inf` (serialized as JSON `null`)
     /// and `nll` may be non-finite (serialized as `null` and reloaded as `NaN`).
     pub fn validate(&self) -> Result<(), String> {
-        if let Some(m) = self.mass {
-            if !m.is_finite() {
-                return Err(format!("snapshot: non-finite 'mass' ({m})"));
-            }
+        if let Some(m) = self.mass.filter(|m| !m.is_finite()) {
+            return Err(format!("snapshot: non-finite 'mass' ({m})"));
         }
-        let check_vec = |field: &str, vals: &[f64], labels: &[String]| -> Result<(), String> {
-            for (i, &v) in vals.iter().enumerate() {
-                if !v.is_finite() {
-                    let who = labels.get(i).map(String::as_str).unwrap_or("?");
+        fn check(
+            field: &str,
+            values: impl Iterator<Item = Option<f64>>,
+            labels: &[String],
+        ) -> Result<(), String> {
+            for (i, value) in values.enumerate() {
+                if let Some(v) = value.filter(|v| !v.is_finite()) {
+                    let who = labels.get(i).map_or("?", String::as_str);
                     return Err(format!(
                         "snapshot: non-finite value ({v}) in '{field}' for '{who}' (index {i})"
                     ));
                 }
             }
             Ok(())
-        };
-        check_vec("values", &self.values, &self.names)?;
-        check_vec("gobs", &self.gobs, &self.names)?;
+        }
+        let some = |values: &[f64]| values.iter().copied().map(Some).collect::<Vec<_>>();
+        check("values", some(&self.values).into_iter(), &self.names)?;
+        check("gobs", some(&self.gobs).into_iter(), &self.names)?;
         let bb_labels = if self.bb_names.len() == self.bb_values.len() {
             &self.bb_names
         } else {
             &self.bins
         };
-        check_vec("bb_values", &self.bb_values, bb_labels)?;
-        check_vec("bb_gobs", &self.bb_gobs, bb_labels)?;
-        for (i, opt) in self.bb_frozen.iter().enumerate() {
-            if let Some(v) = opt {
-                if !v.is_finite() {
-                    let who = bb_labels.get(i).map(String::as_str).unwrap_or("?");
-                    return Err(format!(
-                        "snapshot: non-finite value ({v}) in 'bb_frozen' for '{who}' (index {i})"
-                    ));
-                }
-            }
-        }
-        Ok(())
+        check("bb_values", some(&self.bb_values).into_iter(), bb_labels)?;
+        check("bb_gobs", some(&self.bb_gobs).into_iter(), bb_labels)?;
+        check("bb_frozen", self.bb_frozen.iter().copied(), bb_labels)
     }
 
     /// Validate and serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`),
@@ -318,49 +321,23 @@ impl Snapshot {
 
     /// Serialize to a structured `serde_json::Value` (`hep_combine_snapshot_v1`).
     pub fn to_json(&self) -> Value {
-        let bounds: Vec<Value> = self
-            .bounds
-            .iter()
-            .copied()
-            .map(bound_pair_to_json)
-            .collect();
-        let bb_bounds: Vec<Value> = self
-            .bb_bounds
-            .iter()
-            .map(|opt| match opt {
-                Some(pair) => bound_pair_to_json(*pair),
-                None => Value::Null,
-            })
-            .collect();
-        let bb_frozen: Vec<Value> = self
-            .bb_frozen
-            .iter()
-            .map(|opt| match opt {
-                Some(v) => json!(v),
-                None => Value::Null,
-            })
-            .collect();
-        let nll = if self.nll.is_finite() {
-            json!(self.nll)
-        } else {
-            Value::Null
-        };
+        // a number that is not finite (an open bound, the NLL) is written as `null`
         json!({
             "format": self.format,
             "label": self.label,
             "mass": self.mass,
-            "nll": nll,
+            "nll": self.nll,
             "names": self.names,
             "values": self.values,
-            "bounds": bounds,
+            "bounds": self.bounds,
             "frozen": self.frozen,
             "gobs": self.gobs,
             "bins": self.bins,
             "bb_names": self.bb_names,
             "bb_values": self.bb_values,
             "bb_gobs": self.bb_gobs,
-            "bb_bounds": bb_bounds,
-            "bb_frozen": bb_frozen,
+            "bb_bounds": self.bb_bounds,
+            "bb_frozen": self.bb_frozen,
             "pois": self.pois,
             "ignored_constraints": self.ignored_constraints,
             "channel_mask": self.channel_mask,
@@ -371,106 +348,45 @@ impl Snapshot {
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let obj = value
             .as_object()
-            .ok_or_else(|| "snapshot: root JSON value must be an object".to_string())?;
-        let format = obj
-            .get("format")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "snapshot: missing 'format' field".to_string())?;
-        if format != SNAPSHOT_FORMAT && format != LEGACY_SNAPSHOT_FORMAT {
-            return Err(format!(
-                "snapshot: unsupported format '{format}' (expected '{SNAPSHOT_FORMAT}')"
-            ));
-        }
-        let label = obj
-            .get("label")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let mass = match obj.get("mass") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(
-                v.as_f64()
-                    .ok_or_else(|| "snapshot: invalid 'mass'".to_string())?,
-            ),
-        };
-        let nll = match obj.get("nll") {
-            None | Some(Value::Null) => f64::NAN,
-            Some(v) => v
-                .as_f64()
-                .ok_or_else(|| "snapshot: invalid 'nll'".to_string())?,
-        };
-        let names = parse_string_vec(obj, "names")?;
-        let values = parse_f64_vec(obj, "values")?;
-        let bounds: Vec<(f64, f64)> = req_array(obj, "bounds")?
-            .iter()
-            .map(|v| parse_bound_pair(v, "bounds"))
-            .collect::<Result<_, _>>()?;
-        let frozen = parse_bool_vec(obj, "frozen")?;
-        let gobs = parse_f64_vec(obj, "gobs")?;
-        let n_par = names.len();
-        if values.len() != n_par
-            || bounds.len() != n_par
-            || frozen.len() != n_par
-            || gobs.len() != n_par
-        {
-            return Err("snapshot: parameter arrays have mismatched lengths".into());
-        }
+            .ok_or("snapshot: root JSON value must be an object")?;
+        let text = |key: &str| obj.get(key).and_then(Value::as_str);
+        let format = text("format").ok_or("snapshot: missing 'format' field")?;
+        check_format(format)?;
+        let label = text("label").unwrap_or("").to_string();
+        let fields = Fields(obj);
+        let mass = fields.number("mass")?;
+        let nll = fields.number("nll")?.unwrap_or(f64::NAN);
+        let names = fields.strings("names")?;
+        let values = fields.numbers("values")?;
+        let bounds = fields.array("bounds", |v| parse_bound_pair(v, "bounds"))?;
+        let frozen = fields.flags("frozen")?;
+        let gobs = fields.numbers("gobs")?;
+        let lengths = [values.len(), bounds.len(), frozen.len(), gobs.len()];
+        check_lengths("parameter", names.len(), &lengths)?;
 
-        let bb_gobs = parse_f64_vec(obj, "bb_gobs")?;
+        let bb_gobs = fields.numbers("bb_gobs")?;
         let n_bins = bb_gobs.len();
-        let bins = if obj.contains_key("bins") {
-            parse_string_vec(obj, "bins")?
-        } else {
-            Vec::new()
-        };
-        let bb_names = if obj.contains_key("bb_names") {
-            parse_string_vec(obj, "bb_names")?
-        } else {
-            Vec::new()
-        };
-        let bb_values = if obj.contains_key("bb_values") {
-            parse_f64_vec(obj, "bb_values")?
-        } else {
-            vec![0.0; n_bins]
-        };
-        let bb_bounds = if obj.contains_key("bb_bounds") {
-            req_array(obj, "bb_bounds")?
-                .iter()
-                .map(|v| match v {
-                    Value::Null => Ok(None),
-                    other => parse_bound_pair(other, "bb_bounds").map(Some),
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            vec![None; n_bins]
-        };
-        let bb_frozen = req_array(obj, "bb_frozen")?
-            .iter()
-            .map(|v| match v {
-                Value::Null => Ok(None),
-                other => other
-                    .as_f64()
-                    .map(Some)
-                    .ok_or_else(|| "snapshot: invalid entry in 'bb_frozen'".to_string()),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let channel_mask = parse_bool_vec(obj, "channel_mask")?;
-        if bb_values.len() != n_bins
-            || bb_bounds.len() != n_bins
-            || bb_frozen.len() != n_bins
-            || channel_mask.len() != n_bins
-            || (!bins.is_empty() && bins.len() != n_bins)
-            || (!bb_names.is_empty() && bb_names.len() != n_bins)
-        {
-            return Err("snapshot: bin arrays have mismatched lengths".into());
-        }
-
-        let pois = parse_string_vec(obj, "pois")?;
-        let ignored_constraints = if obj.contains_key("ignored_constraints") {
-            parse_string_vec(obj, "ignored_constraints")?
-        } else {
-            Vec::new()
-        };
+        let bins = fields.or("bins", Vec::new(), Fields::strings)?;
+        let bb_names = fields.or("bb_names", Vec::new(), Fields::strings)?;
+        let bb_values = fields.or("bb_values", vec![0.0; n_bins], Fields::numbers)?;
+        let bb_bounds = fields.or("bb_bounds", vec![None; n_bins], |fields, key| {
+            fields.array(key, |v| parse_optional(v, |v| parse_bound_pair(v, key)))
+        })?;
+        let bb_frozen = fields.array("bb_frozen", |v| {
+            let number = |v: &Value| v.as_f64().ok_or("snapshot: invalid entry in 'bb_frozen'");
+            parse_optional(v, |v| Ok(number(v)?))
+        })?;
+        let channel_mask = fields.flags("channel_mask")?;
+        let mut lengths = vec![
+            bb_values.len(),
+            bb_bounds.len(),
+            bb_frozen.len(),
+            channel_mask.len(),
+        ];
+        // the names may be left out
+        let names_given = [bins.len(), bb_names.len()].into_iter().filter(|&n| n > 0);
+        lengths.extend(names_given);
+        check_lengths("bin", n_bins, &lengths)?;
 
         Ok(Snapshot {
             format: format.to_string(),
@@ -488,8 +404,8 @@ impl Snapshot {
             bb_gobs,
             bb_bounds,
             bb_frozen,
-            pois,
-            ignored_constraints,
+            pois: fields.strings("pois")?,
+            ignored_constraints: fields.or("ignored_constraints", Vec::new(), Fields::strings)?,
             channel_mask,
         })
     }
@@ -498,21 +414,19 @@ impl Snapshot {
     /// values (`CARD-16`) so saved snapshots are guaranteed to reload cleanly.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let path = path.as_ref();
-        let val = self
-            .try_to_json()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        let text =
-            serde_json::to_string_pretty(&val).map_err(|e| format!("{}: {e}", path.display()))?;
-        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
+        let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let value = self.try_to_json().map_err(|e| error(&e))?;
+        let text = serde_json::to_string_pretty(&value).map_err(|e| error(&e))?;
+        std::fs::write(path, text + "\n").map_err(|e| error(&e))
     }
 
     /// Read and validate a `hep_combine_snapshot_v1` JSON file from `path`.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let val: Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::from_json(&val).map_err(|e| format!("{}: {e}", path.display()))
+        let error = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        let text = std::fs::read_to_string(path).map_err(|e| error(&e))?;
+        let value: Value = serde_json::from_str(&text).map_err(|e| error(&e))?;
+        Self::from_json(&value).map_err(|e| error(&e))
     }
 
     /// Apply this snapshot onto `model` in place, restoring parameter values, bounds, frozen flags,
@@ -521,30 +435,36 @@ impl Snapshot {
     /// Returns the snapshot's `mass` unless `override_mass` is `true` (in which case `Ok(None)` is returned,
     /// matching Combine's `--overrideSnapshotMass`).
     pub fn apply(&self, model: &mut Model, override_mass: bool) -> Result<Option<f64>, String> {
-        if self.format != SNAPSHOT_FORMAT && self.format != LEGACY_SNAPSHOT_FORMAT {
-            return Err(format!(
-                "snapshot: unsupported format '{}' (expected '{SNAPSHOT_FORMAT}')",
-                self.format
-            ));
-        }
+        check_format(&self.format)?;
         self.validate()?;
-        let n_par = self.names.len();
-        if self.values.len() != n_par
-            || self.bounds.len() != n_par
-            || self.frozen.len() != n_par
-            || self.gobs.len() != n_par
-        {
-            return Err("snapshot: parameter arrays have mismatched lengths".into());
-        }
+        let lengths = [
+            self.values.len(),
+            self.bounds.len(),
+            self.frozen.len(),
+            self.gobs.len(),
+        ];
+        check_lengths("parameter", self.names.len(), &lengths)?;
+        let all_names = &model.names;
+        let parameter = |what: &str, name: &String| {
+            let index = all_names.iter().position(|n| n == name);
+            index.ok_or_else(|| format!("snapshot: unknown {what} '{name}' in target model"))
+        };
+        // The indices of `names`, each once
+        let parameters = |what: &str, names: &[String]| -> Result<Vec<usize>, String> {
+            let mut indices = Vec::with_capacity(names.len());
+            for name in names {
+                let k = parameter(what, name)?;
+                if !indices.contains(&k) {
+                    indices.push(k);
+                }
+            }
+            Ok(indices)
+        };
 
         // Map regular parameters by name so reordered/equivalent models apply cleanly
         let mut new_constant = Vec::new();
         for (i, name) in self.names.iter().enumerate() {
-            let Some(k) = model.names.iter().position(|n| n == name) else {
-                return Err(format!(
-                    "snapshot: unknown parameter '{name}' in target model"
-                ));
-            };
+            let k = parameter("parameter", name)?;
             model.initial[k] = self.values[i];
             model.bounds[k] = self.bounds[i];
             model.gobs[k] = self.gobs[i];
@@ -554,7 +474,7 @@ impl Snapshot {
         }
         // Preserve constant state for any model parameter not mentioned in snapshot
         for &k in &model.constant {
-            if !self.names.iter().any(|n| n == &model.names[k]) && !new_constant.contains(&k) {
+            if !self.names.contains(&all_names[k]) && !new_constant.contains(&k) {
                 new_constant.push(k);
             }
         }
@@ -568,15 +488,22 @@ impl Snapshot {
                 model.bins.len()
             ));
         }
+        let lengths = [
+            self.bb_values.len(),
+            self.bb_bounds.len(),
+            self.bb_frozen.len(),
+            self.channel_mask.len(),
+        ];
+        check_lengths("bin", n_bins, &lengths)?;
+        let structure = Arc::clone(&model.structure);
         for i in 0..n_bins {
-            let target_bin = if let Some(bname) = self.bins.get(i) {
-                model
-                    .bins
-                    .iter()
-                    .position(|b| b == bname)
-                    .ok_or_else(|| format!("snapshot: unknown bin '{bname}' in target model"))?
-            } else {
-                i
+            let target_bin = match self.bins.get(i) {
+                None => i,
+                Some(name) => {
+                    let index = structure.bins.iter().position(|b| b == name);
+                    index
+                        .ok_or_else(|| format!("snapshot: unknown bin '{name}' in target model"))?
+                }
             };
             model.bb_gobs[target_bin] = self.bb_gobs[i];
             model.bb_initial[target_bin] = self.bb_values[i];
@@ -587,30 +514,12 @@ impl Snapshot {
 
         // Restore POIs and ignored constraints
         if !self.pois.is_empty() {
-            let mut poi_indices = Vec::with_capacity(self.pois.len());
-            for name in &self.pois {
-                let Some(k) = model.names.iter().position(|n| n == name) else {
-                    return Err(format!("snapshot: unknown POI '{name}' in target model"));
-                };
-                if !poi_indices.contains(&k) {
-                    poi_indices.push(k);
-                }
-            }
-            model.poi = model.names[poi_indices[0]].clone();
-            model.pois = poi_indices;
+            let pois = parameters("POI", &self.pois)?;
+            model.poi = all_names[pois[0]].clone();
+            model.pois = pois;
         }
-        let mut ignored = Vec::with_capacity(self.ignored_constraints.len());
-        for name in &self.ignored_constraints {
-            let Some(k) = model.names.iter().position(|n| n == name) else {
-                return Err(format!(
-                    "snapshot: unknown ignored-constraint parameter '{name}' in target model"
-                ));
-            };
-            if !ignored.contains(&k) {
-                ignored.push(k);
-            }
-        }
-        model.ignored_constraints = ignored;
+        model.ignored_constraints =
+            parameters("ignored-constraint parameter", &self.ignored_constraints)?;
 
         Ok(if override_mass { None } else { self.mass })
     }
@@ -631,7 +540,7 @@ impl<'de> Deserialize<'de> for Snapshot {
 }
 
 /// One sequential freezing step in a stat-vs-syst uncertainty [`Breakdown`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct BreakdownComponent {
     /// Label of this component (requested group/selector name, or `"rest"` for remaining constrained nuisances).
     pub name: String,
@@ -675,32 +584,22 @@ pub struct Breakdown {
 impl Breakdown {
     /// Human-readable summary table showing total, stat, syst, and every group component.
     pub fn table(&self) -> String {
-        let mut lines = vec![format!(
-            "{} = {}  -{} / +{} (total)",
-            self.poi,
-            g(self.best_fit, 5),
-            g(self.total_err[0], 4),
-            g(self.total_err[1], 4),
-        )];
-        lines.push(format!(
-            "  {:24} -{} / +{}",
-            "stat",
-            g(self.stat_err[0], 4),
-            g(self.stat_err[1], 4),
-        ));
-        lines.push(format!(
-            "  {:24} -{} / +{}",
-            "syst (total)",
-            g(self.syst_err[0], 4),
-            g(self.syst_err[1], 4),
-        ));
+        let mut lines = vec![
+            format!(
+                "{} = {}  {} (total)",
+                self.poi,
+                g(self.best_fit, 5),
+                down_up(self.total_err)
+            ),
+            format!("  {:24} {}", "stat", down_up(self.stat_err)),
+            format!("  {:24} {}", "syst (total)", down_up(self.syst_err)),
+        ];
         for c in &self.components {
             let note = if c.clamped { " [clamped]" } else { "" };
             lines.push(format!(
-                "  {:24} -{} / +{}  ({} frozen){note}",
+                "  {:24} {}  ({} frozen){note}",
                 c.name,
-                g(c.down, 4),
-                g(c.up, 4),
+                down_up([c.down, c.up]),
                 c.frozen.len(),
             ));
         }
@@ -709,20 +608,6 @@ impl Breakdown {
 
     /// Structured JSON representation of the uncertainty breakdown.
     pub fn to_json(&self) -> Value {
-        let components: Vec<Value> = self
-            .components
-            .iter()
-            .map(|c| {
-                json!({
-                    "name": c.name,
-                    "frozen": c.frozen,
-                    "interval_after": c.interval_after,
-                    "down": c.down,
-                    "up": c.up,
-                    "clamped": c.clamped,
-                })
-            })
-            .collect();
         json!({
             "poi": self.poi,
             "best_fit": self.best_fit,
@@ -732,30 +617,83 @@ impl Breakdown {
             "stat": self.stat,
             "stat_err": self.stat_err,
             "syst_err": self.syst_err,
-            "components": components,
+            "components": self.components,
             "snapshot": self.snapshot.to_json(),
         })
     }
 }
 
+/// `-<down> / +<up>`
+fn down_up([down, up]: [f64; 2]) -> String {
+    format!("-{} / +{}", g(down, 4), g(up, 4))
+}
+
+/// The uncertainties down and up of an interval `[lo, best, hi]`.
+fn errors([lo, best, hi]: [f64; 3]) -> [f64; 2] {
+    [(best - lo).max(0.0), (hi - best).max(0.0)]
+}
+
+/// The part of the uncertainties `before` that is not in `after`, in quadrature, and whether one of `after` is larger.
+fn quadrature(before: [f64; 2], after: [f64; 2]) -> ([f64; 2], bool) {
+    let difference = [0, 1].map(|side| before[side] * before[side] - after[side] * after[side]);
+    let clamped = difference.iter().any(|&d| d < -1e-9);
+    (difference.map(|d| d.max(0.0).sqrt()), clamped)
+}
+
+/// Freeze `p` where it is; whether it was free.
 fn freeze_param_ref(model: &mut Model, p: ParamRef) -> bool {
     match p {
         ParamRef::Param(k) => {
-            if !model.constant.contains(&k) {
+            let is_free = !model.constant.contains(&k);
+            if is_free {
                 model.constant.push(k);
-                true
-            } else {
-                false
             }
+            is_free
         }
         ParamRef::BbBin(b) => {
-            if model.bb_frozen[b].is_none() {
+            let is_free = model.bb_frozen[b].is_none();
+            if is_free {
                 model.bb_frozen[b] = Some(model.bb_initial[b]);
-                true
-            } else {
-                false
+            }
+            is_free
+        }
+    }
+}
+
+/// A model that is frozen step by step, at the values of its best fit.
+struct Conditioned<'a> {
+    model: Model,
+    poi: &'a str,
+    best: &'a FitResult,
+    delta_nll: f64,
+}
+
+impl Conditioned<'_> {
+    /// Freeze `targets`, fit again, and compare with the uncertainties `before`.
+    fn freeze(
+        &mut self,
+        name: &str,
+        targets: &[ParamRef],
+        before: [f64; 2],
+    ) -> Result<BreakdownComponent, String> {
+        let mut frozen = Vec::new();
+        for &p in targets {
+            if freeze_param_ref(&mut self.model, p) {
+                frozen.push(p.name(&self.model).to_string());
             }
         }
+        let model = &self.model;
+        let best = fit(model, &[], Some(&self.best.point), &crate::quiet)?;
+        let interval_after = profile_interval(model, self.poi, &best, self.delta_nll)?;
+        let ([down, up], clamped) = quadrature(before, errors(interval_after));
+        Ok(BreakdownComponent {
+            name: name.to_string(),
+            frozen,
+            interval_after,
+            down,
+            up,
+            clamped,
+        })
     }
 }
 
@@ -811,128 +749,67 @@ pub fn breakdown_with(
     let snapshot = Snapshot::try_capture(model, &best, "postfit")?;
 
     let total = profile_interval(model, &poi, &best, delta_nll)?;
-    let total_err = [(poi_hat - total[0]).max(0.0), (total[2] - poi_hat).max(0.0)];
+    let total_err = errors([total[0], poi_hat, total[2]]);
     log(&format!(
-        "breakdown {poi} = {}  -{} / +{} (total)",
+        "breakdown {poi} = {}  {} (total)",
         g(poi_hat, 5),
-        g(total_err[0], 4),
-        g(total_err[1], 4),
+        down_up(total_err)
     ));
 
-    // Prepare post-fit conditioned working model
-    let mut m_step = model.clone();
-    snapshot.apply(&mut m_step, false)?;
-    for &p in &model.pois {
-        m_step.constant.retain(|&c| c != p);
-    }
-    let mut remaining_nuis = active_nuisances(&m_step);
+    let mut conditioned = Conditioned {
+        model: model.clone(),
+        poi: &poi,
+        best: &best,
+        delta_nll,
+    };
+    snapshot.apply(&mut conditioned.model, false)?;
+    conditioned
+        .model
+        .constant
+        .retain(|c| !model.pois.contains(c));
+    let mut remaining = active_nuisances(&conditioned.model);
 
-    let mut prev_interval = total;
-    let mut prev_err = total_err;
+    let (mut interval, mut err) = (total, total_err);
     let mut components = Vec::new();
-
-    for group_expr in groups {
-        let targets = if group_expr == "allConstrainedNuisances"
-            || group_expr == "all"
-            || group_expr.starts_with("rgx{")
-            || group_expr.starts_with("var{")
-        {
-            resolve_selector_against(
-                &m_step,
-                group_expr,
-                &remaining_nuis,
-                SelectorScope::Nuisances,
-                true,
-            )?
+    for group in groups {
+        let is_selector = group == "allConstrainedNuisances"
+            || group == "all"
+            || group.starts_with("rgx{")
+            || group.starts_with("var{");
+        let model = &conditioned.model;
+        let targets = if is_selector {
+            resolve_selector_against(model, group, &remaining, SelectorScope::Nuisances, true)?
         } else {
-            resolve_group(&m_step, group_expr, &remaining_nuis)?
+            resolve_group(model, group, &remaining)?
         };
-        let mut frozen_names = Vec::new();
-        for p in &targets {
-            if freeze_param_ref(&mut m_step, *p) {
-                frozen_names.push(p.name(&m_step).to_string());
-            }
-        }
-        let target_set: HashSet<ParamRef> = targets.into_iter().collect();
-        remaining_nuis.retain(|p| !target_set.contains(p));
-
-        let step_best = fit(&m_step, &[], Some(&best.point), &crate::quiet)?;
-        let interval = profile_interval(&m_step, &poi, &step_best, delta_nll)?;
-        let cur_err = [
-            (interval[1] - interval[0]).max(0.0),
-            (interval[2] - interval[1]).max(0.0),
-        ];
-        let diff_down = prev_err[0] * prev_err[0] - cur_err[0] * cur_err[0];
-        let diff_up = prev_err[1] * prev_err[1] - cur_err[1] * cur_err[1];
-        let clamped = diff_down < -1e-9 || diff_up < -1e-9;
-        let comp_down = diff_down.max(0.0).sqrt();
-        let comp_up = diff_up.max(0.0).sqrt();
+        let component = conditioned.freeze(group, &targets, err)?;
+        remaining.retain(|p| !targets.contains(p));
+        interval = component.interval_after;
+        err = errors(interval);
         log(&format!(
-            "  after freezing {group_expr} ({} params): -{} / +{}  => component -{} / +{}",
-            frozen_names.len(),
-            g(cur_err[0], 4),
-            g(cur_err[1], 4),
-            g(comp_down, 4),
-            g(comp_up, 4),
+            "  after freezing {group} ({} params): {}  => component {}",
+            component.frozen.len(),
+            down_up(err),
+            down_up([component.down, component.up]),
         ));
-        components.push(BreakdownComponent {
-            name: group_expr.clone(),
-            frozen: frozen_names,
-            interval_after: interval,
-            down: comp_down,
-            up: comp_up,
-            clamped,
-        });
-        prev_interval = interval;
-        prev_err = cur_err;
+        components.push(component);
     }
 
     // Final stat-only step: freeze all remaining constrained nuisances (incl. autoMCStats) at post-fit values
-    let (stat, stat_err) = if !remaining_nuis.is_empty() {
-        let mut rest_frozen = Vec::new();
-        for p in &remaining_nuis {
-            if freeze_param_ref(&mut m_step, *p) {
-                rest_frozen.push(p.name(&m_step).to_string());
-            }
-        }
-        let stat_best = fit(&m_step, &[], Some(&best.point), &crate::quiet)?;
-        let stat_interval = profile_interval(&m_step, &poi, &stat_best, delta_nll)?;
-        let stat_err = [
-            (stat_interval[1] - stat_interval[0]).max(0.0),
-            (stat_interval[2] - stat_interval[1]).max(0.0),
-        ];
+    if !remaining.is_empty() {
+        let rest = conditioned.freeze("rest", &remaining, err)?;
+        interval = rest.interval_after;
+        err = errors(interval);
         if !groups.is_empty() {
-            let diff_down = prev_err[0] * prev_err[0] - stat_err[0] * stat_err[0];
-            let diff_up = prev_err[1] * prev_err[1] - stat_err[1] * stat_err[1];
-            let clamped = diff_down < -1e-9 || diff_up < -1e-9;
-            components.push(BreakdownComponent {
-                name: "rest".into(),
-                frozen: rest_frozen,
-                interval_after: stat_interval,
-                down: diff_down.max(0.0).sqrt(),
-                up: diff_up.max(0.0).sqrt(),
-                clamped,
-            });
+            components.push(rest);
         }
-        (stat_interval, stat_err)
-    } else {
-        (prev_interval, prev_err)
-    };
-
-    let syst_err = [
-        (total_err[0] * total_err[0] - stat_err[0] * stat_err[0])
-            .max(0.0)
-            .sqrt(),
-        (total_err[1] * total_err[1] - stat_err[1] * stat_err[1])
-            .max(0.0)
-            .sqrt(),
-    ];
+    }
+    let (stat, stat_err) = (interval, err);
+    let (syst_err, _) = quadrature(total_err, stat_err);
     log(&format!(
-        "  stat-only: -{} / +{},  syst: -{} / +{}",
-        g(stat_err[0], 4),
-        g(stat_err[1], 4),
-        g(syst_err[0], 4),
-        g(syst_err[1], 4),
+        "  stat-only: {},  syst: {}",
+        down_up(stat_err),
+        down_up(syst_err),
     ));
 
     Ok(Breakdown {

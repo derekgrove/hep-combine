@@ -7,6 +7,7 @@ use hep_combine::datacard;
 use hep_combine::model::Model;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec, PhysicsModelSummary};
 use hep_combine::simplified::extract_simplified_likelihood_prefit;
+use hep_combine::snapshot::Snapshot;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 /// A directory of its own for one test, removed again when dropped.
@@ -241,6 +242,11 @@ fn card_error(text: &str) -> String {
     }
 }
 
+fn built(text: &str) -> Model {
+    let card = datacard::parse("card.txt", text).unwrap();
+    Model::new(&card, None).unwrap()
+}
+
 #[test]
 fn header_counts_at_the_integer_limit_are_compared() {
     let max = usize::MAX;
@@ -257,4 +263,26 @@ fn header_counts_at_the_integer_limit_are_compared() {
         let error = card_error(&beyond);
         assert!(error.contains("must be a non-negative integer"), "{error}");
     }
+}
+
+/// The fields of a `Snapshot` are public: arrays that do not fit each other are an error, not a panic.
+#[test]
+fn snapshots_with_arrays_of_other_lengths_are_refused() {
+    let model = built(&two_channel_card("1 5 2 10", "l lnN 1.1 1.2 - -"));
+    let intact = Snapshot::capture_state(&model, "clean", None);
+    let cuts: [fn(&mut Snapshot); 6] = [
+        |s| s.values.truncate(1),
+        |s| s.gobs.clear(),
+        |s| s.bb_values.truncate(1),
+        |s| s.bb_bounds.clear(),
+        |s| s.bb_frozen.truncate(1),
+        |s| s.channel_mask.clear(),
+    ];
+    for cut in cuts {
+        let mut snapshot = intact.clone();
+        cut(&mut snapshot);
+        let error = snapshot.apply(&mut model.clone(), false).unwrap_err();
+        assert!(error.contains("mismatched lengths"), "{error}");
+    }
+    assert!(intact.apply(&mut model.clone(), false).is_ok());
 }
