@@ -1,6 +1,7 @@
 //! Reads the [`RooWorkspaceGraph`] out of the decoded objects of a `RooWorkspace`: named sets, variables,
 //! categories, snapshots and `ModelConfig`s here, the PDFs, functions and data in the sibling modules.
 
+use std::collections::btree_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use hep_root::file::RootFile;
@@ -89,9 +90,8 @@ pub(crate) fn extract_workspace<S: ByteSource>(
         }
     }
     for hist in refs.hists {
-        let name = obj_name(hist);
-        if !graph.data_hists.contains_key(&name) {
-            graph.data_hists.insert(name, extract_data_hist(r, hist)?);
+        if let Entry::Vacant(entry) = graph.data_hists.entry(obj_name(hist)) {
+            entry.insert(extract_data_hist(r, hist)?);
         }
     }
 
