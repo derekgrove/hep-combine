@@ -15,6 +15,9 @@ use super::{
 };
 use crate::workspace::streamer::{DecodeResult, Object, Reader, Value};
 
+/// Maximum nesting of `RooLinTransBinning`s; a damaged file may have one that transforms itself.
+const MAX_NESTED_BINNINGS: usize = 64;
+
 /// Extract a [`RooWorkspaceGraph`] from a decoded top-level `RooWorkspace` object without a
 /// backing `RootFile` (internal test helper; avoids exposing `hep_root` types publicly).
 #[doc(hidden)]
@@ -454,7 +457,52 @@ pub(super) fn variable_edges(r: &Reader, x: &Object) -> DecodeResult<Vec<f64>> {
 }
 
 /// Lower and upper end and the bins of a `RooAbsBinning`.
-fn extract_binning(r: &Reader, b: &Object) -> DecodeResult<(f64, f64, Option<RooBinning>)> {
+type Binning = (f64, f64, Option<RooBinning>);
+
+fn extract_binning<'r>(r: &'r Reader, mut b: &'r Object) -> DecodeResult<Binning> {
+    // Slope and offset of nested `RooLinTransBinning`s, the outermost first.
+    let mut transformations = Vec::new();
+    let mut binning = loop {
+        if b.class != "RooLinTransBinning" {
+            break extract_plain_binning(r, b)?;
+        }
+        let slope = b.get_f64("_slope").unwrap_or(1.0);
+        let offset = b.get_f64("_offset").unwrap_or(0.0);
+        let Some(input) = r.member(b, "_input", "RooLinTransBinning::_input")? else {
+            break (-1e30, 1e30, None);
+        };
+        transformations.push((slope, offset));
+        if transformations.len() > MAX_NESTED_BINNINGS {
+            return Err(format!(
+                "RooLinTransBinning: more than {MAX_NESTED_BINNINGS} nested binnings"
+            ));
+        }
+        b = input;
+    };
+    for (slope, offset) in transformations.into_iter().rev() {
+        binning = transform_binning(binning, slope, offset);
+    }
+    Ok(binning)
+}
+
+fn transform_binning((lo, hi, bins): Binning, slope: f64, offset: f64) -> Binning {
+    let (lo, hi) = (slope * lo + offset, slope * hi + offset);
+    let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let bins = bins.map(|bins| match bins {
+        RooBinning::Uniform { nbins, .. } => RooBinning::Uniform { nbins, lo, hi },
+        RooBinning::Variable { mut edges } => {
+            for edge in &mut edges {
+                *edge = slope * *edge + offset;
+            }
+            edges.sort_by(f64::total_cmp);
+            RooBinning::Variable { edges }
+        }
+        unsupported => unsupported,
+    });
+    (lo, hi, bins)
+}
+
+fn extract_plain_binning(r: &Reader, b: &Object) -> DecodeResult<Binning> {
     match b.class.as_str() {
         class @ ("RooUniformBinning" | "RooBinning") => {
             let lo = req_f64(b, "_xlo")?;
@@ -486,28 +534,6 @@ fn extract_binning(r: &Reader, b: &Object) -> DecodeResult<(f64, f64, Option<Roo
             Some(&[lo, hi]) => Ok((lo, hi, None)),
             _ => Err("RooRangeBinning missing 2-element _range".into()),
         },
-        "RooLinTransBinning" => {
-            let slope = b.get_f64("_slope").unwrap_or(1.0);
-            let offset = b.get_f64("_offset").unwrap_or(0.0);
-            let Some(input) = r.member(b, "_input", "RooLinTransBinning::_input")? else {
-                return Ok((-1e30, 1e30, None));
-            };
-            let (lo, hi, bins) = extract_binning(r, input)?;
-            let (lo, hi) = (slope * lo + offset, slope * hi + offset);
-            let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            let bins = bins.map(|bins| match bins {
-                RooBinning::Uniform { nbins, .. } => RooBinning::Uniform { nbins, lo, hi },
-                RooBinning::Variable { mut edges } => {
-                    for edge in &mut edges {
-                        *edge = slope * *edge + offset;
-                    }
-                    edges.sort_by(f64::total_cmp);
-                    RooBinning::Variable { edges }
-                }
-                unsupported => unsupported,
-            });
-            Ok((lo, hi, bins))
-        }
         other => {
             let lo = b.get_f64("_xlo").unwrap_or(-1e30);
             let hi = b.get_f64("_xhi").unwrap_or(1e30);

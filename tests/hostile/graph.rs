@@ -194,6 +194,19 @@ fn binning_with_narrowed_range() {
 }
 
 #[test]
+fn binning_made_of_itself() {
+    let mut builder = Builder::new();
+    let around = Object::new("RooLinTransBinning", 1)
+        .with("_slope", Value::Float(2.0))
+        .with("_offset", Value::Float(1.0))
+        .with("_input", Value::Pointer(0));
+    builder.add(around.clone());
+    let x = builder.var("x", 1.0, Some(around));
+    let error = builder.extract(vec![x], vec![]).unwrap_err();
+    assert!(error.contains("RooLinTransBinning"), "{error}");
+}
+
+#[test]
 fn binning_with_impossible_numbers() {
     for nbins in [-1, i64::MIN, i64::MAX, 1 << 40] {
         edges_of(binning("RooUniformBinning", nbins, 0.0, 1.0)).unwrap_err();
