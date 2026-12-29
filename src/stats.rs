@@ -33,8 +33,8 @@ use serde_json::{json, Map, Value};
 use crate::error::{EngineError, EngineResult};
 use crate::fit::{fit, FitResult};
 use crate::likelihood::{
-    asymptotic_limits_generic, asymptotic_limits_with_flags, cls_at_r, significance_generic,
-    single_point_generic, ProfileCache,
+    asymptotic_limits_generic, asymptotic_limits_with_flags, cls_at_r, observables_moved_to,
+    significance_generic, single_point_generic, ProfileCache,
 };
 use crate::model::Model;
 use crate::pyfmt::g;
@@ -98,11 +98,7 @@ impl<'a> Profile<'a> {
 /// nominal values with `prefit`), global observables moved to match. Returns a model holding that dataset.
 pub fn asimov_background(model: &Model, prefit: bool, log: &dyn Fn(&str)) -> EngineResult<Model> {
     if prefit {
-        return Ok(model.with_data(
-            Some(model.bin_yields(&model.nominal(0.0), true)),
-            None,
-            None,
-        ));
+        return Ok(asimov_signal(model, 0.0));
     }
     let (asimov, b) = asimov_fitted(model, 0.0)?;
     log(&format!(
@@ -129,28 +125,10 @@ pub fn asimov_fitted(model: &Model, r: f64) -> EngineResult<(Model, FitResult)> 
             ),
         ));
     }
-    let (counts, x) = model.expected(&b.point);
-    let mut gobs = model.gobs.clone();
-    // In = theta-hat, as asimovDatasetWithFit, within the observable's range where it has one
-    for k in model
-        .constraints
-        .iter()
-        .map(|c| c.index)
-        .chain(model.poisson.iter().copied())
-    {
-        if !model.is_constraint_ignored(k) {
-            gobs[k] = b.point[k].clamp(model.gobs_bounds[k].0, model.gobs_bounds[k].1);
-        }
-    }
-    for ex in &model.exotic_constraints {
-        let k = ex.param_idx();
-        if !model.is_constraint_ignored(k) {
-            if let Some(g_val) = ex.asimov_gobs_for_param(b.point[k], model.gobs_bounds[k]) {
-                gobs[k] = g_val;
-            }
-        }
-    }
-    Ok((model.with_data(Some(counts), Some(gobs), Some(x)), b))
+    let (counts, mc_stat) = model.expected(&b.point);
+    let observables = observables_moved_to(model, &b.point);
+    let asimov = model.with_data(Some(counts), Some(observables), Some(mc_stat));
+    Ok((asimov, b))
 }
 
 /// CLs, CLs+b (`p_mu`), and CLb (`1 - p_b`) at `r` using either the bounded LHC test statistic

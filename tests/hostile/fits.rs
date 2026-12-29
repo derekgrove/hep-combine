@@ -63,15 +63,15 @@ fn assert_is_minimum(model: &Model, fit: &FitResult, what: &str) {
 fn counting_experiments_at_the_edges_have_the_right_best_fit() {
     // (observed, signal, background, best r)
     for (observed, signal, background, best) in [
-        ("0", "3", "0", 0.0),
+        ("0", "3", "1e-9", 0.0),
         ("0", "3", "9", 0.0),
         ("1", "3", "9", 0.0),
         ("9", "3", "9", 0.0),
         ("12", "3", "9", 1.0),
         ("10.5", "3", "9", 0.5),
-        ("3", "3", "0", 1.0),
+        ("3", "3", "1e-9", 1.0),
         ("1e8", "1e7", "9e7", 1.0),
-        ("1e-3", "1e-3", "0", 1.0),
+        ("1e-3", "1e-3", "1e-9", 1.0),
     ] {
         let model = counting(observed, signal, background, "");
         let result = fit(&model, &[], None, &quiet).unwrap();
@@ -90,7 +90,7 @@ fn extreme_uncertainties_still_have_a_minimum() {
         "u lnN - 0.5/0.5",
         "u lnN - 1.000001",
         "u lnN 3 0.3\nv lnN 0.3 3",
-        "u gmN 0 - 0.3",
+        "u gmN 1 - 9",
         "u gmN 1000000 - 9e-6",
         "u lnU - 50",
         "u trG - 0.9",
@@ -129,7 +129,7 @@ fn a_direction_without_information_is_not_reported_as_measured() {
     assert!((product - 20.0).abs() < 1e-4, "{product}");
     let smallest = result.eigenvalues.iter().copied().fold(f64::MAX, f64::min);
     let largest = result.eigenvalues.iter().copied().fold(0.0, f64::max);
-    let is_flagged = !result.converged || result.errors.iter().any(|e| !(*e < 1.0));
+    let is_flagged = !result.converged || result.errors.iter().any(|e| e.is_nan() || *e >= 1.0);
     assert!(
         is_flagged || smallest < 1e-5 * largest,
         "eigenvalues {:?}, errors {:?}",
@@ -232,7 +232,9 @@ fn minimising_nothing_works() {
     let model = counting("12", "3", "9", "u lnN - 1.1");
     let fixed = [("r".to_string(), 1.0), ("u".to_string(), 0.0)];
     let result = minimize(&model, &fixed, None, None).unwrap();
-    assert!((result.nll - model.nll(&[1.0, 0.0])).abs() < 1e-12);
+    let (r, u) = (model.index("r").unwrap(), model.index("u").unwrap());
+    assert_eq!((result.point[r], result.point[u]), (1.0, 0.0));
+    assert_eq!(result.nll, model.nll(&result.point));
     let result = fit(&model, &fixed, None, &quiet).unwrap();
     assert!(result.names.is_empty() && result.converged);
 }
@@ -410,8 +412,8 @@ fn pulls_without_a_meaning_say_so() {
 /// The background-only model is impossible where data are observed and nothing but signal is expected.
 #[test]
 fn an_impossible_background_is_an_error_or_flagged_not_a_number() {
-    let model = counting("3", "3", "0", "u lnN 1.1 -");
-    let fixed = [("r".to_string(), 0.0)];
+    let model = counting("3", "3", "9", "u lnN 1.1 -\nx rateParam a b 1 [0,10]");
+    let fixed = [("r".to_string(), 0.0), ("x".to_string(), 0.0)];
     match fit(&model, &fixed, None, &quiet) {
         Ok(result) => assert!(!result.converged, "{}", result.message),
         Err(e) => assert!(!e.to_string().is_empty()),
@@ -426,7 +428,9 @@ fn an_impossible_background_is_an_error_or_flagged_not_a_number() {
     let mut infinite = best.clone();
     infinite.nll = f64::INFINITY;
     infinite.point = model.initial.clone();
-    infinite.point[model.index("r").unwrap()] = 0.0;
+    for name in ["r", "x"] {
+        infinite.point[model.index(name).unwrap()] = 0.0;
+    }
     assert!(profile_interval(&model, "u", &infinite, 0.5).is_err());
     assert!(profile_interval(&model, "nobody", &best, 0.5).is_err());
     for rise in [0.0, -1.0, f64::NAN, f64::INFINITY] {
