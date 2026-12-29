@@ -799,8 +799,8 @@ fn parse_hs3_function(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<
         .ok_or_else(|| format!("HS3 function '{name}': unsupported function type '{raw_type}'"))?;
     check_allowed_keys(
         obj,
-        fkind.hs3_allowed_keys(),
-        &format!("HS3 {} '{name}'", fkind.hs3_type()),
+        &fkind.spec().hs3_allowed_keys.iter().collect::<Vec<_>>(),
+        &format!("HS3 {} '{name}'", fkind.spec().hs3_type),
     )?;
 
     let func = parse_hs3_function_by_kind(fkind, &name, obj, graph)?;
@@ -1304,8 +1304,8 @@ fn parse_hs3_distribution(
 
     check_allowed_keys(
         obj,
-        pdf_kind.hs3_allowed_keys(),
-        &format!("HS3 {} '{name}'", pdf_kind.hs3_type()),
+        &pdf_kind.spec().hs3_allowed_keys.iter().collect::<Vec<_>>(),
+        &format!("HS3 {} '{name}'", pdf_kind.spec().hs3_type),
     )?;
 
     let pdf = parse_hs3_distribution_by_kind(pdf_kind, &name, obj, auto_register_discrete, graph)?;
@@ -3432,7 +3432,7 @@ fn export_hs3_function(name: &str, fdef: &RooFuncDef) -> Result<JsonValue, Strin
     o.insert("name".to_string(), JsonValue::String(name.to_string()));
     o.insert(
         "type".to_string(),
-        JsonValue::String(FuncKind::of_def(fdef).hs3_type().to_string()),
+        JsonValue::String(FuncKind::of_def(fdef).spec().hs3_type.to_string()),
     );
     match fdef {
         RooFuncDef::Const(v) => {
@@ -3727,7 +3727,7 @@ fn export_hs3_pdf(name: &str, pdef: &RooPdfDef) -> Result<JsonValue, String> {
     o.insert("name".to_string(), JsonValue::String(name.to_string()));
     o.insert(
         "type".to_string(),
-        JsonValue::String(PdfKind::of_def(pdef).hs3_type().to_string()),
+        JsonValue::String(PdfKind::of_def(pdef).spec().hs3_type.to_string()),
     );
     match pdef {
         RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {

@@ -1334,8 +1334,8 @@ fn parse_decl_function(
         .ok_or_else(|| format!("function '{name}': unsupported function kind '{raw_kind}'"))?;
     check_allowed_keys(
         obj,
-        fkind.toml_allowed_keys(),
-        &format!("{} function '{name}'", fkind.toml_kind()),
+        &fkind.spec().toml_allowed_keys.iter().collect::<Vec<_>>(),
+        &format!("{} function '{name}'", fkind.spec().toml_kind),
     )?;
 
     let func = parse_decl_function_by_kind(fkind, &name, obj, graph)?;
@@ -2133,8 +2133,8 @@ fn parse_decl_pdf(val: &JsonValue, graph: &mut RooWorkspaceGraph) -> Result<(), 
         .ok_or_else(|| format!("pdf '{name}': unsupported pdf kind '{raw_kind}'"))?;
     check_allowed_keys(
         obj,
-        pdf_kind.toml_allowed_keys(),
-        &format!("{} pdf '{name}'", pdf_kind.toml_kind()),
+        &pdf_kind.spec().toml_allowed_keys.iter().collect::<Vec<_>>(),
+        &format!("{} pdf '{name}'", pdf_kind.spec().toml_kind),
     )?;
 
     let pdf = parse_decl_pdf_by_kind(pdf_kind, &name, obj, graph)?;
@@ -3088,7 +3088,7 @@ fn export_decl_func(
     o.insert("name".to_string(), toml::Value::String(name.to_string()));
     o.insert(
         "kind".to_string(),
-        toml::Value::String(FuncKind::of_def(fdef).toml_kind().to_string()),
+        toml::Value::String(FuncKind::of_def(fdef).spec().toml_kind.to_string()),
     );
     match fdef {
         RooFuncDef::Const(v) => {
@@ -3423,7 +3423,7 @@ fn export_decl_pdf(
     o.insert("name".to_string(), toml::Value::String(name.to_string()));
     o.insert(
         "kind".to_string(),
-        toml::Value::String(PdfKind::of_def(pdef).toml_kind().to_string()),
+        toml::Value::String(PdfKind::of_def(pdef).spec().toml_kind.to_string()),
     );
     match pdef {
         RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {

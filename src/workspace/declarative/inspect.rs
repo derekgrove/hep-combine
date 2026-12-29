@@ -390,7 +390,7 @@ fn write_pdf_tree(
 
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(super) fn describe_pdf(pdef: &RooPdfDef) -> String {
-    let tag = PdfKind::of_def(pdef).display_name();
+    let tag = PdfKind::of_def(pdef).spec().display_name;
     match pdef {
         RooPdfDef::Gaussian { x, mean, sigma } | RooPdfDef::Landau { x, mean, sigma } => {
             format!("{tag}(x={x}, mean={mean}, sigma={sigma})")

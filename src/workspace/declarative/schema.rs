@@ -7,9 +7,14 @@
 //! - Human-readable workspace inspection (`inspect`)
 //! - Binned HistFactory HS3 `v0.2` import and export (`crate::hs3`)
 //!
+//! The rows of [`PDF_SCHEMAS`] and [`FUNC_SCHEMAS`] hold the accepted spellings of every node field
+//! in both dialects; readers and writers refer to a field by name and take its keys from here.
+//!
 //! Every `RooPdfDef` and `RooFuncDef` dispatch uses `#[deny(clippy::wildcard_enum_match_arm)]`
 //! so adding a new variant triggers a compile-time error in every consumer until registered and
 //! explicitly handled.
+
+use std::collections::HashSet;
 
 use serde_json::Value as JsonValue;
 
@@ -144,6 +149,89 @@ pub enum PdfKind {
     Unsupported,
 }
 
+/// The two text formats that describe the same node kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialect {
+    /// Declarative TOML / JSON (`toml_io`).
+    Toml,
+    /// Parametric HS3 `v0.2` JSON (`hs3_io`).
+    Hs3,
+}
+
+/// One field of a node kind: the keys each dialect accepts for it, preferred key first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeField {
+    toml: &'static [&'static str],
+    hs3: &'static [&'static str],
+}
+
+/// A field with the same keys in both dialects.
+const fn same(keys: &'static [&'static str]) -> NodeField {
+    NodeField {
+        toml: keys,
+        hs3: keys,
+    }
+}
+
+/// A field whose keys, or their order of preference, depend on the dialect.
+const fn split(toml: &'static [&'static str], hs3: &'static [&'static str]) -> NodeField {
+    NodeField { toml, hs3 }
+}
+
+impl NodeField {
+    /// How readers and writers refer to this field: its preferred TOML key, or its preferred HS3
+    /// key when declarative TOML has no such field.
+    fn name(&self) -> &'static str {
+        self.toml
+            .first()
+            .or(self.hs3.first())
+            .copied()
+            .unwrap_or("")
+    }
+
+    const fn keys(&self, dialect: Dialect) -> &'static [&'static str] {
+        match dialect {
+            Dialect::Toml => self.toml,
+            Dialect::Hs3 => self.hs3,
+        }
+    }
+}
+
+/// The keys one dialect accepts for a node kind (`deny_unknown_fields`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeKeys {
+    pub dialect: Dialect,
+    fields: &'static [NodeField],
+}
+
+impl NodeKeys {
+    /// The key holding the node kind.
+    pub const fn kind_key(&self) -> &'static str {
+        match self.dialect {
+            Dialect::Toml => "kind",
+            Dialect::Hs3 => "type",
+        }
+    }
+
+    /// Every accepted key, in the order error texts list them.
+    pub fn iter(&self) -> impl Iterator<Item = &'static str> + '_ {
+        let field_keys = self.fields.iter().flat_map(|f| f.keys(self.dialect));
+        ["name", self.kind_key()]
+            .into_iter()
+            .chain(field_keys.copied())
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.iter().any(|k| k == key)
+    }
+
+    /// Accepted keys of the field called `name`, or `None` when the kind has no such field.
+    pub fn of_field(&self, name: &str) -> Option<&'static [&'static str]> {
+        let field = self.fields.iter().find(|f| f.name() == name)?;
+        Some(field.keys(self.dialect))
+    }
+}
+
 /// Canonical schema metadata for a single [`RooPdfDef`] variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PdfSchemaSpec {
@@ -156,1079 +244,644 @@ pub struct PdfSchemaSpec {
     pub toml_kind: &'static str,
     /// All accepted lowercase declarative TOML / JSON `kind` aliases (includes `toml_kind`).
     pub toml_aliases: &'static [&'static str],
-    /// Strictly allowed keys in declarative TOML / JSON (`deny_unknown_fields`).
-    pub toml_allowed_keys: &'static [&'static str],
+    pub toml_allowed_keys: NodeKeys,
     /// Canonical HS3 `v0.2` `type` emitted by `export_hs3_json`.
     pub hs3_type: &'static str,
     /// All accepted lowercase HS3 / ROOT `type` aliases (includes `hs3_type`).
     pub hs3_aliases: &'static [&'static str],
-    /// Strictly allowed keys in HS3 JSON distributions (`deny_unknown_fields`).
-    pub hs3_allowed_keys: &'static [&'static str],
-    /// Primary canonical parameter / field names for schema inspection.
-    pub canonical_fields: &'static [&'static str],
+    pub hs3_allowed_keys: NodeKeys,
 }
 
-/// Single authoritative registry table for all 42 [`RooPdfDef`] variants.
+/// Build one [`PDF_SCHEMAS`] row; the first TOML kind and the first HS3 type are the canonical ones.
+const fn pdf(
+    kind: PdfKind,
+    display_name: &'static str,
+    category: PdfCategory,
+    toml_kinds: &'static [&'static str],
+    hs3_types: &'static [&'static str],
+    fields: &'static [NodeField],
+) -> PdfSchemaSpec {
+    PdfSchemaSpec {
+        kind,
+        display_name,
+        category,
+        toml_kind: toml_kinds[0],
+        toml_aliases: toml_kinds,
+        toml_allowed_keys: NodeKeys {
+            dialect: Dialect::Toml,
+            fields,
+        },
+        hs3_type: hs3_types[0],
+        hs3_aliases: hs3_types,
+        hs3_allowed_keys: NodeKeys {
+            dialect: Dialect::Hs3,
+            fields,
+        },
+    }
+}
+
+/// Single authoritative registry table for all 42 [`RooPdfDef`] variants, in [`PdfKind`] order.
 pub const PDF_SCHEMAS: &[PdfSchemaSpec] = &[
-    PdfSchemaSpec {
-        kind: PdfKind::Gaussian,
-        display_name: "Gaussian",
-        category: PdfCategory::Analytic,
-        toml_kind: "gaussian",
-        toml_aliases: &["gaussian", "gauss", "normal"],
-        toml_allowed_keys: &["name", "kind", "x", "mean", "mu", "sigma"],
-        hs3_type: HS3_DIST_GAUSSIAN,
-        hs3_aliases: &[HS3_DIST_GAUSSIAN, HS3_DIST_NORMAL],
-        hs3_allowed_keys: &["name", "type", "x", "mean", "mu", "sigma"],
-        canonical_fields: &["x", "mean", "sigma"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::CrystalBall,
-        display_name: "CrystalBall",
-        category: PdfCategory::Analytic,
-        toml_kind: "crystal_ball",
-        toml_aliases: &["crystal_ball", "cb"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "m", "mean", "mu", "m0", "sigma", "alpha", "n",
+    pdf(
+        PdfKind::Gaussian,
+        "Gaussian",
+        PdfCategory::Analytic,
+        &["gaussian", "gauss", "normal"],
+        &[HS3_DIST_GAUSSIAN, HS3_DIST_NORMAL],
+        &[same(&["x"]), same(&["mean", "mu"]), same(&["sigma"])],
+    ),
+    pdf(
+        PdfKind::CrystalBall,
+        "CrystalBall",
+        PdfCategory::Analytic,
+        &["crystal_ball", "cb"],
+        &[HS3_DIST_CRYSTALBALL],
+        &[
+            same(&["x", "m"]),
+            split(&["mean", "mu", "m0"], &["mean", "m0", "mu"]),
+            same(&["sigma"]),
+            same(&["alpha"]),
+            same(&["n"]),
         ],
-        hs3_type: HS3_DIST_CRYSTALBALL,
-        hs3_aliases: &[HS3_DIST_CRYSTALBALL],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "m", "mean", "m0", "mu", "sigma", "alpha", "n",
-        ],
-        canonical_fields: &["x", "mean", "sigma", "alpha", "n"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::DoubleCrystalBall,
-        display_name: "DoubleCrystalBall",
-        category: PdfCategory::Analytic,
-        toml_kind: "double_crystal_ball",
-        toml_aliases: &["double_crystal_ball", "dcb", "double_cb"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "m", "mean", "mu", "x0", "m0", "sigma", "sigma_l", "sigma_L",
-            "width", "sigma_r", "sigma_R", "alpha_l", "alpha_L", "alpha1", "n_l", "n_L", "n1",
-            "alpha_r", "alpha_R", "alpha2", "n_r", "n_R", "n2",
-        ],
-        hs3_type: HS3_DIST_DOUBLE_CRYSTALBALL,
-        hs3_aliases: &[
+    ),
+    pdf(
+        PdfKind::DoubleCrystalBall,
+        "DoubleCrystalBall",
+        PdfCategory::Analytic,
+        &["double_crystal_ball", "dcb", "double_cb"],
+        &[
             HS3_DIST_DOUBLE_CRYSTALBALL,
             HS3_DIST_CRYSTALBALL_DOUBLE_SIDED,
             HS3_DIST_CRYSTALBALL_DOUBLESIDED,
         ],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "m", "mean", "m0", "x0", "mu", "sigma", "sigma_l", "sigma_L",
-            "width", "sigma_r", "sigma_R", "alpha_l", "alpha_L", "alpha1", "n_l", "n_L", "n1",
-            "alpha_r", "alpha_R", "alpha2", "n_r", "n_R", "n2",
+        &[
+            same(&["x", "m"]),
+            split(&["mean", "mu", "x0", "m0"], &["mean", "m0", "x0", "mu"]),
+            same(&["sigma", "sigma_l", "sigma_L", "width"]),
+            same(&["sigma_r", "sigma_R"]),
+            same(&["alpha_l", "alpha_L", "alpha1"]),
+            same(&["n_l", "n_L", "n1"]),
+            same(&["alpha_r", "alpha_R", "alpha2"]),
+            same(&["n_r", "n_R", "n2"]),
         ],
-        canonical_fields: &["x", "mean", "sigma", "alpha_l", "n_l", "alpha_r", "n_r"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Voigtian,
-        display_name: "Voigtian",
-        category: PdfCategory::Analytic,
-        toml_kind: "voigtian",
-        toml_aliases: &["voigtian", "voigt"],
-        toml_allowed_keys: &["name", "kind", "x", "mean", "mu", "width", "gamma", "sigma"],
-        hs3_type: HS3_DIST_VOIGTIAN,
-        hs3_aliases: &[HS3_DIST_VOIGTIAN],
-        hs3_allowed_keys: &["name", "type", "x", "mean", "mu", "width", "gamma", "sigma"],
-        canonical_fields: &["x", "mean", "width", "sigma"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::BreitWigner,
-        display_name: "BreitWigner",
-        category: PdfCategory::Analytic,
-        toml_kind: "breit_wigner",
-        toml_aliases: &["breit_wigner", "bw", "cauchy"],
-        toml_allowed_keys: &["name", "kind", "x", "mean", "mu", "width", "gamma"],
-        hs3_type: HS3_DIST_BREITWIGNER,
-        hs3_aliases: &[HS3_DIST_BREITWIGNER],
-        hs3_allowed_keys: &["name", "type", "x", "mean", "mu", "width", "gamma"],
-        canonical_fields: &["x", "mean", "width"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Landau,
-        display_name: "Landau",
-        category: PdfCategory::Analytic,
-        toml_kind: "landau",
-        toml_aliases: &["landau"],
-        toml_allowed_keys: &["name", "kind", "x", "mean", "mu", "mpv", "sigma"],
-        hs3_type: HS3_DIST_LANDAU,
-        hs3_aliases: &[HS3_DIST_LANDAU],
-        hs3_allowed_keys: &["name", "type", "x", "mean", "mu", "mpv", "sigma"],
-        canonical_fields: &["x", "mean", "sigma"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Argus,
-        display_name: "Argus",
-        category: PdfCategory::Analytic,
-        toml_kind: "argus",
-        toml_aliases: &["argus"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "m",
-            "mass",
-            "m0",
-            "resonance",
-            "c",
-            "slope",
-            "p",
-            "power",
+    ),
+    pdf(
+        PdfKind::Voigtian,
+        "Voigtian",
+        PdfCategory::Analytic,
+        &["voigtian", "voigt"],
+        &[HS3_DIST_VOIGTIAN],
+        &[
+            same(&["x"]),
+            same(&["mean", "mu"]),
+            same(&["width", "gamma"]),
+            same(&["sigma"]),
         ],
-        hs3_type: HS3_DIST_ARGUS,
-        hs3_aliases: &[HS3_DIST_ARGUS],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "m",
-            "mass",
-            "m0",
-            "resonance",
-            "c",
-            "slope",
-            "p",
-            "power",
+    ),
+    pdf(
+        PdfKind::BreitWigner,
+        "BreitWigner",
+        PdfCategory::Analytic,
+        &["breit_wigner", "bw", "cauchy"],
+        &[HS3_DIST_BREITWIGNER],
+        &[
+            same(&["x"]),
+            same(&["mean", "mu"]),
+            same(&["width", "gamma"]),
         ],
-        canonical_fields: &["x", "m0", "c", "p"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Exponential,
-        display_name: "Exponential",
-        category: PdfCategory::Analytic,
-        toml_kind: "exponential",
-        toml_aliases: &["exponential", "exp"],
-        toml_allowed_keys: &["name", "kind", "x", "lambda", "c", "slope", "negate"],
-        hs3_type: HS3_DIST_EXPONENTIAL,
-        hs3_aliases: &[HS3_DIST_EXPONENTIAL],
-        hs3_allowed_keys: &["name", "type", "x", "c", "lambda", "negate"],
-        canonical_fields: &["x", "lambda"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::SumExp,
-        display_name: "SumExp",
-        category: PdfCategory::Analytic,
-        toml_kind: "sum_exp",
-        toml_aliases: &["sum_exp", "sum_exponential"],
-        toml_allowed_keys: &["name", "kind", "x", "terms"],
-        hs3_type: HS3_DIST_SUM_EXP,
-        hs3_aliases: &[HS3_DIST_SUM_EXP],
-        hs3_allowed_keys: &["name", "type", "x", "terms"],
-        canonical_fields: &["x", "terms"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::PowerLaw,
-        display_name: "PowerLaw",
-        category: PdfCategory::Analytic,
-        toml_kind: "power_law",
-        toml_aliases: &["power_law", "power"],
-        toml_allowed_keys: &["name", "kind", "x", "exponent", "c", "alpha"],
-        hs3_type: HS3_DIST_POWER_LAW,
-        hs3_aliases: &[HS3_DIST_POWER_LAW, HS3_DIST_POWER],
-        hs3_allowed_keys: &["name", "type", "x", "exponent", "c", "alpha"],
-        canonical_fields: &["x", "exponent"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Laurent,
-        display_name: "Laurent",
-        category: PdfCategory::Analytic,
-        toml_kind: "laurent",
-        toml_aliases: &["laurent"],
-        toml_allowed_keys: &["name", "kind", "x", "terms"],
-        hs3_type: HS3_DIST_LAURENT,
-        hs3_aliases: &[HS3_DIST_LAURENT],
-        hs3_allowed_keys: &["name", "type", "x", "terms"],
-        canonical_fields: &["x", "terms"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Dijet,
-        display_name: "Dijet",
-        category: PdfCategory::Analytic,
-        toml_kind: "dijet",
-        toml_aliases: &["dijet"],
-        toml_allowed_keys: &["name", "kind", "x", "sqrt_s", "params", "coeffs"],
-        hs3_type: HS3_DIST_DIJET,
-        hs3_aliases: &[HS3_DIST_DIJET],
-        hs3_allowed_keys: &["name", "type", "x", "sqrt_s", "params", "coefficients"],
-        canonical_fields: &["x", "sqrt_s", "params"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Bernstein,
-        display_name: "Bernstein",
-        category: PdfCategory::Analytic,
-        toml_kind: "bernstein",
-        toml_aliases: &["bernstein"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "coeffs",
-            "coefficients",
-            "xmin",
-            "xmax",
-            "squared",
-            "implicit_c0",
+    ),
+    pdf(
+        PdfKind::Landau,
+        "Landau",
+        PdfCategory::Analytic,
+        &["landau"],
+        &[HS3_DIST_LANDAU],
+        &[same(&["x"]), same(&["mean", "mu", "mpv"]), same(&["sigma"])],
+    ),
+    pdf(
+        PdfKind::Argus,
+        "Argus",
+        PdfCategory::Analytic,
+        &["argus"],
+        &[HS3_DIST_ARGUS],
+        &[
+            same(&["x", "m", "mass"]),
+            same(&["m0", "resonance"]),
+            same(&["c", "slope"]),
+            same(&["p", "power"]),
         ],
-        hs3_type: HS3_DIST_BERNSTEIN,
-        hs3_aliases: &[HS3_DIST_BERNSTEIN],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "coefficients",
-            "coeffs",
-            "xmin",
-            "xmax",
-            "squared",
-            "implicit_c0",
+    ),
+    pdf(
+        PdfKind::Exponential,
+        "Exponential",
+        PdfCategory::Analytic,
+        &["exponential", "exp"],
+        &[HS3_DIST_EXPONENTIAL],
+        &[
+            same(&["x"]),
+            split(&["lambda", "c", "slope"], &["c", "lambda"]),
+            same(&["negate"]),
         ],
-        canonical_fields: &["x", "coeffs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Chebychev,
-        display_name: "Chebychev",
-        category: PdfCategory::Analytic,
-        toml_kind: "chebychev",
-        toml_aliases: &["chebychev", "chebyshev"],
-        toml_allowed_keys: &["name", "kind", "x", "coeffs", "coefficients"],
-        hs3_type: HS3_DIST_CHEBYSHEV,
-        hs3_aliases: &[HS3_DIST_CHEBYSHEV, HS3_DIST_CHEBYCHEV],
-        hs3_allowed_keys: &["name", "type", "x", "coefficients", "coeffs"],
-        canonical_fields: &["x", "coeffs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Polynomial,
-        display_name: "Polynomial",
-        category: PdfCategory::Analytic,
-        toml_kind: "polynomial",
-        toml_aliases: &["polynomial", "poly"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "coeffs",
-            "coefficients",
-            "lowest_order",
+    ),
+    pdf(
+        PdfKind::SumExp,
+        "SumExp",
+        PdfCategory::Analytic,
+        &["sum_exp", "sum_exponential"],
+        &[HS3_DIST_SUM_EXP],
+        &[same(&["x"]), same(&["terms"])],
+    ),
+    pdf(
+        PdfKind::PowerLaw,
+        "PowerLaw",
+        PdfCategory::Analytic,
+        &["power_law", "power"],
+        &[HS3_DIST_POWER_LAW, HS3_DIST_POWER],
+        &[same(&["x"]), same(&["exponent", "c", "alpha"])],
+    ),
+    pdf(
+        PdfKind::Laurent,
+        "Laurent",
+        PdfCategory::Analytic,
+        &["laurent"],
+        &[HS3_DIST_LAURENT],
+        &[same(&["x"]), same(&["terms"])],
+    ),
+    pdf(
+        PdfKind::Dijet,
+        "Dijet",
+        PdfCategory::Analytic,
+        &["dijet"],
+        &[HS3_DIST_DIJET],
+        &[
+            same(&["x"]),
+            same(&["sqrt_s"]),
+            split(&["params", "coeffs"], &["params", "coefficients"]),
         ],
-        hs3_type: HS3_DIST_POLYNOMIAL,
-        hs3_aliases: &[HS3_DIST_POLYNOMIAL],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "coefficients",
-            "coeffs",
-            "lowest_order",
+    ),
+    pdf(
+        PdfKind::Bernstein,
+        "Bernstein",
+        PdfCategory::Analytic,
+        &["bernstein"],
+        &[HS3_DIST_BERNSTEIN],
+        &[
+            same(&["x"]),
+            split(&["coeffs", "coefficients"], &["coefficients", "coeffs"]),
+            same(&["xmin"]),
+            same(&["xmax"]),
+            same(&["squared"]),
+            same(&["implicit_c0"]),
         ],
-        canonical_fields: &["x", "coeffs", "lowest_order"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::GenericPdf,
-        display_name: "GenericPdf",
-        category: PdfCategory::Analytic,
-        toml_kind: "generic",
-        toml_aliases: &["generic", "generic_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "formula",
-            "expr",
-            "expression",
-            "dependents",
-            "args",
-            "vars",
-            "observables",
+    ),
+    pdf(
+        PdfKind::Chebychev,
+        "Chebychev",
+        PdfCategory::Analytic,
+        &["chebychev", "chebyshev"],
+        &[HS3_DIST_CHEBYSHEV, HS3_DIST_CHEBYCHEV],
+        &[
+            same(&["x"]),
+            split(&["coeffs", "coefficients"], &["coefficients", "coeffs"]),
         ],
-        hs3_type: HS3_DIST_GENERIC,
-        hs3_aliases: &[
+    ),
+    pdf(
+        PdfKind::Polynomial,
+        "Polynomial",
+        PdfCategory::Analytic,
+        &["polynomial", "poly"],
+        &[HS3_DIST_POLYNOMIAL],
+        &[
+            same(&["x"]),
+            split(&["coeffs", "coefficients"], &["coefficients", "coeffs"]),
+            same(&["lowest_order"]),
+        ],
+    ),
+    pdf(
+        PdfKind::GenericPdf,
+        "GenericPdf",
+        PdfCategory::Analytic,
+        &["generic", "generic_pdf"],
+        &[
             HS3_DIST_GENERIC,
             "cms::ggzz_background_dist",
             "cms::qqzz_background_dist",
         ],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "expression",
-            "formula",
-            "dependents",
-            "args",
-            "parameters",
-            "observables",
-            "m4l",
-            "a1",
-            "a2",
-            "a3",
-            "a4",
+        &[
+            split(
+                &["formula", "expr", "expression"],
+                &["expression", "formula"],
+            ),
+            split(
+                &["dependents", "args", "vars"],
+                &["dependents", "args", "parameters"],
+            ),
+            same(&["observables"]),
+            split(&[], &["m4l"]),
+            split(&[], &["a1"]),
+            split(&[], &["a2"]),
+            split(&[], &["a3"]),
+            split(&[], &["a4"]),
         ],
-        canonical_fields: &["formula", "dependents"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::HistPdf,
-        display_name: "HistPdf",
-        category: PdfCategory::BinnedTemplate,
-        toml_kind: "hist",
-        toml_aliases: &["hist", "hist_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "observables",
-            "observable",
-            "x",
-            "data_hist",
-            "hist",
-            "data",
-            "interpolation_order",
+    ),
+    pdf(
+        PdfKind::HistPdf,
+        "HistPdf",
+        PdfCategory::BinnedTemplate,
+        &["hist", "hist_pdf"],
+        &[HS3_DIST_HIST, HS3_DIST_HISTOGRAM],
+        &[
+            same(&["observables"]),
+            split(&[], &["axes"]),
+            split(&["observable", "x"], &["x"]),
+            split(&["data_hist", "hist", "data"], &["data", "data_hist"]),
+            same(&["interpolation_order"]),
         ],
-        hs3_type: HS3_DIST_HIST,
-        hs3_aliases: &[HS3_DIST_HIST, HS3_DIST_HISTOGRAM],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "observables",
-            "axes",
-            "x",
-            "data",
-            "data_hist",
-            "interpolation_order",
+    ),
+    pdf(
+        PdfKind::ParametricShapeBinPdf,
+        "ParametricShapeBinPdf",
+        PdfCategory::Composite,
+        &["parametric_shape_bin", "parametric_shape_bin_pdf"],
+        &[HS3_DIST_PARAMETRIC_SHAPE_BIN],
+        &[
+            same(&["pdf"]),
+            same(&["observable", "x"]),
+            same(&["bin_edges", "edges"]),
         ],
-        canonical_fields: &["observables", "data_hist", "interpolation_order"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ParametricShapeBinPdf,
-        display_name: "ParametricShapeBinPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "parametric_shape_bin",
-        toml_aliases: &["parametric_shape_bin", "parametric_shape_bin_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "pdf",
-            "observable",
-            "x",
-            "bin_edges",
-            "edges",
+    ),
+    pdf(
+        PdfKind::AddPdf,
+        "AddPdf",
+        PdfCategory::Composite,
+        &["add", "add_pdf", "sum"],
+        &[HS3_DIST_MIXTURE, HS3_DIST_SUM],
+        &[
+            split(&["pdfs", "summands"], &["summands", "pdfs"]),
+            split(
+                &["coeffs", "coefficients", "yields", "fractions"],
+                &["coefficients", "coeffs"],
+            ),
+            same(&["recursive"]),
+            same(&["extended"]),
+            same(&["ref_coef_range_name"]),
         ],
-        hs3_type: HS3_DIST_PARAMETRIC_SHAPE_BIN,
-        hs3_aliases: &[HS3_DIST_PARAMETRIC_SHAPE_BIN],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "pdf",
-            "observable",
-            "x",
-            "bin_edges",
-            "edges",
+    ),
+    pdf(
+        PdfKind::ExtendPdf,
+        "ExtendPdf",
+        PdfCategory::Composite,
+        &["extend", "extend_pdf", "extended"],
+        &[HS3_DIST_EXTENDED, HS3_DIST_EXTEND],
+        &[
+            same(&["pdf"]),
+            same(&["norm", "yield", "n"]),
+            same(&["range_name"]),
         ],
-        canonical_fields: &["pdf", "observable", "bin_edges"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::AddPdf,
-        display_name: "AddPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "add",
-        toml_aliases: &["add", "add_pdf", "sum"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "pdfs",
-            "summands",
-            "coeffs",
-            "coefficients",
-            "yields",
-            "fractions",
-            "recursive",
-            "extended",
-            "ref_coef_range_name",
+    ),
+    pdf(
+        PdfKind::ProdPdf,
+        "ProdPdf",
+        PdfCategory::Composite,
+        &["prod", "prod_pdf", "product"],
+        &[HS3_DIST_PRODUCT],
+        &[
+            split(&["pdfs", "factors"], &["factors", "pdfs"]),
+            split(
+                &["conditional_obs", "conditional_observables"],
+                &["conditional_observables", "conditional_obs"],
+            ),
         ],
-        hs3_type: HS3_DIST_MIXTURE,
-        hs3_aliases: &[HS3_DIST_MIXTURE, HS3_DIST_SUM],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "summands",
-            "pdfs",
-            "coefficients",
-            "coeffs",
-            "recursive",
-            "extended",
-            "ref_coef_range_name",
+    ),
+    pdf(
+        PdfKind::Simultaneous,
+        "Simultaneous",
+        PdfCategory::Composite,
+        &["simultaneous", "simul"],
+        &[HS3_DIST_SIMULTANEOUS],
+        &[
+            split(
+                &["index_cat", "category", "cat"],
+                &["index_cat", "category"],
+            ),
+            same(&["channels", "channel_pdfs"]),
         ],
-        canonical_fields: &["pdfs", "coeffs", "recursive", "extended"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ExtendPdf,
-        display_name: "ExtendPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "extend",
-        toml_aliases: &["extend", "extend_pdf", "extended"],
-        toml_allowed_keys: &["name", "kind", "pdf", "norm", "yield", "n", "range_name"],
-        hs3_type: HS3_DIST_EXTENDED,
-        hs3_aliases: &[HS3_DIST_EXTENDED, HS3_DIST_EXTEND],
-        hs3_allowed_keys: &["name", "type", "pdf", "norm", "yield", "n", "range_name"],
-        canonical_fields: &["pdf", "norm"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ProdPdf,
-        display_name: "ProdPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "prod",
-        toml_aliases: &["prod", "prod_pdf", "product"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "pdfs",
-            "factors",
-            "conditional_obs",
-            "conditional_observables",
+    ),
+    pdf(
+        PdfKind::MultiPdf,
+        "MultiPdf",
+        PdfCategory::Composite,
+        &["multi_pdf", "multipdf"],
+        &[HS3_DIST_MULTI_PDF],
+        &[
+            split(
+                &["cat", "category", "index_cat"],
+                &["category", "cat", "index_cat"],
+            ),
+            split(&["pdfs"], &["pdfs", "summands"]),
+            split(
+                &["correction", "c_factor", "penalty"],
+                &["correction", "c_factor"],
+            ),
+            split(
+                &["per_pdf_corrections", "corrections", "ndof"],
+                &["per_pdf_corrections"],
+            ),
         ],
-        hs3_type: HS3_DIST_PRODUCT,
-        hs3_aliases: &[HS3_DIST_PRODUCT],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "factors",
-            "pdfs",
-            "conditional_observables",
-            "conditional_obs",
-        ],
-        canonical_fields: &["pdfs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Simultaneous,
-        display_name: "Simultaneous",
-        category: PdfCategory::Composite,
-        toml_kind: "simultaneous",
-        toml_aliases: &["simultaneous", "simul"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "index_cat",
-            "category",
-            "cat",
-            "channels",
-            "channel_pdfs",
-        ],
-        hs3_type: HS3_DIST_SIMULTANEOUS,
-        hs3_aliases: &[HS3_DIST_SIMULTANEOUS],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "index_cat",
-            "category",
-            "channels",
-            "channel_pdfs",
-        ],
-        canonical_fields: &["index_cat", "channel_pdfs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::MultiPdf,
-        display_name: "MultiPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "multi_pdf",
-        toml_aliases: &["multi_pdf", "multipdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "cat",
-            "category",
-            "index_cat",
-            "pdfs",
-            "correction",
-            "c_factor",
-            "penalty",
-            "per_pdf_corrections",
-            "corrections",
-            "ndof",
-        ],
-        hs3_type: HS3_DIST_MULTI_PDF,
-        hs3_aliases: &[HS3_DIST_MULTI_PDF],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "category",
-            "cat",
-            "index_cat",
-            "pdfs",
-            "summands",
-            "correction",
-            "c_factor",
-            "per_pdf_corrections",
-        ],
-        canonical_fields: &["cat", "pdfs", "correction"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::BifurGauss,
-        display_name: "BifurGauss",
-        category: PdfCategory::Analytic,
-        toml_kind: "bifur_gauss",
-        toml_aliases: &["bifur_gauss", "bifurcated_gaussian"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "mean",
-            "mu",
-            "sigma_l",
-            "sigma_L",
-            "sigmaL",
-            "sigma_down",
-            "sigma_r",
-            "sigma_R",
-            "sigmaR",
-            "sigma_up",
-        ],
-        hs3_type: HS3_DIST_BIFURCATED_GAUSSIAN,
-        hs3_aliases: &[
+    ),
+    pdf(
+        PdfKind::BifurGauss,
+        "BifurGauss",
+        PdfCategory::Analytic,
+        &["bifur_gauss", "bifurcated_gaussian"],
+        &[
             HS3_DIST_BIFURCATED_GAUSSIAN,
             HS3_DIST_BIFUR_GAUSS,
             HS3_DIST_BIFURKATED_GAUSSIAN,
         ],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "mean",
-            "mu",
-            "sigma_l",
-            "sigma_L",
-            "sigmaL",
-            "sigma_down",
-            "sigma_r",
-            "sigma_R",
-            "sigmaR",
-            "sigma_up",
+        &[
+            same(&["x"]),
+            same(&["mean", "mu"]),
+            same(&["sigma_l", "sigma_L", "sigmaL", "sigma_down"]),
+            same(&["sigma_r", "sigma_R", "sigmaR", "sigma_up"]),
         ],
-        canonical_fields: &["x", "mean", "sigma_l", "sigma_r"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Uniform,
-        display_name: "Uniform",
-        category: PdfCategory::Analytic,
-        toml_kind: "uniform",
-        toml_aliases: &["uniform"],
-        toml_allowed_keys: &["name", "kind", "observables", "observable", "x"],
-        hs3_type: HS3_DIST_UNIFORM,
-        hs3_aliases: &[HS3_DIST_UNIFORM],
-        hs3_allowed_keys: &["name", "type", "observables", "observable", "x"],
-        canonical_fields: &["observables"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Gamma,
-        display_name: "Gamma",
-        category: PdfCategory::Analytic,
-        toml_kind: "gamma",
-        toml_aliases: &["gamma"],
-        toml_allowed_keys: &["name", "kind", "x", "gamma", "beta", "mu", "mean"],
-        hs3_type: HS3_DIST_GAMMA,
-        hs3_aliases: &[HS3_DIST_GAMMA],
-        hs3_allowed_keys: &["name", "type", "x", "gamma", "beta", "mu", "mean"],
-        canonical_fields: &["x", "gamma", "beta", "mu"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Poisson,
-        display_name: "Poisson",
-        category: PdfCategory::Analytic,
-        toml_kind: "poisson",
-        toml_aliases: &["poisson"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "k",
-            "n",
-            "mean",
-            "mu",
-            "rate",
-            "lambda",
-            "no_rounding",
-            "integer",
-            "protect_negative",
+    ),
+    pdf(
+        PdfKind::Uniform,
+        "Uniform",
+        PdfCategory::Analytic,
+        &["uniform"],
+        &[HS3_DIST_UNIFORM],
+        &[same(&["observables"]), same(&["observable"]), same(&["x"])],
+    ),
+    pdf(
+        PdfKind::Gamma,
+        "Gamma",
+        PdfCategory::Analytic,
+        &["gamma"],
+        &[HS3_DIST_GAMMA],
+        &[
+            same(&["x"]),
+            same(&["gamma"]),
+            same(&["beta"]),
+            same(&["mu", "mean"]),
         ],
-        hs3_type: HS3_DIST_POISSON,
-        hs3_aliases: &[HS3_DIST_POISSON],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "k",
-            "n",
-            "mean",
-            "rate",
-            "lambda",
-            "mu",
-            "no_rounding",
-            "integer",
-            "protect_negative",
+    ),
+    pdf(
+        PdfKind::Poisson,
+        "Poisson",
+        PdfCategory::Analytic,
+        &["poisson"],
+        &[HS3_DIST_POISSON],
+        &[
+            same(&["x", "k", "n"]),
+            split(
+                &["mean", "mu", "rate", "lambda"],
+                &["mean", "rate", "lambda", "mu"],
+            ),
+            same(&["no_rounding"]),
+            same(&["integer"]),
+            same(&["protect_negative"]),
         ],
-        canonical_fields: &["x", "mean"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ParametricHist,
-        display_name: "ParametricHist",
-        category: PdfCategory::BinnedTemplate,
-        toml_kind: "parametric_hist",
-        toml_aliases: &["parametric_hist", "parametric_hist_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "pars",
-            "bin_edges",
-            "edges",
-            "morph_coeffs",
-            "smooth_region",
-            "morph_diffs",
-            "morph_sums",
+    ),
+    pdf(
+        PdfKind::ParametricHist,
+        "ParametricHist",
+        PdfCategory::BinnedTemplate,
+        &["parametric_hist", "parametric_hist_pdf"],
+        &[HS3_DIST_PARAMETRIC_HIST],
+        &[
+            same(&["x"]),
+            same(&["pars"]),
+            same(&["bin_edges", "edges"]),
+            same(&["morph_coeffs"]),
+            same(&["smooth_region"]),
+            same(&["morph_diffs"]),
+            same(&["morph_sums"]),
         ],
-        hs3_type: HS3_DIST_PARAMETRIC_HIST,
-        hs3_aliases: &[HS3_DIST_PARAMETRIC_HIST],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "pars",
-            "bin_edges",
-            "edges",
-            "morph_coeffs",
-            "smooth_region",
-            "morph_diffs",
-            "morph_sums",
+    ),
+    pdf(
+        PdfKind::RealSumPdf,
+        "RealSumPdf",
+        PdfCategory::Composite,
+        &["real_sum", "real_sum_pdf"],
+        &[HS3_DIST_REAL_SUM],
+        &[
+            same(&["funcs", "samples"]),
+            same(&["coeffs", "coefficients"]),
+            same(&["extended"]),
+            same(&["do_floor"]),
         ],
-        canonical_fields: &["x", "pars", "bin_edges"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::RealSumPdf,
-        display_name: "RealSumPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "real_sum",
-        toml_aliases: &["real_sum", "real_sum_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "funcs",
-            "samples",
-            "coeffs",
-            "coefficients",
-            "extended",
-            "do_floor",
+    ),
+    pdf(
+        PdfKind::FftConv,
+        "FftConv",
+        PdfCategory::Composite,
+        &["fft_conv", "fft_conv_pdf", "roofftconv"],
+        &[HS3_DIST_FFT_CONV],
+        &[
+            same(&["x", "observable"]),
+            same(&["pdf1", "physics"]),
+            same(&["pdf2", "resolution"]),
+            split(&["buffer_fraction", "buf_frac"], &["buffer_fraction"]),
+            split(&["buffer_strategy", "buf_strat"], &["buffer_strategy"]),
+            split(&["n_bins", "bins"], &["n_bins"]),
+            same(&["shift1"]),
+            same(&["shift2"]),
+            same(&["cache_obs"]),
         ],
-        hs3_type: HS3_DIST_REAL_SUM,
-        hs3_aliases: &[HS3_DIST_REAL_SUM],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "funcs",
-            "samples",
-            "coeffs",
-            "coefficients",
-            "extended",
-            "do_floor",
-        ],
-        canonical_fields: &["funcs", "coeffs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::FftConv,
-        display_name: "FftConv",
-        category: PdfCategory::Composite,
-        toml_kind: "fft_conv",
-        toml_aliases: &["fft_conv", "fft_conv_pdf", "roofftconv"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "observable",
-            "pdf1",
-            "physics",
-            "pdf2",
-            "resolution",
-            "buffer_fraction",
-            "buf_frac",
-            "buffer_strategy",
-            "buf_strat",
-            "n_bins",
-            "bins",
-            "shift1",
-            "shift2",
-            "cache_obs",
-        ],
-        hs3_type: HS3_DIST_FFT_CONV,
-        hs3_aliases: &[HS3_DIST_FFT_CONV],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "observable",
-            "pdf1",
-            "physics",
-            "pdf2",
-            "resolution",
-            "buffer_fraction",
-            "buffer_strategy",
-            "n_bins",
-            "shift1",
-            "shift2",
-            "cache_obs",
-        ],
-        canonical_fields: &["x", "pdf1", "pdf2"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::FastVerticalInterpHistPdf2D,
-        display_name: "FastVerticalInterpHistPdf2D",
-        category: PdfCategory::BinnedTemplate,
-        toml_kind: "fast_vertical_interp_hist_2d",
-        toml_aliases: &[
+    ),
+    pdf(
+        PdfKind::FastVerticalInterpHistPdf2D,
+        "FastVerticalInterpHistPdf2D",
+        PdfCategory::BinnedTemplate,
+        &[
             "fast_vertical_interp_hist_2d",
             "fast_vertical_interp_hist_pdf_2d",
             "morph_hist_2d",
         ],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "y",
-            "coefs",
-            "coeffs",
-            "funcs",
-            "pdfs",
-            "smooth_region",
-            "smooth_algo",
-            "conditional",
-            "x_edges",
-            "y_edges",
-            "nominal",
-            "morph_diffs",
-            "morph_sums",
-        ],
-        hs3_type: HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D,
-        hs3_aliases: &[
+        &[
             HS3_DIST_FAST_VERTICAL_INTERP_HIST_2D,
             "cms::fastverticalinterphistpdf2d2",
         ],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "y",
-            "coefs",
-            "coefficients",
-            "coefList",
-            "funcs",
-            "pdfs",
-            "smooth_region",
-            "smooth_algo",
-            "conditional",
-            "x_edges",
-            "y_edges",
-            "nominal",
-            "morph_diffs",
-            "morph_sums",
+        &[
+            same(&["x"]),
+            same(&["y"]),
+            split(&["coefs", "coeffs"], &["coefs", "coefficients", "coefList"]),
+            same(&["funcs", "pdfs"]),
+            same(&["smooth_region"]),
+            same(&["smooth_algo"]),
+            same(&["conditional"]),
+            same(&["x_edges"]),
+            same(&["y_edges"]),
+            same(&["nominal"]),
+            same(&["morph_diffs"]),
+            same(&["morph_sums"]),
         ],
-        canonical_fields: &["x", "y", "coefs", "funcs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ModZ,
-        display_name: "ModZ",
-        category: PdfCategory::Analytic,
-        toml_kind: "mod_z",
-        toml_aliases: &["mod_z", "modz", "roomodz", "bwz", "bwz_redux"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "a",
-            "b",
-            "c",
-            "m",
-            "w",
-            "bern_coeffs",
-            "coefficients",
-            "xmin",
-            "xmax",
+    ),
+    pdf(
+        PdfKind::ModZ,
+        "ModZ",
+        PdfCategory::Analytic,
+        &["mod_z", "modz", "roomodz", "bwz", "bwz_redux"],
+        &[HS3_DIST_MOD_Z],
+        &[
+            same(&["x"]),
+            same(&["a"]),
+            same(&["b"]),
+            same(&["c"]),
+            same(&["m"]),
+            same(&["w"]),
+            same(&["bern_coeffs", "coefficients"]),
+            same(&["xmin"]),
+            same(&["xmax"]),
         ],
-        hs3_type: HS3_DIST_MOD_Z,
-        hs3_aliases: &[HS3_DIST_MOD_Z],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "a",
-            "b",
-            "c",
-            "m",
-            "w",
-            "bern_coeffs",
-            "coefficients",
-            "xmin",
-            "xmax",
+    ),
+    pdf(
+        PdfKind::SumTwoExp,
+        "SumTwoExp",
+        PdfCategory::Analytic,
+        &["sum_two_exp", "sum_two_exp_pdf", "roosumtwoexp"],
+        &[HS3_DIST_SUM_TWO_EXP],
+        &[
+            same(&["x"]),
+            same(&["a1"]),
+            same(&["a2"]),
+            split(&["f", "frac", "fraction"], &["f", "fraction"]),
+            same(&["m"]),
+            same(&["offset"]),
         ],
-        canonical_fields: &["x", "a"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::SumTwoExp,
-        display_name: "SumTwoExp",
-        category: PdfCategory::Analytic,
-        toml_kind: "sum_two_exp",
-        toml_aliases: &["sum_two_exp", "sum_two_exp_pdf", "roosumtwoexp"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "a1", "a2", "f", "frac", "fraction", "m", "offset",
+    ),
+    pdf(
+        PdfKind::Lognormal,
+        "Lognormal",
+        PdfCategory::Analytic,
+        &["lognormal", "roolognormal", "log_normal"],
+        &[HS3_DIST_ROO_LOGNORMAL, "lognormal_pdf_dist"],
+        &[
+            same(&["x"]),
+            same(&["m0", "mu", "median"]),
+            same(&["k", "sigma"]),
+            same(&["use_standard_parametrization", "standard"]),
         ],
-        hs3_type: HS3_DIST_SUM_TWO_EXP,
-        hs3_aliases: &[HS3_DIST_SUM_TWO_EXP],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "a1", "a2", "f", "fraction", "m", "offset",
+    ),
+    pdf(
+        PdfKind::Novosibirsk,
+        "Novosibirsk",
+        PdfCategory::Analytic,
+        &["novosibirsk", "roonovosibirsk"],
+        &[HS3_DIST_NOVOSIBIRSK],
+        &[
+            same(&["x"]),
+            same(&["peak", "mean", "mu"]),
+            same(&["width", "sigma"]),
+            same(&["tail"]),
         ],
-        canonical_fields: &["x", "a1", "a2", "f"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Lognormal,
-        display_name: "Lognormal",
-        category: PdfCategory::Analytic,
-        toml_kind: "lognormal",
-        toml_aliases: &["lognormal", "roolognormal", "log_normal"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "m0",
-            "mu",
-            "median",
-            "k",
-            "sigma",
-            "use_standard_parametrization",
-            "standard",
+    ),
+    pdf(
+        PdfKind::Johnson,
+        "Johnson",
+        PdfCategory::Analytic,
+        &["johnson", "roojohnson", "johnson_su"],
+        &[HS3_DIST_JOHNSON, "johnson_su_dist"],
+        &[
+            same(&["x", "mass"]),
+            same(&["mu"]),
+            same(&["lambda"]),
+            same(&["gamma"]),
+            same(&["delta"]),
+            same(&["mass_threshold"]),
         ],
-        hs3_type: HS3_DIST_ROO_LOGNORMAL,
-        hs3_aliases: &[HS3_DIST_ROO_LOGNORMAL, "lognormal_pdf_dist"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "m0",
-            "mu",
-            "median",
-            "k",
-            "sigma",
-            "use_standard_parametrization",
-            "standard",
+    ),
+    pdf(
+        PdfKind::ExpPdf,
+        "ExpPdf",
+        PdfCategory::Analytic,
+        &["exp_pdf", "rooexp", "roo_exp_pdf"],
+        &[HS3_DIST_EXP_PDF, "rooexp_dist"],
+        &[
+            same(&["x"]),
+            same(&["a1", "lambda", "c"]),
+            same(&["m"]),
+            same(&["offset"]),
         ],
-        canonical_fields: &["x", "m0", "k"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Novosibirsk,
-        display_name: "Novosibirsk",
-        category: PdfCategory::Analytic,
-        toml_kind: "novosibirsk",
-        toml_aliases: &["novosibirsk", "roonovosibirsk"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "peak", "mean", "mu", "width", "sigma", "tail",
+    ),
+    pdf(
+        PdfKind::PowerLawPdf,
+        "PowerLawPdf",
+        PdfCategory::Analytic,
+        &["power_law_pdf", "roopowerlaw", "roo_power_law_pdf"],
+        &[HS3_DIST_POWER_LAW_PDF, "roopowerlaw_dist"],
+        &[
+            same(&["x"]),
+            same(&["exponent", "a1", "c", "alpha"]),
+            same(&["m"]),
+            same(&["offset"]),
         ],
-        hs3_type: HS3_DIST_NOVOSIBIRSK,
-        hs3_aliases: &[HS3_DIST_NOVOSIBIRSK],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "peak", "mean", "mu", "width", "sigma", "tail",
-        ],
-        canonical_fields: &["x", "peak", "width", "tail"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Johnson,
-        display_name: "Johnson",
-        category: PdfCategory::Analytic,
-        toml_kind: "johnson",
-        toml_aliases: &["johnson", "roojohnson", "johnson_su"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "mass",
-            "mu",
-            "lambda",
-            "gamma",
-            "delta",
-            "mass_threshold",
-        ],
-        hs3_type: HS3_DIST_JOHNSON,
-        hs3_aliases: &[HS3_DIST_JOHNSON, "johnson_su_dist"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "mass",
-            "mu",
-            "lambda",
-            "gamma",
-            "delta",
-            "mass_threshold",
-        ],
-        canonical_fields: &["x", "mu", "lambda", "gamma", "delta"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::ExpPdf,
-        display_name: "ExpPdf",
-        category: PdfCategory::Analytic,
-        toml_kind: "exp_pdf",
-        toml_aliases: &["exp_pdf", "rooexp", "roo_exp_pdf"],
-        toml_allowed_keys: &["name", "kind", "x", "a1", "lambda", "c", "m", "offset"],
-        hs3_type: HS3_DIST_EXP_PDF,
-        hs3_aliases: &[HS3_DIST_EXP_PDF, "rooexp_dist"],
-        hs3_allowed_keys: &["name", "type", "x", "a1", "lambda", "c", "m", "offset"],
-        canonical_fields: &["x", "a1"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::PowerLawPdf,
-        display_name: "PowerLawPdf",
-        category: PdfCategory::Analytic,
-        toml_kind: "power_law_pdf",
-        toml_aliases: &["power_law_pdf", "roopowerlaw", "roo_power_law_pdf"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "exponent", "a1", "c", "alpha", "m", "offset",
-        ],
-        hs3_type: HS3_DIST_POWER_LAW_PDF,
-        hs3_aliases: &[HS3_DIST_POWER_LAW_PDF, "roopowerlaw_dist"],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "exponent", "a1", "c", "alpha", "m", "offset",
-        ],
-        canonical_fields: &["x", "exponent"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::FastVerticalInterpHistPdf,
-        display_name: "FastVerticalInterpHistPdf",
-        category: PdfCategory::BinnedTemplate,
-        toml_kind: "fast_vertical_interp_hist",
-        toml_aliases: &[
+    ),
+    pdf(
+        PdfKind::FastVerticalInterpHistPdf,
+        "FastVerticalInterpHistPdf",
+        PdfCategory::BinnedTemplate,
+        &[
             "fast_vertical_interp_hist",
             "fast_vertical_interp_hist_pdf",
             "fast_vertical_interp_hist_pdf2",
             "vertical_interp_hist_pdf",
         ],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "coefs",
-            "coeffs",
-            "funcs",
-            "pdfs",
-            "smooth_region",
-            "smooth_algo",
-            "edges",
-            "bin_edges",
-            "nominal",
-            "morph_diffs",
-            "morph_sums",
-        ],
-        hs3_type: HS3_DIST_FAST_VERTICAL_INTERP_HIST,
-        hs3_aliases: &[
+        &[
             HS3_DIST_FAST_VERTICAL_INTERP_HIST,
             "fast_vertical_interp_hist_pdf2_dist",
             "cms::fastverticalinterphistpdf2",
         ],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "coefs",
-            "coefficients",
-            "coefList",
-            "funcs",
-            "pdfs",
-            "smooth_region",
-            "smooth_algo",
-            "edges",
-            "bin_edges",
-            "nominal",
-            "morph_diffs",
-            "morph_sums",
+        &[
+            same(&["x"]),
+            split(&["coefs", "coeffs"], &["coefs", "coefficients", "coefList"]),
+            same(&["funcs", "pdfs"]),
+            same(&["smooth_region"]),
+            same(&["smooth_algo"]),
+            same(&["edges", "bin_edges"]),
+            same(&["nominal"]),
+            same(&["morph_diffs"]),
+            same(&["morph_sums"]),
         ],
-        canonical_fields: &["x", "coefs", "funcs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::VerticalInterpPdf,
-        display_name: "VerticalInterpPdf",
-        category: PdfCategory::Composite,
-        toml_kind: "vertical_interp",
-        toml_aliases: &["vertical_interp", "vertical_interp_pdf"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "funcs",
-            "pdfs",
-            "coefs",
-            "coeffs",
-            "quadratic_region",
-            "smooth_region",
-            "quadratic_algo",
-            "smooth_algo",
-            "pdf_floor",
-            "integral_floor",
+    ),
+    pdf(
+        PdfKind::VerticalInterpPdf,
+        "VerticalInterpPdf",
+        PdfCategory::Composite,
+        &["vertical_interp", "vertical_interp_pdf"],
+        &[HS3_DIST_VERTICAL_INTERP, "vertical_interp_pdf_dist"],
+        &[
+            same(&["funcs", "pdfs"]),
+            split(&["coefs", "coeffs"], &["coefs", "coefficients"]),
+            same(&["quadratic_region", "smooth_region"]),
+            same(&["quadratic_algo", "smooth_algo"]),
+            same(&["pdf_floor"]),
+            same(&["integral_floor"]),
         ],
-        hs3_type: HS3_DIST_VERTICAL_INTERP,
-        hs3_aliases: &[HS3_DIST_VERTICAL_INTERP, "vertical_interp_pdf_dist"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "funcs",
-            "pdfs",
-            "coefs",
-            "coefficients",
-            "quadratic_region",
-            "smooth_region",
-            "quadratic_algo",
-            "smooth_algo",
-            "pdf_floor",
-            "integral_floor",
+    ),
+    pdf(
+        PdfKind::MultiVarGaussian,
+        "MultiVarGaussian",
+        PdfCategory::Analytic,
+        &["multivar_gaussian", "multivariate_gaussian", "mvg"],
+        &[HS3_DIST_MULTIVAR_GAUSSIAN, "multivariate_normal_dist"],
+        &[
+            same(&["x", "vars"]),
+            same(&["mu", "mean", "means"]),
+            same(&["cov", "covariance"]),
+            same(&["precision", "inv_cov"]),
         ],
-        canonical_fields: &["funcs", "coefs"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::MultiVarGaussian,
-        display_name: "MultiVarGaussian",
-        category: PdfCategory::Analytic,
-        toml_kind: "multivar_gaussian",
-        toml_aliases: &["multivar_gaussian", "multivariate_gaussian", "mvg"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "vars",
-            "mu",
-            "mean",
-            "means",
-            "cov",
-            "covariance",
-            "precision",
-            "inv_cov",
-        ],
-        hs3_type: HS3_DIST_MULTIVAR_GAUSSIAN,
-        hs3_aliases: &[HS3_DIST_MULTIVAR_GAUSSIAN, "multivariate_normal_dist"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "vars",
-            "mu",
-            "mean",
-            "means",
-            "cov",
-            "covariance",
-            "precision",
-            "inv_cov",
-        ],
-        canonical_fields: &["x", "mu", "cov"],
-    },
-    PdfSchemaSpec {
-        kind: PdfKind::Unsupported,
-        display_name: "Unsupported",
-        category: PdfCategory::Unsupported,
-        toml_kind: "unsupported",
-        toml_aliases: &["unsupported", "unsupported_pdf"],
-        toml_allowed_keys: &["name", "kind", "class_name", "servers"],
-        hs3_type: HS3_DIST_UNSUPPORTED,
-        hs3_aliases: &[HS3_DIST_UNSUPPORTED],
-        hs3_allowed_keys: &["name", "type", "class_name", "servers"],
-        canonical_fields: &["class_name", "servers"],
-    },
+    ),
+    pdf(
+        PdfKind::Unsupported,
+        "Unsupported",
+        PdfCategory::Unsupported,
+        &["unsupported", "unsupported_pdf"],
+        &[HS3_DIST_UNSUPPORTED],
+        &[same(&["class_name"]), same(&["servers"])],
+    ),
 ];
 
 impl PdfKind {
@@ -1281,54 +934,9 @@ impl PdfKind {
         }
     }
 
-    /// Look up the [`PdfSchemaSpec`] entry for this [`PdfKind`] (exhaustive — no wildcards).
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// The [`PDF_SCHEMAS`] row of this kind.
     pub const fn spec(self) -> &'static PdfSchemaSpec {
-        let idx = match self {
-            Self::Gaussian => 0,
-            Self::CrystalBall => 1,
-            Self::DoubleCrystalBall => 2,
-            Self::Voigtian => 3,
-            Self::BreitWigner => 4,
-            Self::Landau => 5,
-            Self::Argus => 6,
-            Self::Exponential => 7,
-            Self::SumExp => 8,
-            Self::PowerLaw => 9,
-            Self::Laurent => 10,
-            Self::Dijet => 11,
-            Self::Bernstein => 12,
-            Self::Chebychev => 13,
-            Self::Polynomial => 14,
-            Self::GenericPdf => 15,
-            Self::HistPdf => 16,
-            Self::ParametricShapeBinPdf => 17,
-            Self::AddPdf => 18,
-            Self::ExtendPdf => 19,
-            Self::ProdPdf => 20,
-            Self::Simultaneous => 21,
-            Self::MultiPdf => 22,
-            Self::BifurGauss => 23,
-            Self::Uniform => 24,
-            Self::Gamma => 25,
-            Self::Poisson => 26,
-            Self::ParametricHist => 27,
-            Self::RealSumPdf => 28,
-            Self::FftConv => 29,
-            Self::FastVerticalInterpHistPdf2D => 30,
-            Self::ModZ => 31,
-            Self::SumTwoExp => 32,
-            Self::Lognormal => 33,
-            Self::Novosibirsk => 34,
-            Self::Johnson => 35,
-            Self::ExpPdf => 36,
-            Self::PowerLawPdf => 37,
-            Self::FastVerticalInterpHistPdf => 38,
-            Self::VerticalInterpPdf => 39,
-            Self::MultiVarGaussian => 40,
-            Self::Unsupported => 41,
-        };
-        &PDF_SCHEMAS[idx]
+        &PDF_SCHEMAS[self as usize]
     }
 
     /// Resolve a declarative TOML / JSON `kind` string (case-insensitive) to a [`PdfKind`].
@@ -1347,35 +955,6 @@ impl PdfKind {
             .iter()
             .find(|spec| spec.hs3_aliases.iter().any(|&a| a == lower))
             .map(|spec| spec.kind)
-    }
-
-    /// All registered [`PdfSchemaSpec`] entries.
-    pub const fn all() -> &'static [PdfSchemaSpec] {
-        PDF_SCHEMAS
-    }
-
-    pub const fn display_name(self) -> &'static str {
-        self.spec().display_name
-    }
-
-    pub const fn category(self) -> PdfCategory {
-        self.spec().category
-    }
-
-    pub const fn toml_kind(self) -> &'static str {
-        self.spec().toml_kind
-    }
-
-    pub const fn toml_allowed_keys(self) -> &'static [&'static str] {
-        self.spec().toml_allowed_keys
-    }
-
-    pub const fn hs3_type(self) -> &'static str {
-        self.spec().hs3_type
-    }
-
-    pub const fn hs3_allowed_keys(self) -> &'static [&'static str] {
-        self.spec().hs3_allowed_keys
     }
 }
 
@@ -1459,352 +1038,262 @@ pub enum FuncKind {
     Unsupported,
 }
 
-/// Canonical schema metadata for a single [`RooFuncDef`] variant.
+/// Canonical schema metadata for a single [`RooFuncDef`] variant (fields as in [`PdfSchemaSpec`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuncSchemaSpec {
     pub kind: FuncKind,
     pub display_name: &'static str,
     pub toml_kind: &'static str,
     pub toml_aliases: &'static [&'static str],
-    pub toml_allowed_keys: &'static [&'static str],
+    pub toml_allowed_keys: NodeKeys,
     pub hs3_type: &'static str,
     pub hs3_aliases: &'static [&'static str],
-    pub hs3_allowed_keys: &'static [&'static str],
+    pub hs3_allowed_keys: NodeKeys,
 }
 
-/// Single authoritative registry table for all 16 [`RooFuncDef`] variants.
+/// Build one [`FUNC_SCHEMAS`] row; the first TOML kind and the first HS3 type are the canonical ones.
+const fn func(
+    kind: FuncKind,
+    display_name: &'static str,
+    toml_kinds: &'static [&'static str],
+    hs3_types: &'static [&'static str],
+    fields: &'static [NodeField],
+) -> FuncSchemaSpec {
+    FuncSchemaSpec {
+        kind,
+        display_name,
+        toml_kind: toml_kinds[0],
+        toml_aliases: toml_kinds,
+        toml_allowed_keys: NodeKeys {
+            dialect: Dialect::Toml,
+            fields,
+        },
+        hs3_type: hs3_types[0],
+        hs3_aliases: hs3_types,
+        hs3_allowed_keys: NodeKeys {
+            dialect: Dialect::Hs3,
+            fields,
+        },
+    }
+}
+
+/// Single authoritative registry table for all 16 [`RooFuncDef`] variants, in [`FuncKind`] order.
 pub const FUNC_SCHEMAS: &[FuncSchemaSpec] = &[
-    FuncSchemaSpec {
-        kind: FuncKind::Const,
-        display_name: "Const",
-        toml_kind: "const",
-        toml_aliases: &["const", "constant"],
-        toml_allowed_keys: &["name", "kind", "value"],
-        hs3_type: "constant",
-        hs3_aliases: &["constant", "const"],
-        hs3_allowed_keys: &["name", "type", "value"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::Formula,
-        display_name: "Formula",
-        toml_kind: "formula",
-        toml_aliases: &["formula", "generic_function"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "expr",
-            "expression",
-            "formula",
-            "args",
-            "dependents",
-            "vars",
+    func(
+        FuncKind::Const,
+        "Const",
+        &["const", "constant"],
+        &["constant", "const"],
+        &[same(&["value"])],
+    ),
+    func(
+        FuncKind::Formula,
+        "Formula",
+        &["formula", "generic_function"],
+        &["generic_function", "formula"],
+        &[
+            split(
+                &["expr", "expression", "formula"],
+                &["expression", "formula"],
+            ),
+            split(
+                &["args", "dependents", "vars"],
+                &["dependents", "args", "parameters"],
+            ),
         ],
-        hs3_type: "generic_function",
-        hs3_aliases: &["generic_function", "formula"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "expression",
-            "formula",
-            "dependents",
-            "args",
-            "parameters",
+    ),
+    func(
+        FuncKind::Product,
+        "Product",
+        &["product"],
+        &["product"],
+        &[split(&["args", "factors"], &["factors", "args"])],
+    ),
+    func(
+        FuncKind::Addition,
+        "Addition",
+        &["addition", "sum"],
+        &["sum", "addition"],
+        &[split(
+            &["args", "terms", "summands"],
+            &["summands", "terms", "args"],
+        )],
+    ),
+    func(
+        FuncKind::LinearVar,
+        "LinearVar",
+        &["linear", "linear_var"],
+        &["linear", "linear_var"],
+        &[
+            split(&["var", "x"], &["x", "var"]),
+            same(&["slope"]),
+            same(&["offset"]),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::Product,
-        display_name: "Product",
-        toml_kind: "product",
-        toml_aliases: &["product"],
-        toml_allowed_keys: &["name", "kind", "args", "factors"],
-        hs3_type: "product",
-        hs3_aliases: &["product"],
-        hs3_allowed_keys: &["name", "type", "factors", "args"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::Addition,
-        display_name: "Addition",
-        toml_kind: "addition",
-        toml_aliases: &["addition", "sum"],
-        toml_allowed_keys: &["name", "kind", "args", "terms", "summands"],
-        hs3_type: "sum",
-        hs3_aliases: &["sum", "addition"],
-        hs3_allowed_keys: &["name", "type", "summands", "terms", "args"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::LinearVar,
-        display_name: "LinearVar",
-        toml_kind: "linear",
-        toml_aliases: &["linear", "linear_var"],
-        toml_allowed_keys: &["name", "kind", "var", "x", "slope", "offset"],
-        hs3_type: "linear",
-        hs3_aliases: &["linear", "linear_var"],
-        hs3_allowed_keys: &["name", "type", "x", "var", "slope", "offset"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::RecursiveFraction,
-        display_name: "RecursiveFraction",
-        toml_kind: "recursive_fraction",
-        toml_aliases: &["recursive_fraction"],
-        toml_allowed_keys: &["name", "kind", "args", "coeffs", "coefficients"],
-        hs3_type: "recursive_fraction",
-        hs3_aliases: &["recursive_fraction"],
-        hs3_allowed_keys: &["name", "type", "coeffs", "coefficients", "args"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::ProcessNormalization,
-        display_name: "ProcessNormalization",
-        toml_kind: "process_norm",
-        toml_aliases: &["process_norm", "process_normalization"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "nominal",
-            "sym_log_kappas",
-            "sym_kappas",
-            "asym_log_kappas",
-            "asym_kappas",
-            "other_factors",
-            "factors",
-        ],
-        hs3_type: "process_normalization",
-        hs3_aliases: &[
+    ),
+    func(
+        FuncKind::RecursiveFraction,
+        "RecursiveFraction",
+        &["recursive_fraction"],
+        &["recursive_fraction"],
+        &[split(
+            &["args", "coeffs", "coefficients"],
+            &["coeffs", "coefficients", "args"],
+        )],
+    ),
+    func(
+        FuncKind::ProcessNormalization,
+        "ProcessNormalization",
+        &["process_norm", "process_normalization"],
+        &[
             "process_normalization",
             "process_norm",
             "cms::process_normalization",
         ],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "nominal",
-            "nominalValue",
-            "sym_log_kappas",
-            "thetaList",
-            "logKappa",
-            "asym_log_kappas",
-            "asymmThetaList",
-            "logAsymmKappa",
-            "other_factors",
-            "otherFactorList",
+        &[
+            split(&["nominal"], &["nominal", "nominalValue"]),
+            split(&["sym_log_kappas", "sym_kappas"], &["sym_log_kappas"]),
+            split(&[], &["thetaList"]),
+            split(&[], &["logKappa"]),
+            split(&["asym_log_kappas", "asym_kappas"], &["asym_log_kappas"]),
+            split(&[], &["asymmThetaList"]),
+            split(&[], &["logAsymmKappa"]),
+            split(
+                &["other_factors", "factors"],
+                &["other_factors", "otherFactorList"],
+            ),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::AsymPow,
-        display_name: "AsymPow",
-        toml_kind: "asym_pow",
-        toml_aliases: &["asym_pow"],
-        toml_allowed_keys: &["name", "kind", "kappa_low", "kappa_high", "theta"],
-        hs3_type: "asym_pow",
-        hs3_aliases: &["asym_pow", "cms::asympow"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "kappa_low",
-            "kappaLow",
-            "kappa_high",
-            "kappaHigh",
-            "theta",
+    ),
+    func(
+        FuncKind::AsymPow,
+        "AsymPow",
+        &["asym_pow"],
+        &["asym_pow", "cms::asympow"],
+        &[
+            split(&["kappa_low"], &["kappa_low", "kappaLow"]),
+            split(&["kappa_high"], &["kappa_high", "kappaHigh"]),
+            same(&["theta"]),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::Spline1D,
-        display_name: "Spline1D",
-        toml_kind: "spline_1d",
-        toml_aliases: &["spline_1d", "spline"],
-        toml_allowed_keys: &["name", "kind", "x", "xs", "ys", "interp_type"],
-        hs3_type: "spline_1d",
-        hs3_aliases: &["spline_1d"],
-        hs3_allowed_keys: &["name", "type", "x", "xs", "ys", "interp_type"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::HistFunc,
-        display_name: "HistFunc",
-        toml_kind: "hist_func",
-        toml_aliases: &["hist_func"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "observables",
-            "observable",
-            "x",
-            "data_hist",
-            "data",
-            "interpolation_order",
-            "cdf_boundaries",
+    ),
+    func(
+        FuncKind::Spline1D,
+        "Spline1D",
+        &["spline_1d", "spline"],
+        &["spline_1d"],
+        &[
+            same(&["x"]),
+            same(&["xs"]),
+            same(&["ys"]),
+            same(&["interp_type"]),
         ],
-        hs3_type: "hist_func",
-        hs3_aliases: &["hist_func"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "observables",
-            "x",
-            "data_hist",
-            "data",
-            "interpolation_order",
-            "cdf_boundaries",
+    ),
+    func(
+        FuncKind::HistFunc,
+        "HistFunc",
+        &["hist_func"],
+        &["hist_func"],
+        &[
+            same(&["observables"]),
+            split(&["observable", "x"], &["x"]),
+            same(&["data_hist", "data"]),
+            same(&["interpolation_order"]),
+            same(&["cdf_boundaries"]),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::CmsHistFunc,
-        display_name: "CMSHistFunc",
-        toml_kind: "cms_hist_func",
-        toml_aliases: &["cms_hist_func"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "nominal",
-            "bin_errors",
-            "vmorphs",
-            "vmorph_templates",
-            "vtype",
-            "vsmooth_par",
-            "divide_by_width",
+    ),
+    func(
+        FuncKind::CmsHistFunc,
+        "CMSHistFunc",
+        &["cms_hist_func"],
+        &["cms_hist_func"],
+        &[
+            same(&["x"]),
+            same(&["bin_edges"]),
+            same(&["bin_widths"]),
+            same(&["nominal"]),
+            same(&["bin_errors"]),
+            same(&["vmorphs"]),
+            same(&["vmorph_templates"]),
+            same(&["vtype"]),
+            same(&["vsmooth_par"]),
+            same(&["divide_by_width"]),
         ],
-        hs3_type: "cms_hist_func",
-        hs3_aliases: &["cms_hist_func"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "nominal",
-            "bin_errors",
-            "vmorphs",
-            "vmorph_templates",
-            "vtype",
-            "vsmooth_par",
-            "divide_by_width",
+    ),
+    func(
+        FuncKind::CmsHistFuncWrapper,
+        "CMSHistFuncWrapper",
+        &["cms_hist_func_wrapper"],
+        &["cms_hist_func_wrapper"],
+        &[
+            same(&["x"]),
+            same(&["func"]),
+            same(&["err"]),
+            same(&["idx"]),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::CmsHistFuncWrapper,
-        display_name: "CMSHistFuncWrapper",
-        toml_kind: "cms_hist_func_wrapper",
-        toml_aliases: &["cms_hist_func_wrapper"],
-        toml_allowed_keys: &["name", "kind", "x", "func", "err", "idx"],
-        hs3_type: "cms_hist_func_wrapper",
-        hs3_aliases: &["cms_hist_func_wrapper"],
-        hs3_allowed_keys: &["name", "type", "x", "func", "err", "idx"],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::CmsHistErrorPropagator,
-        display_name: "CMSHistErrorPropagator",
-        toml_kind: "cms_hist_error_propagator",
-        toml_aliases: &["cms_hist_error_propagator"],
-        toml_allowed_keys: &[
-            "name", "kind", "x", "funcs", "coeffs", "binpars", "bintypes",
+    ),
+    func(
+        FuncKind::CmsHistErrorPropagator,
+        "CMSHistErrorPropagator",
+        &["cms_hist_error_propagator"],
+        &["cms_hist_error_propagator"],
+        &[
+            same(&["x"]),
+            same(&["funcs"]),
+            same(&["coeffs"]),
+            same(&["binpars"]),
+            same(&["bintypes"]),
         ],
-        hs3_type: "cms_hist_error_propagator",
-        hs3_aliases: &["cms_hist_error_propagator"],
-        hs3_allowed_keys: &[
-            "name", "type", "x", "funcs", "coeffs", "binpars", "bintypes",
+    ),
+    func(
+        FuncKind::CmsHistSum,
+        "CMSHistSum",
+        &["cms_hist_sum"],
+        &["cms_hist_sum"],
+        &[
+            same(&["x"]),
+            same(&["bin_edges"]),
+            same(&["bin_widths"]),
+            same(&["morphpars"]),
+            same(&["coeffpars"]),
+            same(&["binpars"]),
+            same(&["n_procs"]),
+            same(&["n_morphs"]),
+            same(&["storage"]),
+            same(&["process_fields"]),
+            same(&["vmorph_fields"]),
+            same(&["bin_errors"]),
+            same(&["vtype"]),
+            same(&["vsmooth_par"]),
+            same(&["bintypes"]),
         ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::CmsHistSum,
-        display_name: "CMSHistSum",
-        toml_kind: "cms_hist_sum",
-        toml_aliases: &["cms_hist_sum"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "morphpars",
-            "coeffpars",
-            "binpars",
-            "n_procs",
-            "n_morphs",
-            "storage",
-            "process_fields",
-            "vmorph_fields",
-            "bin_errors",
-            "vtype",
-            "vsmooth_par",
-            "bintypes",
+    ),
+    func(
+        FuncKind::CmsHistHorizontalMorph,
+        "CMSHistHorizontalMorph",
+        &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
+        &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
+        &[
+            same(&["x"]),
+            same(&["bin_edges"]),
+            same(&["bin_widths"]),
+            same(&["bin_errors"]),
+            same(&["hmorph"]),
+            same(&["hpoints"]),
+            same(&["templates"]),
+            same(&["vmorphs"]),
+            same(&["vmorph_templates"]),
+            same(&["htype"]),
+            same(&["mtype"]),
+            same(&["vtype"]),
+            same(&["vsmooth_par"]),
+            same(&["divide_by_width"]),
         ],
-        hs3_type: "cms_hist_sum",
-        hs3_aliases: &["cms_hist_sum"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "morphpars",
-            "coeffpars",
-            "binpars",
-            "n_procs",
-            "n_morphs",
-            "storage",
-            "process_fields",
-            "vmorph_fields",
-            "bin_errors",
-            "vtype",
-            "vsmooth_par",
-            "bintypes",
-        ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::CmsHistHorizontalMorph,
-        display_name: "CMSHistHorizontalMorph",
-        toml_kind: "cms_hist_horizontal_morph",
-        toml_aliases: &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
-        toml_allowed_keys: &[
-            "name",
-            "kind",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "bin_errors",
-            "hmorph",
-            "hpoints",
-            "templates",
-            "vmorphs",
-            "vmorph_templates",
-            "htype",
-            "mtype",
-            "vtype",
-            "vsmooth_par",
-            "divide_by_width",
-        ],
-        hs3_type: "cms_hist_horizontal_morph",
-        hs3_aliases: &["cms_hist_horizontal_morph", "cms_hist_hmorph"],
-        hs3_allowed_keys: &[
-            "name",
-            "type",
-            "x",
-            "bin_edges",
-            "bin_widths",
-            "bin_errors",
-            "hmorph",
-            "hpoints",
-            "templates",
-            "vmorphs",
-            "vmorph_templates",
-            "htype",
-            "mtype",
-            "vtype",
-            "vsmooth_par",
-            "divide_by_width",
-        ],
-    },
-    FuncSchemaSpec {
-        kind: FuncKind::Unsupported,
-        display_name: "Unsupported",
-        toml_kind: "unsupported",
-        toml_aliases: &["unsupported", "unsupported_func"],
-        toml_allowed_keys: &["name", "kind", "class_name", "servers"],
-        hs3_type: "unsupported",
-        hs3_aliases: &["unsupported"],
-        hs3_allowed_keys: &["name", "type", "class_name", "servers"],
-    },
+    ),
+    func(
+        FuncKind::Unsupported,
+        "Unsupported",
+        &["unsupported", "unsupported_func"],
+        &["unsupported"],
+        &[same(&["class_name"]), same(&["servers"])],
+    ),
 ];
 
 impl FuncKind {
@@ -1830,27 +1319,9 @@ impl FuncKind {
         }
     }
 
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// The [`FUNC_SCHEMAS`] row of this kind.
     pub const fn spec(self) -> &'static FuncSchemaSpec {
-        let idx = match self {
-            Self::Const => 0,
-            Self::Formula => 1,
-            Self::Product => 2,
-            Self::Addition => 3,
-            Self::LinearVar => 4,
-            Self::RecursiveFraction => 5,
-            Self::ProcessNormalization => 6,
-            Self::AsymPow => 7,
-            Self::Spline1D => 8,
-            Self::HistFunc => 9,
-            Self::CmsHistFunc => 10,
-            Self::CmsHistFuncWrapper => 11,
-            Self::CmsHistErrorPropagator => 12,
-            Self::CmsHistSum => 13,
-            Self::CmsHistHorizontalMorph => 14,
-            Self::Unsupported => 15,
-        };
-        &FUNC_SCHEMAS[idx]
+        &FUNC_SCHEMAS[self as usize]
     }
 
     pub fn from_toml_kind(raw: &str) -> Option<Self> {
@@ -1867,22 +1338,6 @@ impl FuncKind {
             .iter()
             .find(|spec| spec.hs3_aliases.iter().any(|&a| a == lower))
             .map(|spec| spec.kind)
-    }
-
-    pub const fn toml_kind(self) -> &'static str {
-        self.spec().toml_kind
-    }
-
-    pub const fn toml_allowed_keys(self) -> &'static [&'static str] {
-        self.spec().toml_allowed_keys
-    }
-
-    pub const fn hs3_type(self) -> &'static str {
-        self.spec().hs3_type
-    }
-
-    pub const fn hs3_allowed_keys(self) -> &'static [&'static str] {
-        self.spec().hs3_allowed_keys
     }
 }
 
@@ -1903,16 +1358,6 @@ pub enum Hs3DistKind {
 }
 
 impl Hs3DistKind {
-    /// Canonical HS3 `v0.2` `type` string for this distribution kind.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub const fn canonical_hs3_type(self) -> &'static str {
-        match self {
-            Self::HistFactory => HS3_DIST_HISTFACTORY,
-            Self::LogNormal => HS3_DIST_LOGNORMAL,
-            Self::Parametric(kind) => kind.hs3_type(),
-        }
-    }
-
     /// Returns `true` when this distribution type is a standard HistFactory auxiliary constraint
     /// distribution that can accompany `histfactory_dist` channels in a binned HS3 file.
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -1965,26 +1410,19 @@ pub fn classify_hs3_dialect(root: &JsonValue) -> Hs3Dialect {
     if dists.is_empty() {
         return Hs3Dialect::Empty;
     }
-    let mut main_dist_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut aux_dist_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    if let Some(lhs) = root.get("likelihoods").and_then(JsonValue::as_array) {
-        for lh in lhs {
-            if let Some(arr) = lh.get("distributions").and_then(JsonValue::as_array) {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        main_dist_names.insert(s);
-                    }
-                }
-            }
-            if let Some(arr) = lh.get("aux_distributions").and_then(JsonValue::as_array) {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        aux_dist_names.insert(s);
-                    }
-                }
-            }
-        }
-    }
+    // Names listed under `key` in any likelihood.
+    let names_in_likelihoods = |key: &str| -> HashSet<&str> {
+        let likelihoods = root.get("likelihoods").and_then(JsonValue::as_array);
+        likelihoods
+            .into_iter()
+            .flatten()
+            .filter_map(|lh| lh.get(key).and_then(JsonValue::as_array))
+            .flatten()
+            .filter_map(JsonValue::as_str)
+            .collect()
+    };
+    let main_dist_names = names_in_likelihoods("distributions");
+    let aux_dist_names = names_in_likelihoods("aux_distributions");
     let mut has_histfactory = false;
     let mut has_non_aux_parametric = false;
     for d in dists {
