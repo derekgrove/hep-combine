@@ -34,8 +34,8 @@ use super::write_nodes::{
     write_pdf, TableWriter,
 };
 use super::{
-    check_allowed_keys, dedup_in_place, empty_graph, first_of, is_bounded, json_f64, kahan_sum,
-    opt_string, parse_bin_edges, parse_bool, parse_f64_bound, parse_f64_list, parse_finite_f64,
+    check_allowed_keys, dedup_in_place, first_of, is_bounded, json_f64, kahan_sum, opt_string,
+    parse_bin_edges, parse_bool, parse_f64_bound, parse_f64_list, parse_finite_f64,
     parse_row_matrix, parse_string_list, parse_usize, plain_variable, push_unique, req_f64_field,
     req_nonempty_string, unused_name, Section, UNBOUNDED_MAX, UNBOUNDED_MIN,
 };
@@ -113,7 +113,7 @@ pub(super) fn parse_hs3_value(
     let ws_name = opt_string(meta, "name")?.unwrap_or_else(|| "w".to_string());
     let ws_title = opt_string(meta, "title")?.unwrap_or_default();
 
-    let mut graph = empty_graph(ws_name, ws_title);
+    let mut graph = RooWorkspaceGraph::empty(ws_name, ws_title);
     let misc_obj = obj.get("misc").and_then(JsonValue::as_object);
     let has_misc_discrete = misc_obj.is_some_and(|m| m.contains_key("discrete_params"));
 

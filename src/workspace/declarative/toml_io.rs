@@ -26,8 +26,8 @@ use super::write_nodes::{
     TableWriter,
 };
 use super::{
-    alloc_const_ref, check_allowed_keys, dedup_in_place, empty_graph, first_of, has_state_index,
-    is_bounded, json_f64, kahan_sum, opt_string, parse_bin_edges, parse_bool, parse_bounds_pair,
+    alloc_const_ref, check_allowed_keys, dedup_in_place, first_of, has_state_index, is_bounded,
+    json_f64, kahan_sum, opt_string, parse_bin_edges, parse_bool, parse_bounds_pair,
     parse_bounds_pair_unbounded, parse_each, parse_f64_bound, parse_f64_list, parse_finite_f64,
     parse_i32, parse_range, parse_row_matrix, parse_string_list, parse_usize, plain_variable,
     push_unique, req_f64_field, req_nonempty_string, resolve_real_ref, state_index, unused_name,
@@ -530,7 +530,7 @@ pub(super) fn parse_declarative_value(
     } else {
         (opt_string(obj, "name")?, opt_string(obj, "title")?)
     };
-    let mut graph = empty_graph(
+    let mut graph = RooWorkspaceGraph::empty(
         name.unwrap_or_else(|| "w".to_string()),
         title.unwrap_or_default(),
     );

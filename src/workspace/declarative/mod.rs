@@ -20,7 +20,7 @@ mod toml_io;
 mod validate;
 mod write_nodes;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::{self, Write as _};
 use std::path::Path;
 
@@ -51,7 +51,11 @@ pub(super) const UNBOUNDED_MAX: f64 = 1e30;
 pub fn load_declarative_file(path: &Path) -> Result<RooWorkspaceGraph, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read workspace file {}: {e}", path.display()))?;
-    parse_text_workspace(&text, path)
+    if is_json(&text, lowercase_extension(path).as_deref()) {
+        parse_json_auto(&text, path.parent())
+    } else {
+        parse_declarative_toml(&text, path.parent())
+    }
 }
 
 /// Auto-detect and load any supported workspace format from disk:
@@ -60,56 +64,87 @@ pub fn load_declarative_file(path: &Path) -> Result<RooWorkspaceGraph, String> {
 /// - `.json` / `.hs3` → sniffs HS3 `v0.2` (`metadata.hs3_version` / `distributions` / `domains` /
 ///   `likelihoods` / `analyses`) → [`parse_hs3_json`], otherwise [`parse_declarative_json`].
 pub fn load_workspace_any(path: &Path, ws_name: Option<&str>) -> Result<RooWorkspaceGraph, String> {
-    let unreadable = |e: std::io::Error| format!("failed to read {}: {e}", path.display());
-    let text = match lowercase_extension(path).as_deref() {
-        Some("root") => return read_rooworkspace(path, ws_name),
-        Some("toml" | "json" | "hs3") => std::fs::read_to_string(path).map_err(unreadable)?,
-        _ => {
-            // Look for the magic bytes of a binary ROOT file before reading as UTF-8 text.
-            let raw = std::fs::read(path).map_err(unreadable)?;
-            if raw.starts_with(b"root") {
-                return read_rooworkspace(path, ws_name);
+    let file =
+        WorkspaceFile::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    match file {
+        WorkspaceFile::Root => read_rooworkspace(path, ws_name),
+        WorkspaceFile::Toml(text) => parse_declarative_toml(&text, path.parent()),
+        WorkspaceFile::Json(text) => parse_json_auto(&text, path.parent()),
+        WorkspaceFile::Unknown(problem) => Err(problem),
+    }
+}
+
+/// A workspace file of a format found from its extension or content.
+pub(super) enum WorkspaceFile {
+    Root,
+    Toml(String),
+    Json(String),
+    /// With the text of the error.
+    Unknown(String),
+}
+
+impl WorkspaceFile {
+    pub(super) fn read(path: &Path) -> std::io::Result<Self> {
+        let extension = lowercase_extension(path);
+        let text = match extension.as_deref() {
+            Some("root") => return Ok(Self::Root),
+            Some("toml" | "json" | "hs3") => std::fs::read_to_string(path)?,
+            _ => {
+                // Look for the magic bytes of a binary ROOT file before reading as UTF-8 text.
+                let raw = std::fs::read(path)?;
+                if raw.starts_with(b"root") {
+                    return Ok(Self::Root);
+                }
+                match String::from_utf8(raw) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        return Ok(Self::Unknown(format!(
+                            "{} is neither a ROOT file nor valid UTF-8 text: {e}",
+                            path.display()
+                        )))
+                    }
+                }
             }
-            String::from_utf8(raw).map_err(|e| {
-                format!(
-                    "{} is neither a ROOT file nor valid UTF-8 text: {e}",
-                    path.display()
-                )
-            })?
+        };
+        if is_json(&text, extension.as_deref()) {
+            Ok(Self::Json(text))
+        } else {
+            Ok(Self::Toml(text))
         }
-    };
-    parse_text_workspace(&text, path)
+    }
 }
 
 fn lowercase_extension(path: &Path) -> Option<String> {
     path.extension()?.to_str().map(str::to_ascii_lowercase)
 }
 
-/// Parse the content of `path` by its extension, or by its first character if that says nothing.
-fn parse_text_workspace(text: &str, path: &Path) -> Result<RooWorkspaceGraph, String> {
-    let is_json = match lowercase_extension(path).as_deref() {
+/// Whether the text is JSON, not TOML, by its first character if the extension says nothing.
+fn is_json(text: &str, extension: Option<&str>) -> bool {
+    match extension {
         Some("toml") => false,
         Some("json" | "hs3") => true,
         _ => text.trim_start().starts_with('{'),
-    };
-    if is_json {
-        parse_json_auto(text, path.parent())
-    } else {
-        parse_declarative_toml(text, path.parent())
     }
 }
 
 fn parse_json_auto(text: &str, base_dir: Option<&Path>) -> Result<RooWorkspaceGraph, String> {
     let val: JsonValue =
         serde_json::from_str(text).map_err(|e| format!("failed to parse workspace JSON: {e}"))?;
-    if is_hs3_json(&val) {
-        hs3_io::parse_hs3_value(&val, base_dir)
+    parse_json_value(&val, base_dir)
+}
+
+pub(super) fn parse_json_value(
+    val: &JsonValue,
+    base_dir: Option<&Path>,
+) -> Result<RooWorkspaceGraph, String> {
+    if is_hs3_json(val) {
+        hs3_io::parse_hs3_value(val, base_dir)
     } else {
-        toml_io::parse_declarative_value(&val, base_dir)
+        toml_io::parse_declarative_value(val, base_dir)
     }
 }
 
-fn is_hs3_json(val: &JsonValue) -> bool {
+pub(super) fn is_hs3_json(val: &JsonValue) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -134,25 +169,6 @@ fn is_hs3_json(val: &JsonValue) -> bool {
 // =============================================================================
 // Shared Workspace Graph & Strict Key Helpers
 // =============================================================================
-
-pub(super) fn empty_graph(name: String, title: String) -> RooWorkspaceGraph {
-    RooWorkspaceGraph {
-        name,
-        title,
-        variables: BTreeMap::new(),
-        categories: BTreeMap::new(),
-        formulas: BTreeMap::new(),
-        pdfs: BTreeMap::new(),
-        functions: BTreeMap::new(),
-        datasets: BTreeMap::new(),
-        data_hists: BTreeMap::new(),
-        model_configs: Vec::new(),
-        snapshots: BTreeMap::new(),
-        snapshot_categories: BTreeMap::new(),
-        named_sets: BTreeMap::new(),
-        discrete_params: Vec::new(),
-    }
-}
 
 /// A variable with nothing but a value and a range.
 pub(super) fn plain_variable(name: &str, value: f64, min: f64, max: f64) -> RooVarDef {
