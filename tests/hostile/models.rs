@@ -155,3 +155,20 @@ fn hh_benchmarks_work_on_shape_cards() {
         }
     }
 }
+
+/// The remap targets were collected in the random order of a hash map.
+#[test]
+fn floating_br_remap_targets_have_a_fixed_poi_order() {
+    let options = [
+        "map=hzz:hbb",
+        "map=hww:htt",
+        "map=hmm:hcc",
+        "map=hgg:hzg",
+        "map=hgluglu:hss",
+    ];
+    for _ in 0..10 {
+        let mut model = counting_model(&["ggH_hgg", "ggH_hzz", "ggH_hww", "ggH_hmm"]);
+        let summary = apply(&mut model, "floatingBRHiggs", &options).unwrap();
+        assert_eq!(summary.pois, ["r_hzg", "r_hss", "r_hcc", "r_htt", "r_hbb"],);
+    }
+}

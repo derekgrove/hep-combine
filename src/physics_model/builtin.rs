@@ -3915,7 +3915,8 @@ fn apply_floating_br_higgs(
     let mut b = ModelBuilder::new(model, "floatingBRHiggs");
     let mut explicit_modes: Option<Vec<String>> = None;
     let mut all_modes = false;
-    let mut modemap: HashMap<String, &str> = HashMap::new();
+    // Sorted: the targets below become POIs in this order
+    let mut modemap: BTreeMap<String, &str> = BTreeMap::new();
     let mut default_range = (0.0, 10.0);
     let mut mode_ranges: HashMap<String, (f64, f64)> = HashMap::new();
     for po in options {
