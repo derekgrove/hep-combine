@@ -1,6 +1,6 @@
 //! Channels: from the PDFs of a workspace and their data to the channels of the model.
 
-use super::context::{check_acyclic, LowerCtx, UNBOUNDED_SENTINEL};
+use super::context::{check_acyclic, LowerCtx, MAX_NESTED_SHAPES, UNBOUNDED_SENTINEL};
 use super::data::{category_column, events_in_state, ChannelData};
 use super::expr::{scaled_product, LoweredExpr};
 use super::pdfs::{non_empty, unwrap_shape_bin};
@@ -425,7 +425,7 @@ impl<'a> LowerCtx<'a> {
         name: &str,
         open: &mut Vec<String>,
     ) -> Result<Option<ParamRef>, String> {
-        check_acyclic(open, name, "PDF reference")?;
+        check_acyclic(open, name, "PDF reference", MAX_NESTED_SHAPES)?;
         let graph = self.graph;
         let def = graph
             .pdf(name)

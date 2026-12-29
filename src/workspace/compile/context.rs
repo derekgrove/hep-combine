@@ -131,18 +131,26 @@ pub(super) struct LowerCtx<'a> {
     pub(super) is_binned: bool,
 }
 
-/// How deep nodes can be nested; every level needs space on the stack.
-pub(super) const MAX_NESTING: usize = 1000;
+/// How deep functions of parameters, and PDFs and templates, can be nested. Every level needs space on the stack; the
+/// 8 MB of a main thread hold this many.
+const MAX_NESTED_FUNCTIONS: usize = 1000;
+pub(super) const MAX_NESTED_SHAPES: usize = 500;
 
 /// Fails if `name` is among the `open` nodes, from the outside in: then it refers to itself.
-pub(super) fn check_acyclic(open: &[String], name: &str, what: &str) -> Result<(), String> {
+/// There can be `most` of them.
+pub(super) fn check_acyclic(
+    open: &[String],
+    name: &str,
+    what: &str,
+    most: usize,
+) -> Result<(), String> {
     if open.iter().any(|node| node == name) {
         let chain = open.join(" -> ");
         return Err(format!("cyclic {what} detected: {chain} -> {name}"));
     }
-    if open.len() >= MAX_NESTING {
+    if open.len() >= most {
         return Err(format!(
-            "{what} '{name}' is nested more than {MAX_NESTING} levels deep"
+            "{what} '{name}' is nested more than {most} levels deep"
         ));
     }
     Ok(())
@@ -263,7 +271,7 @@ impl<'a> LowerCtx<'a> {
         open: &mut Vec<String>,
         known: &mut HashMap<String, f64>,
     ) -> Result<f64, String> {
-        check_acyclic(open, name, "constant reference")?;
+        check_acyclic(open, name, "constant reference", MAX_NESTED_FUNCTIONS)?;
         if let Some(value) = known.get(name) {
             return Ok(*value);
         }
@@ -342,7 +350,12 @@ impl<'a> LowerCtx<'a> {
             self.saw_observable = true;
             return Ok(ParamRef::Obs(index).into());
         }
-        check_acyclic(&self.open_functions, name, "function/formula reference")?;
+        check_acyclic(
+            &self.open_functions,
+            name,
+            "function/formula reference",
+            MAX_NESTED_FUNCTIONS,
+        )?;
         if let Some(var) = self.vars.get(name) {
             self.saw_observable |= self.declared.observables.contains(name);
             if var.constant && !self.is_poi_name(name) {

@@ -1,6 +1,6 @@
 //! The PDFs of a workspace as [`Pdf`]s of the channel's observables and the model's parameters.
 
-use super::context::{check_acyclic, hist_interpolation, LowerCtx};
+use super::context::{check_acyclic, hist_interpolation, LowerCtx, MAX_NESTED_SHAPES};
 use super::expr::LoweredExpr;
 use super::templates::remaining_fraction;
 use crate::formula::Expr;
@@ -68,7 +68,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn lower_pdf(&mut self, name: &str) -> Result<Pdf, String> {
-        check_acyclic(&self.open_pdfs, name, "PDF reference")?;
+        check_acyclic(&self.open_pdfs, name, "PDF reference", MAX_NESTED_SHAPES)?;
         let def = self.find_pdf(name)?;
         self.open_pdfs.push(name.to_string());
         let pdf = self.lower_pdf_def(name, def)?;

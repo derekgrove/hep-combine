@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::context::{check_acyclic, Build, LowerCtx};
+use super::context::{check_acyclic, Build, LowerCtx, MAX_NESTED_SHAPES};
 use super::pdfs::{non_empty, product_pdf, unwrap_shape_bin};
 use super::{CompiledCandidate, CompiledDiscreteSlot};
 use crate::parametric::{ParamComponent, ParametricChannel};
@@ -260,7 +260,7 @@ impl LowerCtx<'_> {
                 is_default: true,
             }]);
         }
-        check_acyclic(&self.open_pdfs, name, "PDF reference")?;
+        check_acyclic(&self.open_pdfs, name, "PDF reference", MAX_NESTED_SHAPES)?;
         let def = self.find_pdf(name)?;
         self.open_pdfs.push(name.to_string());
         let mut branches = Vec::new();

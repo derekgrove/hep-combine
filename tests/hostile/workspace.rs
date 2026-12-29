@@ -372,31 +372,34 @@ fn functions_that_use_each_other_twice_do_not_grow_without_limit() {
 
 #[test]
 fn long_chains_of_nodes_are_no_stack_overflow() {
+    // As much stack as the main thread of a program has.
+    let thread = std::thread::Builder::new().stack_size(8 << 20);
+    thread.spawn(compile_long_chains).unwrap().join().unwrap();
+}
+
+fn compile_long_chains() {
+    let check = |workspace: &Workspace, is_short: bool| match workspace.compile() {
+        Ok(compiled) => assert!(is_short && nll(&compiled).is_finite()),
+        Err(error) => assert!(!is_short && error.contains("deep"), "{error}"),
+    };
     for length in [900, 100_000] {
         let mut workspace = Workspace::new();
         workspace.pdf("model", gaussian("x", "f0", "b"));
         for i in 0..length {
-            workspace.func(
-                &format!("f{i}"),
-                formula("@0 + 0.001", &[&format!("f{}", i + 1)]),
-            );
+            let next = format!("f{}", i + 1);
+            workspace.func(&format!("f{i}"), formula("@0 + 0.001", &[&next]));
         }
         workspace.func(&format!("f{length}"), formula("@0", &["a"]));
-        match workspace.compile() {
-            Ok(compiled) => assert!(length == 900 && nll(&compiled).is_finite()),
-            Err(error) => assert!(length > 900 && error.contains("deep"), "{error}"),
-        }
-
+        check(&workspace, length == 900);
+    }
+    for length in [450, 100_000] {
         let mut workspace = Workspace::new();
         for i in 0..length {
             workspace.pdf(&format!("p{i}"), sum(&[&format!("p{}", i + 1)], &[], false));
         }
         workspace.pdf(&format!("p{length}"), gaussian("x", "a", "b"));
         workspace.pdf("model", sum(&["p0"], &["r"], true));
-        match workspace.compile() {
-            Ok(compiled) => assert!(length == 900 && nll(&compiled).is_finite()),
-            Err(error) => assert!(length > 900 && error.contains("deep"), "{error}"),
-        }
+        check(&workspace, length == 450);
     }
 }
 

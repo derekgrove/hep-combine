@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use super::context::{bin_contents, check_acyclic, hist_func_axis, hist_interpolation, LowerCtx};
+use super::context::{
+    bin_contents, check_acyclic, hist_func_axis, hist_interpolation, LowerCtx, MAX_NESTED_SHAPES,
+};
 use super::expr::{is_exact_zero, product_of, scaled, scaled_product, LoweredExpr};
 use crate::pdfs::{
     HistPdf, HorizontalMorphTable, ParamRef, ParametricHistPdf, Pdf, VerticalMorphBin,
@@ -142,7 +144,7 @@ impl<'a> LowerCtx<'a> {
         name: &str,
         open: &mut Vec<String>,
     ) -> Result<Option<BinnedTemplate>, String> {
-        check_acyclic(open, name, "binned template reference")?;
+        check_acyclic(open, name, "binned template reference", MAX_NESTED_SHAPES)?;
         let graph = self.graph;
         if let Some(def @ RooPdfDef::ParametricHist { .. }) = graph.pdf(name) {
             return self.lower_parametric_hist(name, def).map(Some);

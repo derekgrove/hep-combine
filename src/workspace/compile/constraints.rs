@@ -1,6 +1,6 @@
 //! Telling constraint terms from densities of the data, and adding them to the model.
 
-use super::context::{check_acyclic, LowerCtx, MAX_NESTING};
+use super::context::{check_acyclic, LowerCtx, MAX_NESTED_SHAPES};
 use super::expr::LoweredExpr;
 use super::references::ObservableSearch;
 use crate::formula::Expr;
@@ -27,7 +27,7 @@ impl LowerCtx<'_> {
         factors: &mut Vec<String>,
         open: &mut Vec<String>,
     ) -> Result<(), String> {
-        check_acyclic(open, name, "PDF reference")?;
+        check_acyclic(open, name, "PDF reference", MAX_NESTED_SHAPES)?;
         match self.find_pdf(name)? {
             // Combine's empty `pdfbins_bin<ch>` is an identity factor.
             RooPdfDef::ProdPdf { pdfs, .. } if pdfs.is_empty() => {}
@@ -62,7 +62,7 @@ impl LowerCtx<'_> {
             |name: &String| self.is_fixed(name) || self.declared.nuisances.contains(name.as_str());
         match self.graph.pdf(name) {
             Some(RooPdfDef::ProdPdf { pdfs, .. }) => {
-                if open.contains(&name) || open.len() >= MAX_NESTING {
+                if open.contains(&name) || open.len() >= MAX_NESTED_SHAPES {
                     return false;
                 }
                 open.push(name);
