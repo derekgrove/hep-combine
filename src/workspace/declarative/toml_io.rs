@@ -309,7 +309,7 @@ fn write_toml_string(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if c.is_ascii_control() => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -330,7 +330,8 @@ fn write_toml_value(out: &mut String, value: &JsonValue) {
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         JsonValue::Number(n) => {
             let _ = match n.as_f64().filter(|_| n.is_f64()) {
-                Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => write!(out, "{f:.1}"),
+                // `1.0` or `1e300`: without a point or an exponent it would be a (64-bit) integer.
+                Some(f) if f.fract() == 0.0 => write!(out, "{f:?}"),
                 Some(f) => write!(out, "{f}"),
                 None => write!(out, "{n}"),
             };

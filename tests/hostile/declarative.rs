@@ -3,6 +3,7 @@
 use hep_combine::datacard;
 use hep_combine::hs3::{import_model_from_hs3_json, import_pyhf_json, model_to_hs3, model_to_pyhf};
 use hep_combine::model::Model;
+use hep_combine::workspace::declarative::export_declarative_toml;
 use hep_combine::workspace::{export_hs3_json, parse_declarative_toml, parse_hs3_json};
 use serde_json::{json, Value};
 
@@ -111,6 +112,40 @@ fn truncated_documents() {
             assert!(import_pyhf_json(&text[..end]).is_err());
         }
     }
+}
+
+/// Numbers that need an exponent or have no fraction are written as TOML floats of the same value.
+#[test]
+fn huge_and_tiny_numbers_survive_toml() {
+    let text = r#"
+        [[parameter]]
+        name = "x"
+        initial = 1e-300
+        bounds = [-1e20, 2e28]
+        [[parameter]]
+        name = "y"
+        initial = 1e15
+        bounds = [0.0, 1e19]
+    "#;
+    let graph = parse_declarative_toml(text, None).unwrap();
+    let written = export_declarative_toml(&graph).unwrap();
+    let again = parse_declarative_toml(&written, None).unwrap_or_else(|e| panic!("{e}\n{written}"));
+    assert_eq!(format!("{graph:?}"), format!("{again:?}"));
+}
+
+/// TOML has control characters in strings as escapes only, U+007F included.
+#[test]
+fn control_characters_survive_toml() {
+    let text = r#"
+        [[parameter]]
+        name = "x"
+        initial = 1.0
+        title = "a\u007Fb\u0001c\"\\ \n"
+    "#;
+    let graph = parse_declarative_toml(text, None).unwrap();
+    let written = export_declarative_toml(&graph).unwrap();
+    let again = parse_declarative_toml(&written, None).unwrap_or_else(|e| panic!("{e}\n{written}"));
+    assert_eq!(format!("{graph:?}"), format!("{again:?}"));
 }
 
 /// TOML has `nan` and `inf`, which are no parameter values.
