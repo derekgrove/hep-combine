@@ -1812,6 +1812,12 @@ impl GaussianPrior {
 
     fn from_matrix(mat: &DMatrix<f64>, label: &str, matrix_kind: &str) -> Result<Self, String> {
         let p = mat.nrows();
+        if p == 0 {
+            // No bin varies: there is nothing to decompose (nalgebra refuses an empty matrix)
+            return Ok(GaussianPrior::Whitened {
+                factor: DMatrix::zeros(0, 0),
+            });
+        }
         let sym = (mat + mat.transpose()) * 0.5;
         let eig = sym.symmetric_eigen();
         let max_ev = eig.eigenvalues.iter().copied().fold(0.0_f64, f64::max);

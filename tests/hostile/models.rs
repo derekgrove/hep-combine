@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use hep_combine::datacard;
 use hep_combine::model::Model;
 use hep_combine::physics_model::{apply_physics_model, PhysicsModelSpec, PhysicsModelSummary};
+use hep_combine::simplified::extract_simplified_likelihood_prefit;
 use hep_root::write::{Axis, Directory, Histogram, HistogramClass, Options};
 
 /// A directory of its own for one test, removed again when dropped.
@@ -197,4 +198,26 @@ fn malformed_expressions_and_exponents_are_refused() {
     let option = format!("paramFile={}", table.display());
     let error = refused(&["ggH_hgg"], "stxs_eft", &[&option]);
     assert!(error.contains("exponent 2147483648"), "{error}");
+}
+
+/// Without nuisance parameters no bin varies: SLv2 decomposed an empty correlation matrix and panicked.
+#[test]
+fn simplified_likelihood_of_a_card_without_nuisances() {
+    let model = counting_model(&["sig"]);
+    let toys = extract_simplified_likelihood_prefit(&model, 50, 1).unwrap();
+    assert_eq!(toys.third_moments, Some(vec![0.0]));
+    let likelihood = toys.to_slv2().unwrap();
+    assert_eq!(likelihood.n_nuisances(), 0);
+
+    let fit = likelihood.fit(None).unwrap();
+    assert!(fit.converged, "{}", fit.message);
+    // 10 events over a background of 5
+    assert!((fit.point[0] - 5.0).abs() < 1e-6, "r = {}", fit.point[0]);
+    let limits = likelihood.limits(0.95, false, true).unwrap();
+    let exact = hep_combine::stats::limits(&model, 0.95, false, true, &hep_combine::quiet).unwrap();
+    let (observed, expected) = (limits.observed.unwrap(), exact.observed.unwrap());
+    assert!(
+        (observed / expected - 1.0).abs() < 1e-3,
+        "{observed} {expected}"
+    );
 }
