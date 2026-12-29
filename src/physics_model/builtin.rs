@@ -30,9 +30,10 @@ use crate::model::{Model, YieldScale};
 use crate::physics_model::builder::{
     full_match, name_list, parse_flag, split_list, split_option, Cell, ModelBuilder,
 };
+use crate::physics_model::spec_file::{first_of, number_or_inf, toml_to_json, Table};
 use crate::physics_model::{
     compile_named_expr, expr_to_yield_scale, parse_f64_or_inf, parse_range_pair, parse_var_spec,
-    toml_to_json, PhysicsModelSpec, PhysicsModelSummary,
+    PhysicsModelSpec, PhysicsModelSummary, VarSpec,
 };
 
 /// Dispatch a built-in CMS physics model by Combine `module:object` path or short alias.
@@ -165,9 +166,6 @@ struct MultiMapRule {
     target: MultiTarget,
 }
 
-/// The value, range and constness of a `name[...]` specification, see [`parse_var_spec`].
-type VarSpec = Option<(f64, (f64, f64), bool)>;
-
 /// Parse the `<patterns>:<target>` of a `map=` option, declaring a POI target in `poi_decls` at its first use.
 fn parse_multi_map(
     po: &str,
@@ -277,7 +275,7 @@ fn apply_multi_signal(
     for rule in &rules {
         if let MultiTarget::FactoryExpr { name, raw_expr } = &rule.target {
             let (expr, args) = parse_combine_factory_or_named_expr(raw_expr, b.model)?;
-            let (scale, _) = expr_to_yield_scale(b.model, name.clone(), expr, args)?;
+            let scale = expr_to_yield_scale(b.model, name.clone(), expr, args)?;
             compiled_exprs.insert(name, scale);
             b.trace(|| format!("Expression {name} = {raw_expr}"));
         }
@@ -3124,16 +3122,9 @@ fn builtin_eft_preset(name: &str) -> Result<EftParametrization, String> {
     })
 }
 
-type JsonMap = serde_json::Map<String, Value>;
-
-/// The value of the first of `keys` that is there.
-fn first_of<'v>(obj: &'v JsonMap, keys: [&str; 2]) -> Option<&'v Value> {
-    keys.into_iter().find_map(|key| obj.get(key))
-}
-
-fn parse_eft_poly(obj: &JsonMap) -> Result<EftPoly, String> {
+fn parse_eft_poly(obj: &Table) -> Result<EftPoly, String> {
     let mut poly = EftPoly::default();
-    if let Some(linear) = first_of(obj, ["linear", "A"]) {
+    if let Some(linear) = first_of(obj, &["linear", "A"]) {
         let terms = linear
             .as_object()
             .ok_or("STXS/EFT: 'linear' must be a map of {poi: coeff}")?;
@@ -3144,7 +3135,7 @@ fn parse_eft_poly(obj: &JsonMap) -> Result<EftPoly, String> {
             poly.linear.push((poi.clone(), a));
         }
     }
-    match first_of(obj, ["quadratic", "B"]) {
+    match first_of(obj, &["quadratic", "B"]) {
         None => {}
         // `{"p1*p2": coeff}`, with `p` for `p*p`
         Some(Value::Object(terms)) => {
@@ -3192,9 +3183,7 @@ fn parse_eft_poi(idx: usize, value: &Value) -> Result<EftPoiSpec, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| format!("STXS/EFT: poi[{idx}] missing 'name'"))?;
     let bound = |v: &Value, side: &str| {
-        v.as_f64()
-            .or_else(|| v.as_str().and_then(|s| parse_f64_or_inf(s).ok()))
-            .ok_or_else(|| format!("STXS/EFT: bad {side} bound for {name}"))
+        number_or_inf(v).ok_or_else(|| format!("STXS/EFT: bad {side} bound for {name}"))
     };
     let bounds = match p.get("bounds").and_then(Value::as_array).map(Vec::as_slice) {
         None => (-10.0, 10.0),
@@ -3221,7 +3210,7 @@ fn load_eft_parametrization(path: &Path) -> Result<EftParametrization, String> {
         .as_object()
         .ok_or("STXS/EFT parameterization must be a JSON object / TOML table")?;
 
-    let pois = first_of(obj, ["poi", "pois"])
+    let pois = first_of(obj, &["poi", "pois"])
         .and_then(Value::as_array)
         .ok_or("STXS/EFT parameterization requires 'poi' / 'pois' array")?
         .iter()
@@ -3230,12 +3219,12 @@ fn load_eft_parametrization(path: &Path) -> Result<EftParametrization, String> {
         .collect::<Result<_, _>>()?;
 
     let mut bins = Vec::new();
-    let bin_values = first_of(obj, ["bin", "bins"]).and_then(Value::as_array);
+    let bin_values = first_of(obj, &["bin", "bins"]).and_then(Value::as_array);
     for (idx, value) in bin_values.into_iter().flatten().enumerate() {
         let bin = value
             .as_object()
             .ok_or_else(|| format!("STXS/EFT: bin[{idx}] must be an object"))?;
-        let pattern = first_of(bin, ["pattern", "process"])
+        let pattern = first_of(bin, &["pattern", "process"])
             .and_then(Value::as_str)
             .ok_or_else(|| format!("STXS/EFT: bin[{idx}] missing 'pattern'"))?;
         bins.push((pattern.to_string(), parse_eft_poly(bin)?));

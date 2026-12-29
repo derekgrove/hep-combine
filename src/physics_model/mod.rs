@@ -18,6 +18,7 @@
 mod builder;
 pub mod builtin;
 pub mod declarative;
+pub(crate) mod spec_file;
 
 pub use builtin::{
     sm_higgs_br, sm_higgs_br_and_deriv, sm_higgs_br_expr, sm_higgs_total_width, sm_higgs_xs,
@@ -202,47 +203,50 @@ pub(crate) fn ensure_constrained_nuisance(
     Ok((idx, added))
 }
 
+/// The value, range and constness of a `name[...]` specification, see [`parse_var_spec`].
+pub(crate) type VarSpec = Option<(f64, (f64, f64), bool)>;
+
 /// Parse a Combine/RooFit variable spec:
 /// - `name` -> `(name, None)` (caller supplies default init/bounds)
 /// - `name[val]` -> `(name, Some((val, (val, val), true)))` (constant!)
 /// - `name[lo,hi]` -> `(name, Some((mid, (lo, hi), false)))`
 /// - `name[init,lo,hi]` -> `(name, Some((init, (lo, hi), false)))`
-#[allow(clippy::type_complexity)]
-pub(crate) fn parse_var_spec(
-    raw: &str,
-) -> Result<(String, Option<(f64, (f64, f64), bool)>), String> {
+pub(crate) fn parse_var_spec(raw: &str) -> Result<(String, VarSpec), String> {
     let s = raw.trim();
-    let Some(open) = s.find('[') else {
+    let Some((name, rest)) = s.split_once('[') else {
         if s.is_empty() {
             return Err("empty parameter specification".into());
         }
         return Ok((s.to_string(), None));
     };
-    let Some(close) = s.rfind(']') else {
+    let Some((inside, trailing)) = rest.rsplit_once(']') else {
         return Err(format!("missing closing ']' in parameter spec '{raw}'"));
     };
-    if close + 1 != s.len() {
+    if !trailing.is_empty() {
         return Err(format!("trailing characters after ']' in '{raw}'"));
     }
-    let name = s[..open].trim();
+    let name = name.trim();
     if name.is_empty() {
         return Err(format!("empty parameter name in '{raw}'"));
     }
-    let inside = s[open + 1..close].trim();
-    let parts: Vec<&str> = inside.split(',').map(str::trim).collect();
-    match parts.as_slice() {
-        [val_s] => {
-            let v = parse_f64_or_inf(val_s).map_err(|e| format!("bad value in '{raw}': {e}"))?;
-            Ok((name.to_string(), Some((v, (v, v), true))))
+    let number = |text: &str, what: &str| {
+        parse_f64_or_inf(text).map_err(|e| format!("bad {what} in '{raw}': {e}"))
+    };
+    let range = |lo: &str, hi: &str| {
+        let (lo, hi) = (number(lo, "lower bound")?, number(hi, "upper bound")?);
+        if lo > hi {
+            return Err(format!("inverted bounds [{lo},{hi}] in '{raw}'"));
         }
-        [lo_s, hi_s] => {
-            let lo =
-                parse_f64_or_inf(lo_s).map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
-            let hi =
-                parse_f64_or_inf(hi_s).map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
-            if lo > hi {
-                return Err(format!("inverted bounds [{lo},{hi}] in '{raw}'"));
-            }
+        Ok((lo, hi))
+    };
+    let parts: Vec<&str> = inside.split(',').collect();
+    let var = match parts.as_slice() {
+        [value] => {
+            let value = number(value, "value")?;
+            (value, (value, value), true)
+        }
+        [lo, hi] => {
+            let (lo, hi) = range(lo, hi)?;
             let init = if lo.is_finite() && hi.is_finite() {
                 0.5 * (lo + hi)
             } else if lo <= 1.0 && 1.0 <= hi {
@@ -254,24 +258,16 @@ pub(crate) fn parse_var_spec(
             } else {
                 0.0
             };
-            Ok((name.to_string(), Some((init, (lo, hi), false))))
+            (init, (lo, hi), false)
         }
-        [init_s, lo_s, hi_s] => {
-            let init = parse_f64_or_inf(init_s)
-                .map_err(|e| format!("bad initial value in '{raw}': {e}"))?;
-            let lo =
-                parse_f64_or_inf(lo_s).map_err(|e| format!("bad lower bound in '{raw}': {e}"))?;
-            let hi =
-                parse_f64_or_inf(hi_s).map_err(|e| format!("bad upper bound in '{raw}': {e}"))?;
-            if lo > hi {
-                return Err(format!("inverted bounds [{lo},{hi}] in '{raw}'"));
-            }
-            Ok((name.to_string(), Some((init, (lo, hi), false))))
+        [init, lo, hi] => (number(init, "initial value")?, range(lo, hi)?, false),
+        _ => {
+            return Err(format!(
+                "parameter spec '{raw}' must have 1, 2, or 3 comma-separated numbers inside [...]"
+            ))
         }
-        _ => Err(format!(
-            "parameter spec '{raw}' must have 1, 2, or 3 comma-separated numbers inside [...]"
-        )),
-    }
+    };
+    Ok((name.to_string(), Some(var)))
 }
 
 /// Parse a float accepting `inf`, `+inf`, `-inf`, `infinity`, `-infinity`, but not NaN: no value, bound or
@@ -288,83 +284,68 @@ pub(crate) fn parse_f64_or_inf(s: &str) -> Result<f64, String> {
 pub(crate) fn parse_range_pair(raw: &str) -> Result<(f64, f64), String> {
     let cleaned = raw.trim().trim_start_matches('[').trim_end_matches(']');
     let sep = if cleaned.contains(':') { ':' } else { ',' };
-    let parts: Vec<&str> = cleaned.split(sep).map(str::trim).collect();
-    if parts.len() != 2 {
+    let parts: Vec<&str> = cleaned.split(sep).collect();
+    let [lo, hi] = parts.as_slice() else {
         return Err(format!(
             "expected 2-value range 'lo,hi' or 'lo:hi', got '{raw}'"
         ));
-    }
-    let lo = parse_f64_or_inf(parts[0])?;
-    let hi = parse_f64_or_inf(parts[1])?;
+    };
+    let (lo, hi) = (parse_f64_or_inf(lo)?, parse_f64_or_inf(hi)?);
     if lo >= hi {
         return Err(format!("range must have lo < hi, got [{lo}, {hi}]"));
     }
     Ok((lo, hi))
 }
 
-/// Register a `YieldExpr` deduplicating identical `(expr, args)` pairs already present on `model`.
-pub(crate) fn add_yield_expr_dedup(
+/// Register a `YieldExpr`, or find the identical `(expr, args)` pair already present on `model`.
+fn add_yield_expr_dedup(
     model: &mut Model,
     name: impl Into<String>,
     expr: Expr,
     args: Vec<usize>,
-) -> Result<(usize, bool), String> {
-    if let Some(pos) = model
+) -> Result<usize, String> {
+    let known = model
         .yield_exprs
         .iter()
-        .position(|ye| ye.expr == expr && ye.args == args)
-    {
-        return Ok((pos, false));
+        .position(|ye| ye.expr == expr && ye.args == args);
+    match known {
+        Some(index) => Ok(index),
+        None => model.add_yield_expr(name, expr, args),
     }
-    let idx = model.add_yield_expr(name, expr, args)?;
-    Ok((idx, true))
 }
 
 /// Obtain (or register once) a constant `0.0` `YieldScale::Expr` for disabling a cell.
-pub(crate) fn zero_yield_scale(model: &mut Model) -> Result<(YieldScale, bool), String> {
-    let (idx, added) = add_yield_expr_dedup(model, "__zero__", Expr::Number(0.0), Vec::new())?;
-    Ok((YieldScale::Expr(idx), added))
+pub(crate) fn zero_yield_scale(model: &mut Model) -> Result<YieldScale, String> {
+    add_yield_expr_dedup(model, "__zero__", Expr::Number(0.0), Vec::new()).map(YieldScale::Expr)
 }
 
-/// Freeze any parameter index in `candidates` that is no longer referenced by POIs, cell scales,
-/// yield expressions, formula rateParams, formula constraints, active Gaussian constraints, or Poisson constraints.
-pub(crate) fn freeze_unused_params(model: &mut Model, candidates: &[usize]) {
-    for &k in candidates {
-        if model.pois.contains(&k) {
-            continue;
-        }
-        let used_by_scale = model
-            .cell_yield_scale
-            .iter()
-            .any(|s| matches!(s, YieldScale::Param(idx) if *idx == k));
-        let used_by_ye = model.yield_exprs.iter().enumerate().any(|(e_idx, ye)| {
-            ye.args.contains(&k)
-                && model
-                    .cell_yield_scale
-                    .iter()
-                    .any(|s| matches!(s, YieldScale::Expr(idx) if *idx == e_idx))
-        });
-        let used_by_formula = model
+/// Whether a cell scale, formula, `rateParam`, `lnN` or active constraint depends on parameter `k`.
+pub(crate) fn is_parameter_used(model: &Model, k: usize) -> bool {
+    let scales_a_cell = |scale: &YieldScale| match *scale {
+        YieldScale::One => false,
+        YieldScale::Param(idx) => idx == k,
+        YieldScale::Expr(e) => model.yield_exprs[e].args.contains(&k),
+    };
+    let rate_param = k.checked_sub(model.n_lnn).filter(|&j| j < model.n_rp);
+    model.cell_yield_scale.iter().any(scales_a_cell)
+        || model
             .formulas
             .iter()
-            .any(|f| !f.cells.is_empty() && f.args.contains(&k));
-        let used_by_rp = k >= model.n_lnn
-            && k < model.n_lnn + model.n_rp
-            && !model.rate_param_cells[k - model.n_lnn].is_empty();
-        let used_by_fc = model
+            .any(|f| !f.cells.is_empty() && f.args.contains(&k))
+        || rate_param.is_some_and(|j| !model.rate_param_cells[j].is_empty())
+        || model
             .formula_constraints
             .iter()
-            .any(|fc| fc.args.contains(&k));
-        let used_by_constraint = model.is_constrained(k);
-        let used_by_lnn = k < model.n_lnn && !model.lnn[k].cells.is_empty();
-        let used = used_by_scale
-            || used_by_ye
-            || used_by_formula
-            || used_by_rp
-            || used_by_fc
-            || used_by_constraint
-            || used_by_lnn;
-        if !used && !model.constant.contains(&k) {
+            .any(|fc| fc.args.contains(&k))
+        || model.is_constrained(k)
+        || (k < model.n_lnn && !model.lnn[k].cells.is_empty())
+}
+
+/// Freeze any parameter index in `candidates` that is no POI and that nothing depends on any more.
+pub(crate) fn freeze_unused_params(model: &mut Model, candidates: &[usize]) {
+    for &k in candidates {
+        if !model.pois.contains(&k) && !is_parameter_used(model, k) && !model.constant.contains(&k)
+        {
             model.constant.push(k);
         }
     }
@@ -420,112 +401,75 @@ pub(crate) fn compile_named_expr_with_ast(
     ast_helpers: &HashMap<String, (Expr, usize)>,
     model: &Model,
 ) -> Result<(Expr, Vec<usize>), String> {
-    let mut visiting = Vec::new();
-    let expanded = expand_helpers(formula_text, helpers, &mut visiting)?;
+    // `@i` from here on stands for the prebuilt expression `i - PREBUILT`
+    const PREBUILT: usize = 100_000;
+    let text = expand_helpers(formula_text, helpers, &mut Vec::new())?;
+    let before_positional = text.split('@').next().unwrap_or_default();
     let mut args = Vec::new();
-    let mut ast_slots: Vec<(usize, String)> = Vec::new();
-    let rewritten = rewrite_params_to_positional(
-        &expanded,
-        &model.names,
-        ast_helpers,
-        &mut args,
-        &mut ast_slots,
-    )?;
-    let parsed = crate::formula::parse(&rewritten).map_err(|e| {
+    let mut prebuilt: Vec<String> = Vec::new();
+    let rewritten = replace_names(before_positional, |name| {
+        let slot = if ast_helpers.contains_key(name) {
+            PREBUILT + slot_of(&mut prebuilt, name.to_string())
+        } else if let Some(param) = model.names.iter().position(|n| n == name) {
+            slot_of(&mut args, param)
+        } else if name.eq_ignore_ascii_case("pi") {
+            return Ok(Some("pi()".into()));
+        } else {
+            return Err(format!("unknown parameter '{name}' in expression '{text}'"));
+        };
+        Ok(Some(format!("@{slot}")))
+    })?;
+    if before_positional.len() != text.len() {
+        return Err(format!(
+            "positional '@i' syntax is not allowed in named expression '{text}'; reference parameter names directly"
+        ));
+    }
+    let mut expr = crate::formula::parse(&rewritten).map_err(|e| {
         format!("failed to parse expression '{formula_text}' (rewritten '{rewritten}'): {e}")
     })?;
-    let expr = if ast_slots.is_empty() {
-        parsed
-    } else {
-        let mut slot_repl: HashMap<usize, Expr> = HashMap::with_capacity(ast_slots.len());
-        for (synth_slot, key) in ast_slots {
-            let (ast, param_idx) = ast_helpers.get(&key).ok_or_else(|| {
-                format!("internal error: missing AST helper '{key}' during substitution")
-            })?;
-            let real_slot = match args.iter().position(|&idx| idx == *param_idx) {
-                Some(existing) => existing,
-                None => {
-                    let s = args.len();
-                    args.push(*param_idx);
-                    s
-                }
-            };
-            slot_repl.insert(synth_slot, remap_arg_zero(ast, real_slot));
+    if !prebuilt.is_empty() {
+        let mut in_place = Vec::with_capacity(prebuilt.len());
+        for name in &prebuilt {
+            let (helper, param) = &ast_helpers[name];
+            let slot = slot_of(&mut args, *param);
+            in_place.push(map_args(helper, &|i| {
+                Expr::Arg(if i == 0 { slot } else { i })
+            }));
         }
-        substitute_synth_args(parsed, &slot_repl)
-    };
+        expr = map_args(&expr, &|i| match i.checked_sub(PREBUILT) {
+            Some(helper) => in_place[helper].clone(),
+            None => Expr::Arg(i),
+        });
+    }
     expr.check()
         .map_err(|e| format!("invalid function in expression '{formula_text}': {e}"))?;
     Ok((expr, args))
 }
 
-fn remap_arg_zero(expr: &Expr, target_slot: usize) -> Expr {
-    match expr {
-        Expr::Number(v) => Expr::Number(*v),
-        Expr::Arg(0) => Expr::Arg(target_slot),
-        Expr::Arg(i) => Expr::Arg(*i),
-        Expr::Neg(e) => Expr::Neg(Box::new(remap_arg_zero(e, target_slot))),
-        Expr::Not(e) => Expr::Not(Box::new(remap_arg_zero(e, target_slot))),
-        Expr::Binary(op, a, b) => Expr::Binary(
-            *op,
-            Box::new(remap_arg_zero(a, target_slot)),
-            Box::new(remap_arg_zero(b, target_slot)),
-        ),
-        Expr::Compare(op, a, b) => Expr::Compare(
-            *op,
-            Box::new(remap_arg_zero(a, target_slot)),
-            Box::new(remap_arg_zero(b, target_slot)),
-        ),
-        Expr::Logic(op, a, b) => Expr::Logic(
-            *op,
-            Box::new(remap_arg_zero(a, target_slot)),
-            Box::new(remap_arg_zero(b, target_slot)),
-        ),
-        Expr::Ternary(c, t, f) => Expr::Ternary(
-            Box::new(remap_arg_zero(c, target_slot)),
-            Box::new(remap_arg_zero(t, target_slot)),
-            Box::new(remap_arg_zero(f, target_slot)),
-        ),
-        Expr::Call(name, list) => Expr::Call(
-            name.clone(),
-            list.iter()
-                .map(|e| remap_arg_zero(e, target_slot))
-                .collect(),
-        ),
-    }
+/// The position of `item` in `slots`, where it is appended if missing.
+fn slot_of<T: PartialEq>(slots: &mut Vec<T>, item: T) -> usize {
+    let known = slots.iter().position(|slot| *slot == item);
+    known.unwrap_or_else(|| {
+        slots.push(item);
+        slots.len() - 1
+    })
 }
 
-fn substitute_synth_args(expr: Expr, repl: &HashMap<usize, Expr>) -> Expr {
+/// `expr` with `replacement(i)` in the place of every `@i`.
+fn map_args(expr: &Expr, replacement: &dyn Fn(usize) -> Expr) -> Expr {
+    let map = |e: &Expr| Box::new(map_args(e, replacement));
     match expr {
-        Expr::Arg(i) => repl.get(&i).cloned().unwrap_or(Expr::Arg(i)),
-        Expr::Number(v) => Expr::Number(v),
-        Expr::Neg(e) => Expr::Neg(Box::new(substitute_synth_args(*e, repl))),
-        Expr::Not(e) => Expr::Not(Box::new(substitute_synth_args(*e, repl))),
-        Expr::Binary(op, a, b) => Expr::Binary(
-            op,
-            Box::new(substitute_synth_args(*a, repl)),
-            Box::new(substitute_synth_args(*b, repl)),
-        ),
-        Expr::Compare(op, a, b) => Expr::Compare(
-            op,
-            Box::new(substitute_synth_args(*a, repl)),
-            Box::new(substitute_synth_args(*b, repl)),
-        ),
-        Expr::Logic(op, a, b) => Expr::Logic(
-            op,
-            Box::new(substitute_synth_args(*a, repl)),
-            Box::new(substitute_synth_args(*b, repl)),
-        ),
-        Expr::Ternary(c, t, f) => Expr::Ternary(
-            Box::new(substitute_synth_args(*c, repl)),
-            Box::new(substitute_synth_args(*t, repl)),
-            Box::new(substitute_synth_args(*f, repl)),
-        ),
+        Expr::Number(v) => Expr::Number(*v),
+        Expr::Arg(i) => replacement(*i),
+        Expr::Neg(e) => Expr::Neg(map(e)),
+        Expr::Not(e) => Expr::Not(map(e)),
+        Expr::Binary(op, a, b) => Expr::Binary(*op, map(a), map(b)),
+        Expr::Compare(op, a, b) => Expr::Compare(*op, map(a), map(b)),
+        Expr::Logic(op, a, b) => Expr::Logic(*op, map(a), map(b)),
+        Expr::Ternary(c, t, f) => Expr::Ternary(map(c), map(t), map(f)),
         Expr::Call(name, list) => Expr::Call(
-            name,
-            list.into_iter()
-                .map(|e| substitute_synth_args(e, repl))
-                .collect(),
+            name.clone(),
+            list.iter().map(|e| map_args(e, replacement)).collect(),
         ),
     }
 }
@@ -535,146 +479,66 @@ fn expand_helpers(
     helpers: &HashMap<String, String>,
     visiting: &mut Vec<String>,
 ) -> Result<String, String> {
-    if helpers.is_empty() {
-        return Ok(text.to_string());
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        // Skip numeric literals (including scientific notation like 1.2e-3)
-        if c.is_ascii_digit() || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
-            let start = i;
-            i = scan_number(bytes, i);
-            out.push_str(&text[start..i]);
-        } else if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
-            {
-                i += 1;
-            }
-            let ident = &text[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let is_call = j < bytes.len() && bytes[j] == b'(';
-            if !is_call {
-                if let Some(body) = helpers.get(ident) {
-                    if visiting.iter().any(|v| v == ident) {
-                        return Err(format!(
-                            "cyclic helper expression reference involving '{ident}'"
-                        ));
-                    }
-                    visiting.push(ident.to_string());
-                    let inner = expand_helpers(body, helpers, visiting)?;
-                    visiting.pop();
-                    out.push('(');
-                    out.push_str(&inner);
-                    out.push(')');
-                    continue;
-                }
-            }
-            out.push_str(ident);
-        } else {
-            out.push(c as char);
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-fn rewrite_params_to_positional(
-    text: &str,
-    param_names: &[String],
-    ast_helpers: &HashMap<String, (Expr, usize)>,
-    args: &mut Vec<usize>,
-    ast_slots: &mut Vec<(usize, String)>,
-) -> Result<String, String> {
-    const SYNTH_BASE: usize = 100_000;
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c.is_ascii_digit() || (c == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit())
-        {
-            let start = i;
-            i = scan_number(bytes, i);
-            out.push_str(&text[start..i]);
-        } else if c == b'@' {
+    replace_names(text, |name| {
+        let Some(body) = helpers.get(name) else {
+            return Ok(None);
+        };
+        if visiting.iter().any(|v| v == name) {
             return Err(format!(
-                "positional '@i' syntax is not allowed in named expression '{text}'; reference parameter names directly"
+                "cyclic helper expression reference involving '{name}'"
             ));
-        } else if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b':')
-            {
-                i += 1;
-            }
-            let ident = &text[start..i];
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let is_call = j < bytes.len() && bytes[j] == b'(';
-            if is_call {
-                out.push_str(ident);
-            } else if ast_helpers.contains_key(ident) {
-                let synth_slot = match ast_slots.iter().find(|(_, k)| k == ident) {
-                    Some((slot, _)) => *slot,
-                    None => {
-                        let s = SYNTH_BASE + ast_slots.len();
-                        ast_slots.push((s, ident.to_string()));
-                        s
-                    }
-                };
-                out.push('@');
-                out.push_str(&synth_slot.to_string());
-            } else if let Some(param_idx) = param_names.iter().position(|n| n == ident) {
-                let slot = match args.iter().position(|&idx| idx == param_idx) {
-                    Some(existing) => existing,
-                    None => {
-                        let s = args.len();
-                        args.push(param_idx);
-                        s
-                    }
-                };
-                out.push('@');
-                out.push_str(&slot.to_string());
-            } else if ident.eq_ignore_ascii_case("pi") {
-                out.push_str("pi()");
-            } else {
-                return Err(format!(
-                    "unknown parameter '{ident}' in expression '{text}'"
-                ));
-            }
-        } else {
-            out.push(c as char);
-            i += 1;
         }
+        visiting.push(name.to_string());
+        let inner = expand_helpers(body, helpers, visiting)?;
+        visiting.pop();
+        Ok(Some(format!("({inner})")))
+    })
+}
+
+/// Copy the text of a formula with `replacement(name)`, if there is one, in the place of every name in it that is
+/// not a function call.
+pub(crate) fn replace_names(
+    text: &str,
+    mut replacement: impl FnMut(&str) -> Result<Option<String>, String>,
+) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let is_name = c.is_ascii_alphabetic() || c == '_';
+        let length = if is_name {
+            rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(rest.len())
+        } else {
+            number_length(rest).max(c.len_utf8())
+        };
+        let (token, after) = rest.split_at(length);
+        let is_call = after.trim_start().starts_with('(');
+        let replaced = if is_name && !is_call {
+            replacement(token)?
+        } else {
+            None
+        };
+        out.push_str(replaced.as_deref().unwrap_or(token));
+        rest = after;
     }
     Ok(out)
 }
 
-fn scan_number(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() {
-        let d = bytes[i];
-        let exp_sign = (d == b'+' || d == b'-') && i > start && matches!(bytes[i - 1], b'e' | b'E');
-        if d.is_ascii_digit() || d == b'.' || d == b'e' || d == b'E' || exp_sign {
-            i += 1;
-        } else {
-            break;
-        }
+/// The length of the number (such as `1.5e-3`, whose `e` is no name) `text` starts with, 0 if none.
+fn number_length(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let digits_from = usize::from(bytes.first() == Some(&b'.'));
+    if !bytes.get(digits_from).is_some_and(u8::is_ascii_digit) {
+        return 0;
     }
-    i
+    let in_number = |i: usize| match bytes[i] {
+        b'0'..=b'9' | b'.' | b'e' | b'E' => true,
+        b'+' | b'-' => matches!(bytes[i - 1], b'e' | b'E'),
+        _ => false,
+    };
+    (1..bytes.len())
+        .find(|&i| !in_number(i))
+        .unwrap_or(bytes.len())
 }
 
 /// Convert a compiled `(Expr, args)` into the most compact [`YieldScale`]:
@@ -684,41 +548,12 @@ pub(crate) fn expr_to_yield_scale(
     name: impl Into<String>,
     expr: Expr,
     args: Vec<usize>,
-) -> Result<(YieldScale, bool), String> {
+) -> Result<YieldScale, String> {
     if expr == Expr::Number(1.0) {
-        return Ok((YieldScale::One, false));
+        return Ok(YieldScale::One);
     }
     if expr == Expr::Arg(0) && args.len() == 1 {
-        return Ok((YieldScale::Param(args[0]), false));
+        return Ok(YieldScale::Param(args[0]));
     }
-    let (idx, added) = add_yield_expr_dedup(model, name, expr, args)?;
-    Ok((YieldScale::Expr(idx), added))
-}
-
-/// Convert a `toml::Value` into a `serde_json::Value` so TOML and JSON parsers share one validated loader.
-pub(crate) fn toml_to_json(val: &toml::Value) -> Result<serde_json::Value, String> {
-    use serde_json::{Map, Number, Value as J};
-    match val {
-        toml::Value::String(s) => Ok(J::String(s.clone())),
-        toml::Value::Integer(n) => Ok(J::Number(Number::from(*n))),
-        toml::Value::Float(f) => Number::from_f64(*f)
-            .map(J::Number)
-            .ok_or_else(|| format!("non-finite float {f} in TOML")),
-        toml::Value::Boolean(b) => Ok(J::Bool(*b)),
-        toml::Value::Datetime(dt) => Ok(J::String(dt.to_string())),
-        toml::Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(toml_to_json(item)?);
-            }
-            Ok(J::Array(out))
-        }
-        toml::Value::Table(tbl) => {
-            let mut map = Map::new();
-            for (k, v) in tbl {
-                map.insert(k.clone(), toml_to_json(v)?);
-            }
-            Ok(J::Object(map))
-        }
-    }
+    add_yield_expr_dedup(model, name, expr, args).map(YieldScale::Expr)
 }

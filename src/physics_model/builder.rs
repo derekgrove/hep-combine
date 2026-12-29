@@ -10,8 +10,8 @@ use crate::formula::Expr;
 use crate::model::{Model, YieldScale};
 use crate::physics_model::{
     compile_named_expr_with_ast, count_cell_scales, ensure_constrained_nuisance, ensure_parameter,
-    expr_to_yield_scale, freeze_unused_params, parse_range_pair, zero_yield_scale,
-    PhysicsModelSummary,
+    expr_to_yield_scale, freeze_unused_params, is_parameter_used, parse_range_pair,
+    zero_yield_scale, PhysicsModelSummary,
 };
 
 /// Split a physics option at its first `=`: `rRange=0,5` is `("rRange", Some("0,5"))` and a bare `verbose` is
@@ -238,26 +238,7 @@ impl<'a> ModelBuilder<'a> {
         let (Some((lo, hi)), Some(mh)) = (self.mass_range, self.model.index("MH")) else {
             return;
         };
-        let model = &*self.model;
-        let used_in_scale = model.cell_yield_scale.iter().any(|s| match *s {
-            YieldScale::Param(k) => k == mh,
-            YieldScale::Expr(e) => model.yield_exprs[e].args.contains(&mh),
-            YieldScale::One => false,
-        });
-        let used_in_rate_param = model
-            .cell_rate_params
-            .iter()
-            .any(|js| js.iter().any(|&j| model.n_lnn + j == mh));
-        let used_in_formula = model
-            .formulas
-            .iter()
-            .any(|f| !f.cells.is_empty() && f.args.contains(&mh));
-        let constrained = model.constraints.iter().any(|c| c.index == mh)
-            || model
-                .formula_constraints
-                .iter()
-                .any(|fc| fc.args.contains(&mh));
-        if used_in_scale || used_in_rate_param || used_in_formula || constrained {
+        if is_parameter_used(self.model, mh) {
             return;
         }
         let msg = format!(
@@ -287,12 +268,12 @@ impl<'a> ModelBuilder<'a> {
         splines: &HashMap<String, (Expr, usize)>,
     ) -> Result<YieldScale, String> {
         let (expr, args) = compile_named_expr_with_ast(formula, helpers, splines, self.model)?;
-        Ok(expr_to_yield_scale(self.model, name, expr, args)?.0)
+        expr_to_yield_scale(self.model, name, expr, args)
     }
 
     /// The scaling that switches a cell off.
     pub fn zero(&mut self) -> Result<YieldScale, String> {
-        Ok(zero_yield_scale(self.model)?.0)
+        zero_yield_scale(self.model)
     }
 
     // ---- cells ----

@@ -24,10 +24,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::fit::{fit, FitResult};
-use crate::model::{Constraint, Model, TemplateMode, YieldScale};
-use crate::physics_model::{
-    compile_named_expr, ensure_parameter, expr_to_yield_scale, parse_f64_or_inf, toml_to_json,
-};
+use crate::model::{Constraint, Model, Template, TemplateMode, YieldScale};
+use crate::physics_model::spec_file::{self, first_of, number_of, number_or_inf, text_of, Table};
+use crate::physics_model::{compile_named_expr, ensure_parameter, expr_to_yield_scale};
 
 // ===========================================================================
 // 1. Channel Masking Helpers
@@ -51,11 +50,9 @@ pub fn apply_channel_masks(model: &mut Model, masks: &[(String, bool)]) -> Resul
             return Err("channel mask name must not be empty".into());
         }
         // Try literal match first (in case a channel is literally named `mask_...`), then strip `mask_` prefix
-        let mut matched_bins: Vec<usize> = match_channel_bins(model, name);
-        if matched_bins.is_empty() {
-            if let Some(stripped) = name.strip_prefix("mask_") {
-                matched_bins = match_channel_bins(model, stripped);
-            }
+        let mut matched_bins = match_channel_bins(model, name);
+        if let (true, Some(stripped)) = (matched_bins.is_empty(), name.strip_prefix("mask_")) {
+            matched_bins = match_channel_bins(model, stripped);
         }
         if matched_bins.is_empty() {
             return Err(format!(
@@ -63,29 +60,26 @@ pub fn apply_channel_masks(model: &mut Model, masks: &[(String, bool)]) -> Resul
                 unique_channels(model).join(", ")
             ));
         }
+        touched_total += matched_bins.len();
         for b in matched_bins {
             model.channel_mask[b] = *masked;
-            touched_total += 1;
         }
     }
     Ok(touched_total)
 }
 
 fn match_channel_bins(model: &Model, pattern: &str) -> Vec<usize> {
-    let is_glob = pattern.contains('*') || pattern.contains('?') || pattern.contains('[');
-    let mut out = Vec::new();
-    for j in 0..model.bins.len() {
-        let hit = if is_glob {
-            crate::datacard::matches(pattern, &model.channel_of[j])
-                || crate::datacard::matches(pattern, &model.bins[j])
+    let is_glob = pattern.contains(['*', '?', '[']);
+    let hit = |name: &str| {
+        if is_glob {
+            crate::datacard::matches(pattern, name)
         } else {
-            model.channel_of[j] == pattern || model.bins[j] == pattern
-        };
-        if hit {
-            out.push(j);
+            name == pattern
         }
-    }
-    out
+    };
+    (0..model.bins.len())
+        .filter(|&j| hit(&model.channel_of[j]) || hit(&model.bins[j]))
+        .collect()
 }
 
 fn unique_channels(model: &Model) -> Vec<String> {
@@ -105,36 +99,30 @@ fn unique_channels(model: &Model) -> Vec<String> {
 pub fn parse_channel_masks(spec: &str) -> Result<Vec<(String, bool)>, String> {
     let mut out = Vec::new();
     for token in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((lhs, rhs)) = token.split_once('=') {
-            let name = lhs.trim();
-            let val_s = rhs.trim().to_ascii_lowercase();
-            let masked = match val_s.as_str() {
-                "1" | "true" | "yes" | "on" => true,
-                "0" | "false" | "no" | "off" => false,
-                _ => {
-                    let v: f64 = val_s.parse().map_err(|_| {
-                        format!("channel mask '{token}': expected 0/1/true/false after '='")
-                    })?;
-                    v != 0.0
-                }
-            };
-            out.push((name.to_string(), masked));
-        } else {
+        let Some((name, value)) = token.split_once('=') else {
             out.push((token.to_string(), true));
-        }
+            continue;
+        };
+        let masked = match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            number => {
+                let v: f64 = number.parse().map_err(|_| {
+                    format!("channel mask '{token}': expected 0/1/true/false after '='")
+                })?;
+                v != 0.0
+            }
+        };
+        out.push((name.trim().to_string(), masked));
     }
     Ok(out)
 }
 
 /// Return the unique datacard channel names that currently have all of their bins masked.
 pub fn masked_channels(model: &Model) -> Vec<String> {
-    let mut out = Vec::new();
-    for ch in unique_channels(model) {
-        if model.is_channel_masked(&ch) {
-            out.push(ch);
-        }
-    }
-    out
+    let mut channels = unique_channels(model);
+    channels.retain(|ch| model.is_channel_masked(ch));
+    channels
 }
 
 /// Return the number of expanded bins currently masked in `model`.
@@ -176,57 +164,59 @@ impl RegionTarget {
     /// When `RegionTarget::Bins` names a multi-bin channel, expands all bins of that channel in
     /// order (matching `RegionTarget::Channel`, `VAL-18`) and rejects duplicate bin resolutions
     /// (`VAL-08`).
-    fn resolve_cells(&self, model: &Model, process: &str) -> Result<Vec<(usize, usize)>, String> {
-        let bin_indices: Vec<usize> = match self {
-            RegionTarget::Channel(ch) => (0..model.bins.len())
-                .filter(|&j| model.channel_of[j] == *ch || model.bins[j] == *ch)
-                .collect(),
+    fn resolve_cells(&self, model: &Model, process: &str) -> Result<RegionCells, String> {
+        let bins_named = |name: &str| -> Vec<usize> {
+            (0..model.bins.len())
+                .filter(|&j| model.channel_of[j] == name || model.bins[j] == name)
+                .collect()
+        };
+        let mut bin_indices = Vec::new();
+        match self {
+            RegionTarget::Channel(ch) => bin_indices = bins_named(ch),
             RegionTarget::Bins(list) => {
-                let mut out = Vec::with_capacity(list.len());
-                let mut seen_bins: HashSet<usize> = HashSet::new();
                 for name in list {
-                    let matched: Vec<usize> = (0..model.bins.len())
-                        .filter(|&j| model.bins[j] == *name || model.channel_of[j] == *name)
-                        .collect();
+                    let matched = bins_named(name);
                     if matched.is_empty() {
                         return Err(format!(
                             "transfer/ABCD: region bin '{name}' not found in model"
                         ));
                     }
                     for pos in matched {
-                        if !seen_bins.insert(pos) {
+                        if bin_indices.contains(&pos) {
                             return Err(format!(
-                                "transfer/ABCD: duplicate bin '{}' in region {:?} (entry '{name}')",
-                                model.bins[pos], self
+                                "transfer/ABCD: duplicate bin '{}' in region {self:?} (entry '{name}')",
+                                model.bins[pos]
                             ));
                         }
-                        out.push(pos);
+                        bin_indices.push(pos);
                     }
                 }
-                out
             }
-        };
+        }
         if bin_indices.is_empty() {
             return Err(format!(
-                "transfer/ABCD: region {:?} matched zero bins in model",
-                self
+                "transfer/ABCD: region {self:?} matched zero bins in model"
             ));
         }
-        let mut cells = Vec::with_capacity(bin_indices.len());
-        for b in bin_indices {
-            let cell = (0..model.cells.len())
-                .find(|&c| model.cell_bin[c] == b && model.cells[c].1 == process)
-                .ok_or_else(|| {
+        bin_indices
+            .into_iter()
+            .map(|b| {
+                let cell = (0..model.cells.len())
+                    .find(|&c| model.cell_bin[c] == b && model.cells[c].1 == process);
+                let missing = || {
                     format!(
                         "transfer/ABCD: process '{process}' not found in bin '{}'",
                         model.bins[b]
                     )
-                })?;
-            cells.push((b, cell));
-        }
-        Ok(cells)
+                };
+                Ok((b, cell.ok_or_else(missing)?))
+            })
+            .collect()
     }
 }
+
+/// The `(bin_index, cell_index)` of one process in every bin of a region.
+type RegionCells = Vec<(usize, usize)>;
 
 /// Optional extra parameter (constrained nuisance or unconstrained floating parameter)
 /// referenced by transfer-factor or non-closure formulas.
@@ -271,6 +261,12 @@ pub struct TransferTargetSpec {
     /// Transfer-factor formula(s) $T_k(\vec\theta)$: either a single expression broadcast to all bins
     /// or one expression per bin (`len == n_bins`).
     pub transfer_exprs: Vec<String>,
+}
+
+impl TransferTargetSpec {
+    fn process_or<'a>(&'a self, default: &'a str) -> &'a str {
+        self.process.as_deref().unwrap_or(default)
+    }
 }
 
 /// Specification for a per-bin CR $\to$ SR (or SR $\to$ CR) `RooParametricHist`-grade transfer model.
@@ -318,124 +314,75 @@ impl TransferRegionSpec {
 
     /// Parse a `TransferRegionSpec` from TOML text.
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let tbl: toml::Table = text
-            .parse()
-            .map_err(|e| format!("failed to parse TransferRegionSpec TOML: {e}"))?;
-        let json = toml_to_json(&toml::Value::Table(tbl))?;
-        Self::from_json_value(&json)
+        Self::from_json_value(&spec_file::parse_toml(text, "TransferRegionSpec")?)
     }
 
     /// Parse a `TransferRegionSpec` from JSON text.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let json: Value = serde_json::from_str(text)
-            .map_err(|e| format!("failed to parse TransferRegionSpec JSON: {e}"))?;
-        Self::from_json_value(&json)
+        Self::from_json_value(&spec_file::parse_json(text, "TransferRegionSpec")?)
     }
 
     /// Load a `TransferRegionSpec` from a `.toml` or `.json` file.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || text.trim_start().starts_with('{')
-        {
-            Self::from_json(&text)
-        } else {
-            Self::from_toml(&text)
-        }
+        Self::from_json_value(&spec_file::load(path, "TransferRegionSpec")?)
     }
 
     fn from_json_value(root: &Value) -> Result<Self, String> {
-        let obj = root
-            .as_object()
-            .ok_or_else(|| "TransferRegionSpec must be a TOML table / JSON object".to_string())?;
-        let process = obj
-            .get("process")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "TransferRegionSpec: missing string 'process'".to_string())?
-            .to_string();
-        let base_region = parse_region_target(
-            obj.get("base_region")
-                .or_else(|| obj.get("cr"))
-                .or_else(|| obj.get("control_region"))
-                .ok_or_else(|| "TransferRegionSpec: missing 'base_region' / 'cr'".to_string())?,
+        let (table, process) = spec_table(root, "TransferRegionSpec")?;
+        let base_region = required_region(
+            table,
+            &["base_region", "cr", "control_region"],
             "base_region",
+            || "TransferRegionSpec: missing 'base_region' / 'cr'".into(),
         )?;
-        let param_prefix = obj
-            .get("param_prefix")
-            .and_then(Value::as_str)
-            .unwrap_or("tf")
-            .to_string();
-        let min_yield = obj.get("min_yield").and_then(Value::as_f64).unwrap_or(1e-6);
-        let max_yield_factor = obj.get("max_yield_factor").and_then(Value::as_f64);
-        let extra_params = parse_extra_params(obj)?;
-
-        let mut targets = Vec::new();
-        if let Some(arr) = obj
-            .get("target")
-            .or_else(|| obj.get("targets"))
-            .and_then(Value::as_array)
-        {
-            for (idx, tv) in arr.iter().enumerate() {
-                let t = tv.as_object().ok_or_else(|| {
-                    format!("TransferRegionSpec: target[{idx}] must be an object")
-                })?;
-                let region = parse_region_target(
-                    t.get("region").or_else(|| t.get("sr")).ok_or_else(|| {
-                        format!("TransferRegionSpec: target[{idx}] missing 'region'")
-                    })?,
-                    &format!("target[{idx}].region"),
-                )?;
-                let proc_override = t.get("process").and_then(Value::as_str).map(str::to_string);
-                let transfer_exprs = parse_expr_vec(
-                    t.get("transfer_exprs")
-                        .or_else(|| t.get("transfer_expr"))
-                        .or_else(|| t.get("tf"))
-                        .ok_or_else(|| {
-                            format!(
-                                "TransferRegionSpec: target[{idx}] missing 'transfer_exprs' / 'tf'"
-                            )
+        let extra_params = parse_extra_params(table)?;
+        let target_array = first_of(table, &["target", "targets"]).and_then(Value::as_array);
+        let targets = if let Some(targets) = target_array {
+            let targets = targets.iter().enumerate();
+            targets
+                .map(|(idx, target)| {
+                    let context = format!("TransferRegionSpec: target[{idx}]");
+                    let target = target
+                        .as_object()
+                        .ok_or_else(|| format!("{context} must be an object"))?;
+                    let label = format!("target[{idx}].region");
+                    Ok(TransferTargetSpec {
+                        region: required_region(target, &["region", "sr"], &label, || {
+                            format!("{context} missing 'region'")
                         })?,
-                    &format!("target[{idx}].transfer_exprs"),
-                )?;
-                targets.push(TransferTargetSpec {
-                    region,
-                    process: proc_override,
-                    transfer_exprs,
-                });
-            }
-        } else if let Some(sr_v) = obj.get("target_region").or_else(|| obj.get("sr")) {
-            let region = parse_region_target(sr_v, "sr")?;
-            let transfer_exprs = parse_expr_vec(
-                obj.get("transfer_exprs")
-                    .or_else(|| obj.get("transfer_expr"))
-                    .or_else(|| obj.get("tf"))
-                    .ok_or_else(|| {
-                        "TransferRegionSpec: missing 'transfer_exprs' / 'tf'".to_string()
-                    })?,
-                "transfer_exprs",
-            )?;
-            targets.push(TransferTargetSpec {
-                region,
+                        process: text_of(target, &["process"]),
+                        transfer_exprs: parse_transfer_exprs(
+                            target,
+                            &format!("target[{idx}].transfer_exprs"),
+                            &context,
+                        )?,
+                    })
+                })
+                .collect::<Result<_, String>>()?
+        } else if let Some(sr) = first_of(table, &["target_region", "sr"]) {
+            vec![TransferTargetSpec {
+                region: parse_region_target(sr, "sr")?,
                 process: None,
-                transfer_exprs,
-            });
+                transfer_exprs: parse_transfer_exprs(
+                    table,
+                    "transfer_exprs",
+                    "TransferRegionSpec:",
+                )?,
+            }]
         } else {
             return Err(
                 "TransferRegionSpec: requires 'targets' array or 'sr'/'target_region'".into(),
             );
-        }
+        };
 
         Ok(Self {
             process,
             base_region,
             targets,
-            param_prefix,
+            param_prefix: text_of(table, &["param_prefix"]).unwrap_or_else(|| "tf".into()),
             extra_params,
-            min_yield,
-            max_yield_factor,
+            min_yield: number_of(table, &["min_yield"]).unwrap_or(1e-6),
+            max_yield_factor: number_of(table, &["max_yield_factor"]),
         })
     }
 }
@@ -502,116 +449,58 @@ impl AbcdSpec {
         region_c: RegionTarget,
         region_d: RegionTarget,
     ) -> Self {
-        Self {
-            process: process.into(),
-            sr: region_a,
-            cr_num1: region_b,
-            cr_num2: region_c,
-            cr_denom: region_d,
-            param_prefix: "abcd".into(),
-            kappa_exprs: Vec::new(),
-            extra_params: Vec::new(),
-            min_yield: 1e-6,
-            max_yield_factor: None,
-        }
+        // the same formula with the roles of A and D exchanged
+        Self::d_from_abc(process, region_d, region_b, region_c, region_a)
     }
 
     /// Parse an `AbcdSpec` from TOML text.
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let tbl: toml::Table = text
-            .parse()
-            .map_err(|e| format!("failed to parse AbcdSpec TOML: {e}"))?;
-        let json = toml_to_json(&toml::Value::Table(tbl))?;
-        Self::from_json_value(&json)
+        Self::from_json_value(&spec_file::parse_toml(text, "AbcdSpec")?)
     }
 
     /// Parse an `AbcdSpec` from JSON text.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let json: Value = serde_json::from_str(text)
-            .map_err(|e| format!("failed to parse AbcdSpec JSON: {e}"))?;
-        Self::from_json_value(&json)
+        Self::from_json_value(&spec_file::parse_json(text, "AbcdSpec")?)
     }
 
     /// Load an `AbcdSpec` from a `.toml` or `.json` file.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            || text.trim_start().starts_with('{')
-        {
-            Self::from_json(&text)
-        } else {
-            Self::from_toml(&text)
-        }
+        Self::from_json_value(&spec_file::load(path, "AbcdSpec")?)
     }
 
     fn from_json_value(root: &Value) -> Result<Self, String> {
-        let obj = root
-            .as_object()
-            .ok_or_else(|| "AbcdSpec must be a TOML table / JSON object".to_string())?;
-        let process = obj
-            .get("process")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "AbcdSpec: missing string 'process'".to_string())?
-            .to_string();
-
-        let (sr, cr_num1, cr_num2, cr_denom) = if obj.contains_key("sr") {
-            let sr = parse_region_target(obj.get("sr").unwrap(), "sr")?;
-            let cr_num1 = parse_region_target(
-                obj.get("cr_num1")
-                    .or_else(|| obj.get("cr_b"))
-                    .or_else(|| obj.get("region_b"))
-                    .ok_or_else(|| "AbcdSpec: missing 'cr_num1' / 'region_b'".to_string())?,
-                "cr_num1",
-            )?;
-            let cr_num2 = parse_region_target(
-                obj.get("cr_num2")
-                    .or_else(|| obj.get("cr_c"))
-                    .or_else(|| obj.get("region_c"))
-                    .ok_or_else(|| "AbcdSpec: missing 'cr_num2' / 'region_c'".to_string())?,
-                "cr_num2",
-            )?;
-            let cr_denom = parse_region_target(
-                obj.get("cr_denom")
-                    .or_else(|| obj.get("cr_a"))
-                    .or_else(|| obj.get("cr_d"))
-                    .ok_or_else(|| "AbcdSpec: missing 'cr_denom'".to_string())?,
-                "cr_denom",
-            )?;
-            (sr, cr_num1, cr_num2, cr_denom)
+        let (table, process) = spec_table(root, "AbcdSpec")?;
+        let region = |keys: &[&str], label: &str, missing: &str| {
+            required_region(table, keys, label, || {
+                format!("AbcdSpec: missing {missing}")
+            })
+        };
+        let (sr, cr_num1, cr_num2, cr_denom) = if let Some(sr) = table.get("sr") {
+            (
+                parse_region_target(sr, "sr")?,
+                region(
+                    &["cr_num1", "cr_b", "region_b"],
+                    "cr_num1",
+                    "'cr_num1' / 'region_b'",
+                )?,
+                region(
+                    &["cr_num2", "cr_c", "region_c"],
+                    "cr_num2",
+                    "'cr_num2' / 'region_c'",
+                )?,
+                region(&["cr_denom", "cr_a", "cr_d"], "cr_denom", "'cr_denom'")?,
+            )
         } else {
             // Shorthand `{region_a, region_b, region_c, region_d, sr_region = "D"|"A"}`
-            let a = parse_region_target(
-                obj.get("region_a")
-                    .or_else(|| obj.get("a"))
-                    .ok_or_else(|| "AbcdSpec: missing 'sr' or 'region_a'".to_string())?,
-                "region_a",
-            )?;
-            let b = parse_region_target(
-                obj.get("region_b")
-                    .or_else(|| obj.get("b"))
-                    .ok_or_else(|| "AbcdSpec: missing 'region_b'".to_string())?,
-                "region_b",
-            )?;
-            let c = parse_region_target(
-                obj.get("region_c")
-                    .or_else(|| obj.get("c"))
-                    .ok_or_else(|| "AbcdSpec: missing 'region_c'".to_string())?,
-                "region_c",
-            )?;
-            let d = parse_region_target(
-                obj.get("region_d")
-                    .or_else(|| obj.get("d"))
-                    .ok_or_else(|| "AbcdSpec: missing 'region_d'".to_string())?,
-                "region_d",
-            )?;
-            let sr_label = match obj.get("sr_region") {
+            let a = region(&["region_a", "a"], "region_a", "'sr' or 'region_a'")?;
+            let b = region(&["region_b", "b"], "region_b", "'region_b'")?;
+            let c = region(&["region_c", "c"], "region_c", "'region_c'")?;
+            let d = region(&["region_d", "d"], "region_d", "'region_d'")?;
+            let sr_label = match table.get("sr_region") {
                 None => "D",
-                Some(v) => v.as_str().ok_or_else(|| {
-                    "AbcdSpec: 'sr_region' must be a string (\"A\" or \"D\")".to_string()
-                })?,
+                Some(v) => v
+                    .as_str()
+                    .ok_or("AbcdSpec: 'sr_region' must be a string (\"A\" or \"D\")")?,
             };
             if sr_label.eq_ignore_ascii_case("A") {
                 (a, b, c, d)
@@ -623,19 +512,10 @@ impl AbcdSpec {
                 ));
             }
         };
-
-        let param_prefix = obj
-            .get("param_prefix")
-            .and_then(Value::as_str)
-            .unwrap_or("abcd")
-            .to_string();
-        let kappa_exprs = match obj.get("kappa_exprs").or_else(|| obj.get("kappa")) {
+        let kappa_exprs = match first_of(table, &["kappa_exprs", "kappa"]) {
             Some(v) => parse_expr_vec(v, "kappa_exprs")?,
             None => Vec::new(),
         };
-        let extra_params = parse_extra_params(obj)?;
-        let min_yield = obj.get("min_yield").and_then(Value::as_f64).unwrap_or(1e-6);
-        let max_yield_factor = obj.get("max_yield_factor").and_then(Value::as_f64);
 
         Ok(Self {
             process,
@@ -643,11 +523,11 @@ impl AbcdSpec {
             cr_num1,
             cr_num2,
             cr_denom,
-            param_prefix,
+            param_prefix: text_of(table, &["param_prefix"]).unwrap_or_else(|| "abcd".into()),
             kappa_exprs,
-            extra_params,
-            min_yield,
-            max_yield_factor,
+            extra_params: parse_extra_params(table)?,
+            min_yield: number_of(table, &["min_yield"]).unwrap_or(1e-6),
+            max_yield_factor: number_of(table, &["max_yield_factor"]),
         })
     }
 }
@@ -712,28 +592,24 @@ pub struct AbcdFitResult {
 /// preserving `autoMCStats` on signal and other MC backgrounds in the same channel (`REV-PHYS-08.2`).
 fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
     let cell_set: HashSet<usize> = cells.iter().copied().collect();
+    let normalization = |t: &Template| match t.mode {
+        TemplateMode::Density => t.h0.iter().sum::<f64>(),
+        TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
+    };
 
     // Pass 1: apply ALL placeholder bin fixes across touched templates BEFORE computing any rates.
-    let mut old_density_sums: Vec<Option<f64>> = Vec::with_capacity(model.templates.len());
-    for t in &mut model.structure_mut().templates {
-        let orig_sum = if t.mode == TemplateMode::Density {
-            Some(t.h0.iter().sum::<f64>())
-        } else {
-            None
-        };
-        let denom_hint = match t.mode {
-            TemplateMode::Density => t.h0.iter().sum::<f64>(),
-            TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
-        };
+    let st = model.structure_mut();
+    for t in &mut st.templates {
+        let old_sum = normalization(t);
         let mut modified = false;
-        for (pos, &c) in t.cells.iter().enumerate() {
-            if !cell_set.contains(&c) {
+        for (pos, c) in t.cells.iter().enumerate() {
+            if !cell_set.contains(c) {
                 continue;
             }
             if t.h0[pos] <= 0.0 {
                 // Ensure zero placeholder bin doesn't kill the floating parametric yield
-                t.h0[pos] = if denom_hint > 0.0 {
-                    denom_hint / t.h0.len() as f64
+                t.h0[pos] = if old_sum > 0.0 {
+                    old_sum / t.h0.len() as f64
                 } else {
                     1.0
                 };
@@ -744,22 +620,14 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
         if modified && t.integral <= 0.0 {
             t.integral = t.h0.iter().sum();
         }
-        old_density_sums.push(if modified { orig_sum } else { None });
-    }
-
-    // Preserve nominal yields of any sibling cells sharing a modified Density template that were
-    // not themselves converted to parametric yields.
-    for (ti, old_sum_opt) in old_density_sums.into_iter().enumerate() {
-        if let Some(old_sum) = old_sum_opt {
-            let st = model.structure_mut();
-            let t = &st.templates[ti];
-            let new_sum: f64 = t.h0.iter().sum();
-            if old_sum > 0.0 && new_sum > 0.0 && (new_sum - old_sum).abs() > 0.0 {
+        // Preserve nominal yields of any sibling cells sharing a modified Density template that were
+        // not themselves converted to parametric yields.
+        if modified && t.mode == TemplateMode::Density {
+            let new_sum = normalization(t);
+            if old_sum > 0.0 && new_sum > 0.0 && new_sum != old_sum {
                 let scale = new_sum / old_sum;
-                for &c in &t.cells {
-                    if !cell_set.contains(&c) {
-                        st.rate[c] *= scale;
-                    }
+                for c in t.cells.iter().filter(|c| !cell_set.contains(c)) {
+                    st.rate[*c] *= scale;
                 }
             }
         }
@@ -767,22 +635,14 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
 
     // Pass 2: compute every converted cell's rate from the FINAL template sum/integral.
     for &cell in cells {
-        let mut shape_nominal = 1.0;
-        for t in &model.templates {
-            if let Some(pos) = t.cells.iter().position(|&c| c == cell) {
-                let final_denom = match t.mode {
-                    TemplateMode::Density => t.h0.iter().sum::<f64>(),
-                    TemplateMode::Events | TemplateMode::Unnormalized => t.integral,
-                };
-                shape_nominal = if final_denom > 0.0 {
-                    t.h0[pos] / final_denom
-                } else {
-                    1.0
-                };
-                break;
-            }
-        }
-        let st = model.structure_mut();
+        let template = st.templates.iter().find_map(|t| {
+            let pos = t.cells.iter().position(|&c| c == cell)?;
+            Some((t.h0[pos], normalization(t)))
+        });
+        let shape_nominal = match template {
+            Some((content, sum)) if sum > 0.0 => content / sum,
+            _ => 1.0,
+        };
         st.rate[cell] = if shape_nominal > 0.0 {
             1.0 / shape_nominal
         } else {
@@ -821,51 +681,127 @@ fn prepare_parametric_cells(model: &mut Model, cells: &[usize]) {
 
     let touched_bins: HashSet<usize> = cells.iter().map(|&c| model.cell_bin[c]).collect();
     for b in touched_bins {
-        if !model.bb[b] {
-            continue;
-        }
-        let has_remaining_mc_err = (0..model.cells.len()).any(|c| {
-            if model.cell_bin[c] != b {
-                return false;
-            }
-            if model.rel_err[c] > 0.0 {
-                return true;
-            }
-            model.templates.iter().any(|t| {
-                t.cells
-                    .iter()
-                    .position(|&tc| tc == c)
-                    .is_some_and(|pos| t.err.get(pos).copied().unwrap_or(0.0) > 0.0)
-            })
-        });
-        if !has_remaining_mc_err {
-            model.bb[b] = false;
+        let has_mc_err = |c: usize| {
+            model.rel_err[c] > 0.0
+                || model.templates.iter().any(|t| {
+                    let pos = t.cells.iter().position(|&tc| tc == c);
+                    pos.and_then(|pos| t.err.get(pos)).is_some_and(|&e| e > 0.0)
+                })
+        };
+        if model.bb[b] {
+            model.bb[b] = (0..model.cells.len()).any(|c| model.cell_bin[c] == b && has_mc_err(c));
         }
     }
 }
 
-/// Choose a safe initial value and bounds `[min_yield, hi]` for a floating CR background bin parameter.
-fn initial_and_bounds_for_bin(
-    obs: f64,
-    nominal_yield: f64,
+/// The nominal yields a control region's floating parameters start from, and the limits of those.
+struct FloatingYields {
+    nominal: Vec<f64>,
     min_yield: f64,
     max_yield_factor: Option<f64>,
-) -> (f64, (f64, f64)) {
-    let raw_init = if obs > 0.0 && (nominal_yield <= 0.0 || (nominal_yield - 1.0).abs() < 1e-12) {
-        obs
-    } else if nominal_yield > 0.0 {
-        nominal_yield
-    } else if obs > 0.0 {
-        obs
+}
+
+impl FloatingYields {
+    fn new(model: &Model, min_yield: f64, max_yield_factor: Option<f64>) -> Self {
+        Self {
+            nominal: model.cell_yields(&model.initial),
+            min_yield,
+            max_yield_factor,
+        }
+    }
+
+    /// Replace the yield of `cell` in `bin` by the free parameter `name`, with a safe initial value within
+    /// `[min_yield, hi]`.
+    fn float_cell(
+        &self,
+        model: &mut Model,
+        name: &str,
+        (bin, cell): (usize, usize),
+    ) -> Result<(), String> {
+        let (obs, nominal, min_yield) = (model.n_obs[bin], self.nominal[cell], self.min_yield);
+        // A rate of 1 is what a card writes for a yield it leaves to the fit
+        let is_estimate = nominal > 0.0 && (nominal - 1.0).abs() >= 1e-12;
+        let start = if obs > 0.0 && !is_estimate {
+            obs
+        } else if nominal > 0.0 {
+            nominal
+        } else {
+            1.0
+        };
+        let hi = match self.max_yield_factor {
+            Some(f) => (obs.max(nominal).max(1.0) * f).max(min_yield * 10.0),
+            None => f64::INFINITY,
+        };
+        let start = start.clamp(min_yield, hi);
+        let (param, _) = ensure_parameter(model, name, start, (min_yield, hi), false, true)?;
+        model.structure_mut().cell_yield_scale[cell] = YieldScale::Param(param);
+        Ok(())
+    }
+
+    /// The warning about a control region bin whose data the fixed backgrounds explain already.
+    fn depletion_warning(
+        &self,
+        model: &Model,
+        region: &str,
+        (bin, cell): (usize, usize),
+        consequence: &str,
+    ) -> Option<String> {
+        let obs = model.n_obs[bin];
+        let fixed_bkg: f64 = (0..model.cells.len())
+            .filter(|&c| model.cell_bin[c] == bin && c != cell && !model.is_signal[c])
+            .map(|c| self.nominal[c])
+            .sum();
+        let net = obs - fixed_bkg;
+        let g = |v: f64| crate::pyfmt::g(v, 5);
+        (net <= 0.0).then(|| {
+            format!(
+                "{region} '{}'): observed ({}) minus fixed backgrounds ({}) <= 0 ({}); {consequence}",
+                model.bins[bin],
+                g(obs),
+                g(fixed_bkg),
+                g(net),
+            )
+        })
+    }
+}
+
+fn check_min_yield(min_yield: f64, caller: &str) -> Result<(), String> {
+    if min_yield > 0.0 && min_yield.is_finite() {
+        Ok(())
     } else {
-        1.0
-    };
-    let hi = match max_yield_factor {
-        Some(f) => (obs.max(nominal_yield).max(1.0) * f).max(min_yield * 10.0),
-        None => f64::INFINITY,
-    };
-    let init = raw_init.clamp(min_yield, hi);
-    (init, (min_yield, hi))
+        Err(format!(
+            "{caller}: min_yield must be finite and > 0, got {min_yield}"
+        ))
+    }
+}
+
+/// The first two of the labelled regions that share a cell, and its bin (`VAL-08`).
+fn find_overlap<'a>(regions: &[(&'a str, &RegionCells)]) -> Option<(&'a str, &'a str, usize)> {
+    let mut region_of: HashMap<usize, &str> = HashMap::new();
+    for &(label, cells) in regions {
+        for &(bin, cell) in cells {
+            if let Some(previous) = region_of.insert(cell, label) {
+                return Some((previous, label, bin));
+            }
+        }
+    }
+    None
+}
+
+/// The formula of bin `k` in a list with one formula per bin or one for all.
+fn formula_of_bin(formulas: &[String], k: usize) -> &str {
+    match formulas {
+        [shared] => shared,
+        per_bin => &per_bin[k],
+    }
+}
+
+/// Scale `cell` by `formula`, registered as `name`.
+fn link_cell(model: &mut Model, cell: usize, name: String, formula: &str) -> Result<(), String> {
+    let (expr, args) = compile_named_expr(formula, &HashMap::new(), model)?;
+    let scale = expr_to_yield_scale(model, name, expr, args)?;
+    model.structure_mut().cell_yield_scale[cell] = scale;
+    Ok(())
 }
 
 fn register_extra_params(
@@ -911,31 +847,26 @@ pub fn apply_transfer_factors(
     model: &mut Model,
     spec: &TransferRegionSpec,
 ) -> Result<TransferSummary, String> {
-    if !(spec.min_yield > 0.0 && spec.min_yield.is_finite()) {
-        return Err(format!(
-            "apply_transfer_factors: min_yield must be finite and > 0, got {}",
-            spec.min_yield
-        ));
-    }
+    check_min_yield(spec.min_yield, "apply_transfer_factors")?;
     if spec.targets.is_empty() {
         return Err("apply_transfer_factors: at least one target region is required".into());
     }
 
-    let extra_names = register_extra_params(model, &spec.extra_params)?;
-    let nom_yields = model.cell_yields(&model.initial);
+    let extra_params = register_extra_params(model, &spec.extra_params)?;
+    let yields = FloatingYields::new(model, spec.min_yield, spec.max_yield_factor);
 
     let base_cells = spec.base_region.resolve_cells(model, &spec.process)?;
     let n_bins = base_cells.len();
 
     let mut resolved_targets = Vec::with_capacity(spec.targets.len());
     for (t_idx, target) in spec.targets.iter().enumerate() {
-        let proc_name = target.process.as_deref().unwrap_or(&spec.process);
-        let target_cells = target.region.resolve_cells(model, proc_name)?;
+        let target_cells = target
+            .region
+            .resolve_cells(model, target.process_or(&spec.process))?;
         if target_cells.len() != n_bins {
             return Err(format!(
-                "apply_transfer_factors: target[{t_idx}] has {} bins, expected {} (matching base_region)",
+                "apply_transfer_factors: target[{t_idx}] has {} bins, expected {n_bins} (matching base_region)",
                 target_cells.len(),
-                n_bins
             ));
         }
         if target.transfer_exprs.len() != 1 && target.transfer_exprs.len() != n_bins {
@@ -944,94 +875,49 @@ pub fn apply_transfer_factors(
                 target.transfer_exprs.len()
             ));
         }
-        resolved_targets.push(target_cells);
+        resolved_targets.push((format!("target[{t_idx}]"), target_cells));
     }
 
-    // `VAL-08`: enforce disjoint cell sets across base_region and all targets.
-    let mut seen_cells: HashMap<usize, String> = HashMap::new();
-    for &(b_idx, c_idx) in &base_cells {
-        if let Some(prev) = seen_cells.insert(c_idx, "base_region".to_string()) {
-            return Err(format!(
-                "apply_transfer_factors: regions '{prev}' and 'base_region' overlap on bin '{}' (process '{}')",
-                model.bins[b_idx], spec.process
-            ));
-        }
+    let mut regions = vec![("base_region", &base_cells)];
+    regions.extend(
+        resolved_targets
+            .iter()
+            .map(|(label, tc)| (label.as_str(), tc)),
+    );
+    if let Some((previous, label, bin)) = find_overlap(&regions) {
+        let position = regions.iter().position(|(other, _)| *other == label);
+        let target = &spec.targets[position.unwrap_or(1) - 1];
+        return Err(format!(
+            "apply_transfer_factors: regions '{previous}' and '{label}' overlap on bin '{}' (process '{}'); base and target cells must be disjoint",
+            model.bins[bin],
+            target.process_or(&spec.process)
+        ));
     }
-    for (t_idx, tc) in resolved_targets.iter().enumerate() {
-        let label = format!("target[{t_idx}]");
-        let proc_name = spec.targets[t_idx]
-            .process
-            .as_deref()
-            .unwrap_or(&spec.process);
-        for &(b_idx, c_idx) in tc {
-            if let Some(prev) = seen_cells.insert(c_idx, label.clone()) {
-                return Err(format!(
-                    "apply_transfer_factors: regions '{prev}' and '{label}' overlap on bin '{}' (process '{proc_name}'); base and target cells must be disjoint",
-                    model.bins[b_idx]
-                ));
-            }
-        }
-    }
+    let parametric_cells: Vec<usize> = regions
+        .iter()
+        .flat_map(|(_, cells)| cells.iter().map(|&(_, c)| c))
+        .collect();
 
     let mut warnings = Vec::new();
-    for (k, &(bin_idx, cell_idx)) in base_cells.iter().enumerate() {
-        let fixed_bkg: f64 = (0..model.cells.len())
-            .filter(|&c| model.cell_bin[c] == bin_idx && c != cell_idx && !model.is_signal[c])
-            .map(|c| nom_yields[c])
-            .sum();
-        let net = model.n_obs[bin_idx] - fixed_bkg;
-        if net <= 0.0 {
-            warnings.push(format!(
-                "transfer bin {k} (base '{}'): observed ({}) minus fixed backgrounds ({}) <= 0 ({}); floating yield may hit min_yield floor",
-                model.bins[bin_idx],
-                crate::pyfmt::g(model.n_obs[bin_idx], 5),
-                crate::pyfmt::g(fixed_bkg, 5),
-                crate::pyfmt::g(net, 5),
-            ));
-        }
-    }
-
-    let mut parametric_cells: Vec<usize> = base_cells.iter().map(|&(_, c)| c).collect();
-    for tc in &resolved_targets {
-        parametric_cells.extend(tc.iter().map(|&(_, c)| c));
-    }
-
     let mut bin_params = Vec::with_capacity(n_bins);
-    for (k, &(bin_idx, cell_idx)) in base_cells.iter().enumerate() {
-        let pname = format!("{}_bin_{k}", spec.param_prefix);
-        let (init, bounds) = initial_and_bounds_for_bin(
-            model.n_obs[bin_idx],
-            nom_yields[cell_idx],
-            spec.min_yield,
-            spec.max_yield_factor,
-        );
-        let (p_idx, _) = ensure_parameter(model, &pname, init, bounds, false, true)?;
-        model.structure_mut().cell_yield_scale[cell_idx] = YieldScale::Param(p_idx);
-        bin_params.push(pname);
+    for (k, &base) in base_cells.iter().enumerate() {
+        warnings.extend(yields.depletion_warning(
+            model,
+            &format!("transfer bin {k} (base"),
+            base,
+            "floating yield may hit min_yield floor",
+        ));
+        let name = format!("{}_bin_{k}", spec.param_prefix);
+        yields.float_cell(model, &name, base)?;
+        bin_params.push(name);
     }
 
-    let helpers = HashMap::new();
-    let mut linked_cells = 0usize;
-    for (t_idx, (target, target_cells)) in
-        spec.targets.iter().zip(resolved_targets.iter()).enumerate()
-    {
-        for (k, &(_bin_idx, cell_idx)) in target_cells.iter().enumerate() {
-            let tf_s = if target.transfer_exprs.len() == 1 {
-                &target.transfer_exprs[0]
-            } else {
-                &target.transfer_exprs[k]
-            };
-            let bname = &bin_params[k];
-            let full_formula = format!("({tf_s}) * {bname}");
-            let (expr, args) = compile_named_expr(&full_formula, &helpers, model)?;
-            let (scale, _) = expr_to_yield_scale(
-                model,
-                format!("{}_t{t_idx}_bin_{k}", spec.param_prefix),
-                expr,
-                args,
-            )?;
-            model.structure_mut().cell_yield_scale[cell_idx] = scale;
-            linked_cells += 1;
+    for (t_idx, (target, (_, cells))) in spec.targets.iter().zip(&resolved_targets).enumerate() {
+        for (k, &(_, cell)) in cells.iter().enumerate() {
+            let factor = formula_of_bin(&target.transfer_exprs, k);
+            let formula = format!("({factor}) * {}", bin_params[k]);
+            let name = format!("{}_t{t_idx}_bin_{k}", spec.param_prefix);
+            link_cell(model, cell, name, &formula)?;
         }
     }
 
@@ -1040,8 +926,8 @@ pub fn apply_transfer_factors(
     Ok(TransferSummary {
         n_bins,
         bin_params,
-        extra_params: extra_names,
-        linked_cells,
+        extra_params,
+        linked_cells: n_bins * spec.targets.len(),
         warnings,
     })
 }
@@ -1052,15 +938,10 @@ pub fn apply_transfer_factors(
 /// - Links each signal-region bin $k$ via exact reverse-mode `YieldScale::Expr`:
 ///   `(<cr1_k> * <cr2_k> / <cr_denom_k>) * (<kappa_k>)`.
 pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary, String> {
-    if !(spec.min_yield > 0.0 && spec.min_yield.is_finite()) {
-        return Err(format!(
-            "apply_abcd: min_yield must be finite and > 0, got {}",
-            spec.min_yield
-        ));
-    }
+    check_min_yield(spec.min_yield, "apply_abcd")?;
 
-    let extra_names = register_extra_params(model, &spec.extra_params)?;
-    let nom_yields = model.cell_yields(&model.initial);
+    let extra_params = register_extra_params(model, &spec.extra_params)?;
+    let yields = FloatingYields::new(model, spec.min_yield, spec.max_yield_factor);
 
     let sr_cells = spec.sr.resolve_cells(model, &spec.process)?;
     let cr1_cells = spec.cr_num1.resolve_cells(model, &spec.process)?;
@@ -1077,117 +958,62 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
         ));
     }
 
-    // `VAL-08`: enforce pairwise disjoint cell sets across all 4 ABCD regions.
-    let mut seen_cells: HashMap<usize, &'static str> = HashMap::new();
-    for (region_name, cells) in [
+    let regions = [
         ("sr", &sr_cells),
         ("cr_num1", &cr1_cells),
         ("cr_num2", &cr2_cells),
         ("cr_denom", &crd_cells),
-    ] {
-        for &(b_idx, c_idx) in cells {
-            if let Some(prev) = seen_cells.insert(c_idx, region_name) {
-                return Err(format!(
-                    "apply_abcd: regions '{prev}' and '{region_name}' overlap on bin '{}' (process '{}'); all 4 ABCD regions must be disjoint",
-                    model.bins[b_idx], spec.process
-                ));
-            }
-        }
+    ];
+    if let Some((previous, label, bin)) = find_overlap(&regions) {
+        return Err(format!(
+            "apply_abcd: regions '{previous}' and '{label}' overlap on bin '{}' (process '{}'); all 4 ABCD regions must be disjoint",
+            model.bins[bin], spec.process
+        ));
     }
 
-    if !spec.kappa_exprs.is_empty()
-        && spec.kappa_exprs.len() != 1
-        && spec.kappa_exprs.len() != n_bins
-    {
+    if spec.kappa_exprs.len() > 1 && spec.kappa_exprs.len() != n_bins {
         return Err(format!(
             "apply_abcd: kappa_exprs length {} must be 0, 1, or {n_bins}",
             spec.kappa_exprs.len()
         ));
     }
 
-    // `VAL-07`: pre-fit low-count diagnostics on control regions (data minus fixed non-ABCD backgrounds).
-    let fixed_other_bkg = |b_idx: usize, abcd_cell: usize| -> f64 {
-        (0..model.cells.len())
-            .filter(|&c| model.cell_bin[c] == b_idx && c != abcd_cell && !model.is_signal[c])
-            .map(|c| nom_yields[c])
-            .sum()
-    };
+    const EMPTY_DENOMINATOR: &str = "denominator yield may hit min_yield floor (degenerate B*C/A)";
+    const EMPTY_NUMERATOR: &str =
+        "numerator CR is empty/depleted; expect boundary solution requiring one-sided errors";
     let mut warnings = Vec::new();
-    for k in 0..n_bins {
-        for (role, &(b_idx, c_idx)) in [
-            ("cr_denom", &crd_cells[k]),
-            ("cr_num1", &cr1_cells[k]),
-            ("cr_num2", &cr2_cells[k]),
-        ] {
-            let obs = model.n_obs[b_idx];
-            let fixed_bkg = fixed_other_bkg(b_idx, c_idx);
-            let net = obs - fixed_bkg;
-            if net <= 0.0 {
-                let extra = if role == "cr_denom" {
-                    "denominator yield may hit min_yield floor (degenerate B*C/A)"
-                } else {
-                    "numerator CR is empty/depleted; expect boundary solution requiring one-sided errors"
-                };
-                warnings.push(format!(
-                    "abcd bin {k} ({role} '{}'): observed ({}) minus fixed backgrounds ({}) <= 0 ({}); {extra}",
-                    model.bins[b_idx],
-                    crate::pyfmt::g(obs, 5),
-                    crate::pyfmt::g(fixed_bkg, 5),
-                    crate::pyfmt::g(net, 5),
-                ));
-            }
-        }
-    }
-
-    let helpers = HashMap::new();
     let mut bin_params = Vec::with_capacity(3 * n_bins);
-    let mut linked_cells = 0usize;
     let mut parametric_cells = Vec::with_capacity(4 * n_bins);
-
     for k in 0..n_bins {
-        let p_cr1 = format!("{}_cr1_bin_{k}", spec.param_prefix);
-        let p_cr2 = format!("{}_cr2_bin_{k}", spec.param_prefix);
-        let p_crd = format!("{}_crd_bin_{k}", spec.param_prefix);
-
-        for (pname, &(b_idx, c_idx)) in [
-            (&p_cr1, &cr1_cells[k]),
-            (&p_cr2, &cr2_cells[k]),
-            (&p_crd, &crd_cells[k]),
+        // `VAL-07`: pre-fit low-count diagnostics on control regions (data minus fixed non-ABCD backgrounds).
+        for (role, cell, consequence) in [
+            ("cr_denom", crd_cells[k], EMPTY_DENOMINATOR),
+            ("cr_num1", cr1_cells[k], EMPTY_NUMERATOR),
+            ("cr_num2", cr2_cells[k], EMPTY_NUMERATOR),
         ] {
-            let (init, bounds) = initial_and_bounds_for_bin(
-                model.n_obs[b_idx],
-                nom_yields[c_idx],
-                spec.min_yield,
-                spec.max_yield_factor,
-            );
-            let (p_idx, _) = ensure_parameter(model, pname, init, bounds, false, true)?;
-            parametric_cells.push(c_idx);
-            model.structure_mut().cell_yield_scale[c_idx] = YieldScale::Param(p_idx);
-            bin_params.push(pname.clone());
+            let region = format!("abcd bin {k} ({role}");
+            warnings.extend(yields.depletion_warning(model, &region, cell, consequence));
         }
 
-        let kappa_s = if spec.kappa_exprs.is_empty() {
-            None
-        } else if spec.kappa_exprs.len() == 1 {
-            Some(spec.kappa_exprs[0].as_str())
-        } else {
-            Some(spec.kappa_exprs[k].as_str())
-        };
-        let sr_formula = match kappa_s {
-            Some(kap) => format!("({p_cr1} * {p_cr2} / {p_crd}) * ({kap})"),
-            None => format!("({p_cr1} * {p_cr2} / {p_crd})"),
-        };
-        let (expr, args) = compile_named_expr(&sr_formula, &helpers, model)?;
-        let (scale, _) = expr_to_yield_scale(
-            model,
-            format!("{}_sr_bin_{k}", spec.param_prefix),
-            expr,
-            args,
-        )?;
-        let (_sr_b, sr_c) = sr_cells[k];
-        parametric_cells.push(sr_c);
-        model.structure_mut().cell_yield_scale[sr_c] = scale;
-        linked_cells += 1;
+        let [cr1, cr2, crd] =
+            ["cr1", "cr2", "crd"].map(|region| format!("{}_{region}_bin_{k}", spec.param_prefix));
+        let mut formula = format!("({cr1} * {cr2} / {crd})");
+        if !spec.kappa_exprs.is_empty() {
+            formula += &format!(" * ({})", formula_of_bin(&spec.kappa_exprs, k));
+        }
+        for (name, cell) in [
+            (cr1, cr1_cells[k]),
+            (cr2, cr2_cells[k]),
+            (crd, crd_cells[k]),
+        ] {
+            yields.float_cell(model, &name, cell)?;
+            parametric_cells.push(cell.1);
+            bin_params.push(name);
+        }
+        let (_, sr_cell) = sr_cells[k];
+        let name = format!("{}_sr_bin_{k}", spec.param_prefix);
+        link_cell(model, sr_cell, name, &formula)?;
+        parametric_cells.push(sr_cell);
     }
 
     prepare_parametric_cells(model, &parametric_cells);
@@ -1195,8 +1021,8 @@ pub fn apply_abcd(model: &mut Model, spec: &AbcdSpec) -> Result<TransferSummary,
     Ok(TransferSummary {
         n_bins,
         bin_params,
-        extra_params: extra_names,
-        linked_cells,
+        extra_params,
+        linked_cells: n_bins,
         warnings,
     })
 }
@@ -1231,14 +1057,13 @@ pub fn diagnose_abcd_fit(
     let mut numerator_at_floor = Vec::new();
 
     for k in 0..summary.n_bins {
-        let p_crd = format!("{}_crd_bin_{k}", spec.param_prefix);
-        let p_cr1 = format!("{}_cr1_bin_{k}", spec.param_prefix);
-        let p_cr2 = format!("{}_cr2_bin_{k}", spec.param_prefix);
-        for (i, name) in fit_res.names.iter().enumerate() {
-            let val = fit_res.values[i];
-            if *name == p_crd && val <= floor_tol {
+        let [p_crd, p_cr1, p_cr2] =
+            ["crd", "cr1", "cr2"].map(|region| format!("{}_{region}_bin_{k}", spec.param_prefix));
+        let values = fit_res.names.iter().zip(&fit_res.values);
+        for (name, _) in values.filter(|(_, &value)| value <= floor_tol) {
+            if *name == p_crd {
                 denom_at_floor.push(name.clone());
-            } else if (*name == p_cr1 || *name == p_cr2) && val <= floor_tol {
+            } else if *name == p_cr1 || *name == p_cr2 {
                 numerator_at_floor.push(name.clone());
             }
         }
@@ -1252,45 +1077,44 @@ pub fn diagnose_abcd_fit(
     let empty_numerator_cr = !degenerate_denominator && !numerator_at_floor.is_empty();
     let mut warnings = summary.warnings.clone();
 
-    if degenerate_denominator {
-        let eig_txt = min_hessian_eigenvalue
-            .map(|e| format!(", smallest Hessian eigenvalue = {:.3e}", e))
+    let eigenvalue = min_hessian_eigenvalue.map(|e| format!("{e:.3e}"));
+    let problem = if degenerate_denominator {
+        let eig_txt = eigenvalue
+            .map(|e| format!(", smallest Hessian eigenvalue = {e}"))
             .unwrap_or_default();
-        let msg = format!(
+        Some(format!(
             "degenerate ABCD denominator at min_yield floor ({}; min_yield = {:.3e}{eig_txt}): B*C/A denominator is unconstrained/degenerate",
             denom_at_floor.join(", "),
             spec.min_yield,
-        );
-        fit_res.converged = false;
-        fit_res.message = msg.clone();
-        fit_res.warnings.push(msg.clone());
-        warnings.push(msg);
+        ))
     } else if empty_numerator_cr {
-        let eig_txt = min_hessian_eigenvalue
-            .map(|e| format!(" (smallest Hessian eigenvalue = {:.3e})", e))
+        let eig_txt = eigenvalue
+            .map(|e| format!(" (smallest Hessian eigenvalue = {e})"))
             .unwrap_or_default();
-        let msg = format!(
+        Some(format!(
             "empty/depleted ABCD numerator CR at min_yield floor ({}){eig_txt}: symmetric Hesse errors are unreliable at the boundary; use profile-likelihood one-sided intervals",
             numerator_at_floor.join(", "),
-        );
-        if indefinite_hessian {
-            fit_res.converged = false;
-            fit_res.message = format!(
-                "ABCD fit boundary with indefinite Hessian ({}): {msg}",
-                fit_res.message
-            );
-        }
-        fit_res.warnings.push(msg.clone());
-        warnings.push(msg);
+        ))
     } else if indefinite_hessian {
-        let eig_txt = min_hessian_eigenvalue
-            .map(|e| format!("{:.3e}", e))
-            .unwrap_or_else(|| "NaN".into());
-        let msg = format!(
-            "ABCD fit Hessian is indefinite or non-finite (smallest eigenvalue = {eig_txt}); symmetric errors are unreliable"
-        );
-        fit_res.converged = false;
-        fit_res.message = msg.clone();
+        Some(format!(
+            "ABCD fit Hessian is indefinite or non-finite (smallest eigenvalue = {}); symmetric errors are unreliable",
+            eigenvalue.as_deref().unwrap_or("NaN")
+        ))
+    } else {
+        None
+    };
+    if let Some(msg) = problem {
+        if degenerate_denominator || indefinite_hessian {
+            fit_res.converged = false;
+            fit_res.message = if empty_numerator_cr {
+                format!(
+                    "ABCD fit boundary with indefinite Hessian ({}): {msg}",
+                    fit_res.message
+                )
+            } else {
+                msg.clone()
+            };
+        }
         fit_res.warnings.push(msg.clone());
         warnings.push(msg);
     }
@@ -1331,104 +1155,94 @@ pub fn fit_abcd(
 // JSON/TOML parsing helpers
 // ---------------------------------------------------------------------------
 
+/// The table of a specification of type `what`, and its process.
+fn spec_table<'v>(root: &'v Value, what: &str) -> Result<(&'v Table, String), String> {
+    let table = root
+        .as_object()
+        .ok_or_else(|| format!("{what} must be a TOML table / JSON object"))?;
+    let process =
+        text_of(table, &["process"]).ok_or_else(|| format!("{what}: missing string 'process'"))?;
+    Ok((table, process))
+}
+
+/// The region at the first of `keys` that is there; `label` names it if it is malformed.
+fn required_region(
+    table: &Table,
+    keys: &[&str],
+    label: &str,
+    missing: impl Fn() -> String,
+) -> Result<RegionTarget, String> {
+    parse_region_target(first_of(table, keys).ok_or_else(missing)?, label)
+}
+
 fn parse_region_target(v: &Value, ctx: &str) -> Result<RegionTarget, String> {
     if let Some(s) = v.as_str() {
-        return Ok(RegionTarget::Channel(s.to_string()));
+        return Ok(RegionTarget::channel(s));
     }
-    if let Some(arr) = v.as_array() {
-        let mut bins = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            let s = item
-                .as_str()
-                .ok_or_else(|| format!("{ctx}[{i}]: expected bin/channel name string"))?;
-            bins.push(s.to_string());
-        }
-        return Ok(RegionTarget::Bins(bins));
-    }
-    Err(format!(
-        "{ctx}: expected channel string or array of bin strings"
-    ))
+    let names = v
+        .as_array()
+        .ok_or_else(|| format!("{ctx}: expected channel string or array of bin strings"))?;
+    let names = names.iter().enumerate().map(|(i, item)| {
+        let name = item.as_str().map(str::to_string);
+        name.ok_or_else(|| format!("{ctx}[{i}]: expected bin/channel name string"))
+    });
+    names.collect::<Result<_, _>>().map(RegionTarget::Bins)
+}
+
+fn parse_transfer_exprs(table: &Table, label: &str, ctx: &str) -> Result<Vec<String>, String> {
+    let exprs = first_of(table, &["transfer_exprs", "transfer_expr", "tf"])
+        .ok_or_else(|| format!("{ctx} missing 'transfer_exprs' / 'tf'"))?;
+    parse_expr_vec(exprs, label)
 }
 
 fn parse_expr_vec(v: &Value, ctx: &str) -> Result<Vec<String>, String> {
-    if let Some(s) = v.as_str() {
-        return Ok(vec![s.to_string()]);
+    let formula = |v: &Value| {
+        let number = || v.as_f64().map(|x| format!("{x:.15e}"));
+        v.as_str().map(str::to_string).or_else(number)
+    };
+    if let Some(shared) = formula(v) {
+        return Ok(vec![shared]);
     }
-    if let Some(x) = v.as_f64() {
-        return Ok(vec![format!("{x:.15e}")]);
-    }
-    if let Some(arr) = v.as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for (i, item) in arr.iter().enumerate() {
-            if let Some(s) = item.as_str() {
-                out.push(s.to_string());
-            } else if let Some(x) = item.as_f64() {
-                out.push(format!("{x:.15e}"));
-            } else {
-                return Err(format!("{ctx}[{i}]: expected formula string or number"));
-            }
-        }
-        return Ok(out);
-    }
-    Err(format!("{ctx}: expected formula string, number, or array"))
+    let per_bin = v
+        .as_array()
+        .ok_or_else(|| format!("{ctx}: expected formula string, number, or array"))?;
+    let per_bin = per_bin.iter().enumerate().map(|(i, item)| {
+        formula(item).ok_or_else(|| format!("{ctx}[{i}]: expected formula string or number"))
+    });
+    per_bin.collect()
 }
 
-fn parse_extra_params(
-    obj: &serde_json::Map<String, Value>,
-) -> Result<Vec<TransferParamSpec>, String> {
-    let Some(arr) = obj
-        .get("extra_param")
-        .or_else(|| obj.get("extra_params"))
-        .or_else(|| obj.get("param"))
-        .or_else(|| obj.get("params"))
+fn parse_extra_params(table: &Table) -> Result<Vec<TransferParamSpec>, String> {
+    let entries = first_of(table, &["extra_param", "extra_params", "param", "params"]);
+    let mut out = Vec::new();
+    for (idx, entry) in entries
         .and_then(Value::as_array)
-    else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for (idx, pv) in arr.iter().enumerate() {
-        let p = pv
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let p = entry
             .as_object()
             .ok_or_else(|| format!("extra_params[{idx}] must be an object"))?;
-        let name = p
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("extra_params[{idx}] missing 'name'"))?
-            .to_string();
-        let initial = p.get("initial").and_then(Value::as_f64).unwrap_or(0.0);
-        let bounds = if let Some(b) = p.get("bounds").and_then(Value::as_array) {
-            if b.len() != 2 {
-                return Err(format!("extra_params[{idx}].bounds must have 2 entries"));
-            }
-            let lo = b[0]
-                .as_f64()
-                .or_else(|| b[0].as_str().and_then(|s| parse_f64_or_inf(s).ok()))
-                .ok_or_else(|| format!("extra_params[{idx}]: bad lower bound"))?;
-            let hi = b[1]
-                .as_f64()
-                .or_else(|| b[1].as_str().and_then(|s| parse_f64_or_inf(s).ok()))
-                .ok_or_else(|| format!("extra_params[{idx}]: bad upper bound"))?;
-            (lo, hi)
-        } else {
-            (f64::NEG_INFINITY, f64::INFINITY)
+        let name =
+            text_of(p, &["name"]).ok_or_else(|| format!("extra_params[{idx}] missing 'name'"))?;
+        let initial = number_of(p, &["initial"]).unwrap_or(0.0);
+        let bound = |v: &Value, side: &str| {
+            number_or_inf(v).ok_or_else(|| format!("extra_params[{idx}]: bad {side} bound"))
         };
-        let constraint = if let Some(s) = p.get("sigma").and_then(Value::as_f64) {
-            let mean = p.get("mean").and_then(Value::as_f64).unwrap_or(initial);
-            Some((mean, s, s))
-        } else if let (Some(sd), Some(su)) = (
-            p.get("sigma_down").and_then(Value::as_f64),
-            p.get("sigma_up").and_then(Value::as_f64),
-        ) {
-            let mean = p.get("mean").and_then(Value::as_f64).unwrap_or(initial);
-            Some((mean, sd, su))
-        } else {
-            None
+        let bounds = match p.get("bounds").and_then(Value::as_array).map(Vec::as_slice) {
+            None => (f64::NEG_INFINITY, f64::INFINITY),
+            Some([lo, hi]) => (bound(lo, "lower")?, bound(hi, "upper")?),
+            Some(_) => return Err(format!("extra_params[{idx}].bounds must have 2 entries")),
         };
+        let sigma = number_of(p, &["sigma"]).map(|s| (s, s));
+        let sides = number_of(p, &["sigma_down"]).zip(number_of(p, &["sigma_up"]));
+        let mean = number_of(p, &["mean"]).unwrap_or(initial);
         out.push(TransferParamSpec {
             name,
             initial,
             bounds,
-            constraint,
+            constraint: sigma.or(sides).map(|(down, up)| (mean, down, up)),
         });
     }
     Ok(out)
