@@ -352,6 +352,12 @@ pub fn faddeeva_and_deriv(re: f64, im: f64) -> ((f64, f64), (f64, f64)) {
     ((wr, wi), (dwr, dwi))
 }
 
+/// `coeffs[0] + coeffs[1] * x + coeffs[2] * x^2 + ...`
+#[inline]
+fn horner<const N: usize>(x: f64, coeffs: &[f64; N]) -> f64 {
+    coeffs.iter().rev().fold(0.0, |sum, &coeff| coeff + x * sum)
+}
+
 /// Exact integral $F(\delta, u_1, u_2) = \int_{u_1}^{u_2} e^{\delta u}\,du$ and its exact derivative
 /// $\partial F / \partial \delta = \int_{u_1}^{u_2} u e^{\delta u}\,du$.
 ///
@@ -369,23 +375,29 @@ pub fn exp_integral_and_deriv(delta: f64, u1: f64, u2: f64) -> (f64, f64) {
     if z.abs() <= 0.5 {
         // sinh(z)/z = sum_{k>=0} z^{2k} / (2k+1)!
         // d/dz [sinh(z)/z] = sum_{k>=1} 2k * z^{2k-1} / (2k+1)!
+        // 8 terms in z^2 give < 1e-19 error at |z| = 0.5.
+        const SINHC: [f64; 8] = [
+            1.0,
+            1.0 / 6.0,
+            1.0 / 120.0,
+            1.0 / 5_040.0,
+            1.0 / 362_880.0,
+            1.0 / 39_916_800.0,
+            1.0 / 6_227_020_800.0,
+            1.0 / 1_307_674_368_000.0,
+        ];
+        const DSINHC_OVER_Z: [f64; 7] = [
+            1.0 / 3.0,
+            1.0 / 30.0,
+            1.0 / 840.0,
+            1.0 / 45_360.0,
+            1.0 / 3_991_680.0,
+            1.0 / 518_918_400.0,
+            1.0 / 93_405_312_000.0,
+        ];
         let z2 = z * z;
-        // 8 terms in z^2 gives < 1e-19 error at |z| = 0.5.
-        let sinhc = 1.0
-            + z2 * (1.0 / 6.0
-                + z2 * (1.0 / 120.0
-                    + z2 * (1.0 / 5_040.0
-                        + z2 * (1.0 / 362_880.0
-                            + z2 * (1.0 / 39_916_800.0
-                                + z2 * (1.0 / 6_227_020_800.0
-                                    + z2 * (1.0 / 1_307_674_368_000.0)))))));
-        let dsinhc = z
-            * (1.0 / 3.0
-                + z2 * (1.0 / 30.0
-                    + z2 * (1.0 / 840.0
-                        + z2 * (1.0 / 45_360.0
-                            + z2 * (1.0 / 3_991_680.0
-                                + z2 * (1.0 / 518_918_400.0 + z2 * (1.0 / 93_405_312_000.0)))))));
+        let sinhc = horner(z2, &SINHC);
+        let dsinhc = z * horner(z2, &DSINHC_OVER_Z);
         let em = (delta * m).exp();
         let val = em * h * sinhc;
         let dval = m * val + em * h * r * dsinhc;
@@ -467,30 +479,29 @@ pub const GL64_HALF: [(f64, f64); 32] = [
     (9.993_050_417_357_722e-01, 1.783_280_721_694_215_2e-03),
 ];
 
-/// Integrate `f` on `[a, b]` with the 32-point Gauss–Legendre rule.
+/// Integrate `f` on `[a, b]` with the symmetric rule of the given positive half-nodes and weights.
 #[inline]
-pub fn gauss_legendre_32<F: FnMut(f64) -> f64>(a: f64, b: f64, mut f: F) -> f64 {
+fn gauss_legendre<F: FnMut(f64) -> f64>(half_rule: &[(f64, f64)], a: f64, b: f64, mut f: F) -> f64 {
     let mid = 0.5 * (a + b);
     let half = 0.5 * (b - a);
     let mut sum = 0.0;
-    for &(x, w) in &GL32_HALF {
+    for &(x, w) in half_rule {
         let dx = half * x;
         sum += w * (f(mid - dx) + f(mid + dx));
     }
     half * sum
 }
 
+/// Integrate `f` on `[a, b]` with the 32-point Gauss–Legendre rule.
+#[inline]
+pub fn gauss_legendre_32<F: FnMut(f64) -> f64>(a: f64, b: f64, f: F) -> f64 {
+    gauss_legendre(&GL32_HALF, a, b, f)
+}
+
 /// Integrate `f` on `[a, b]` with the 64-point Gauss–Legendre rule.
 #[inline]
-pub fn gauss_legendre_64<F: FnMut(f64) -> f64>(a: f64, b: f64, mut f: F) -> f64 {
-    let mid = 0.5 * (a + b);
-    let half = 0.5 * (b - a);
-    let mut sum = 0.0;
-    for &(x, w) in &GL64_HALF {
-        let dx = half * x;
-        sum += w * (f(mid - dx) + f(mid + dx));
-    }
-    half * sum
+pub fn gauss_legendre_64<F: FnMut(f64) -> f64>(a: f64, b: f64, f: F) -> f64 {
+    gauss_legendre(&GL64_HALF, a, b, f)
 }
 
 /// Gauss–Kronrod 7/15 abscissae on $[0, 1]$ (QUADPACK `dqk15`).
@@ -747,15 +758,16 @@ pub(crate) fn adaptive_integrate_vec_typed_min_panels<F: FnMut(f64, &mut [f64]) 
         }
     }
     pts.push(hi);
-    pts.sort_by(f64::total_cmp);
-    pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
-
+    let sort_unique = |pts: &mut Vec<f64>| {
+        pts.sort_by(f64::total_cmp);
+        pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
+    };
+    sort_unique(&mut pts);
     if pts.len() < n_min + 1 {
         for i in 1..n_min {
             pts.push(lo + (hi - lo) * (i as f64 / n_min as f64));
         }
-        pts.sort_by(f64::total_cmp);
-        pts.dedup_by(|u, v| (*u - *v).abs() <= 1e-14 * (1.0 + v.abs()));
+        sort_unique(&mut pts);
     }
 
     struct Panel {
@@ -779,10 +791,11 @@ pub(crate) fn adaptive_integrate_vec_typed_min_panels<F: FnMut(f64, &mut [f64]) 
         let mut res_k = GK15_WK[7] * f_mid;
         let mut res_g = GK15_WG[3] * f_mid;
         let mut ext_k = vec![0.0_f64; n_extra];
-        let mut ext_g = vec![0.0_f64; n_extra];
+        // Holds the embedded Gauss sums until they are turned into error estimates below.
+        let mut err_ext = vec![0.0_f64; n_extra];
         for j in 0..n_extra {
             ext_k[j] = GK15_WK[7] * scratch_l[j];
-            ext_g[j] = GK15_WG[3] * scratch_l[j];
+            err_ext[j] = GK15_WG[3] * scratch_l[j];
         }
 
         for i in 0..7 {
@@ -798,7 +811,7 @@ pub(crate) fn adaptive_integrate_vec_typed_min_panels<F: FnMut(f64, &mut [f64]) 
                 for j in 0..n_extra {
                     let s = scratch_l[j] + scratch_r[j];
                     ext_k[j] += wk * s;
-                    ext_g[j] += wg * s;
+                    err_ext[j] += wg * s;
                 }
             } else {
                 for j in 0..n_extra {
@@ -812,11 +825,9 @@ pub(crate) fn adaptive_integrate_vec_typed_min_panels<F: FnMut(f64, &mut [f64]) 
         if !res_k.is_finite() {
             return Err(QuadError::NonFiniteIntegrand { x0, x1 });
         }
-        let mut err_ext = vec![0.0_f64; n_extra];
-        for j in 0..n_extra {
-            ext_k[j] *= half;
-            ext_g[j] *= half;
-            err_ext[j] = (ext_k[j] - ext_g[j]).abs();
+        for (k, err) in ext_k.iter_mut().zip(&mut err_ext) {
+            *k *= half;
+            *err = (*k - *err * half).abs();
         }
         Ok(Panel {
             x0,
@@ -1040,50 +1051,31 @@ pub(crate) fn landau_contour_pdf_deriv_cdf_and_ccdf(lam: f64) -> (f64, f64, f64,
         if b <= a {
             continue;
         }
-        if b > 3.0 * a {
-            // Log-space Gauss-Legendre 32 for wide dynamic range in s near 0.
-            let la = a.ln();
-            let lb = b.ln();
-            let mid = 0.5 * (la + lb);
-            let half = 0.5 * (lb - la);
-            for &(xi, wi) in &GL32_HALF {
-                let d = half * xi;
-                for &ls in &[mid - d, mid + d] {
-                    let s = ls.exp();
-                    let wt = wi * half * s * inv_pi;
-                    let lu = landau_log_g_from_s(s) - lam;
-                    if lu < 7.0 {
-                        let u = lu.exp();
-                        let eu = (-u).exp();
-                        let ueu = u * eu;
-                        cdf += wt * eu;
-                        ccdf += wt * (-(-u).exp_m1());
-                        pdf += wt * ueu;
-                        dpdf += wt * ueu * (u - 1.0);
-                    } else {
-                        ccdf += wt;
-                    }
-                }
-            }
-        } else {
-            let mid = 0.5 * (a + b);
-            let half = 0.5 * (b - a);
-            for &(xi, wi) in &GL32_HALF {
-                let d = half * xi;
-                for &s in &[mid - d, mid + d] {
-                    let wt = wi * half * inv_pi;
-                    let lu = landau_log_g_from_s(s) - lam;
-                    if lu < 7.0 {
-                        let u = lu.exp();
-                        let eu = (-u).exp();
-                        let ueu = u * eu;
-                        cdf += wt * eu;
-                        ccdf += wt * (-(-u).exp_m1());
-                        pdf += wt * ueu;
-                        dpdf += wt * ueu * (u - 1.0);
-                    } else {
-                        ccdf += wt;
-                    }
+        // Log-space Gauss-Legendre 32 for wide dynamic range in s near 0.
+        let log_space = b > 3.0 * a;
+        let (x0, x1) = if log_space { (a.ln(), b.ln()) } else { (a, b) };
+        let mid = 0.5 * (x0 + x1);
+        let half = 0.5 * (x1 - x0);
+        for &(xi, wi) in &GL32_HALF {
+            let d = half * xi;
+            for x in [mid - d, mid + d] {
+                let (s, wt) = if log_space {
+                    let s = x.exp();
+                    (s, wi * half * s * inv_pi)
+                } else {
+                    (x, wi * half * inv_pi)
+                };
+                let lu = landau_log_g_from_s(s) - lam;
+                if lu < 7.0 {
+                    let u = lu.exp();
+                    let eu = (-u).exp();
+                    let ueu = u * eu;
+                    cdf += wt * eu;
+                    ccdf += wt * (-(-u).exp_m1());
+                    pdf += wt * ueu;
+                    dpdf += wt * ueu * (u - 1.0);
+                } else {
+                    ccdf += wt;
                 }
             }
         }
@@ -1127,101 +1119,72 @@ const LANDAU_CHEB_M: usize = 25;
 /// Half of $\ln(2\pi)$.
 const HALF_LN_2PI: f64 = 0.918_938_533_204_672_7;
 
-/// Single Chebyshev approximation panel over variable `x in [a, b]` storing value coefficients,
-/// exact derivative coefficients (fitted directly to contour `dpdf` to avoid $O(N^2)$ numerical
-/// differentiation amplification), and auxiliary CDF/CCDF coefficients.
+/// `(-lam - 1, u0 = exp(-lam - 1), log E(lam))` with the left-tail saddle-point envelope
+/// `E(lam) = exp((-lam - 1) / 2 - u0) / sqrt(2 pi)` of the density.
+#[inline]
+fn landau_left_envelope(lam: f64) -> (f64, f64, f64) {
+    let arg = -lam - 1.0;
+    let u0 = arg.exp();
+    (arg, u0, 0.5 * arg - u0 - HALF_LN_2PI)
+}
+
+/// Chebyshev approximation over one interval of `x` of three functions: a value, its derivative
+/// (fitted directly to contour `dpdf` to avoid $O(N^2)$ numerical differentiation amplification)
+/// and a CDF/CCDF.
 struct LandauChebPanel {
-    b: f64,
     mid: f64,
     inv_half: f64,
-    c_val: [f64; LANDAU_CHEB_M],
-    c_deriv: [f64; LANDAU_CHEB_M],
-    c_cdf: [f64; LANDAU_CHEB_M],
+    coeffs: [[f64; LANDAU_CHEB_M]; 3],
 }
 
 impl LandauChebPanel {
-    /// Build a degree-20 Chebyshev panel on `[a, b]` by sampling `f(x) -> (val, deriv, cdf_aux)`
-    /// at the 21 Chebyshev–Gauss nodes.
-    fn build<F: Fn(f64) -> (f64, f64, f64)>(a: f64, b: f64, f: F) -> Self {
+    /// Fit `f(x) -> [val, deriv, cdf_aux]` on `[a, b]` at the Chebyshev–Gauss nodes.
+    fn build(a: f64, b: f64, f: impl Fn(f64) -> [f64; 3]) -> Self {
         let mid = 0.5 * (a + b);
         let half = 0.5 * (b - a);
-        let inv_half = 1.0 / half;
-
-        let mut f_val = [0.0_f64; LANDAU_CHEB_M];
-        let mut f_der = [0.0_f64; LANDAU_CHEB_M];
-        let mut f_cdf = [0.0_f64; LANDAU_CHEB_M];
-        let m_f = LANDAU_CHEB_M as f64;
-        for j in 0..LANDAU_CHEB_M {
-            let theta = PI * (j as f64 + 0.5) / m_f;
-            let t = theta.cos();
-            let x = mid + half * t;
-            let (v, d, c) = f(x);
-            f_val[j] = v;
-            f_der[j] = d;
-            f_cdf[j] = c;
-        }
-
-        let mut c_val = [0.0_f64; LANDAU_CHEB_M];
-        let mut c_deriv = [0.0_f64; LANDAU_CHEB_M];
-        let mut c_cdf = [0.0_f64; LANDAU_CHEB_M];
-        let scale = 2.0 / m_f;
-        for k in 0..LANDAU_CHEB_M {
-            let kf = k as f64;
-            let mut sv = 0.0_f64;
-            let mut sd = 0.0_f64;
-            let mut sc = 0.0_f64;
-            for j in 0..LANDAU_CHEB_M {
-                let cos_kt = (kf * PI * (j as f64 + 0.5) / m_f).cos();
-                sv += f_val[j] * cos_kt;
-                sd += f_der[j] * cos_kt;
-                sc += f_cdf[j] * cos_kt;
-            }
-            c_val[k] = scale * sv;
-            c_deriv[k] = scale * sd;
-            c_cdf[k] = scale * sc;
-        }
-
+        let n_nodes = LANDAU_CHEB_M as f64;
+        let samples: [[f64; 3]; LANDAU_CHEB_M] = std::array::from_fn(|j| {
+            let theta = PI * (j as f64 + 0.5) / n_nodes;
+            f(mid + half * theta.cos())
+        });
+        let coeffs = std::array::from_fn(|q| {
+            std::array::from_fn(|k| {
+                let mut sum = 0.0_f64;
+                for (j, sample) in samples.iter().enumerate() {
+                    sum += sample[q] * (k as f64 * PI * (j as f64 + 0.5) / n_nodes).cos();
+                }
+                2.0 / n_nodes * sum
+            })
+        });
         Self {
-            b,
             mid,
-            inv_half,
-            c_val,
-            c_deriv,
-            c_cdf,
+            inv_half: 1.0 / half,
+            coeffs,
         }
     }
 
     #[inline]
-    fn cheb_clenshaw(c: &[f64; LANDAU_CHEB_M], t: f64) -> f64 {
+    fn clenshaw(c: &[f64; LANDAU_CHEB_M], t: f64) -> f64 {
         let t2 = 2.0 * t;
         let mut b1 = 0.0_f64;
         let mut b2 = 0.0_f64;
-        let mut k = LANDAU_CHEB_M - 1;
-        while k >= 1 {
-            let b0 = t2 * b1 - b2 + c[k];
+        for &ck in c[1..].iter().rev() {
+            let b0 = t2 * b1 - b2 + ck;
             b2 = b1;
             b1 = b0;
-            k -= 1;
         }
         t * b1 - b2 + 0.5 * c[0]
     }
 
+    /// The three functions at `x`; the CDF is only computed for `CDF == true` (else 0).
     #[inline]
-    fn eval_val_and_deriv(&self, x: f64) -> (f64, f64) {
+    fn eval<const CDF: bool>(&self, x: f64) -> (f64, f64, f64) {
         let t = ((x - self.mid) * self.inv_half).clamp(-1.0, 1.0);
+        let [val, deriv, cdf] = &self.coeffs;
         (
-            Self::cheb_clenshaw(&self.c_val, t),
-            Self::cheb_clenshaw(&self.c_deriv, t),
-        )
-    }
-
-    #[inline]
-    fn eval_val_deriv_cdf(&self, x: f64) -> (f64, f64, f64) {
-        let t = ((x - self.mid) * self.inv_half).clamp(-1.0, 1.0);
-        (
-            Self::cheb_clenshaw(&self.c_val, t),
-            Self::cheb_clenshaw(&self.c_deriv, t),
-            Self::cheb_clenshaw(&self.c_cdf, t),
+            Self::clenshaw(val, t),
+            Self::clenshaw(deriv, t),
+            if CDF { Self::clenshaw(cdf, t) } else { 0.0 },
         )
     }
 }
@@ -1230,7 +1193,8 @@ impl LandauChebPanel {
 /// `[-7.5, 1.5e6]` (`PDF-14`), built once per process from the exact contour integral.
 struct LandauTable {
     /// Left-tail ratio panels on `[-7.5, -2.0]`: `R(lam) = phi_L / E(lam)`,
-    /// `R'(lam) = phi_L' / E(lam) - (u0 - 0.5) * R(lam)`, and `R_cdf(lam) = u0 * Phi_L / E(lam)`.
+    /// `R'(lam) = phi_L' / E(lam) - (u0 - 0.5) * R(lam)`, and `R_cdf(lam) = u0 * Phi_L / E(lam)`,
+    /// with the envelope of [`landau_left_envelope`].
     left_panels: [LandauChebPanel; 5],
     /// Direct body panels on `[-2.0, 28.0]` for `(phi_L(lam), phi_L'(lam), Phi_L(lam))`.
     body_panels: [LandauChebPanel; 8],
@@ -1256,25 +1220,35 @@ const LANDAU_RIGHT_EDGES: [f64; 12] = [
     1_500_000.0,
 ];
 
+/// The panel of `panels` between the `edges` around `lam` (the last one above all edges).
+#[inline]
+fn find_landau_panel<'a>(
+    panels: &'a [LandauChebPanel],
+    edges: &[f64],
+    lam: f64,
+) -> &'a LandauChebPanel {
+    let last = panels.len() - 1;
+    let below = edges[1..=last].iter().position(|&upper| lam <= upper);
+    &panels[below.unwrap_or(last)]
+}
+
 impl LandauTable {
     fn build() -> Self {
         let left_panels = std::array::from_fn(|i| {
             LandauChebPanel::build(LANDAU_LEFT_EDGES[i], LANDAU_LEFT_EDGES[i + 1], |lam| {
-                let arg = -lam - 1.0;
-                let u0 = arg.exp();
-                let log_e = 0.5 * arg - u0 - HALF_LN_2PI;
+                let (arg, u0, log_e) = landau_left_envelope(lam);
                 let e_val = log_e.exp();
                 let (p, dp, c, _) = landau_contour_pdf_deriv_cdf_and_ccdf(lam);
                 let r_pdf = p / e_val;
                 let dr_pdf = dp / e_val - (u0 - 0.5) * r_pdf;
                 let r_cdf = c / (log_e - arg).exp();
-                (r_pdf, dr_pdf, r_cdf)
+                [r_pdf, dr_pdf, r_cdf]
             })
         });
         let body_panels = std::array::from_fn(|i| {
             LandauChebPanel::build(LANDAU_BODY_EDGES[i], LANDAU_BODY_EDGES[i + 1], |lam| {
                 let (p, dp, c, _) = landau_contour_pdf_deriv_cdf_and_ccdf(lam);
-                (p, dp, c)
+                [p, dp, c]
             })
         });
         let right_panels = std::array::from_fn(|i| {
@@ -1285,7 +1259,7 @@ impl LandauTable {
                 let lam = 1.0 / u;
                 let lam2 = lam * lam;
                 let (p, dp, _, ccdf) = landau_contour_pdf_deriv_cdf_and_ccdf(lam);
-                (lam2 * p, lam2 * lam * dp, lam * ccdf)
+                [lam2 * p, lam2 * lam * dp, lam * ccdf]
             })
         });
         Self {
@@ -1295,58 +1269,31 @@ impl LandauTable {
         }
     }
 
+    /// `(pdf, pdf', cdf)` for `lam` in `[-7.5, 1.5e6]`; the CDF only means something for
+    /// `CDF == true`.
     #[inline]
-    fn find_left(&self, lam: f64) -> &LandauChebPanel {
-        for p in &self.left_panels[..4] {
-            if lam <= p.b {
-                return p;
-            }
-        }
-        &self.left_panels[4]
-    }
-
-    #[inline]
-    fn find_body(&self, lam: f64) -> &LandauChebPanel {
-        for p in &self.body_panels[..7] {
-            if lam <= p.b {
-                return p;
-            }
-        }
-        &self.body_panels[7]
-    }
-
-    #[inline]
-    fn find_right(&self, lam: f64) -> &LandauChebPanel {
-        // Right panels are ordered by increasing lam (decreasing u).
-        for (i, &hi) in LANDAU_RIGHT_EDGES[1..11].iter().enumerate() {
-            if lam <= hi {
-                return &self.right_panels[i];
-            }
-        }
-        &self.right_panels[10]
-    }
-
-    #[inline]
-    fn eval_pdf_deriv_cdf(&self, lam: f64) -> (f64, f64, f64) {
+    fn eval<const CDF: bool>(&self, lam: f64) -> (f64, f64, f64) {
         if lam < -2.0 {
-            let panel = self.find_left(lam);
-            let arg = -lam - 1.0;
-            let u0 = arg.exp();
-            let log_e = 0.5 * arg - u0 - HALF_LN_2PI;
+            let panel = find_landau_panel(&self.left_panels, &LANDAU_LEFT_EDGES, lam);
+            let (arg, u0, log_e) = landau_left_envelope(lam);
             let e_val = log_e.exp();
-            let (r_pdf, dr_pdf, r_cdf) = panel.eval_val_deriv_cdf(lam);
+            let (r_pdf, dr_pdf, r_cdf) = panel.eval::<CDF>(lam);
             let pdf = (e_val * r_pdf).max(0.0);
             let dpdf = e_val * ((u0 - 0.5) * r_pdf + dr_pdf);
-            let cdf = ((log_e - arg).exp() * r_cdf).clamp(0.0, 1.0);
+            let cdf = if CDF {
+                ((log_e - arg).exp() * r_cdf).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             (pdf, dpdf, cdf)
         } else if lam <= 28.0 {
-            let panel = self.find_body(lam);
-            let (pdf, dpdf, cdf) = panel.eval_val_deriv_cdf(lam);
+            let panel = find_landau_panel(&self.body_panels, &LANDAU_BODY_EDGES, lam);
+            let (pdf, dpdf, cdf) = panel.eval::<CDF>(lam);
             (pdf.max(0.0), dpdf, cdf.clamp(0.0, 1.0))
         } else {
-            let panel = self.find_right(lam);
+            let panel = find_landau_panel(&self.right_panels, &LANDAU_RIGHT_EDGES, lam);
             let u = 1.0 / lam;
-            let (p_val, dp_val, q_val) = panel.eval_val_deriv_cdf(u);
+            let (p_val, dp_val, q_val) = panel.eval::<CDF>(u);
             let u2 = u * u;
             let pdf = (u2 * p_val).max(0.0);
             let dpdf = u2 * u * dp_val;
@@ -1356,39 +1303,10 @@ impl LandauTable {
     }
 
     #[inline]
-    fn eval_pdf_and_deriv(&self, lam: f64) -> (f64, f64) {
-        if lam < -2.0 {
-            let panel = self.find_left(lam);
-            let arg = -lam - 1.0;
-            let u0 = arg.exp();
-            let log_e = 0.5 * arg - u0 - HALF_LN_2PI;
-            let e_val = log_e.exp();
-            let (r_pdf, dr_pdf) = panel.eval_val_and_deriv(lam);
-            let pdf = (e_val * r_pdf).max(0.0);
-            let dpdf = e_val * ((u0 - 0.5) * r_pdf + dr_pdf);
-            (pdf, dpdf)
-        } else if lam <= 28.0 {
-            let panel = self.find_body(lam);
-            let (pdf, dpdf) = panel.eval_val_and_deriv(lam);
-            (pdf.max(0.0), dpdf)
-        } else {
-            let panel = self.find_right(lam);
-            let u = 1.0 / lam;
-            let (p_val, dp_val) = panel.eval_val_and_deriv(u);
-            let u2 = u * u;
-            let pdf = (u2 * p_val).max(0.0);
-            let dpdf = u2 * u * dp_val;
-            (pdf, dpdf)
-        }
-    }
-
-    #[inline]
     fn eval_left_log_pdf_and_deriv(&self, lam: f64) -> (f64, f64) {
-        let panel = self.find_left(lam);
-        let arg = -lam - 1.0;
-        let u0 = arg.exp();
-        let log_e = 0.5 * arg - u0 - HALF_LN_2PI;
-        let (r_pdf, dr_pdf) = panel.eval_val_and_deriv(lam);
+        let panel = find_landau_panel(&self.left_panels, &LANDAU_LEFT_EDGES, lam);
+        let (_, u0, log_e) = landau_left_envelope(lam);
+        let (r_pdf, dr_pdf, _) = panel.eval::<false>(lam);
         (log_e + r_pdf.ln(), (u0 - 0.5) + dr_pdf / r_pdf)
     }
 }
@@ -1400,14 +1318,9 @@ fn landau_table() -> &'static LandauTable {
     LANDAU_TABLE.get_or_init(LandauTable::build)
 }
 
-/// Simultaneously compute the exact standard Landau density $\phi_L(\lambda)$, its exact derivative
-/// $\phi_L'(\lambda)$, and its exact cumulative distribution $\Phi_L(\lambda) = \int_{-\infty}^\lambda \phi_L(\xi)\,d\xi$.
-///
-/// Uses a lazily constructed piecewise degree-24 Chebyshev table (`PDF-14`) calibrated once per
-/// process against the non-oscillatory steepest-descent contour integral, achieving `< 1e-12`
-/// relative accuracy across `[-7.5, 1.5e6]` while preserving the smooth `PDF-08` saddle-point
-/// left-tail asymptotic for $\lambda < -7.5$.
-pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
+/// Shared body of [`landau_pdf_deriv_cdf`] and [`landau_pdf_and_deriv`], which skips the CDF.
+#[inline]
+fn landau<const CDF: bool>(lam: f64) -> (f64, f64, f64) {
     if lam.is_nan() {
         return (f64::NAN, f64::NAN, f64::NAN);
     }
@@ -1421,7 +1334,18 @@ pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
         let (p, dp, c, _) = landau_contour_pdf_deriv_cdf_and_ccdf(lam);
         return (p, dp, c);
     }
-    landau_table().eval_pdf_deriv_cdf(lam)
+    landau_table().eval::<CDF>(lam)
+}
+
+/// Simultaneously compute the exact standard Landau density $\phi_L(\lambda)$, its exact derivative
+/// $\phi_L'(\lambda)$, and its exact cumulative distribution $\Phi_L(\lambda) = \int_{-\infty}^\lambda \phi_L(\xi)\,d\xi$.
+///
+/// Uses a lazily constructed piecewise degree-24 Chebyshev table (`PDF-14`) calibrated once per
+/// process against the non-oscillatory steepest-descent contour integral, achieving `< 1e-12`
+/// relative accuracy across `[-7.5, 1.5e6]` while preserving the smooth `PDF-08` saddle-point
+/// left-tail asymptotic for $\lambda < -7.5$.
+pub fn landau_pdf_deriv_cdf(lam: f64) -> (f64, f64, f64) {
+    landau::<true>(lam)
 }
 
 /// Standard Landau log-density $\ln\phi_L(\lambda)$ and its derivative $\phi_L'(\lambda)/\phi_L(\lambda)$,
@@ -1444,14 +1368,13 @@ pub fn landau_log_pdf_and_deriv(lam: f64) -> (f64, f64) {
             return (p.ln(), dp / p);
         }
     }
-    let arg = -lam - 1.0;
+    let (arg, u0, log_envelope) = landau_left_envelope(lam);
     if arg > 700.0 {
         return (f64::NEG_INFINITY, f64::INFINITY);
     }
-    let u0 = arg.exp();
     let inv_u0 = 1.0 / u0;
     let corr = 1.0 + inv_u0 * (1.0 / 24.0 - (23.0 / 1152.0) * inv_u0);
-    let log_p = 0.5 * arg - u0 - HALF_LN_2PI + corr.ln();
+    let log_p = log_envelope + corr.ln();
     let dcorr_du0 = -inv_u0 * inv_u0 * (1.0 / 24.0 - (23.0 / 576.0) * inv_u0);
     // du0/dlam = -u0 => d/dlam log(corr) = -u0 * dcorr_du0 / corr
     let dlog_p = u0 - 0.5 - u0 * dcorr_du0 / corr;
@@ -1467,22 +1390,8 @@ pub fn landau_pdf(lam: f64) -> f64 {
 /// Standard Landau density $\phi_L(\lambda)$ and its derivative $\phi_L'(\lambda)$.
 #[inline]
 pub fn landau_pdf_and_deriv(lam: f64) -> (f64, f64) {
-    if !lam.is_finite() {
-        return if lam.is_nan() {
-            (f64::NAN, f64::NAN)
-        } else {
-            (0.0, 0.0)
-        };
-    }
-    if lam < -7.5 {
-        let (p, dp, _) = landau_deep_left_asymptotic(lam);
-        return (p, dp);
-    }
-    if lam > 1_500_000.0 {
-        let (p, dp, _, _) = landau_contour_pdf_deriv_cdf_and_ccdf(lam);
-        return (p, dp);
-    }
-    landau_table().eval_pdf_and_deriv(lam)
+    let (pdf, dpdf, _) = landau::<false>(lam);
+    (pdf, dpdf)
 }
 
 /// Standard Landau cumulative distribution $\Phi_L(\lambda)$ (matches `ROOT::Math::landau_cdf`).
