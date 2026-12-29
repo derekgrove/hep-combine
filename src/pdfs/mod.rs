@@ -9,8 +9,8 @@
 //!   [`Voigtian`], [`BreitWigner`], [`Landau`], [`Argus`], [`Exponential`], [`SumExp`], [`PowerLaw`],
 //!   [`Bernstein`], [`Chebychev`], [`Laurent`], [`Dijet`]) with closed-form or adaptive normalization
 //!   integrals and exact analytic parameter gradients.
-//! - [`combinators`]: [`AddPdf`], [`ProdPdf`], [`GenericPdf`], [`HistPdf`], and
-//!   [`ParametricShapeBinPdf`].
+//! - [`combinators`]: [`AddPdf`], [`ProdPdf`], [`HistPdf`], and [`ParametricShapeBinPdf`].
+//! - `generic`: [`GenericPdf`], formula densities normalized numerically after a peak search.
 //! - [`ParamRef`] and [`Pdf`]: composable, `Clone + Debug + Send + Sync` AST with zero-allocation
 //!   inner-loop gradient evaluation, fast batch log-likelihood evaluation ([`Pdf::eval_log_norm_batch`]),
 //!   exact per-bin integration ([`Pdf::bin_integrals_and_grad`]), and deterministic sampling
@@ -19,6 +19,7 @@
 pub mod analytic;
 pub mod combinators;
 pub mod fft_conv;
+pub(crate) mod generic;
 mod params;
 mod prepared;
 pub mod special;
@@ -30,14 +31,15 @@ pub use analytic::{
     Voigtian,
 };
 pub use combinators::{
-    AddMode, AddPdf, GenericArg, GenericPdf, HistInterpolation, HistPdf, ParametricHistPdf,
-    ParametricShapeBinPdf, ProdFactor, ProdPdf, VerticalInterpPdf,
+    AddMode, AddPdf, HistInterpolation, HistPdf, ParametricHistPdf, ParametricShapeBinPdf,
+    ProdFactor, ProdPdf, VerticalInterpPdf,
 };
 pub use fft_conv::{
     fft_radix2, ifft_radix2, normalize_fft_bins, BufferStrategy, Complex, FftConvPdf,
     DEFAULT_BUFFER_FRACTION, DEFAULT_FFT_BINS, MAX_BUFFER_FRACTION, MAX_FFT_BINS, MIN_FFT_BINS,
 };
 
+pub use generic::{GenericArg, GenericPdf};
 pub use prepared::{PreparedPdf, PreparedScratch};
 
 use std::sync::Arc;
@@ -780,7 +782,7 @@ fn eval_expr(expr: &Expr, n_args: usize, arg: impl Fn(usize) -> f64) -> f64 {
     })
 }
 
-/// Pass every non-zero partial derivative of `expr` at the arguments `arg(k)` to
+/// Evaluate `expr` at the arguments `arg(k)`, passing every non-zero partial derivative to
 /// `chain(k, d expr / d arg_k, scratch)`.
 #[inline]
 fn for_each_expr_partial(
@@ -789,20 +791,21 @@ fn for_each_expr_partial(
     arg: impl Fn(usize) -> f64,
     scratch: &mut ExprScratch,
     mut chain: impl FnMut(usize, f64, &mut ExprScratch),
-) {
+) -> f64 {
     with_small_buf(n_args, |args| {
         for (k, slot) in args.iter_mut().enumerate() {
             *slot = arg(k);
         }
         with_small_buf(n_args, |partials| {
-            expr.eval_grad_into(args, scratch, partials);
+            let value = expr.eval_grad_into(args, scratch, partials);
             for (k, &partial) in partials.iter().enumerate() {
                 if partial != 0.0 {
                     chain(k, partial, scratch);
                 }
             }
-        });
-    });
+            value
+        })
+    })
 }
 
 /// Reference to a PDF shape or normalization parameter.
@@ -978,6 +981,16 @@ impl ParamRef {
             Self::Const(v) => *v,
             Self::Param(i) => value_or_nan(params, *i),
             Self::Obs(oi) => value_or_nan(x, *oi),
+            _ => self.eval_compound(x, params),
+        }
+    }
+
+    /// [`Self::eval_at`] of derived parameters. Kept out of line so that evaluating a constant,
+    /// a parameter or an observable costs no more than reading it.
+    #[inline(never)]
+    fn eval_compound(&self, x: &[f64], params: &[f64]) -> f64 {
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Obs(_) => self.eval_at(x, params),
             Self::Expr(expr, indices) => {
                 eval_expr(expr, indices.len(), |k| value_or_nan(params, indices[k]))
             }
@@ -1037,21 +1050,7 @@ impl ParamRef {
     /// `Const`, `Param`, and `Obs`).
     #[inline]
     pub fn accum_grad_at(&self, x: &[f64], params: &[f64], adjoint: f64, grad_out: &mut [f64]) {
-        if adjoint == 0.0 || grad_out.is_empty() {
-            return;
-        }
-        match self {
-            Self::Const(_) | Self::Obs(_) => {}
-            Self::Param(i) => {
-                if let Some(slot) = grad_out.get_mut(*i) {
-                    *slot += adjoint;
-                }
-            }
-            _ => {
-                let mut scratch = ExprScratch::new();
-                self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut scratch);
-            }
-        }
+        self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, &mut ExprScratch::new());
     }
 
     /// Accumulate `adjoint * d(param_ref)/d(params)` into `grad_out` using a reusable
@@ -1067,9 +1066,6 @@ impl ParamRef {
         grad_out: &mut [f64],
         scratch: &mut ExprScratch,
     ) {
-        if adjoint == 0.0 || grad_out.is_empty() {
-            return;
-        }
         match self {
             Self::Const(_) | Self::Obs(_) => {}
             Self::Param(i) => {
@@ -1077,7 +1073,30 @@ impl ParamRef {
                     *slot += adjoint;
                 }
             }
-            Self::Expr(expr, indices) => for_each_expr_partial(
+            _ => self.accum_compound_grad(x, params, adjoint, grad_out, scratch),
+        }
+    }
+
+    /// [`Self::accum_grad_at_with_scratch`] of derived parameters, out of line like
+    /// [`Self::eval_compound`].
+    #[inline(never)]
+    fn accum_compound_grad(
+        &self,
+        x: &[f64],
+        params: &[f64],
+        adjoint: f64,
+        grad_out: &mut [f64],
+        scratch: &mut ExprScratch,
+    ) {
+        if adjoint == 0.0 || grad_out.is_empty() {
+            return;
+        }
+        match self {
+            Self::Const(_) | Self::Param(_) | Self::Obs(_) => {
+                self.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
+            }
+            Self::Expr(expr, indices) => {
+                for_each_expr_partial(
                 expr,
                 indices.len(),
                 |k| value_or_nan(params, indices[k]),
@@ -1087,8 +1106,10 @@ impl ParamRef {
                         *slot += adjoint * partial;
                     }
                 },
-            ),
-            Self::MixedExpr(expr, bindings) => for_each_expr_partial(
+                );
+            }
+            Self::MixedExpr(expr, bindings) => {
+                for_each_expr_partial(
                 expr,
                 bindings.len(),
                 |k| bindings[k].value(x, params),
@@ -1100,7 +1121,8 @@ impl ParamRef {
                         }
                     }
                 },
-            ),
+                );
+            }
             Self::Spline1D(curve, arg) => {
                 let xv = arg.eval_at(x, params);
                 let (_, deriv) = curve.eval_and_deriv(xv);
@@ -1108,7 +1130,8 @@ impl ParamRef {
                     arg.accum_grad_at_with_scratch(x, params, adjoint * deriv, grad_out, scratch);
                 }
             }
-            Self::CompositeExpr(expr, children) => for_each_expr_partial(
+            Self::CompositeExpr(expr, children) => {
+                for_each_expr_partial(
                 expr,
                 children.len(),
                 |k| children[k].eval_at(x, params),
@@ -1120,7 +1143,8 @@ impl ParamRef {
                             .accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
                     }
                 },
-            ),
+                );
+            }
             Self::VerticalMorph(vm) => {
                 vm.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
             }
@@ -1489,7 +1513,7 @@ impl Pdf {
                 grad_out,
                 "conditional GenericPdf has non-positive integral",
                 |g| Ok(p.eval_unnorm_and_grad(x, params, g)),
-                |g| p.integral_over_obs_and_grad(cond_obs, x, domain, params, g),
+                |g| Ok(p.integral_over_obs_and_grad(cond_obs, x, domain, params, g)?),
             ),
             Self::Add(p) => {
                 // Conditional mixture: normalize each component over `cond_obs` holding other x fixed.
@@ -1629,7 +1653,7 @@ impl Pdf {
         }
 
         if let Self::Generic(g) = self {
-            return g.bin_integrals_opt_grad(edges, params, want_grad);
+            return Ok(g.bin_integrals_opt_grad(edges, params, want_grad)?);
         }
         if let Self::Add(add) = self {
             return add.bin_integrals_and_grad(edges, params);
@@ -2062,7 +2086,7 @@ impl Pdf {
     ) -> Vec<(f64, f64)> {
         let mut out = Vec::new();
         self.collect_features_at(obs_idx, cond_x, domain, params, &mut out);
-        combinators::dedup_features(&mut out);
+        generic::dedup_features(&mut out);
         out
     }
 

@@ -21,7 +21,7 @@ use crate::lbfgs;
 use crate::likelihood::{asymptotic_limits_generic, significance_generic};
 use crate::model::{Constraint, FormulaConstraint, Model};
 use crate::multidim::{chi2_pvalue, DELTA_NLL_1SIGMA, DELTA_NLL_95_1D};
-use crate::pdfs::combinators::dedup_features;
+use crate::pdfs::generic::dedup_features;
 use crate::pdfs::special::graded_mesh_edges_params;
 use crate::pdfs::{ParamRef, Pdf, PreparedPdf, PreparedScratch};
 use crate::pyfmt::g;

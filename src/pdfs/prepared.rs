@@ -1408,6 +1408,7 @@ impl<'a> PreparedPdf<'a> {
     }
 
     /// Call `eval`, which accumulates its own gradient, and accumulate `scale` times that gradient.
+    #[inline(never)]
     fn eval_scaled(
         &self,
         active: &[usize],
@@ -1440,6 +1441,7 @@ impl<'a> PreparedPdf<'a> {
     /// The gradients the closures accumulate are indexed by global parameter, followed by the
     /// parameters `slots`, which are then expanded into global parameters.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn eval_over_integral(
         &self,
         (active, slots): (&[usize], &[PreparedParam<'_>]),
@@ -1618,12 +1620,29 @@ impl<'a> PreparedPdf<'a> {
         scratch: &mut PreparedScratch,
         grad_out: &mut [f64],
     ) -> Result<f64, String> {
-        let active = factor.active_params();
-        let want_grad = scale != 0.0 && !grad_out.is_empty() && !active.is_empty();
         match factor {
             PreparedFactor::Normalized(p) => {
                 p.eval_scaled_and_accum_grad(x, scale, scratch, grad_out)
             }
+            _ => self.eval_joint_factor(factor, x, scale, scratch, grad_out),
+        }
+    }
+
+    /// [`Self::eval_factor`] of conditional and overlapping factors, out of line to keep the
+    /// loop over independent factors small.
+    #[inline(never)]
+    fn eval_joint_factor(
+        &self,
+        factor: &PreparedFactor<'a>,
+        x: &[f64],
+        scale: f64,
+        scratch: &mut PreparedScratch,
+        grad_out: &mut [f64],
+    ) -> Result<f64, String> {
+        let active = factor.active_params();
+        let want_grad = scale != 0.0 && !grad_out.is_empty() && !active.is_empty();
+        match factor {
+            PreparedFactor::Normalized(_) => self.eval_factor(factor, x, scale, scratch, grad_out),
             PreparedFactor::Conditional { pdf, cond_obs, .. } => {
                 self.eval_scaled(active, scale, want_grad, scratch, grad_out, |g| {
                     pdf.eval_norm_conditional_and_grad(x, cond_obs, self.domain, self.params, g)
