@@ -401,7 +401,7 @@ impl Header {
                 let message = format!("imax {imax}, but datacard has {} bin(s)", bins.len());
                 return Err(refuse_line(number, message));
             }
-            let expected = |jmax: usize| jmax + 1;
+            let expected = |jmax: usize| jmax.saturating_add(1);
             let jmax = self.jmax.filter(|&(_, jmax)| expected(jmax) != n_processes);
             if let Some((number, jmax)) = jmax {
                 let message = format!(

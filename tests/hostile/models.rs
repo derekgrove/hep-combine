@@ -221,3 +221,40 @@ fn simplified_likelihood_of_a_card_without_nuisances() {
         "{observed} {expected}"
     );
 }
+
+/// Two channels `a` and `b` with a signal and a background each, and `extra` lines after the rates.
+fn two_channel_card(rates: &str, extra: &str) -> String {
+    format!(
+        "imax *\njmax *\nkmax *\nbin a b\nobservation 10 20\nbin a a b b\n\
+         process sig bkg sig bkg\nprocess 0 1 0 1\nrate {rates}\n{extra}\n"
+    )
+}
+
+/// The error for a card that parses or builds to none.
+fn card_error(text: &str) -> String {
+    let built = datacard::parse("card.txt", text)
+        .map_err(|e| e.to_string())
+        .and_then(|card| Model::new(&card, None).map_err(|e| e.to_string()));
+    match built {
+        Ok(_) => panic!("accepted:\n{text}"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn header_counts_at_the_integer_limit_are_compared() {
+    let max = usize::MAX;
+    for (key, message) in [
+        ("imax", format!("imax {max}, but datacard has 2 bin(s)")),
+        ("jmax", format!("jmax {max} expects")),
+        ("kmax", format!("kmax {max}, but datacard has 0 systematic")),
+    ] {
+        let text =
+            two_channel_card("1 5 2 10", "").replace(&format!("{key} *"), &format!("{key} {max}"));
+        let error = card_error(&text);
+        assert!(error.contains(&message), "{error}");
+        let beyond = text.replace(&max.to_string(), "18446744073709551616");
+        let error = card_error(&beyond);
+        assert!(error.contains("must be a non-negative integer"), "{error}");
+    }
+}
