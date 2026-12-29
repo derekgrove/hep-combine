@@ -414,6 +414,30 @@ fn hs3_functions_that_are_invalid() {
     }
 }
 
+/// A channel can have the name that the first bin of another one gets.
+#[test]
+fn hs3_channel_named_like_a_bin() {
+    let sample = |values: Value| {
+        json!([{ "name": "s", "data": { "contents": values }, "modifiers": [
+            { "name": "mu", "type": "normfactor" }] }])
+    };
+    let channel = |name: &str, values: Value| {
+        json!({ "name": format!("model_{name}"), "type": "histfactory_dist", "channel": name,
+            "samples": sample(values) })
+    };
+    let doc = json!({
+        "metadata": { "hs3_version": "0.2" },
+        "distributions": [channel("a", json!([1.0, 2.0])), channel("a__b1", json!([3.0]))],
+        "data": [
+            { "name": "data_a", "type": "binned", "contents": [10.0, 20.0] },
+            { "name": "data_a__b1", "type": "binned", "contents": [30.0] }
+        ],
+        "analyses": [{ "name": "x", "parameters_of_interest": ["mu"] }]
+    });
+    let model = import_model_from_hs3_json(&doc.to_string()).unwrap();
+    assert_eq!(model.cell_bin, [0, 1, 2]);
+}
+
 /// A workspace whose sample has no events in a bin gives finite numbers in both directions.
 #[test]
 fn pyhf_bins_without_events() {

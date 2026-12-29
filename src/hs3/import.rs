@@ -1897,12 +1897,14 @@ fn hs3_cells<'a>(
 ) {
     let bin_index: HashMap<&str, usize> = bin_names.iter().map(String::as_str).zip(0..).collect();
     let mut cells: Vec<(String, String)> = Vec::new();
+    let mut cell_bin = Vec::new();
     let mut cell_of = HashMap::new();
     for pair in items(&meta["cell_order"]) {
         if let (Some(bin), Some(process)) = (pair[0].as_str(), pair[1].as_str()) {
             if let Some(&b) = bin_index.get(bin) {
                 cell_of.insert((b, process), cells.len());
                 cells.push((bin.to_string(), process.to_string()));
+                cell_bin.push(b);
             }
         }
     }
@@ -1910,14 +1912,11 @@ fn hs3_cells<'a>(
         for (bin, _) in sample.bins.clone().zip(&sample.present).filter(|(_, &p)| p) {
             cell_of.entry((bin, sample.process)).or_insert_with(|| {
                 cells.push((bin_names[bin].clone(), sample.process.to_string()));
+                cell_bin.push(bin);
                 cells.len() - 1
             });
         }
     }
-    let cell_bin = cells
-        .iter()
-        .map(|(bin, _)| bin_index[bin.as_str()])
-        .collect();
     (cells, cell_bin, cell_of)
 }
 
