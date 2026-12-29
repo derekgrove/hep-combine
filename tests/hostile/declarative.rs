@@ -360,6 +360,26 @@ fn hs3_names_that_are_no_identifiers() {
     }
 }
 
+/// The yields of a sample must have one MC error per bin.
+#[test]
+fn hs3_sample_errors_of_wrong_length() {
+    let mut doc = card_hs3_nodes();
+    for errors in [json!([]), json!([0.5, 0.5, 0.5])] {
+        doc["distributions"][0]["samples"][0]["data"]["errors"] = errors;
+        assert!(hs3_error(&doc).contains("errors"), "{}", hs3_error(&doc));
+    }
+}
+
+#[test]
+fn hs3_shapesys_of_wrong_length() {
+    let mut doc = card_hs3_nodes();
+    let modifiers = &mut doc["distributions"][0]["samples"][0]["modifiers"];
+    modifiers.as_array_mut().unwrap().push(json!({
+        "name": "mc", "type": "shapesys", "data": { "vals": [0.1, 0.1, 0.1] }
+    }));
+    assert!(hs3_error(&doc).contains("'mc'"), "{}", hs3_error(&doc));
+}
+
 /// Functions that use each other twice double in size with each level.
 #[test]
 fn hs3_functions_that_grow_exponentially() {

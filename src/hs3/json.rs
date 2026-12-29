@@ -59,6 +59,17 @@ pub(super) fn parse_f64_vec(value: &Value, ctx: fmt::Arguments<'_>) -> Result<Ve
     parse_list(value, ctx, ("numbers", "number"), Value::as_f64)
 }
 
+pub(super) fn check_len(
+    len: usize,
+    expected: usize,
+    ctx: fmt::Arguments<'_>,
+) -> Result<(), String> {
+    if len != expected {
+        return Err(format!("{ctx} has {len} entries, expected {expected}"));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_usize_vec(
     value: &Value,
     ctx: fmt::Arguments<'_>,

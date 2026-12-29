@@ -18,7 +18,7 @@ use super::builder::{
     ParamNames,
 };
 use super::json::{
-    as_index, by_name, find_field, first_field, items, owned_strings, parse_bound_pair,
+    as_index, by_name, check_len, find_field, first_field, items, owned_strings, parse_bound_pair,
     parse_bounds, parse_f64_vec, strings, NULL,
 };
 use super::snapshot::import_model_from_combine_snapshot;
@@ -231,6 +231,8 @@ fn read_hs3_sample<'a>(sample: &'a Value, bins: &Range<usize>) -> Result<Hs3Samp
         Some(errors) => parse_f64_vec(errors, format_args!("sample[{process}].errors"))?,
         None => vec![0.0; nb],
     };
+    let ctx = format_args!("import_model_from_hs3_json: sample '{process}': data.errors");
+    check_len(errors.len(), nb, ctx)?;
 
     let meta = &sample["combine_sample"];
     let numbers = |key: &str| parse_f64_vec(&meta[key], format_args!("combine_sample.{key}")).ok();
@@ -427,18 +429,23 @@ fn modifier_param(modifier: &Value) -> &str {
 }
 
 /// The bins in which a `shapesys` with uncertainties acts, with their effective MC event counts.
-fn shapesys_effective_counts(modifier: &Value, contents: &[f64]) -> Vec<(usize, f64)> {
+fn shapesys_effective_counts(
+    modifier: &Value,
+    contents: &[f64],
+) -> Result<Vec<(usize, f64)>, String> {
     let vals = &modifier["data"]["vals"];
-    let Ok(vals) = parse_f64_vec(vals, format_args!("shapesys.vals")) else {
-        return Vec::new();
-    };
-    let mut counts = Vec::new();
-    for (loc, &val) in vals.iter().enumerate() {
-        if val > 0.0 && contents[loc] > 0.0 {
-            counts.push((loc, (contents[loc] / val).powi(2)));
-        }
+    if vals.is_null() {
+        return Ok(Vec::new());
     }
-    counts
+    let name = modifier_param(modifier);
+    let ctx = format_args!("import_model_from_hs3_json: shapesys '{name}': data.vals");
+    let vals = parse_f64_vec(vals, ctx)?;
+    check_len(vals.len(), contents.len(), ctx)?;
+    let bins = contents.iter().zip(&vals).enumerate();
+    Ok(bins
+        .filter(|(_, (&content, &val))| val > 0.0 && content > 0.0)
+        .map(|(loc, (&content, &val))| (loc, (content / val).powi(2)))
+        .collect())
 }
 
 /// Pass each name in an HS3 `functions` entry that can be a parameter to `visit`, so that
@@ -566,7 +573,7 @@ fn discover_hs3_params(
                     }
                 }
                 Hs3ModifierKind::ShapeSys => {
-                    for (loc, _) in shapesys_effective_counts(m, &sample.contents) {
+                    for (loc, _) in shapesys_effective_counts(m, &sample.contents)? {
                         let name = bin_param_name(name, loc);
                         if !params.contains(&name) {
                             params.others.push(&name);
@@ -1710,7 +1717,7 @@ impl<'a> Hs3Importer<'a> {
                 }
             }
             Hs3ModifierKind::ShapeSys => {
-                for (loc, n_eff) in shapesys_effective_counts(modifier, &sample.contents) {
+                for (loc, n_eff) in shapesys_effective_counts(modifier, &sample.contents)? {
                     let param = self.model.param(&bin_param_name(name, loc));
                     if let (Some(cell), Some(param)) = (cell_at(loc), param) {
                         self.model.add_poisson_stat(param, cell, n_eff);
@@ -1839,6 +1846,12 @@ impl<'a> Hs3Importer<'a> {
             }
             let morph = morph_between(name, param, h0, &hi, &lo);
             template.morphs.push(morph);
+        }
+        let morph_lists = template.morphs.iter().flat_map(|m| [&m.diff, &m.sum]);
+        for list in [&template.h0, &template.err].into_iter().chain(morph_lists) {
+            let process = sample.process;
+            let ctx = format_args!("import_model_from_hs3_json: a template of sample '{process}'");
+            check_len(list.len(), cells.len(), ctx)?;
         }
         self.model.structure.templates.push(template);
         Ok(())
