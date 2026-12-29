@@ -372,18 +372,6 @@ impl VerticalMorphBin {
             }
         }
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        for (theta_ref, _, _) in &self.morphs {
-            theta_ref.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        for (theta_ref, _, _) in &self.morphs {
-            theta_ref.collect_obs(out);
-        }
-    }
 }
 
 /// Shared 1D horizontal (+ optional vertical) template morphing table backing
@@ -751,20 +739,6 @@ impl HorizontalMorphTable {
             }
         }
     }
-
-    pub fn collect_params(&self, out: &mut Vec<usize>) {
-        self.hmorph.collect_params(out);
-        for v in &self.vmorphs {
-            v.collect_params(out);
-        }
-    }
-
-    pub fn collect_obs(&self, out: &mut Vec<usize>) {
-        self.hmorph.collect_obs(out);
-        for v in &self.vmorphs {
-            v.collect_obs(out);
-        }
-    }
 }
 
 /// Binding for a variable slot `@k` inside [`ParamRef::MixedExpr`].
@@ -774,6 +748,73 @@ pub enum VarBinding {
     Param(usize),
     /// Conditioning observable `x[obs_idx]`.
     Obs(usize),
+}
+
+impl VarBinding {
+    #[inline]
+    fn value(self, x: &[f64], params: &[f64]) -> f64 {
+        let (values, idx) = match self {
+            Self::Param(idx) => (params, idx),
+            Self::Obs(idx) => (x, idx),
+        };
+        value_or_nan(values, idx)
+    }
+}
+
+/// `values[idx]`, or NaN for an index the caller did not supply.
+#[inline]
+fn value_or_nan(values: &[f64], idx: usize) -> f64 {
+    values.get(idx).copied().unwrap_or(f64::NAN)
+}
+
+/// Run `f` on a zeroed buffer of `n` values that only touches the heap above 16 values.
+#[inline]
+fn with_small_buf<R>(n: usize, f: impl FnOnce(&mut [f64]) -> R) -> R {
+    let mut stack_buf = [0.0_f64; 16];
+    let mut heap_buf;
+    let buf: &mut [f64] = if n <= stack_buf.len() {
+        &mut stack_buf[..n]
+    } else {
+        heap_buf = vec![0.0_f64; n];
+        &mut heap_buf
+    };
+    f(buf)
+}
+
+/// Evaluate `expr` with `n_args` arguments, the `k`-th being `arg(k)`.
+#[inline]
+fn eval_expr(expr: &Expr, n_args: usize, arg: impl Fn(usize) -> f64) -> f64 {
+    with_small_buf(n_args, |args| {
+        for (k, slot) in args.iter_mut().enumerate() {
+            *slot = arg(k);
+        }
+        expr.eval_value(args)
+    })
+}
+
+/// Pass every non-zero partial derivative of `expr` at the arguments `arg(k)` to
+/// `chain(k, d expr / d arg_k, scratch)`.
+#[inline]
+fn for_each_expr_partial(
+    expr: &Expr,
+    n_args: usize,
+    arg: impl Fn(usize) -> f64,
+    scratch: &mut ExprScratch,
+    mut chain: impl FnMut(usize, f64, &mut ExprScratch),
+) {
+    with_small_buf(n_args, |args| {
+        for (k, slot) in args.iter_mut().enumerate() {
+            *slot = arg(k);
+        }
+        with_small_buf(n_args, |partials| {
+            expr.eval_grad_into(args, scratch, partials);
+            for (k, &partial) in partials.iter().enumerate() {
+                if partial != 0.0 {
+                    chain(k, partial, scratch);
+                }
+            }
+        });
+    });
 }
 
 /// Reference to a PDF shape or normalization parameter.
@@ -834,78 +875,52 @@ impl ParamRef {
         Ok(Self::Expr(expr, param_indices))
     }
 
-    /// Whether this parameter expression depends on any observable coordinate `x[...]`
-    /// (zero heap allocations).
-    pub fn uses_obs(&self) -> bool {
+    /// Whether `f` holds for any direct child expression, stopping at the first one. The PDF of
+    /// a [`ParamRef::PdfIntegralRatio`] is not an expression and is not visited.
+    fn any_child(&self, f: &mut impl FnMut(&Self) -> bool) -> bool {
         match self {
-            Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => false,
-            Self::Obs(_) => true,
-            Self::MixedExpr(_, bindings) => {
-                bindings.iter().any(|b| matches!(b, VarBinding::Obs(_)))
-            }
-            Self::Spline1D(_, arg) => arg.uses_obs(),
-            Self::CompositeExpr(_, children) => children.iter().any(Self::uses_obs),
-            Self::VerticalMorph(vm) => vm.morphs.iter().any(|(r, _, _)| r.uses_obs()),
-            Self::SumClamped { terms, .. } => terms.iter().any(Self::uses_obs),
-            Self::QuadSum(terms) => terms.iter().any(|(r, _)| r.uses_obs()),
-            Self::HorizontalMorph(tbl, _) => {
-                tbl.hmorph.uses_obs() || tbl.vmorphs.iter().any(Self::uses_obs)
-            }
+            Self::Const(_)
+            | Self::Param(_)
+            | Self::Expr(_, _)
+            | Self::Obs(_)
+            | Self::MixedExpr(_, _)
+            | Self::PdfIntegralRatio { .. } => false,
+            Self::Spline1D(_, arg) => f(arg),
+            Self::CompositeExpr(_, children) => children.iter().any(f),
+            Self::VerticalMorph(vm) => vm.morphs.iter().any(|(r, _, _)| f(r)),
+            Self::SumClamped { terms, .. } => terms.iter().any(f),
+            Self::QuadSum(terms) => terms.iter().any(|(r, _)| f(r)),
+            Self::HorizontalMorph(tbl, _) => f(&tbl.hmorph) || tbl.vmorphs.iter().any(f),
+        }
+    }
+
+    /// Whether this expression reads an observable index satisfying `pred` (zero heap
+    /// allocations). An integral ratio conditioned on any observable counts for every `pred`.
+    fn any_obs(&self, pred: &impl Fn(usize) -> bool) -> bool {
+        match self {
+            Self::Obs(oi) => pred(*oi),
+            Self::MixedExpr(_, bindings) => bindings
+                .iter()
+                .any(|b| matches!(b, VarBinding::Obs(oi) if pred(*oi))),
             Self::PdfIntegralRatio {
                 pdf,
                 num_ranges,
                 den_ranges,
-            } => {
-                let min_dom = num_ranges
-                    .iter()
-                    .chain(den_ranges.iter())
-                    .map(Vec::len)
-                    .min()
-                    .unwrap_or(0);
-                pdf.integral_uses_cond_obs(min_dom)
-            }
+            } => pdf.integral_uses_cond_obs(min_range_dims(num_ranges, den_ranges)),
+            _ => self.any_child(&mut |child| child.any_obs(pred)),
         }
+    }
+
+    /// Whether this parameter expression depends on any observable coordinate `x[...]`
+    /// (zero heap allocations).
+    pub fn uses_obs(&self) -> bool {
+        self.any_obs(&|_| true)
     }
 
     /// Whether this parameter expression depends on any observable index other than `target_obs`
     /// (zero heap allocations).
     pub(crate) fn has_obs_other_than(&self, target_obs: usize) -> bool {
-        match self {
-            Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => false,
-            Self::Obs(oi) => *oi != target_obs,
-            Self::MixedExpr(_, bindings) => bindings
-                .iter()
-                .any(|b| matches!(b, VarBinding::Obs(oi) if *oi != target_obs)),
-            Self::Spline1D(_, arg) => arg.has_obs_other_than(target_obs),
-            Self::CompositeExpr(_, children) => {
-                children.iter().any(|c| c.has_obs_other_than(target_obs))
-            }
-            Self::VerticalMorph(vm) => vm
-                .morphs
-                .iter()
-                .any(|(r, _, _)| r.has_obs_other_than(target_obs)),
-            Self::SumClamped { terms, .. } => {
-                terms.iter().any(|t| t.has_obs_other_than(target_obs))
-            }
-            Self::QuadSum(terms) => terms.iter().any(|(r, _)| r.has_obs_other_than(target_obs)),
-            Self::HorizontalMorph(tbl, _) => {
-                tbl.hmorph.has_obs_other_than(target_obs)
-                    || tbl.vmorphs.iter().any(|r| r.has_obs_other_than(target_obs))
-            }
-            Self::PdfIntegralRatio {
-                pdf,
-                num_ranges,
-                den_ranges,
-            } => {
-                let min_dom = num_ranges
-                    .iter()
-                    .chain(den_ranges.iter())
-                    .map(Vec::len)
-                    .min()
-                    .unwrap_or(0);
-                pdf.integral_uses_cond_obs(min_dom)
-            }
-        }
+        self.any_obs(&|oi| oi != target_obs)
     }
 
     /// Whether this `ParamRef` is a compound (non-trivial) observable-independent expression
@@ -925,25 +940,16 @@ impl ParamRef {
     pub fn eval_grad(&self, params: &[f64]) -> (f64, Vec<(usize, f64)>) {
         match self {
             Self::Const(v) => (*v, Vec::new()),
-            Self::Param(i) => (params.get(*i).copied().unwrap_or(f64::NAN), vec![(*i, 1.0)]),
+            Self::Param(i) => (value_or_nan(params, *i), vec![(*i, 1.0)]),
             Self::Expr(expr, indices) => {
-                let args: Vec<f64> = indices
-                    .iter()
-                    .map(|&i| params.get(i).copied().unwrap_or(f64::NAN))
-                    .collect();
+                let args: Vec<f64> = indices.iter().map(|&i| value_or_nan(params, i)).collect();
                 let (val, g) = expr.eval_grad(&args);
                 let sparse = indices.iter().copied().zip(g).collect();
                 (val, sparse)
             }
             Self::Obs(_) => (f64::NAN, Vec::new()),
             Self::MixedExpr(expr, bindings) => {
-                let args: Vec<f64> = bindings
-                    .iter()
-                    .map(|b| match b {
-                        VarBinding::Param(i) => params.get(*i).copied().unwrap_or(f64::NAN),
-                        VarBinding::Obs(_) => f64::NAN,
-                    })
-                    .collect();
+                let args: Vec<f64> = bindings.iter().map(|b| b.value(&[], params)).collect();
                 let (val, g) = expr.eval_grad(&args);
                 let sparse = bindings
                     .iter()
@@ -984,59 +990,20 @@ impl ParamRef {
     pub fn eval_at(&self, x: &[f64], params: &[f64]) -> f64 {
         match self {
             Self::Const(v) => *v,
-            Self::Param(i) => params.get(*i).copied().unwrap_or(f64::NAN),
-            Self::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
+            Self::Param(i) => value_or_nan(params, *i),
+            Self::Obs(oi) => value_or_nan(x, *oi),
             Self::Expr(expr, indices) => {
-                let n = indices.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
-                } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
-                };
-                for (k, &idx) in indices.iter().enumerate() {
-                    args[k] = params.get(idx).copied().unwrap_or(f64::NAN);
-                }
-                expr.eval_value(args)
+                eval_expr(expr, indices.len(), |k| value_or_nan(params, indices[k]))
             }
             Self::MixedExpr(expr, bindings) => {
-                let n = bindings.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
-                } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
-                };
-                for (k, b) in bindings.iter().enumerate() {
-                    args[k] = match b {
-                        VarBinding::Param(idx) => params.get(*idx).copied().unwrap_or(f64::NAN),
-                        VarBinding::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
-                    };
-                }
-                expr.eval_value(args)
+                eval_expr(expr, bindings.len(), |k| bindings[k].value(x, params))
             }
             Self::Spline1D(curve, arg) => {
                 let xv = arg.eval_at(x, params);
                 curve.eval(xv)
             }
             Self::CompositeExpr(expr, children) => {
-                let n = children.len();
-                let mut stack_buf = [0.0_f64; 16];
-                let mut heap_buf;
-                let args: &mut [f64] = if n <= stack_buf.len() {
-                    &mut stack_buf[..n]
-                } else {
-                    heap_buf = vec![0.0_f64; n];
-                    &mut heap_buf
-                };
-                for (k, c) in children.iter().enumerate() {
-                    args[k] = c.eval_at(x, params);
-                }
-                expr.eval_value(args)
+                eval_expr(expr, children.len(), |k| children[k].eval_at(x, params))
             }
             Self::VerticalMorph(vm) => vm.eval_at(x, params),
             Self::SumClamped { terms, min_val } => {
@@ -1136,71 +1103,30 @@ impl ParamRef {
                     *slot += adjoint;
                 }
             }
-            Self::Expr(expr, indices) => {
-                let n = indices.len();
-                let mut stack_args = [0.0_f64; 16];
-                let mut heap_args;
-                let args: &mut [f64] = if n <= stack_args.len() {
-                    &mut stack_args[..n]
-                } else {
-                    heap_args = vec![0.0_f64; n];
-                    &mut heap_args
-                };
-                for (k, &idx) in indices.iter().enumerate() {
-                    args[k] = params.get(idx).copied().unwrap_or(f64::NAN);
-                }
-                let mut stack_grad = [0.0_f64; 16];
-                let mut heap_grad;
-                let local_grad: &mut [f64] = if n <= stack_grad.len() {
-                    &mut stack_grad[..n]
-                } else {
-                    heap_grad = vec![0.0_f64; n];
-                    &mut heap_grad
-                };
-                expr.eval_grad_into(args, scratch, local_grad);
-                for (&idx, &dg) in indices.iter().zip(local_grad.iter()) {
-                    if dg != 0.0 {
+            Self::Expr(expr, indices) => for_each_expr_partial(
+                expr,
+                indices.len(),
+                |k| value_or_nan(params, indices[k]),
+                scratch,
+                |k, partial, _| {
+                    if let Some(slot) = grad_out.get_mut(indices[k]) {
+                        *slot += adjoint * partial;
+                    }
+                },
+            ),
+            Self::MixedExpr(expr, bindings) => for_each_expr_partial(
+                expr,
+                bindings.len(),
+                |k| bindings[k].value(x, params),
+                scratch,
+                |k, partial, _| {
+                    if let VarBinding::Param(idx) = bindings[k] {
                         if let Some(slot) = grad_out.get_mut(idx) {
-                            *slot += adjoint * dg;
+                            *slot += adjoint * partial;
                         }
                     }
-                }
-            }
-            Self::MixedExpr(expr, bindings) => {
-                let n = bindings.len();
-                let mut stack_args = [0.0_f64; 16];
-                let mut heap_args;
-                let args: &mut [f64] = if n <= stack_args.len() {
-                    &mut stack_args[..n]
-                } else {
-                    heap_args = vec![0.0_f64; n];
-                    &mut heap_args
-                };
-                for (k, b) in bindings.iter().enumerate() {
-                    args[k] = match b {
-                        VarBinding::Param(idx) => params.get(*idx).copied().unwrap_or(f64::NAN),
-                        VarBinding::Obs(oi) => x.get(*oi).copied().unwrap_or(f64::NAN),
-                    };
-                }
-                let mut stack_grad = [0.0_f64; 16];
-                let mut heap_grad;
-                let local_grad: &mut [f64] = if n <= stack_grad.len() {
-                    &mut stack_grad[..n]
-                } else {
-                    heap_grad = vec![0.0_f64; n];
-                    &mut heap_grad
-                };
-                expr.eval_grad_into(args, scratch, local_grad);
-                for (b, &dg) in bindings.iter().zip(local_grad.iter()) {
-                    if let VarBinding::Param(idx) = b {
-                        if dg != 0.0 {
-                            if let Some(slot) = grad_out.get_mut(*idx) {
-                                *slot += adjoint * dg;
-                            }
-                        }
-                    }
-                }
-            }
+                },
+            ),
             Self::Spline1D(curve, arg) => {
                 let xv = arg.eval_at(x, params);
                 let (_, deriv) = curve.eval_and_deriv(xv);
@@ -1208,34 +1134,19 @@ impl ParamRef {
                     arg.accum_grad_at_with_scratch(x, params, adjoint * deriv, grad_out, scratch);
                 }
             }
-            Self::CompositeExpr(expr, children) => {
-                let n = children.len();
-                let mut stack_args = [0.0_f64; 16];
-                let mut heap_args;
-                let args: &mut [f64] = if n <= stack_args.len() {
-                    &mut stack_args[..n]
-                } else {
-                    heap_args = vec![0.0_f64; n];
-                    &mut heap_args
-                };
-                for (k, c) in children.iter().enumerate() {
-                    args[k] = c.eval_at(x, params);
-                }
-                let mut stack_grad = [0.0_f64; 16];
-                let mut heap_grad;
-                let local_grad: &mut [f64] = if n <= stack_grad.len() {
-                    &mut stack_grad[..n]
-                } else {
-                    heap_grad = vec![0.0_f64; n];
-                    &mut heap_grad
-                };
-                expr.eval_grad_into(args, scratch, local_grad);
-                for (c, &dg) in children.iter().zip(local_grad.iter()) {
-                    if dg != 0.0 && dg.is_finite() {
-                        c.accum_grad_at_with_scratch(x, params, adjoint * dg, grad_out, scratch);
+            Self::CompositeExpr(expr, children) => for_each_expr_partial(
+                expr,
+                children.len(),
+                |k| children[k].eval_at(x, params),
+                scratch,
+                |k, partial, scratch| {
+                    if partial.is_finite() {
+                        let adjoint = adjoint * partial;
+                        children[k]
+                            .accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch);
                     }
-                }
-            }
+                },
+            ),
             Self::VerticalMorph(vm) => {
                 vm.accum_grad_at_with_scratch(x, params, adjoint, grad_out, scratch)
             }
@@ -1250,22 +1161,12 @@ impl ParamRef {
                     }
                 }
             }
-            Self::QuadSum(terms) => {
-                let n = terms.len();
-                let mut stack_vals = [0.0_f64; 16];
-                let mut heap_vals;
-                let vals: &mut [f64] = if n <= stack_vals.len() {
-                    &mut stack_vals[..n]
-                } else {
-                    heap_vals = vec![0.0_f64; n];
-                    &mut heap_vals
-                };
+            Self::QuadSum(terms) => with_small_buf(terms.len(), |vals| {
                 let mut sum2 = 0.0_f64;
-                for (k, (c_ref, err)) in terms.iter().enumerate() {
-                    let c = c_ref.eval_at(x, params);
-                    let v = c * (*err);
+                for (val, (c_ref, err)) in vals.iter_mut().zip(terms) {
+                    *val = c_ref.eval_at(x, params);
+                    let v = *val * (*err);
                     sum2 += v * v;
-                    vals[k] = c;
                 }
                 if sum2 > 0.0 && sum2.is_finite() {
                     let inv_s = adjoint / sum2.sqrt();
@@ -1276,7 +1177,7 @@ impl ParamRef {
                         }
                     }
                 }
-            }
+            }),
             Self::HorizontalMorph(tbl, bin_idx) => {
                 tbl.accum_grad_bin(*bin_idx, x, params, adjoint, grad_out);
             }
@@ -1330,83 +1231,53 @@ impl ParamRef {
     /// Push all global parameter indices referenced by this parameter expression.
     pub fn collect_params(&self, out: &mut Vec<usize>) {
         match self {
-            Self::Const(_) | Self::Obs(_) => {}
             Self::Param(i) => out.push(*i),
             Self::Expr(_, indices) => out.extend_from_slice(indices),
-            Self::MixedExpr(_, bindings) => {
-                for b in bindings {
-                    if let VarBinding::Param(i) = b {
-                        out.push(*i);
-                    }
-                }
-            }
-            Self::Spline1D(_, arg) => arg.collect_params(out),
-            Self::CompositeExpr(_, children) => {
-                for c in children {
-                    c.collect_params(out);
-                }
-            }
-            Self::VerticalMorph(vm) => vm.collect_params(out),
-            Self::SumClamped { terms, .. } => {
-                for t in terms {
-                    t.collect_params(out);
-                }
-            }
-            Self::QuadSum(terms) => {
-                for (c, _) in terms {
-                    c.collect_params(out);
-                }
-            }
-            Self::HorizontalMorph(tbl, _) => tbl.collect_params(out),
+            Self::MixedExpr(_, bindings) => out.extend(bindings.iter().filter_map(|b| match b {
+                VarBinding::Param(i) => Some(*i),
+                VarBinding::Obs(_) => None,
+            })),
             Self::PdfIntegralRatio { pdf, .. } => pdf.collect_params(out),
+            _ => {
+                self.any_child(&mut |child| {
+                    child.collect_params(out);
+                    false
+                });
+            }
         }
     }
 
     /// Push all conditioning observable indices referenced by this parameter expression.
     pub fn collect_obs(&self, out: &mut Vec<usize>) {
         match self {
-            Self::Const(_) | Self::Param(_) | Self::Expr(_, _) => {}
             Self::Obs(oi) => out.push(*oi),
-            Self::MixedExpr(_, bindings) => {
-                for b in bindings {
-                    if let VarBinding::Obs(oi) = b {
-                        out.push(*oi);
-                    }
-                }
-            }
-            Self::Spline1D(_, arg) => arg.collect_obs(out),
-            Self::CompositeExpr(_, children) => {
-                for c in children {
-                    c.collect_obs(out);
-                }
-            }
-            Self::VerticalMorph(vm) => vm.collect_obs(out),
-            Self::SumClamped { terms, .. } => {
-                for t in terms {
-                    t.collect_obs(out);
-                }
-            }
-            Self::QuadSum(terms) => {
-                for (c, _) in terms {
-                    c.collect_obs(out);
-                }
-            }
-            Self::HorizontalMorph(tbl, _) => tbl.collect_obs(out),
+            Self::MixedExpr(_, bindings) => out.extend(bindings.iter().filter_map(|b| match b {
+                VarBinding::Param(_) => None,
+                VarBinding::Obs(oi) => Some(*oi),
+            })),
             Self::PdfIntegralRatio {
                 pdf,
                 num_ranges,
                 den_ranges,
-            } => {
-                let min_dom = num_ranges
-                    .iter()
-                    .chain(den_ranges.iter())
-                    .map(Vec::len)
-                    .min()
-                    .unwrap_or(0);
-                pdf.collect_cond_obs(min_dom, out);
+            } => pdf.collect_cond_obs(min_range_dims(num_ranges, den_ranges), out),
+            _ => {
+                self.any_child(&mut |child| {
+                    child.collect_obs(out);
+                    false
+                });
             }
         }
     }
+}
+
+/// Number of observables covered by every integration range of a [`ParamRef::PdfIntegralRatio`].
+fn min_range_dims(num_ranges: &[Vec<(f64, f64)>], den_ranges: &[Vec<(f64, f64)>]) -> usize {
+    num_ranges
+        .iter()
+        .chain(den_ranges)
+        .map(Vec::len)
+        .min()
+        .unwrap_or(0)
 }
 
 /// Evaluate `int_{num} p / int_{den} p` (and optional gradient accumulation) for 1D self-normalizing
