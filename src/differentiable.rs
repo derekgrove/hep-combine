@@ -13,9 +13,10 @@
 use nalgebra::DVector;
 use serde_json::{json, Value};
 
+use crate::error::EngineResult;
 use crate::fit::{fit_with, FitResult};
 use crate::krylov::exact_hessian;
-use crate::model::{BbBinEval, Dual, Model, YieldForward};
+use crate::model::{BbBinEval, Dual, Model, YieldForward, YieldScalar};
 use crate::stats::asimov_signal;
 
 /// Exact implicit-differentiation sensitivities of expected discovery significance $Z_0 = \sqrt{q_0}$
@@ -56,6 +57,22 @@ pub struct ExpectedSignificanceSensitivity {
 }
 
 impl ExpectedSignificanceSensitivity {
+    /// No significance, and no dependence on anything.
+    fn zero(model: &Model, expect_signal: f64) -> Self {
+        let (n_bins, n_cells) = (model.bins.len(), model.cells.len());
+        Self {
+            z0: 0.0,
+            q0: 0.0,
+            expect_signal,
+            bins: model.bins.clone(),
+            cells: model.cells.clone(),
+            d_z0_d_rate: vec![0.0; n_cells],
+            d_q0_d_rate: vec![0.0; n_cells],
+            d_z0_d_signal_bin: vec![0.0; n_bins],
+            d_z0_d_background_bin: vec![0.0; n_bins],
+        }
+    }
+
     /// Serialize all significance sensitivities to structured JSON.
     pub fn to_json(&self) -> Value {
         let cells_json: Vec<Value> = self
@@ -156,23 +173,21 @@ impl FitSensitivity {
     }
 }
 
-/// Primal per-bin profiled expected yields $\mu_b$ and direct partial derivatives
-/// $\partial \mathrm{NLL} / \partial \text{rate}_c$ at fixed parameters `params`.
-struct PrimalRatePartials {
+/// Profiled expected yields and the derivatives of the NLL by the cell rates at fixed parameters.
+struct RatePartials<T> {
     /// Profiled expected yield $\mu_b = V_b + T_b \hat x_b$ per bin.
-    mu_b: Vec<f64>,
+    mu_b: Vec<T>,
     /// Direct partial derivative $\partial \mathrm{NLL} / \partial \text{rate}_c$ per cell.
-    d_nll_d_rate: Vec<f64>,
+    d_nll_d_rate: Vec<T>,
 }
 
-fn eval_primal_rate_partials(model: &Model, params: &[f64]) -> Result<PrimalRatePartials, String> {
-    let n_bins = model.bins.len();
-    let n_cells = model.cells.len();
-
-    let mut fwd = YieldForward::<f64>::default();
+/// With `Dual` parameters, the derivatives of both along the tangent come with them. `None` if a
+/// bin expectation is invalid.
+fn eval_rate_partials<T: YieldScalar>(model: &Model, params: &[T]) -> Option<RatePartials<T>> {
+    let mut fwd = YieldForward::<T>::default();
     model.eval_yield_forward_into(params, &mut fwd);
 
-    let mut bb_eval = BbBinEval::<f64>::default();
+    let mut bb_eval = BbBinEval::<T>::default();
     model
         .eval_bb_bins_scalar_into(
             &fwd.nu_b,
@@ -182,51 +197,100 @@ fn eval_primal_rate_partials(model: &Model, params: &[f64]) -> Result<PrimalRate
             false,
             &mut bb_eval,
         )
-        .map_err(|()| {
-            "differentiable: non-finite or invalid bin expectation during forward pass".to_string()
-        })?;
+        .ok()?;
 
-    let mut mu_b = Vec::with_capacity(n_bins);
-    for j in 0..n_bins {
-        let mu = if bb_eval.bb_pinned_zero[j] {
-            0.0
-        } else {
-            fwd.nu_b[j] + fwd.t_b[j] * bb_eval.x_b[j]
-        };
-        mu_b.push(mu);
-    }
-
-    let mut d_nll_d_rate = Vec::with_capacity(n_cells);
-    for i in 0..n_cells {
-        let b = model.cell_bin[i];
-        let dv = bb_eval.d_nll_dv[b];
-        let dt = bb_eval.d_nll_dt[b];
-        let g_nu = if dv == 0.0 && dt == 0.0 {
-            0.0
-        } else {
-            let d_t = if dt != 0.0 && model.bb[b] && fwd.t_b[b] > 0.0 && model.rel_err[i] != 0.0 {
-                (model.rel_err[i] * model.rel_err[i] * fwd.nu_c[i]) / fwd.t_b[b]
+    let mu_b = (0..model.bins.len())
+        .map(|j| {
+            if bb_eval.bb_pinned_zero[j] {
+                T::ZERO
             } else {
-                0.0
-            };
-            dv * fwd.shape[i] + dt * d_t
-        };
-        // Exact multiplier m_i = d(nu_c[i]) / d(rate[i]), valid even when rate[i] == 0.0
-        let m_i = fwd.f_log[i].exp() * fwd.rp_factor[i] * fwd.scale_vec[i];
-        d_nll_d_rate.push(g_nu * m_i);
-    }
+                fwd.nu_b[j] + fwd.t_b[j] * bb_eval.x_b[j]
+            }
+        })
+        .collect();
 
-    Ok(PrimalRatePartials { mu_b, d_nll_d_rate })
+    let d_nll_d_rate = (0..model.cells.len())
+        .map(|i| {
+            let b = model.cell_bin[i];
+            let dv = bb_eval.d_nll_dv[b];
+            let dt = bb_eval.d_nll_dt[b];
+            let g_nu = if dv.is_zero() && dt.is_zero() {
+                T::ZERO
+            } else {
+                let rel_err = model.rel_err[i];
+                let has_error = model.bb[b] && fwd.t_b[b].primal() > 0.0 && rel_err != 0.0;
+                let d_t = if !dt.is_zero() && has_error {
+                    fwd.nu_c[i].scale_f64(rel_err * rel_err) / fwd.t_b[b]
+                } else {
+                    T::ZERO
+                };
+                dv * fwd.shape[i] + dt * d_t
+            };
+            g_nu * unit_rate_factor(&fwd, i)
+        })
+        .collect();
+
+    Some(RatePartials { mu_b, d_nll_d_rate })
+}
+
+/// Exact multiplier $m_i = \mathrm{d}\nu_{c,i} / \mathrm{d}\,\text{rate}_i$ apart from the shape,
+/// valid even for a rate of 0.
+fn unit_rate_factor<T: YieldScalar>(fwd: &YieldForward<T>, i: usize) -> T {
+    fwd.f_log[i].exp() * fwd.rp_factor[i] * fwd.scale_vec[i]
 }
 
 /// Evaluate per-cell unit-rate yield derivative $\partial y_i / \partial \text{rate}_i = m_i(p) \cdot \text{shape}_i(p)$
 /// at parameter vector `params`.
 fn eval_cell_yield_per_rate(model: &Model, params: &[f64]) -> Vec<f64> {
-    let n_cells = model.cells.len();
     let mut fwd = YieldForward::<f64>::default();
     model.eval_yield_forward_into(params, &mut fwd);
-    (0..n_cells)
-        .map(|i| fwd.f_log[i].exp() * fwd.rp_factor[i] * fwd.scale_vec[i] * fwd.shape[i])
+    (0..model.cells.len())
+        .map(|i| unit_rate_factor(&fwd, i) * fwd.shape[i])
+        .collect()
+}
+
+/// Fit to the precision the implicit derivatives need.
+fn fit_tight(
+    model: &Model,
+    fixed: &[(String, f64)],
+    start: Option<&[f64]>,
+) -> EngineResult<FitResult> {
+    fit_with(model, fixed, start, 1e-14, 80, &crate::quiet)
+}
+
+/// Replace `best` by a fit from another starting point if that is deeper.
+fn keep_deeper(best: &mut FitResult, other: EngineResult<FitResult>) {
+    if let Ok(alt) = other {
+        if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-12) {
+            *best = alt;
+        }
+    }
+}
+
+/// Sensitivity to the total nominal yield of the cells with `belongs(cell)` in every bin, scaling
+/// them proportionally. A single cell without yield counts through its yield per unit rate.
+fn sensitivity_per_bin(
+    model: &Model,
+    unit_yield: &[f64],
+    d_z0_d_rate: &[f64],
+    belongs: impl Fn(usize) -> bool,
+) -> Vec<f64> {
+    let n_bins = model.bins.len();
+    let mut nominal = vec![0.0_f64; n_bins];
+    let mut weighted_dz = vec![0.0_f64; n_bins];
+    let mut cells: Vec<Vec<usize>> = vec![Vec::new(); n_bins];
+    for i in (0..model.cells.len()).filter(|&i| belongs(i)) {
+        let b = model.cell_bin[i];
+        nominal[b] += model.rate[i] * unit_yield[i];
+        weighted_dz[b] += model.rate[i] * d_z0_d_rate[i];
+        cells[b].push(i);
+    }
+    (0..n_bins)
+        .map(|b| match cells[b][..] {
+            _ if nominal[b] > 0.0 => weighted_dz[b] / nominal[b],
+            [c] if unit_yield[c] > 0.0 => d_z0_d_rate[c] / unit_yield[c],
+            _ => 0.0,
+        })
         .collect()
 }
 
@@ -266,21 +330,8 @@ pub fn expected_significance_gradient(
         ));
     }
 
-    let n_bins = model.bins.len();
-    let n_cells = model.cells.len();
-
     if expect_signal == 0.0 {
-        return Ok(ExpectedSignificanceSensitivity {
-            z0: 0.0,
-            q0: 0.0,
-            expect_signal,
-            bins: model.bins.clone(),
-            cells: model.cells.clone(),
-            d_z0_d_rate: vec![0.0; n_cells],
-            d_q0_d_rate: vec![0.0; n_cells],
-            d_z0_d_signal_bin: vec![0.0; n_bins],
-            d_z0_d_background_bin: vec![0.0; n_bins],
-        });
+        return Ok(ExpectedSignificanceSensitivity::zero(model, expect_signal));
     }
 
     // Build exact pre-fit Asimov dataset matching `stats::significance_with` (capped at r >= 0)
@@ -290,31 +341,16 @@ pub fn expected_significance_gradient(
     let p_nom = model.nominal(expect_signal);
 
     // Unconditional S+B fit on the Asimov dataset (start from exact nominal & default, keep deeper)
-    let mut fit_sb = fit_with(&asimov, &[], Some(&p_nom), 1e-14, 80, &crate::quiet)?;
-    if let Ok(alt) = fit_with(&asimov, &[], None, 1e-14, 80, &crate::quiet) {
-        if alt.nll.is_finite() && (!fit_sb.nll.is_finite() || alt.nll < fit_sb.nll - 1e-12) {
-            fit_sb = alt;
-        }
-    }
+    let mut fit_sb = fit_tight(&asimov, &[], Some(&p_nom))?;
+    keep_deeper(&mut fit_sb, fit_tight(&asimov, &[], None));
     if !fit_sb.nll.is_finite() {
         return Err("expected_significance_gradient: non-finite S+B Asimov fit NLL".into());
     }
 
     // Conditional B-only fit (`poi = 0`) on the Asimov dataset
     let fixed_b = [(poi_name.clone(), 0.0)];
-    let mut fit_b = fit_with(
-        &asimov,
-        &fixed_b,
-        Some(&fit_sb.point),
-        1e-14,
-        80,
-        &crate::quiet,
-    )?;
-    if let Ok(alt) = fit_with(&asimov, &fixed_b, None, 1e-14, 80, &crate::quiet) {
-        if alt.nll.is_finite() && (!fit_b.nll.is_finite() || alt.nll < fit_b.nll - 1e-12) {
-            fit_b = alt;
-        }
-    }
+    let mut fit_b = fit_tight(&asimov, &fixed_b, Some(&fit_sb.point))?;
+    keep_deeper(&mut fit_b, fit_tight(&asimov, &fixed_b, None));
     if !fit_b.nll.is_finite() {
         return Err("expected_significance_gradient: non-finite B-only Asimov fit NLL".into());
     }
@@ -338,28 +374,22 @@ pub fn expected_significance_gradient(
     let z0 = if q0 > 0.0 { q0.sqrt() } else { 0.0 };
 
     if z0 == 0.0 {
-        return Ok(ExpectedSignificanceSensitivity {
-            z0: 0.0,
-            q0: 0.0,
-            expect_signal,
-            bins: model.bins.clone(),
-            cells: model.cells.clone(),
-            d_z0_d_rate: vec![0.0; n_cells],
-            d_q0_d_rate: vec![0.0; n_cells],
-            d_z0_d_signal_bin: vec![0.0; n_bins],
-            d_z0_d_background_bin: vec![0.0; n_bins],
-        });
+        return Ok(ExpectedSignificanceSensitivity::zero(model, expect_signal));
     }
 
     // Exact Envelope-Theorem partial derivatives at θ_b* and θ_sb*
-    let partials_b = eval_primal_rate_partials(&asimov, &fit_b.point)?;
-    let partials_sb = eval_primal_rate_partials(&asimov, &fit_sb.point)?;
+    let rate_partials = |point: &[f64]| {
+        eval_rate_partials(&asimov, point)
+            .ok_or("differentiable: non-finite or invalid bin expectation during forward pass")
+    };
+    let partials_b = rate_partials(&fit_b.point)?;
+    let partials_sb = rate_partials(&fit_sb.point)?;
 
     // Exact Asimov observation derivative d(n_A[bin(c)]) / d(rate[c]) at p_nom(expect_signal)
     let d_na_d_rate = eval_cell_yield_per_rate(model, &p_nom);
 
-    let mut d_q0_d_rate = Vec::with_capacity(n_cells);
-    let mut d_z0_d_rate = Vec::with_capacity(n_cells);
+    let mut d_q0_d_rate = Vec::with_capacity(d_na_d_rate.len());
+    let mut d_z0_d_rate = Vec::with_capacity(d_na_d_rate.len());
     let inv_two_z0 = 0.5 / z0;
 
     for (i, &dna_i) in d_na_d_rate.iter().enumerate() {
@@ -395,51 +425,14 @@ pub fn expected_significance_gradient(
     }
 
     // Aggregate per-bin signal and background sensitivities by nominal unit-r yields
-    let p_nom_1 = model.nominal(1.0);
-    let unit_yield_1 = eval_cell_yield_per_rate(model, &p_nom_1);
-
-    let mut sig_nom_bin = vec![0.0_f64; n_bins];
-    let mut sig_weighted_dz = vec![0.0_f64; n_bins];
-    let mut sig_cells_in_bin: Vec<Vec<usize>> = vec![Vec::new(); n_bins];
-
-    let mut bkg_nom_bin = vec![0.0_f64; n_bins];
-    let mut bkg_weighted_dz = vec![0.0_f64; n_bins];
-    let mut bkg_cells_in_bin: Vec<Vec<usize>> = vec![Vec::new(); n_bins];
-
-    for i in 0..n_cells {
-        let b = model.cell_bin[i];
-        let y_nom = model.rate[i] * unit_yield_1[i];
-        if model.is_signal[i] {
-            sig_nom_bin[b] += y_nom;
-            sig_weighted_dz[b] += model.rate[i] * d_z0_d_rate[i];
-            sig_cells_in_bin[b].push(i);
-        } else {
-            bkg_nom_bin[b] += y_nom;
-            bkg_weighted_dz[b] += model.rate[i] * d_z0_d_rate[i];
-            bkg_cells_in_bin[b].push(i);
-        }
-    }
-
-    let mut d_z0_d_signal_bin = vec![0.0_f64; n_bins];
-    let mut d_z0_d_background_bin = vec![0.0_f64; n_bins];
-    for j in 0..n_bins {
-        if sig_nom_bin[j] > 0.0 {
-            d_z0_d_signal_bin[j] = sig_weighted_dz[j] / sig_nom_bin[j];
-        } else if sig_cells_in_bin[j].len() == 1 {
-            let c = sig_cells_in_bin[j][0];
-            if unit_yield_1[c] > 0.0 {
-                d_z0_d_signal_bin[j] = d_z0_d_rate[c] / unit_yield_1[c];
-            }
-        }
-        if bkg_nom_bin[j] > 0.0 {
-            d_z0_d_background_bin[j] = bkg_weighted_dz[j] / bkg_nom_bin[j];
-        } else if bkg_cells_in_bin[j].len() == 1 {
-            let c = bkg_cells_in_bin[j][0];
-            if unit_yield_1[c] > 0.0 {
-                d_z0_d_background_bin[j] = d_z0_d_rate[c] / unit_yield_1[c];
-            }
-        }
-    }
+    let unit_yield = eval_cell_yield_per_rate(model, &model.nominal(1.0));
+    let per_bin = |signal: bool| {
+        sensitivity_per_bin(model, &unit_yield, &d_z0_d_rate, |i| {
+            model.is_signal[i] == signal
+        })
+    };
+    let d_z0_d_signal_bin = per_bin(true);
+    let d_z0_d_background_bin = per_bin(false);
 
     Ok(ExpectedSignificanceSensitivity {
         z0,
@@ -491,19 +484,7 @@ pub fn fit_poi_gradient_at(
         return Err("fit_poi_gradient: non-finite NLL or gradient at fitted point".into());
     }
 
-    // Active-set mask: exclude model.constant and parameters strictly held at a box bound
-    let mut fixed_indices: Vec<usize> = model.constant.clone();
-    for (k, &gk) in grad0.iter().enumerate() {
-        if fixed_indices.contains(&k) {
-            continue;
-        }
-        let (lo, hi) = model.bounds[k];
-        let held = (fit_res.point[k] <= lo + 1e-12 && gk > 0.0)
-            || (fit_res.point[k] >= hi - 1e-12 && gk < 0.0);
-        if held {
-            fixed_indices.push(k);
-        }
-    }
+    let fixed_indices = fixed_or_held(model, &fit_res.point, &grad0, &[]);
 
     // If the POI itself is constant or strictly pinned at an active bound, its local sensitivity is 0
     if fixed_indices.contains(&poi_idx) {
@@ -547,67 +528,31 @@ pub fn fit_poi_gradient_at(
         .map(|k| Dual::new(fit_res.point[k], lambda_full[k]))
         .collect();
 
-    let mut fwd = YieldForward::<Dual>::default();
-    model.eval_yield_forward_into(&p_dual, &mut fwd);
-
-    let mut bb_eval = BbBinEval::<Dual>::default();
-    model
-        .eval_bb_bins_scalar_into(
-            &fwd.nu_b,
-            &fwd.t_b,
-            &model.n_obs,
-            &model.bb_gobs,
-            false,
-            &mut bb_eval,
-        )
-        .map_err(|()| {
-            "fit_poi_gradient: non-finite or invalid bin expectation during Dual adjoint pass"
-                .to_string()
-        })?;
+    let partials = eval_rate_partials(model, &p_dual).ok_or(
+        "fit_poi_gradient: non-finite or invalid bin expectation during Dual adjoint pass",
+    )?;
 
     // 1. dr_hat / d(n_obs[j]) = -D_lambda(d NLL / d n_obs[j]) = +mu_j.d / mu_j.v
-    let mut d_poi_d_n_obs = Vec::with_capacity(n_bins);
-    for j in 0..n_bins {
-        if model.channel_mask[j] || bb_eval.bb_pinned_zero[j] {
-            d_poi_d_n_obs.push(0.0);
-        } else {
-            let mu = fwd.nu_b[j] + fwd.t_b[j] * bb_eval.x_b[j];
-            if mu.v > 0.0 && mu.v.is_finite() && mu.d.is_finite() {
-                d_poi_d_n_obs.push(mu.d / mu.v);
+    let d_poi_d_n_obs = partials
+        .mu_b
+        .iter()
+        .zip(&model.channel_mask)
+        .map(|(mu, &masked)| {
+            if !masked && mu.v > 0.0 && mu.v.is_finite() && mu.d.is_finite() {
+                mu.d / mu.v
             } else {
-                d_poi_d_n_obs.push(0.0);
+                0.0
             }
-        }
-    }
+        })
+        .collect();
 
     // 2. dr_hat / d(rate[i]) = -D_lambda(d NLL / d rate[i])
     let mut d_poi_d_rate = Vec::with_capacity(n_cells);
-    for i in 0..n_cells {
-        let b = model.cell_bin[i];
-        let dv = bb_eval.d_nll_dv[b];
-        let dt = bb_eval.d_nll_dt[b];
-        let g_nu_dual = if dv.v == 0.0 && dv.d == 0.0 && dt.v == 0.0 && dt.d == 0.0 {
-            Dual::ZERO
-        } else {
-            let d_t = if (dt.v != 0.0 || dt.d != 0.0)
-                && model.bb[b]
-                && fwd.t_b[b].v > 0.0
-                && model.rel_err[i] != 0.0
-            {
-                let r2 = model.rel_err[i] * model.rel_err[i];
-                Dual::new(fwd.nu_c[i].v * r2, fwd.nu_c[i].d * r2) / fwd.t_b[b]
-            } else {
-                Dual::ZERO
-            };
-            dv * fwd.shape[i] + dt * d_t
-        };
-        let m_dual = fwd.f_log[i].exp() * fwd.rp_factor[i] * fwd.scale_vec[i];
-        let grad_rate_dual = g_nu_dual * m_dual;
-        let sens = -grad_rate_dual.d;
+    for (d_nll, (bin, process)) in partials.d_nll_d_rate.iter().zip(&model.cells) {
+        let sens = -d_nll.d;
         if !sens.is_finite() {
             return Err(format!(
-                "fit_poi_gradient: non-finite rate derivative for cell ({}, {})",
-                model.cells[i].0, model.cells[i].1
+                "fit_poi_gradient: non-finite rate derivative for cell ({bin}, {process})"
             ));
         }
         d_poi_d_rate.push(sens);
@@ -623,6 +568,28 @@ pub fn fit_poi_gradient_at(
     })
 }
 
+/// Parameters without freedom at `point`: the constant ones of the model, `extra_fixed`, and those
+/// strictly held at a box bound by the gradient.
+fn fixed_or_held(model: &Model, point: &[f64], grad: &[f64], extra_fixed: &[usize]) -> Vec<usize> {
+    let mut fixed: Vec<usize> = model.constant.clone();
+    for &k in extra_fixed {
+        if !fixed.contains(&k) {
+            fixed.push(k);
+        }
+    }
+    for (k, &gk) in grad.iter().enumerate() {
+        if fixed.contains(&k) {
+            continue;
+        }
+        let (lo, hi) = model.bounds[k];
+        let held = (point[k] <= lo + 1e-12 && gk > 0.0) || (point[k] >= hi - 1e-12 && gk < 0.0);
+        if held {
+            fixed.push(k);
+        }
+    }
+    fixed
+}
+
 /// Polish a converged fit point with up to 4 exact-Hessian Newton steps driven by the analytic
 /// gradient norm (bypassing raw-NLL ULP quantization on high-count models) so `||g_F|| < 1e-12`.
 fn polish_stationary_point(model: &Model, point: &mut [f64], extra_fixed: &[usize]) {
@@ -632,23 +599,7 @@ fn polish_stationary_point(model: &Model, point: &mut [f64], extra_fixed: &[usiz
         if !nll.is_finite() || grad.iter().any(|g| !g.is_finite()) {
             break;
         }
-        let mut fixed: Vec<usize> = model.constant.clone();
-        for &k in extra_fixed {
-            if !fixed.contains(&k) {
-                fixed.push(k);
-            }
-        }
-        for k in 0..n_all {
-            if fixed.contains(&k) {
-                continue;
-            }
-            let (lo, hi) = model.bounds[k];
-            let held = (point[k] <= lo + 1e-12 && grad[k] > 0.0)
-                || (point[k] >= hi - 1e-12 && grad[k] < 0.0);
-            if held {
-                fixed.push(k);
-            }
-        }
+        let fixed = fixed_or_held(model, point, &grad, extra_fixed);
         let g_inf = (0..n_all)
             .filter(|k| !fixed.contains(k))
             .map(|k| grad[k].abs())
@@ -705,7 +656,7 @@ fn polish_stationary_point(model: &Model, point: &mut [f64], extra_fixed: &[usiz
 /// parameter of interest `poi_name` (defaulting to `model.poi` when `None`) with respect to every
 /// bin's observed count $n_{\text{obs}, b}$ and every cell's rate `model.rate[c]` (`Wave 5 §6`).
 pub fn fit_poi_gradient(model: &Model, poi_name: Option<&str>) -> Result<FitSensitivity, String> {
-    let mut best = fit_with(model, &[], None, 1e-14, 80, &crate::quiet)?;
+    let mut best = fit_tight(model, &[], None)?;
     let poi_idx = match poi_name {
         Some(name) => model
             .names
@@ -718,11 +669,7 @@ pub fn fit_poi_gradient(model: &Model, poi_name: Option<&str>) -> Result<FitSens
     if lo <= 0.0 && 0.0 <= hi && model.initial[poi_idx].abs() > 1e-12 {
         let mut alt_start = model.initial.clone();
         alt_start[poi_idx] = 0.0;
-        if let Ok(alt) = fit_with(model, &[], Some(&alt_start), 1e-14, 80, &crate::quiet) {
-            if alt.nll.is_finite() && (!best.nll.is_finite() || alt.nll < best.nll - 1e-12) {
-                best = alt;
-            }
-        }
+        keep_deeper(&mut best, fit_tight(model, &[], Some(&alt_start)));
     }
     if !best.nll.is_finite() {
         return Err("fit_poi_gradient: global fit failed with non-finite NLL".into());
