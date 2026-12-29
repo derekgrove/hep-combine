@@ -1,5 +1,6 @@
 //! Densities, their integrals and derivatives, morphing and formulas.
 
+use hep_combine::pdfs::*;
 use hep_combine::pdfs::special::landau_pdf_deriv_cdf;
 
 #[test]
@@ -8,4 +9,57 @@ fn landau_of_nan_is_nan_and_infinite_arguments_saturate() {
     assert!(pdf.is_nan() && deriv.is_nan() && cdf.is_nan());
     assert_eq!(landau_pdf_deriv_cdf(f64::INFINITY), (0.0, 0.0, 1.0));
     assert_eq!(landau_pdf_deriv_cdf(f64::NEG_INFINITY), (0.0, 0.0, 0.0));
+}
+
+/// A Bernstein-modulated Z shape that ends at m = 100 because of its non-integer power.
+fn modz_with_threshold() -> Pdf {
+    Pdf::ModZ(ModZPdf {
+        obs_idx: 0,
+        a: ParamRef::Const(-0.02),
+        b: ParamRef::Const(0.0),
+        c: ParamRef::Const(1.5),
+        m: ParamRef::Const(100.0),
+        w: ParamRef::Const(2.5),
+        bern_coeffs: vec![ParamRef::Param(0), ParamRef::Param(1)],
+        xmin: Some(90.0),
+        xmax: Some(150.0),
+    })
+}
+
+#[test]
+fn modz_has_no_bernstein_gradient_outside_its_support() {
+    let pdf = modz_with_threshold();
+    let params = [0.25, 0.1];
+    // From below the threshold to above it, so the quadrature visits both sides.
+    let domain = [(90.0, 150.0)];
+    let mut grad = [0.0; 2];
+    pdf.integral_and_grad(&domain, &params, &mut grad).unwrap();
+    for (k, analytic) in grad.into_iter().enumerate() {
+        let integral = |step: f64| {
+            let mut moved = params;
+            moved[k] += step;
+            pdf.integral(&domain, &moved).unwrap()
+        };
+        let numeric = (integral(1e-3) - integral(-1e-3)) / 2e-3;
+        assert!(
+            (analytic - numeric).abs() < 1e-7 * numeric.abs().max(1e-3),
+            "coefficient {k}: {analytic} vs {numeric}"
+        );
+    }
+}
+
+#[test]
+fn prepared_modz_does_not_carry_a_gradient_from_one_event_to_the_next() {
+    let pdf = modz_with_threshold();
+    let params = [0.25, 0.1];
+    let domain = [(90.0, 150.0)];
+    let prepared = pdf.prepare(&domain, &params, true).unwrap();
+    let mut scratch = PreparedScratch::new(params.len());
+    let mut inside = [0.0; 2];
+    let density = prepared.eval_scaled_and_accum_grad(&[120.0], 1.0, &mut scratch, &mut inside);
+    assert!(density.unwrap() > 0.0 && inside != [0.0; 2]);
+    let mut outside = [0.0; 2];
+    let density = prepared.eval_scaled_and_accum_grad(&[95.0], 1.0, &mut scratch, &mut outside);
+    assert_eq!(density, Ok(0.0));
+    assert_eq!(outside, [0.0; 2]);
 }

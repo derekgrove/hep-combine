@@ -2579,7 +2579,11 @@ impl ModZPdf {
         bern_grad_out: &mut [f64],
     ) -> WithPartials<5> {
         Self::try_eval_core(xv, shape, bern_vals, bern_range, want_grad, bern_grad_out)
-            .unwrap_or((0.0, [0.0; 5]))
+            .unwrap_or_else(|| {
+                // Callers reuse the buffer from point to point.
+                bern_grad_out.fill(0.0);
+                (0.0, [0.0; 5])
+            })
     }
 
     /// [`Self::eval_core`], or `None` outside the support and where a factor is not finite.
