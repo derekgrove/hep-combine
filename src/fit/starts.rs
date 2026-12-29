@@ -1,18 +1,8 @@
 //! Fits from many starting points, to find every minimum of a likelihood.
 
-use super::{fit, FitResult, Rng};
+use super::{fit, FitResult, Minimum, Rng};
 use crate::error::EngineResult;
 use crate::model::Model;
-
-/// A distinct minimum found by `find_minima`: the best fit that reached it, and how many starts did.
-#[non_exhaustive]
-#[derive(Debug, Clone)]
-pub struct Minimum {
-    /// The fit, among those that reached this minimum, that came first.
-    pub result: FitResult,
-    /// How many starting points reached it.
-    pub starts: usize,
-}
 
 /// The starting points `find_minima` uses: the model's initial values, then `starts` points with every
 /// non-constant lnN/shape nuisance drawn from N(0, spread) and every non-constant POI perturbed across

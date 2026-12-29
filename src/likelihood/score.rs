@@ -3,14 +3,15 @@
 
 mod inputs;
 
-use serde::Serialize;
 use serde_json::{json, Value};
 
 use inputs::{at_a_bound, AsimovProfile, SensitiveBins};
 
 use super::limits::data_range;
 use super::{
-    cls_at_r, map_likelihood_error, norm_isf, validate_cl_typed, Likelihood, ProfileCache,
+    cls_at_r, map_likelihood_error, norm_isf, validate_cl_typed, AsymptoticRegime,
+    AsymptoticValidityOptions, AsymptoticValidityScore, Likelihood, ProfileCache,
+    ToyCalibrationCheck,
 };
 use crate::error::{EngineError, EngineResult};
 use crate::fit::minimize_typed;
@@ -19,22 +20,6 @@ use crate::pyfmt::g;
 use crate::toys::{
     eval_hypo_test_with_clb_refinement, HybridNewOptions, HybridRule, TestStatKind, ToyMode,
 };
-
-/// Qualitative validity classification of asymptotic (Wilks / Wald / CCGV) approximations for a
-/// specific likelihood model.
-#[non_exhaustive]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum AsymptoticRegime {
-    /// High-count, interior-point, near-quadratic regime (`score >= 0.75`): asymptotic limits and
-    /// significances are trustworthy without toys.
-    Reliable,
-    /// Intermediate regime (`0.50 <= score < 0.75`): moderate non-quadraticity, sparse bins, or
-    /// boundary-active nuisances; consider spot-checking with frequentist toys.
-    Borderline,
-    /// Asymptotic breakdown (`score < 0.50`): low Poisson counts, severe non-Gaussianity, active
-    /// nuisance bounds, or confirmed toy-vs-asymptotic discrepancy; `HybridNew` toys recommended.
-    Unreliable,
-}
 
 impl AsymptoticRegime {
     fn of(score: f64) -> Self {
@@ -55,33 +40,6 @@ impl AsymptoticRegime {
             AsymptoticRegime::Unreliable => "unreliable",
         }
     }
-}
-
-/// Configuration for [`assess_asymptotic_validity`].
-#[non_exhaustive]
-#[derive(Debug, Clone)]
-pub struct AsymptoticValidityOptions {
-    /// Confidence level at which asymptotic limits and optional toy calibration are probed
-    /// (default `0.95`).
-    pub cl: f64,
-    /// Minimum fraction of total Fisher sensitivity $\sum_j S_j^2 / \max(B_j, 10^{-6})$ for a
-    /// bin to be classified as signal-sensitive (default `0.05`, i.e. 5%).
-    pub sensitivity_threshold: f64,
-    /// Relative box-boundary tolerance used to detect boundary-active nuisances (default `1e-3`).
-    pub bound_tol: f64,
-    /// Optional adaptive toy calibration batch size (e.g., `Some(150)` or `Some(200)`). When set,
-    /// runs a small B-only + S+B toy calibration batch whenever `regime != AsymptoticRegime::Reliable`
-    /// (or always when `always_run_toy_check` is `true`).
-    pub toy_check_count: Option<usize>,
-    /// If `true` and `toy_check_count` is `Some(_)`, run the toy calibration check even when cheap
-    /// deterministic indicators classify the model as [`AsymptoticRegime::Reliable`].
-    pub always_run_toy_check: bool,
-    /// Deterministic RNG seed for the optional adaptive toy calibration batch (default `123456`).
-    pub toy_seed: u64,
-    /// Toy generation prescription for the optional calibration check (default `Frequentist`).
-    pub toy_mode: ToyMode,
-    /// Test statistic for the optional calibration check (default `Lhc`).
-    pub test_stat: TestStatKind,
 }
 
 impl Default for AsymptoticValidityOptions {
@@ -153,85 +111,6 @@ impl AsymptoticValidityOptions {
         self.toy_mode = mode;
         self
     }
-}
-
-/// Results of a small adaptive B-only / S+B toy calibration check comparing asymptotic `p_b` /
-/// `CLs` against empirical frequentist toys at the asymptotic exclusion crossing `r_probe`.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ToyCalibrationCheck {
-    /// Signal strength at which asymptotic and empirical toy `CLs` / `p_b` were compared.
-    pub r_probe: f64,
-    /// Number of S+B toys evaluated.
-    pub n_toys: usize,
-    /// Number of B-only toys evaluated.
-    pub n_b_toys: usize,
-    /// Asymptotic background-only p-value $p_b = 1 - \mathrm{CL}_b^{\mathrm{asym}}$.
-    pub asymptotic_pb: f64,
-    /// Asymptotic $\mathrm{CL}_b^{\mathrm{asym}}$.
-    pub asymptotic_clb: f64,
-    /// Empirical toy background-only p-value $p_b = 1 - \mathrm{CL}_b^{\mathrm{toy}}$.
-    pub toy_pb: f64,
-    /// Empirical toy $\mathrm{CL}_b^{\mathrm{toy}}$.
-    pub toy_clb: f64,
-    /// Binomial/Clopper–Pearson 1σ uncertainty on `toy_clb`.
-    pub toy_clb_err: f64,
-    /// Asymptotic $\mathrm{CL}_s(r_{\mathrm{probe}})$.
-    pub asymptotic_cls: f64,
-    /// Empirical toy $\mathrm{CL}_s(r_{\mathrm{probe}})$.
-    pub toy_cls: f64,
-    /// Uncertainty on `toy_cls`.
-    pub toy_cls_err: f64,
-    /// Standardized discrepancy $|{\mathrm{CL}_s^{\mathrm{toy}}} - {\mathrm{CL}_s^{\mathrm{asym}}}| / \sigma({\mathrm{CL}_s^{\mathrm{toy}}})$.
-    pub z_discrepancy: f64,
-}
-
-/// Comprehensive per-result asymptotic validity score combining cheap deterministic Poisson,
-/// Asimov-quadraticity, and boundary-regularity indicators with an optional adaptive toy check.
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct AsymptoticValidityScore {
-    /// Primary POI name inspected.
-    pub poi_name: String,
-    /// Confidence level at which the validity score was computed.
-    pub cl: f64,
-    /// Composite validity score in `[0.0, 1.0]` (`1.0` = textbook asymptotic regime, `< 0.5` =
-    /// unreliable / toys recommended).
-    pub score: f64,
-    /// Qualitative asymptotic regime (`Reliable`, `Borderline`, or `Unreliable`).
-    pub regime: AsymptoticRegime,
-    /// `true` when frequentist toys (`HybridNew`) are recommended instead of relying solely on
-    /// asymptotic formulas.
-    pub recommend_toys: bool,
-    /// Number of unmasked bins meeting the signal-sensitivity threshold.
-    pub sensitive_bin_count: usize,
-    /// Minimum B-only expected count across signal-sensitive bins.
-    pub sensitive_bin_min_expected_b: f64,
-    /// Minimum S+B expected count across signal-sensitive bins (evaluated at S+B best fit when
-    /// $\hat{r} > 0$, otherwise at nominal $r = 1$).
-    pub sensitive_bin_min_expected_sb: f64,
-    /// Signal-weighted effective Poisson count
-    /// $N_{\mathrm{eff}} = \bigl(\sum_j S_j^2 / \max(B_j, 10^{-6})\bigr)^3 / \bigl(\sum_j |S_j|^3 / \max(B_j, 10^{-6})^2\bigr)^2$
-    /// (equals $B$ for a single bin, $K B$ for $K$ identical bins, and is invariant to zero-signal control regions).
-    pub effective_count_n_eff: f64,
-    /// Local B-only Asimov curvature uncertainty $\sigma_A$ on the primary POI.
-    pub asimov_sigma: f64,
-    /// Exact B-only Asimov test statistic $q_A(\hat{r}_A + \sigma_A)$ (`1.0` for exact Wald quadratic).
-    pub asimov_q_1sigma: f64,
-    /// Exact B-only Asimov test statistic $q_A(\hat{r}_A + 2\sigma_A)$ (`4.0` for exact Wald quadratic).
-    pub asimov_q_2sigma: f64,
-    /// Maximum relative deviation between exact Asimov $q_A(r)$ and the pure Wald quadratic
-    /// $(r - \hat{r}_A)^2 / \sigma_A^2$ across $r = \hat{r}_A + 1\sigma_A, \hat{r}_A + 2\sigma_A$.
-    pub asimov_quadratic_deviation: f64,
-    /// Constrained or floating nuisance parameters (and active BB-lite parameters) sitting within
-    /// `opts.bound_tol` of a finite lower or upper box bound at the B-only or S+B best fit.
-    pub active_bound_nuisances: Vec<String>,
-    /// Count of signal-sensitive bins with `n_obs == 0` or `expected_b < 5.0`.
-    pub zero_count_sensitive_bins: usize,
-    /// Human-readable actionable diagnostic warnings.
-    pub warnings: Vec<String>,
-    /// Optional small adaptive toy calibration check comparing asymptotic vs toy `CLs` / `p_b`.
-    pub toy_calibration: Option<ToyCalibrationCheck>,
 }
 
 impl AsymptoticValidityScore {

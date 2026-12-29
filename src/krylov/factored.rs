@@ -3,6 +3,7 @@
 use nalgebra::{DMatrix, DVector};
 
 use super::hessian::symmetrized;
+use super::SchurComplement;
 use crate::equilibrated::{Equilibrated, EquilibratedCholesky};
 
 /// The pivots of the equilibrated matrix that count as positive.
@@ -13,20 +14,6 @@ const MAX_EXACT_SIZE: usize = 128;
 const MAX_SPREAD: f64 = 1e10;
 /// Iterations of the estimates.
 const POWER_ITERATIONS: usize = 24;
-
-/// Result of a Schur-complement block solve for a partitioned `(poi_pos, nuis_pos)` Hessian.
-#[non_exhaustive]
-#[derive(Debug, Clone)]
-pub struct SchurComplement {
-    /// Schur-complement reduced Hessian on `poi_pos`:
-    /// $S_{PP} = H_{PP} - H_{PN} H_{NN}^{-1} H_{NP}$.
-    pub schur: DMatrix<f64>,
-    /// Exact implicit profile tangent $d\theta_N / d\theta_P = -H_{NN}^{-1} H_{NP}$
-    /// (shape `nuis_pos.len() x poi_pos.len()`).
-    pub tangent: DMatrix<f64>,
-    /// Block solve $H_{NN}^{-1} H_{NP} = -\text{tangent}$ (shape `nuis_pos.len() x poi_pos.len()`).
-    pub h_nn_inv_h_np: DMatrix<f64>,
-}
 
 #[derive(Debug, Clone)]
 enum Factor {

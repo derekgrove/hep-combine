@@ -6,9 +6,9 @@ use rayon::prelude::*;
 
 use super::envelope::lower_envelope;
 use super::evaluate::{invalid, Conditional, Findings, Scan};
-use super::options::MultiDimOptions;
-use super::result::{GridShape, TangentScanStats};
+use super::result::GridShape;
 use super::tangent::follow_tangents;
+use super::{MultiDimOptions, TangentScanStats};
 use crate::error::EngineResult;
 
 /// All combinations of the values on some axes; the last axis runs fastest, as in Combine.

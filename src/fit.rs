@@ -40,7 +40,7 @@ pub use finite_difference::{hessian, hessian_fg, ValueGradFn};
 pub use metric::Metric;
 pub use minimize::{minimize, minimize_checked_typed, minimize_typed, MinimizeResult};
 pub use rng::Rng;
-pub use starts::{find_minima, find_minima_from, random_starts, Minimum};
+pub use starts::{find_minima, find_minima_from, random_starts};
 
 use newton::{Goal, NewtonEnd};
 use problem::{FreeNll, Held};
@@ -98,6 +98,16 @@ pub struct FitResult {
     pub hessian_method: HessianMethod,
     /// Non-smooth likelihood kink sites detected within `1e-5` of `point` (`PROP-03`).
     pub kink_sites: Vec<KinkSite>,
+}
+
+/// A distinct minimum found by `find_minima`: the best fit that reached it, and how many starts did.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct Minimum {
+    /// The fit, among those that reached this minimum, that came first.
+    pub result: FitResult,
+    /// How many starting points reached it.
+    pub starts: usize,
 }
 
 impl FitResult {

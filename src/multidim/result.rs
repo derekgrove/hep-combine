@@ -2,7 +2,7 @@
 
 use serde_json::{json, Map, Value};
 
-use super::options::MultiDimAlgo;
+use super::{MultiDimAlgo, TangentScanStats};
 use crate::fit::FitResult;
 use crate::pyfmt::g;
 
@@ -98,46 +98,6 @@ pub struct GridShape {
     pub axes: Vec<Vec<f64>>,
     /// Whether every point in the full Cartesian product is present in `points[1..]` (no partial slice).
     pub complete: bool,
-}
-
-/// Performance, fallback, and lower-envelope telemetry for predictor-corrector tangent
-/// continuation profile scans (`Wave 5 §2`, `REV-14`).
-#[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TangentScanStats {
-    /// Total scanned grid points evaluated.
-    pub points_evaluated: usize,
-    /// Number of grid points seeded by exact implicit profile tangent prediction
-    /// $\theta_{\text{pred}}(r_{j+1}) = \theta^*(r_j) + \Delta r \, (-H_{\theta\theta}^{-1} H_{\theta r})$.
-    pub predictor_steps: usize,
-    /// Total `nll_and_grad` evaluations performed inside exact-Hessian Newton corrector steps.
-    pub corrector_evals: usize,
-    /// Total `nll_and_grad` evaluations performed inside Wave 2 L-BFGS-B fallback fits.
-    pub fallback_evals: usize,
-    /// Number of scanned points where a kink, bound switch, non-finite step, or slow Newton
-    /// contraction triggered an automatic fallback to Wave 2 preconditioned L-BFGS-B.
-    pub kink_fallbacks: usize,
-    /// Number of full exact Hessian factorizations (`krylov::exact_hessian`) performed.
-    pub hessian_refreshes: usize,
-    /// Number of single-column `H_{\theta r}` exact HVP tangent refreshes performed between
-    /// full Hessian factorizations.
-    pub tangent_hvps: usize,
-    /// Mean total NLL+grad evaluations per evaluated grid point during the tangent march
-    /// (`(corrector_evals + fallback_evals) / points_evaluated`).
-    pub mean_evals_per_point: f64,
-    /// Mean NLL+grad evaluations per Newton-converged (non-fallback) grid point.
-    pub mean_corrector_evals_per_point: f64,
-    /// Whether post-march lower-envelope hysteresis checks (cold edge & periodic interior probes,
-    /// jump/concavity detection, and bidirectional continuation wavefront propagation) ran on this
-    /// scan (`REV-14`). Always `true` on 1D tangent scans with probes enabled; on 2D tangent
-    /// scans, checks run along the anchor spine, every row, and cross-row 4-neighbors.
-    pub envelope_checked: bool,
-    /// Number of independent cold-start probe fits executed to guard against local-branch
-    /// hysteresis (`REV-14`).
-    pub cold_probes: usize,
-    /// Number of scanned grid slots strictly improved (`> 1e-6` NLL) by cold probes or
-    /// post-march continuation wavefront propagation (`REV-14`).
-    pub envelope_replacements: usize,
 }
 
 impl TangentScanStats {

@@ -1,7 +1,7 @@
 //! The global fit before a scan.
 
 use super::evaluate::hold;
-use super::options::MultiDimOptions;
+use super::MultiDimOptions;
 use crate::error::EngineResult;
 use crate::fit::{fit_with, FitResult};
 use crate::model::Model;

@@ -1,11 +1,8 @@
 //! The fits of a scan, with some parameters held, and the rows they become.
 
 use super::chi2::chi2_pvalue;
-use super::options::MultiDimOptions;
-use super::result::{
-    Contour2DLevel, GridShape, ImpactEntry, MultiDimPoint, SinglesInterval, TangentScanStats,
-};
-use super::DEEPER_MIN_TOL;
+use super::result::{Contour2DLevel, GridShape, ImpactEntry, MultiDimPoint, SinglesInterval};
+use super::{MultiDimOptions, TangentScanStats, DEEPER_MIN_TOL};
 use crate::error::{EngineError, EngineResult};
 use crate::fit::{hesse_typed, minimize_typed, FitResult, Metric, MinimizeResult};
 use crate::model::Model;

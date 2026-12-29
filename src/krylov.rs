@@ -18,11 +18,27 @@ mod trust_region;
 pub use conjugate_gradient::{hinv_solve, poi_covariance_matrix_free, PcgResult};
 pub use curvature::hessian_diag;
 pub use decomposition::{directional_decomposition, DirectionalDecomposition};
-pub use factored::{FactoredHessian, SchurComplement};
+pub use factored::FactoredHessian;
 pub use fit::{fit_krylov, KrylovFitResult, KrylovOptions};
 pub use hessian::{exact_hessian, exact_hessian_full, exact_hessian_with_data, ExactHessian};
 
+use nalgebra::DMatrix;
+
 use crate::model::{DualScratch, Model};
+
+/// Result of a Schur-complement block solve for a partitioned `(poi_pos, nuis_pos)` Hessian.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct SchurComplement {
+    /// Schur-complement reduced Hessian on `poi_pos`:
+    /// $S_{PP} = H_{PP} - H_{PN} H_{NN}^{-1} H_{NP}$.
+    pub schur: DMatrix<f64>,
+    /// Exact implicit profile tangent $d\theta_N / d\theta_P = -H_{NN}^{-1} H_{NP}$
+    /// (shape `nuis_pos.len() x poi_pos.len()`).
+    pub tangent: DMatrix<f64>,
+    /// Block solve $H_{NN}^{-1} H_{NP} = -\text{tangent}$ (shape `nuis_pos.len() x poi_pos.len()`).
+    pub h_nn_inv_h_np: DMatrix<f64>,
+}
 
 /// Compute `(nll, grad, H(params) * v)` in a single $O(\text{nnz})$ forward-over-reverse pass.
 pub fn nll_grad_hvp(model: &Model, params: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {

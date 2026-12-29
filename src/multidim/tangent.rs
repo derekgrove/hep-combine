@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use super::envelope::{failures, jumps, kinks, propagate, take_better};
 use super::evaluate::{hold, Conditional, Scan};
 use super::grid::Lattice;
-use super::result::TangentScanStats;
+use super::TangentScanStats;
 use crate::error::EngineResult;
 use crate::fit::minimize_typed;
 use crate::krylov::{exact_hessian, FactoredHessian};
