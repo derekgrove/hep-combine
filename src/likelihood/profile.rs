@@ -73,7 +73,7 @@ pub(crate) fn should_retry_from_best(
 }
 
 /// Whether `nll` is a valid minimum, deeper than `best` by more than `margin`.
-fn improves(nll: f64, best: f64, margin: f64) -> bool {
+pub(crate) fn improves(nll: f64, best: f64, margin: f64) -> bool {
     nll.is_finite() && (!best.is_finite() || nll < best - margin)
 }
 
@@ -93,6 +93,11 @@ pub struct ProfileCache<'a, B: ProfileableLikelihood> {
     solutions: Vec<(f64, Vec<f64>)>,
     /// The finite profile values so far, `(r, NLL)`.
     memo: Vec<(f64, f64)>,
+    /// An estimate of the POI's uncertainty. Where there is one, the searches for limits start from where it
+    /// suggests them.
+    width: Option<f64>,
+    /// How often the fits evaluated the likelihood.
+    evaluations: usize,
 }
 
 impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
@@ -155,10 +160,44 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             poi_idx,
             extra_fixed,
             solutions: vec![(best.point[poi_idx], best.point.clone())],
+            evaluations: best.evaluations,
             best,
             metric,
             memo: Vec::new(),
+            width: None,
         })
+    }
+
+    /// The profile along `backend`'s primary POI around the global minimum `best`, found elsewhere, with the curvature
+    /// of the likelihood in all parameters and the uncertainty of the POI that it gives.
+    pub(crate) fn from_minimum(
+        backend: &'a B,
+        best: ProfileFit,
+        metric: Option<Arc<Metric>>,
+        width: Option<f64>,
+    ) -> Self {
+        let poi_idx = backend.primary_poi_index();
+        let best_r = best.point[poi_idx];
+        Self {
+            backend,
+            poi_name: backend.primary_poi_name().to_string(),
+            poi_idx,
+            extra_fixed: Vec::new(),
+            solutions: vec![(best_r, best.point.clone())],
+            memo: vec![(best_r, best.nll)],
+            evaluations: best.evaluations,
+            best,
+            metric,
+            width,
+        }
+    }
+
+    /// Add a fit with the POI fixed at `r` that was done elsewhere, unless there is one.
+    pub(crate) fn remember(&mut self, r: f64, nll: f64, point: &[f64]) {
+        if nll.is_finite() && !self.memo.iter().any(|&(x, _)| x == r) {
+            self.solutions.push((r, point.to_vec()));
+            self.memo.push((r, nll));
+        }
     }
 
     /// The underlying likelihood backend.
@@ -196,21 +235,56 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
         self.memo.len()
     }
 
-    /// The best fit's uncertainty of the POI from the Hessian, NaN where the fit has none.
-    pub(super) fn hesse_error(&self) -> f64 {
-        self.best.hesse_error(&self.poi_name).unwrap_or(f64::NAN)
+    /// The curvature that the fits of the profile are preconditioned with.
+    pub(crate) fn metric(&self) -> Option<&Metric> {
+        self.metric.as_deref()
     }
 
-    fn fit_at(&self, r: f64, start: &[f64]) -> Option<ProfileFit> {
-        self.backend
-            .fit_fixed_poi_with_metric_typed(
-                &self.poi_name,
-                r,
-                &self.extra_fixed,
-                Some(start),
-                self.metric.as_deref(),
-            )
-            .ok()
+    /// The estimate of the POI's uncertainty that searches for limits may start from.
+    pub(crate) fn width(&self) -> Option<f64> {
+        self.width
+    }
+
+    /// The uncertainty of the POI, NaN where it is not known.
+    pub(super) fn uncertainty(&self) -> f64 {
+        self.width
+            .or_else(|| self.best.hesse_error(&self.poi_name))
+            .unwrap_or(f64::NAN)
+    }
+
+    /// How often the fits so far evaluated the likelihood.
+    pub(crate) fn evaluations(&self) -> usize {
+        self.evaluations
+    }
+
+    /// The position in `solutions` of the nearest to `r` (the first one of equally near ones).
+    fn nearest(&self, r: f64) -> usize {
+        let mut nearest = 0;
+        for (i, &(x, _)) in self.solutions.iter().enumerate() {
+            if (x - r).abs() < (self.solutions[nearest].0 - r).abs() {
+                nearest = i;
+            }
+        }
+        nearest
+    }
+
+    /// The parameters of the fit so far whose POI is the nearest to `r`.
+    pub(crate) fn solution_near(&self, r: f64) -> &[f64] {
+        &self.solutions[self.nearest(r)].1
+    }
+
+    /// The fit with the POI fixed at `r`, started from the solution number `from`.
+    fn fit_at(&mut self, r: f64, from: usize) -> Option<ProfileFit> {
+        let fitted = self.backend.fit_fixed_poi_with_metric_typed(
+            &self.poi_name,
+            r,
+            &self.extra_fixed,
+            Some(&self.solutions[from].1),
+            self.metric.as_deref(),
+        );
+        let fitted = fitted.ok()?;
+        self.evaluations += fitted.evaluations;
+        Some(fitted)
     }
 
     /// The NLL with the POI fixed at `r` and everything else profiled; NaN where that fit fails or has no finite NLL.
@@ -222,16 +296,10 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             return known;
         }
 
-        // The first of the nearest solutions.
-        let mut nearest = 0;
-        for (i, &(x, _)) in self.solutions.iter().enumerate() {
-            if (x - r).abs() < (self.solutions[nearest].0 - r).abs() {
-                nearest = i;
-            }
-        }
-        let mut fitted = self.fit_at(r, &self.solutions[nearest].1);
-        let started_elsewhere = nearest != 0;
-        if started_elsewhere
+        // (the first solution is the best fit)
+        let nearest = self.nearest(r);
+        let mut fitted = self.fit_at(r, nearest);
+        if nearest != 0
             && should_retry_from_best(
                 r,
                 fitted.as_ref().map(|fit| fit.nll),
@@ -242,7 +310,7 @@ impl<'a, B: ProfileableLikelihood> ProfileCache<'a, B> {
             )
         {
             let nll = fitted.as_ref().map_or(f64::NAN, |fit| fit.nll);
-            let again = self.fit_at(r, &self.best.point);
+            let again = self.fit_at(r, 0);
             fitted = again
                 .filter(|again| improves(again.nll, nll, 0.0))
                 .or(fitted);

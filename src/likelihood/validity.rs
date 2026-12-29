@@ -167,7 +167,7 @@ fn asimov_sigma<L: ProfileableLikelihood>(like: &L, sigma_obs: f64) -> EngineRes
     if q > 1e-12 {
         return Ok(step / q.sqrt());
     }
-    let from_hessian = profile.hesse_error();
+    let from_hessian = profile.uncertainty();
     if from_hessian.is_finite() && from_hessian > 1e-12 {
         return Ok(from_hessian);
     }
@@ -208,7 +208,7 @@ fn report<L: ProfileableLikelihood>(
             format!("non-finite best fit for '{poi_name}'"),
         ));
     }
-    let hesse_sigma = obs.hesse_error();
+    let hesse_sigma = obs.uncertainty();
     let wald_hesse_valid = hesse_sigma > 1e-12 && hesse_sigma < 1e12;
     let sigma_obs = if wald_hesse_valid {
         hesse_sigma

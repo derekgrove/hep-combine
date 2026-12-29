@@ -71,6 +71,29 @@ impl Metric {
         &self.hessian
     }
 
+    /// This metric with one more parameter, `k`, whose row of the Hessian (over all parameters of the model) is `row`.
+    pub(crate) fn with_parameter(&self, k: usize, row: &[f64]) -> Option<Self> {
+        let size = self.free.len();
+        let mut free = self.free.clone();
+        free.push(k);
+        let mut hessian = self.hessian.clone().resize(size + 1, size + 1, 0.0);
+        for (r, &i) in free.iter().enumerate() {
+            if !row[i].is_finite() {
+                return None;
+            }
+            hessian[(r, size)] = row[i];
+            hessian[(size, r)] = row[i];
+        }
+        let mut rows = self.row.clone();
+        rows[k] = Some(size);
+        Some(Self {
+            point: self.point.clone(),
+            free,
+            row: rows,
+            hessian,
+        })
+    }
+
     /// The rows of some parameters, if the metric has them all.
     fn rows(&self, parameters: &[usize]) -> Option<Vec<usize>> {
         let row = |&k: &usize| self.row.get(k).copied().flatten();

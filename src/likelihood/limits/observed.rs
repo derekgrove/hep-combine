@@ -1,9 +1,8 @@
 //! The observed limit.
 
-use super::super::bracket::crossing;
+use super::super::bracket::{bracket_from, crossing};
 use super::super::{
-    bracket_above_typed, cls_at_r, pmu_at_r, LimitRule, LimitsOptions, ProfileCache,
-    ProfileableLikelihood,
+    cls_at_r, pmu_at_r, LimitRule, LimitsOptions, ProfileCache, ProfileableLikelihood,
 };
 use crate::error::{EngineError, EngineResult};
 use crate::pyfmt::g;
@@ -58,7 +57,7 @@ impl<D: ProfileableLikelihood, A: ProfileableLikelihood> TailCurve<'_, '_, '_, D
 /// The observed limit at the confidence level 1 - `alpha`: where CLs (or `p_mu`) falls to `alpha`, above the best fit
 /// of the `data`. `median` is the expected limit, for the scale of the search; without one it is the best fit's
 /// uncertainty.
-pub(super) fn observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood>(
+pub(crate) fn observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood>(
     data: &mut ProfileCache<'_, D>,
     background: &mut ProfileCache<'_, A>,
     opts: &LimitsOptions,
@@ -67,10 +66,12 @@ pub(super) fn observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood>
     log: &dyn Fn(&str),
 ) -> EngineResult<f64> {
     let best = data.best_r();
-    let scale = [median, data.hesse_error()]
-        .into_iter()
-        .find(|scale| scale.is_finite() && *scale > 0.0)
+    let usable = |scale: &f64| scale.is_finite() && *scale > 0.0;
+    let median = Some(median).filter(usable);
+    let scale = median
+        .or(Some(data.uncertainty()).filter(usable))
         .unwrap_or(1.0);
+    let estimate = median.filter(|_| data.width().is_some());
     let mut curve = TailCurve {
         data,
         background,
@@ -139,7 +140,8 @@ pub(super) fn observed_limit<D: ProfileableLikelihood, A: ProfileableLikelihood>
     }
 
     let mut excess = |r: f64| curve.at(r).0 - alpha;
+    let estimate = estimate.map(|median| (best.max(0.0) + median).max(1.05 * lo));
     let step = scale.max(lo.abs()).max(1e-3);
-    let hi = bracket_above_typed(&mut excess, lo, step)?;
+    let (lo, hi) = bracket_from(&mut excess, lo, estimate, step)?;
     found(crossing(CONTEXT, &mut excess, lo, hi)?)
 }

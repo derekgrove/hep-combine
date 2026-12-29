@@ -21,6 +21,42 @@ pub(super) fn crossing(
     brentq(f, lo, hi, 1e-9, 1e-7, 100).map_err(|e| map_brentq_error(context, e))
 }
 
+/// Two points around the zero of `f` above `lo`, for an `f` that is positive below its zero and negative above it.
+/// With a good `estimate` of the zero they are near it; without one, the search goes up from `lo`, first by `step`.
+pub(super) fn bracket_from(
+    f: &mut dyn FnMut(f64) -> f64,
+    lo: f64,
+    estimate: Option<f64>,
+    step: f64,
+) -> EngineResult<(f64, f64)> {
+    let estimate = estimate
+        .filter(|estimate| *estimate > lo)
+        .map(|estimate| (estimate, f(estimate)))
+        .filter(|(_, value)| value.is_finite());
+    let Some((estimate, value)) = estimate else {
+        return Ok((lo, bracket_above_typed(f, lo, step)?));
+    };
+    let distance = estimate - lo;
+    if value <= 0.0 {
+        let nearer = lo + 0.82 * distance;
+        let value = f(nearer);
+        return Ok(if value > 0.0 {
+            (nearer, estimate)
+        } else if value <= 0.0 {
+            (lo, nearer)
+        } else {
+            (lo, estimate)
+        });
+    }
+    let farther = lo + 1.18 * distance;
+    let value = f(farther);
+    if value <= 0.0 {
+        return Ok((estimate, farther));
+    }
+    let from = if value.is_finite() { farther } else { estimate };
+    Ok((from, bracket_above_typed(f, from, distance)?))
+}
+
 /// Where the function of a search stops being finite.
 struct Edge {
     /// The farthest point known to have a finite value.

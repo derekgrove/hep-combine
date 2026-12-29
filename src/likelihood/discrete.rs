@@ -167,9 +167,8 @@ impl DiscreteModel {
         let label = (!fitted.best_labels.is_empty()).then(|| fitted.best_labels.join(" / "));
         Ok(ProfileFit {
             nll: fitted.penalized_nll,
-            point: fitted.best_fit.point.clone(),
-            result: fitted.best_fit,
             label,
+            ..ProfileFit::from_fit(fitted.best_fit)
         })
     }
 

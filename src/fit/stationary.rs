@@ -85,7 +85,7 @@ fn length_in_box(x: &[f64], boxes: &[(f64, f64)], w: &[f64]) -> f64 {
 /// - Flat subspace (`|lambda_j| <= 1e-8 * lambda_max` or zero diagonal):
 ///   `|g . v| * L_v <= 5e-4` (unit-free achievable NLL decrease inside the effective parameter box).
 /// - Any significant negative eigenvalue (`lambda_j < -1e-8 * lambda_max`) is rejected.
-pub(crate) fn is_stationary_with_hessian(
+pub(super) fn is_stationary_with_hessian(
     model: &Model,
     free: &[usize],
     h: &DMatrix<f64>,

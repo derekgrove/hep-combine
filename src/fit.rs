@@ -41,7 +41,6 @@ pub use metric::Metric;
 pub use minimize::{minimize, minimize_checked_typed, minimize_typed, MinimizeResult};
 pub use rng::Rng;
 pub use starts::{find_minima, find_minima_from, random_starts, Minimum};
-pub(crate) use stationary::is_stationary_with_hessian;
 
 use newton::{Goal, NewtonEnd};
 use problem::{FreeNll, Held};

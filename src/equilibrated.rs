@@ -55,6 +55,7 @@ impl Equilibrated {
 }
 
 /// The Cholesky factorization of an [`Equilibrated`] matrix.
+#[derive(Debug, Clone)]
 pub(crate) struct EquilibratedCholesky {
     scale: DVector<f64>,
     factor: Cholesky<f64, Dyn>,

@@ -32,16 +32,18 @@ pub use bracket::{bracket_above, bracket_above_typed, bracket_below_typed};
 pub use discrete::DiscreteLikelihood;
 pub use errors::{map_brentq_error, map_likelihood_error};
 pub use grid::limit_from_grid;
+pub(crate) use limits::{asimov_range, data_range, expected_limits, observed_limit};
 pub use limits::{
     asymptotic_limits_generic, asymptotic_limits_generic_typed, asymptotic_limits_with_flags,
     single_point_generic, validate_cl_typed,
 };
-pub(crate) use profile::should_retry_from_best;
 pub use profile::ProfileCache;
+pub(crate) use profile::{improves, should_retry_from_best};
 pub use score::{
     assess_asymptotic_validity, assess_asymptotic_validity_typed, AsymptoticRegime,
     AsymptoticValidityOptions, AsymptoticValidityScore, ToyCalibrationCheck,
 };
+pub(crate) use significance::{excess, significance_range};
 pub use significance::{
     expected_significance_postfit_asimov, expected_significance_postfit_asimov_with_mode,
     significance_generic, significance_generic_typed, significance_generic_with_asimov,
@@ -181,6 +183,8 @@ pub struct ProfileFit {
     pub result: FitResult,
     /// Optional human-readable label (e.g. winning discrete candidate combination for logging).
     pub label: Option<String>,
+    /// How often the minimizer evaluated the likelihood, 0 where that was not counted.
+    pub evaluations: usize,
 }
 
 impl ProfileFit {
@@ -191,12 +195,16 @@ impl ProfileFit {
             point: result.point.clone(),
             result,
             label: None,
+            evaluations: 0,
         }
     }
 
     /// Wrap a [`MinimizeResult`], which has no covariance matrix.
     pub fn from_minimum(model: &Model, fixed: &[(String, f64)], min: MinimizeResult) -> Self {
-        Self::from_fit(min.to_fit_result(model, fixed))
+        Self {
+            evaluations: min.evaluations,
+            ..Self::from_fit(min.to_fit_result(model, fixed))
+        }
     }
 
     /// The fit's uncertainty of the parameter `name`, from the Hessian; `None` where the fit has none.

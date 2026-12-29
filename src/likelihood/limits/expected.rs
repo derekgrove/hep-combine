@@ -1,6 +1,6 @@
 //! The expected limits and tail probabilities of an Asimov dataset, at the five quantiles.
 
-use super::super::bracket::crossing;
+use super::super::bracket::{bracket_from, crossing};
 use super::super::{
     bracket_above_typed, bracket_below_typed, norm_cdf, norm_isf, norm_ppf, norm_sf, LimitRule,
     LimitsOptions, ProfileCache, ProfileableLikelihood, QUANTILES,
@@ -49,7 +49,7 @@ fn expected_clb(p: f64, shift: f64, mu0: f64) -> f64 {
 /// $s_p = \Phi^{-1}(p) + \Phi^{-1}(1 - \alpha\,w)$ and $w$ the quantile's CLb (CLs) or 1 (Pmu). Where $s_p$ is negative
 /// the limit is below the best fit, on the other branch of the profile (`REV-STAT-03`); Combine squares it onto the
 /// upper branch all the same, which `opts.legacy_pmu_compat` reproduces.
-pub(super) fn expected_limits<B: ProfileableLikelihood>(
+pub(crate) fn expected_limits<B: ProfileableLikelihood>(
     profile: &mut ProfileCache<'_, B>,
     opts: &LimitsOptions,
     alpha: f64,
@@ -117,6 +117,12 @@ impl<B: ProfileableLikelihood> Quantile<'_, '_, B> {
 
     fn poi_lower_bound(&self) -> f64 {
         self.profile.backend().param_bounds()[self.profile.poi_index()].0
+    }
+
+    /// Where a parabola with the uncertainty of the profile has the crossing above the best fit.
+    fn estimate(&self) -> Option<f64> {
+        let distance = self.target.sqrt() * self.profile.width()?;
+        Some(self.profile.best_r().max(0.0) + distance)
     }
 
     /// The lowest value a limit below the best fit can have.
@@ -212,12 +218,10 @@ impl<B: ProfileableLikelihood> Quantile<'_, '_, B> {
                 return Ok(lo);
             }
         }
-        let hi = bracket_above_typed(
-            &mut |r| self.missing(r),
-            lo,
-            median.unwrap_or(1.0).max(1e-3),
-        )?;
-        self.crossing(lo, hi).or_else(|error| {
+        let estimate = self.estimate();
+        let step = median.or(estimate).unwrap_or(1.0).max(1e-3);
+        let (inner, hi) = bracket_from(&mut |r| self.missing(r), lo, estimate, step)?;
+        self.crossing(inner, hi).or_else(|error| {
             // The best fit of the dataset can be above `lo`, with the profile at `lo` past the target already
             // (constrained global observables, a change of discrete choice). The limit is then above the best fit.
             let best = self.profile.best_r();
@@ -239,8 +243,9 @@ impl<B: ProfileableLikelihood> Quantile<'_, '_, B> {
         let step = median
             .filter(|&median| median > best)
             .map_or(best.abs().max(1.0), |median| median - best);
-        let hi = bracket_above_typed(&mut |r| self.missing(r), best, step.max(1e-3))?;
-        self.crossing(best, hi)
+        let estimate = self.estimate();
+        let (lo, hi) = bracket_from(&mut |r| self.missing(r), best, estimate, step.max(1e-3))?;
+        self.crossing(lo, hi)
     }
 }
 

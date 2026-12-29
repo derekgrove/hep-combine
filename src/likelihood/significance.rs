@@ -137,6 +137,66 @@ fn check_finite(option: &str, value: f64) -> EngineResult<()> {
     ))
 }
 
+/// `dataset` with the range that the POI may have in the best fit of a significance: from the null signal on, or with
+/// `opts.uncapped` also below it.
+pub(crate) fn significance_range<L: ProfileableLikelihood>(
+    dataset: &L,
+    opts: &SignificanceOptions,
+) -> EngineResult<L> {
+    let mu0 = opts.signal_for_significance;
+    let (lo, hi) = dataset.param_bounds()[dataset.primary_poi_index()];
+    if hi < mu0 {
+        return Err(EngineError::out_of_domain(
+            "significance",
+            format!(
+                "null signal {} exceeds upper bound {} of '{}'",
+                g(mu0, 6),
+                g(hi, 6),
+                dataset.primary_poi_name()
+            ),
+        ));
+    }
+    // The best fit may go below mu0 only where a deficit counts, down to a lower bound that was chosen (`--rMin -5`)
+    // rather than the default of 0.
+    let lower = if !opts.uncapped {
+        mu0
+    } else if lo >= mu0 || lo == 0.0 {
+        f64::NEG_INFINITY
+    } else {
+        lo
+    };
+    dataset.with_poi_bounds_typed(lower, hi)
+}
+
+/// The excess over the null signal as `(q0, Z)`, both negative for a deficit (which `opts.uncapped` lets count).
+pub(crate) fn excess<L: ProfileableLikelihood>(
+    profile: &mut ProfileCache<'_, L>,
+    opts: &SignificanceOptions,
+) -> EngineResult<(f64, f64)> {
+    let mu0 = opts.signal_for_significance;
+    let null = profile.nll(mu0);
+    let (best_r, min_nll) = (profile.best_r(), profile.min_nll());
+    if !null.is_finite() || !min_nll.is_finite() {
+        return Err(EngineError::non_finite(
+            "significance",
+            format!(
+                "non-finite NLL (min = {min_nll}, null at {} = {null})",
+                g(mu0, 6)
+            ),
+        ));
+    }
+    // A difference within the rounding of the two NLLs is none: a dataset without an excess has Z = 0 and p = 0.5.
+    let rounding = 8.0 * f64::EPSILON * null.abs().max(min_nll.abs()).max(1.0);
+    let rise = null - min_nll;
+    Ok(if rise <= rounding || (!opts.uncapped && best_r <= mu0) {
+        (0.0, 0.0)
+    } else if best_r < mu0 {
+        (-2.0 * rise, -(2.0 * rise).sqrt())
+    } else {
+        (2.0 * rise, (2.0 * rise).sqrt())
+    })
+}
+
 /// [`significance_generic_with_asimov`] with a typed error (`ARCH-04`).
 pub fn significance_generic_with_asimov_typed<L: ProfileableLikelihood>(
     model: &L,
@@ -155,57 +215,17 @@ pub fn significance_generic_with_asimov_typed<L: ProfileableLikelihood>(
     };
     let dataset = asimov.as_ref().unwrap_or(model);
 
-    let poi = dataset.primary_poi_name();
-    let (lo, hi) = dataset.param_bounds()[dataset.primary_poi_index()];
-    if hi < mu0 {
-        return Err(EngineError::out_of_domain(
-            "significance",
-            format!(
-                "null signal {} exceeds upper bound {} of '{poi}'",
-                g(mu0, 6),
-                g(hi, 6)
-            ),
-        ));
-    }
-    // The best fit may go below mu0 only where a deficit counts, down to a lower bound that was chosen (`--rMin -5`)
-    // rather than the default of 0.
-    let lower = if !opts.uncapped {
-        mu0
-    } else if lo >= mu0 || lo == 0.0 {
-        f64::NEG_INFINITY
-    } else {
-        lo
-    };
-    let ranged = dataset.with_poi_bounds_typed(lower, hi)?;
+    let ranged = significance_range(dataset, opts)?;
 
     let hint = if opts.expected {
         Some(opts.expect_signal)
     } else {
         Some(mu0).filter(|&mu0| mu0 != 0.0)
     };
+    let poi = ranged.primary_poi_name();
     let mut profile = ProfileCache::new_with_hint(&ranged, poi, Vec::new(), hint)?;
-    let null = profile.nll(mu0);
-    let (best_r, min_nll) = (profile.best_r(), profile.min_nll());
-    if !null.is_finite() || !min_nll.is_finite() {
-        return Err(EngineError::non_finite(
-            "significance",
-            format!(
-                "non-finite NLL (min = {min_nll}, null at {} = {null})",
-                g(mu0, 6)
-            ),
-        ));
-    }
-
-    // A difference within the rounding of the two NLLs is none: a dataset without an excess has Z = 0 and p = 0.5.
-    let rounding = 8.0 * f64::EPSILON * null.abs().max(min_nll.abs()).max(1.0);
-    let rise = null - min_nll;
-    let (q0, z) = if rise <= rounding || (!opts.uncapped && best_r <= mu0) {
-        (0.0, 0.0)
-    } else if best_r < mu0 {
-        (-2.0 * rise, -(2.0 * rise).sqrt())
-    } else {
-        (2.0 * rise, (2.0 * rise).sqrt())
-    };
+    let (q0, z) = excess(&mut profile, opts)?;
+    let best_r = profile.best_r();
     let pvalue = norm_sf(z);
 
     let winner = match &profile.best_fit().label {

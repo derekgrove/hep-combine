@@ -3,8 +3,9 @@
 mod expected;
 mod observed;
 
-use expected::{expected_limits, expected_tails};
-use observed::observed_limit;
+pub(crate) use expected::expected_limits;
+use expected::expected_tails;
+pub(crate) use observed::observed_limit;
 
 use super::{
     cls_at_r, LimitRule, Limits, LimitsOptions, ProfileCache, ProfileableLikelihood,
@@ -74,7 +75,7 @@ fn asimov_for_limits<L: ProfileableLikelihood>(
 
 /// An Asimov dataset generated at `mu0`, with the range of the POI that limits need. The background-only one starts at
 /// 0 also for the unbounded test statistic: Combine's `--qtilde 0` search can end on the negative side (`-19.9997`).
-pub(super) fn asimov_range<L: ProfileableLikelihood>(
+pub(crate) fn asimov_range<L: ProfileableLikelihood>(
     asimov: &L,
     mu0: f64,
     qtilde: bool,
@@ -94,7 +95,7 @@ pub(super) fn asimov_range<L: ProfileableLikelihood>(
 }
 
 /// `model` with the range of the POI that limits on its data need.
-pub(super) fn data_range<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> EngineResult<L> {
+pub(crate) fn data_range<L: ProfileableLikelihood>(model: &L, qtilde: bool) -> EngineResult<L> {
     let lo = model.param_bounds()[model.primary_poi_index()].0;
     let lower = if qtilde {
         0.0
