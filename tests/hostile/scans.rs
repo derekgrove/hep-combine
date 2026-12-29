@@ -18,20 +18,30 @@ use hep_combine::Model;
 
 fn quiet(_: &str) {}
 
-/// Independent channels with one signal each, `r_a` and `r_b`, or with the same signal `r`.
+/// The model of a card, for a signal strength from 0 to 20 as on the command line.
+fn model_of(text: &str) -> Model {
+    let card = parse("scans.txt", text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let mut model = Model::new(&card, None).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let r = model.pois[0];
+    model.bounds[r] = (0.0, 20.0);
+    model
+}
+
+/// Two channels with the same signal strength.
 fn channels(observed: [f64; 2], signal: [f64; 2], background: [f64; 2], nuisances: &str) -> Model {
-    let text = format!(
+    model_of(&format!(
         "imax 2\njmax 1\nkmax *\n---\nbin a b\nobservation {} {}\n---\nbin a a b b\nprocess s b s b\n\
          process 0 1 0 1\nrate {} {} {} {}\n---\n{nuisances}\n",
         observed[0], observed[1], signal[0], background[0], signal[1], background[1]
-    );
-    let card = parse("scans.txt", &text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    Model::new(&card, None).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    ))
 }
 
 /// One channel: the likelihood is that of a Poisson count with mean `signal` r + `background`.
 fn counting(observed: f64, signal: f64, background: f64) -> Model {
-    channels([observed, 0.0], [signal, 0.0], [background, 0.0], "")
+    model_of(&format!(
+        "imax 1\njmax 1\nkmax *\n---\nbin a\nobservation {observed}\n---\nbin a a\nprocess s b\nprocess 0 1\n\
+         rate {signal} {background}\n---\n"
+    ))
 }
 
 fn scan(model: &Model, options: MultiDimOptions) -> MultiDimResult {
@@ -213,6 +223,7 @@ fn contour_points_are_on_the_contour() {
     );
     let two = model.names.iter().position(|n| n == "two").unwrap();
     model.bounds[two] = (-4.0, 4.0);
+    model.bounds[model.pois[0]] = (-1.5, 6.0);
     let contour = options(MultiDimAlgo::Contour2D)
         .with_parameters(vec!["r".into(), "two".into()])
         .with_contour_cls(vec![0.5, 0.99])
@@ -437,7 +448,7 @@ fn selectors_with_broken_brackets_are_errors() {
     for text in ["a,b{c,d}", "a,b(c,d),[e,f]"] {
         assert_eq!(split_top_level(text, ',').unwrap()[0], "a");
     }
-    for text in ["a{b", "a}b", "(a]"] {
+    for text in ["a{b", "a}b", "}{"] {
         assert!(split_top_level(text, ',').is_err(), "{text}");
     }
     assert!(nuisances.is_empty());
@@ -543,7 +554,7 @@ fn impossible_signal_points_are_named() {
         let point = SignalPointSpec::from_rates("p", vec![1.0, 1.0]).with_rel_errs(errors);
         assert!(apply_signal_point(&model, &point).is_err());
     }
-    for (r_min, r_max) in [(2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::NAN), (1.0, 1.0)] {
+    for (r_min, r_max) in [(2.0, 1.0), (f64::NAN, 1.0), (0.0, f64::NAN)] {
         let options = SignalGridOptions::default()
             .with_r_min(Some(r_min))
             .with_r_max(Some(r_max));

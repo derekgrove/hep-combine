@@ -55,10 +55,16 @@ impl Peak {
             (0..=n).map(move |i| from + (to - from) * (i as f64 / n as f64))
         };
         let points = points.max(60);
-        let mut grid: Vec<f64> = evenly(lo, hi, points / 2).collect();
         let below = (self.poi - 6.0 * self.sigma).max(lo);
         let above = (self.poi + 6.0 * self.sigma).min(hi);
-        grid.extend(evenly(below, above, points - points / 2));
+        let mut grid: Vec<f64> = evenly(below, above, points - points / 2).collect();
+        // (two points that almost coincide would give a slope made of rounding errors)
+        let is_new = |r: &f64| {
+            let mut distances = grid.iter().map(|other| (r - other).abs());
+            distances.all(|distance| distance > 1e-4 * self.sigma)
+        };
+        let over_all: Vec<f64> = evenly(lo, hi, points / 2).filter(is_new).collect();
+        grid.extend(over_all);
         if (hi - lo) / (points / 2) as f64 > 3.0 * self.sigma {
             let distances = (0..).map(|i| 6.0 * self.sigma * 1.5_f64.powi(i));
             for distance in distances.take_while(|distance| *distance < hi - lo) {
@@ -220,21 +226,25 @@ impl Posterior<'_> {
         sign * (self.ln_integral(lo, hi, tolerance) - self.ln_evidence).exp()
     }
 
-    /// The mean and the standard deviation.
-    fn moments(&self) -> (f64, f64) {
+    /// The mean and the standard deviation, from the distances to a value near the peak: the squares of large values
+    /// would cancel all but for a few digits.
+    fn moments(&self, near_peak: f64) -> (f64, f64) {
         let in_cell = |cell: &[f64]| {
             let (a, b) = (self.to_coordinate(cell[0]), self.to_coordinate(cell[1]));
             nodes(a, b).fold((0.0, 0.0), |(first, second), (x, weight, _)| {
                 let (r, ln_density) = self.at(x);
                 let probability = weight * (ln_density - self.ln_evidence).exp();
-                (first + r * probability, second + r * r * probability)
+                let distance = r - near_peak;
+                let first = first + distance * probability;
+                (first, second + distance * distance * probability)
             })
         };
         let cells: Vec<(f64, f64)> = self.grid.par_windows(2).map(in_cell).collect();
-        let mean: f64 = cells.iter().map(|cell| cell.0).sum();
+        let first: f64 = cells.iter().map(|cell| cell.0).sum();
         let second: f64 = cells.iter().map(|cell| cell.1).sum();
-        let variance = second - mean * mean;
-        (mean, if variance > 0.0 { variance.sqrt() } else { 0.0 })
+        let variance = second - first * first;
+        let std = if variance > 0.0 { variance.sqrt() } else { 0.0 };
+        (near_peak + first, std)
     }
 }
 
@@ -268,7 +278,7 @@ pub(super) fn summarize(
     );
     let quantile = |q: f64| posterior.quantile(q);
     let (lower, upper) = credible_interval(opts.interval, opts.cl, opts.r_min, &quantile);
-    let (mean, std) = posterior.moments();
+    let (mean, std) = posterior.moments(grid[highest]);
     Ok(Summary {
         lower,
         upper,

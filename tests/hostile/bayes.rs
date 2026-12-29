@@ -103,7 +103,10 @@ fn counts_without_background_give_gamma_distributions() {
                 ..BayesianOptions::default()
             };
             let result = simple(&model, &opts);
-            let cdf = |r: f64| gamma_lr(observed + extra, observed * r);
+            let cdf = |r: f64| match r {
+                0.0 => 0.0,
+                _ => gamma_lr(observed + extra, observed * r),
+            };
             let (below, all) = (cdf(opts.r_min), cdf(opts.r_max));
             let probability = (cdf(result.upper) - below) / (all - below);
             let what = format!("{observed} observed, {prior:?}: r < {}", result.upper);
@@ -116,7 +119,7 @@ fn counts_without_background_give_gamma_distributions() {
 fn all_methods_agree_with_awkward_nuisance_parameters() {
     for nuisances in [
         "a lnN - 1.5/0.4",
-        "a param 0 1 [-0.5,3]\na lnN - 1.2",
+        "a param 0 1 [-0.5,3]\nscale rateParam a b (exp(0.2*@0)) a",
         "a lnU - 2",
         "a gmN 2 - 2.5",
         "a lnN 1.8 -\nc lnN - 3",
@@ -348,8 +351,10 @@ fn channels_without_common_nuisances_are_compared_exactly() {
         ("control", 7.0, 0.0, 9.0),
     ];
     let model = counting(&channels, "");
+    // (where the expected number of events would be negative, the likelihood is flat)
     let opts = CccOptions {
-        r_min: -1.0,
+        r_min: -1.9,
+        group_ranges: vec![("none".to_string(), 0.0, 20.0)],
         ..CccOptions::default()
     };
     let result = compatibility(&model, &opts);
@@ -370,8 +375,7 @@ fn channels_without_common_nuisances_are_compared_exactly() {
     for (channel, &(name, observed, signal, background)) in result.channels.iter().zip(&channels) {
         assert_eq!(channel.group, name);
         assert_eq!(channel.param_name, format!("r_{name}"));
-        // (without events, down to where the expected number vanishes)
-        let best = (observed - background) / signal;
+        let best = ((observed - background) / signal).max(if name == "none" { 0.0 } else { -1.9 });
         assert_near(channel.r_hat, best, 1e-4, name);
         let rise = |r: f64| poisson_rise(observed, signal * r + background);
         chi2 += 2.0 * (rise(r) - rise(best));
@@ -469,14 +473,16 @@ fn distances_of_empty_and_impossible_channels_are_defined() {
     let channels = [
         ("empty", 0.0, 1.0, 5.0),
         ("one", 4.0, 1.0, 5.0),
-        ("impossible", 3.0, 1.0, 0.0),
+        ("impossible", 3.0, 1.0, 5.0),
     ];
-    let model = counting(&channels, "");
+    let mut model = counting(&channels, "none rateParam impossible b 0 [0,1]");
+    model.constant = vec![model.index("none").unwrap()];
+    let nothing = [0.0; 2];
     for (algorithm, impossible) in [
         (GofAlgorithm::KolmogorovSmirnov, 1.0),
         (GofAlgorithm::AndersonDarling, f64::INFINITY),
     ] {
-        let result = evaluate_gof_statistic(&model, algorithm, &[0.0]).unwrap();
+        let result = evaluate_gof_statistic(&model, algorithm, &nothing).unwrap();
         let found: Vec<(bool, f64)> = result
             .channels
             .iter()
@@ -488,7 +494,7 @@ fn distances_of_empty_and_impossible_channels_are_defined() {
             (impossible, impossible)
         );
         assert!(evaluate_gof_statistic(&model, algorithm, &[]).is_err());
-        assert!(evaluate_gof_statistic(&model, algorithm, &[f64::NAN]).is_err());
+        assert!(evaluate_gof_statistic(&model, algorithm, &[f64::NAN; 2]).is_err());
 
         let opts = GofExtraOptions {
             n_toys: 50,

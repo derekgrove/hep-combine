@@ -1,11 +1,15 @@
 //! Smooth curves through the points of a table.
 
+/// How far below the highest value of a table (of logarithms) nothing counts anymore: `e^-60` of it.
+const NEGLIGIBLE: f64 = 60.0;
+
 /// A cubic Hermite spline whose slope at a point follows from its two neighbours. A value that is not finite leaves a
 /// gap up to the points next to it.
 pub(super) struct Spline {
     xs: Vec<f64>,
     ys: Vec<f64>,
     slopes: Vec<f64>,
+    highest: f64,
 }
 
 /// A piece of a spline between two of its points.
@@ -55,7 +59,14 @@ impl Spline {
             }
         };
         let slopes = (0..xs.len()).map(slope_at).collect();
-        Spline { xs, ys, slopes }
+        let finite = ys.iter().copied().filter(|y| y.is_finite());
+        let highest = finite.fold(f64::NEG_INFINITY, f64::max);
+        Spline {
+            xs,
+            ys,
+            slopes,
+            highest,
+        }
     }
 
     fn piece(&self, x: f64) -> Piece {
@@ -70,17 +81,21 @@ impl Spline {
         }
     }
 
-    /// The value at `x`: minus infinity in a gap and outside of the points.
+    /// The value at `x`: minus infinity in a gap and outside of the points. For a likelihood that rises by thousands from
+    /// one point to the next, a cubic can overshoot by more than that; where nothing counts, a straight line is enough.
     pub fn value(&self, x: f64) -> f64 {
         if let Ok(i) = self.xs.binary_search_by(|other| other.total_cmp(&x)) {
             return self.ys[i];
         }
         let is_inside = self.xs[0] < x && x < self.xs[self.xs.len() - 1];
         let piece = self.piece(x);
-        if is_inside && piece.values.iter().all(|y| y.is_finite()) {
-            piece.value()
-        } else {
+        let [before, after] = piece.values;
+        if !(is_inside && before.is_finite() && after.is_finite()) {
             f64::NEG_INFINITY
+        } else if before.max(after) < self.highest - NEGLIGIBLE {
+            before + piece.t * (after - before)
+        } else {
+            piece.value()
         }
     }
 

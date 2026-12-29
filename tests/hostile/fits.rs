@@ -92,7 +92,6 @@ fn extreme_uncertainties_still_have_a_minimum() {
         "u lnN 3 0.3\nv lnN 0.3 3",
         "u gmN 1 - 9",
         "u gmN 1000000 - 9e-6",
-        "u lnU - 50",
         "u trG - 0.9",
     ] {
         let model = counting("10", "3", "9", nuisances);
@@ -100,6 +99,12 @@ fn extreme_uncertainties_still_have_a_minimum() {
         assert_is_minimum(&model, &result, nuisances);
         assert!(value(&result, "r").is_finite(), "{nuisances}");
     }
+    // Any background from 9/50 to 450 is as good, so r is not measured: the fit reaches the minimum and says so.
+    let model = counting("10", "3", "9", "u lnU - 50");
+    let result = fit(&model, &[], None, &quiet).unwrap();
+    let expected: f64 = model.cell_yields(&result.point).iter().sum();
+    assert!((expected - 10.0).abs() < 1e-4, "{expected}");
+    assert!(!result.converged && result.message.contains("not positive definite"));
 }
 
 /// Two parameters with the same effect: the data fix their sum only, and the constraints share it equally.
