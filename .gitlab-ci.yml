@@ -84,5 +84,5 @@ cuda:
   script:
     - nvidia-smi
     - cargo test -p hep-combine-gpu --locked -- --nocapture
-    - cargo test --features gpu --test gpu_ensemble_parity --locked -- --nocapture
+    - cargo test --features gpu --test gpu_ensemble_parity --locked -- --test-threads=2 --nocapture
     - cargo run --release --features gpu --locked --example bench_gpu

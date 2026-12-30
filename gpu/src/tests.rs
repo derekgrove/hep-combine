@@ -213,8 +213,12 @@ fn fit_twice(fitter: &dyn EnsembleFitter, toys: usize) -> FitBatchEnd {
     fitter.fit(&batch).unwrap()
 }
 
-fn host_fitter() -> Option<DeviceFitter<HostBackend>> {
+fn host_fitter() -> Option<DeviceFitter<HostBackend<f64>>> {
     host_build::fitter(&model())
+}
+
+fn host_fitter_f32() -> Option<DeviceFitter<HostBackend<f32>>> {
+    host_build::fitter_f32(&model())
 }
 
 fn empty_probe() -> Probe<'static> {
@@ -241,7 +245,11 @@ fn cuda_fitter() -> Option<Box<dyn EnsembleFitter>> {
     }
     match open(DeviceKind::Cuda) {
         Ok(cuda) => {
-            eprintln!("testing CUDA: {}", cuda.info().name);
+            eprintln!(
+                "testing CUDA: {} ({}-bit)",
+                cuda.info().name,
+                cuda.info().precision_bits
+            );
             Some(cuda.prepare(&model(), &empty_probe()).unwrap())
         }
         Err(GpuError::Unavailable(why)) => {
@@ -487,7 +495,9 @@ fn the_gradient_is_the_derivative_of_the_likelihood() {
         double_fitters.push(Box::new(host));
     }
     if let Some(cuda) = cuda_fitter() {
-        double_fitters.push(cuda);
+        if cuda.info().precision_bits == 64 {
+            double_fitters.push(cuda);
+        }
     }
     for fitter in double_fitters {
         let toys = 45;
@@ -546,6 +556,10 @@ fn all_devices_compute_the_same_likelihood() {
         let double = host.evaluate(&data, &points).unwrap();
         assert!(difference(&double, &evaluated[0]) < 2e-5);
     }
+    if let Some(host_f32) = host_fitter_f32() {
+        let single = host_f32.evaluate(&data, &points).unwrap();
+        assert!(difference(&single, &evaluated[0]) < 2e-5);
+    }
 }
 
 #[test]
@@ -557,6 +571,7 @@ fn all_devices_find_the_same_minima() {
         .map(|fitter| fit_twice(fitter.as_ref(), toys))
         .collect();
     found.extend(host_fitter().map(|host| fit_twice(&host, toys)));
+    found.extend(host_fitter_f32().map(|host| fit_twice(&host, toys)));
     for (toy, expected) in found[0].toys.iter().enumerate() {
         assert_eq!(expected.len(), if toy % 5 == 0 { 1 } else { 2 });
         for fits in found.iter().map(|end| &end.toys[toy]) {
@@ -654,6 +669,9 @@ fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
     // Regression test for C3 (mu >> n poisson_deviance cancellation/NaN), H1 (exponential finite overflow/underflow),
     // M1 (non-finite start reports converged == false), M2 (+Inf deviance preserved without NaN), and M9 (1e-9 floor tie-break).
     let mut fitters = available_fitters();
+    if let Some(host_f32) = host_fitter_f32() {
+        fitters.push(Box::new(host_f32));
+    }
     let host = host_fitter();
 
     // 1. mu >> n (r = 250_000 => mu ~ 1e7 vs n ~ 40), yield/variance overflow (+Inf, not NaN, using exponent 720 > ln(DBL_MAX)),
@@ -753,6 +771,14 @@ fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
         "top-binade exp(88.5f) should stay finite, got {}",
         ref_dev.deviance[0]
     );
+    if let Some(host_f32) = host_build::fitter_f32(&small_yield_model) {
+        let host_dev = host_f32.evaluate(&one_toy, &top_binade_point).unwrap();
+        assert!(
+            host_dev.deviance[0].is_finite() && host_dev.deviance[0] > 1e34,
+            "host f32 top-binade exp(88.5f) should stay finite, got {}",
+            host_dev.deviance[0]
+        );
+    }
     if let Ok(metal) = open(DeviceKind::Metal) {
         let metal_dev = metal
             .prepare(&small_yield_model, &no_probe)
@@ -763,6 +789,18 @@ fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
             metal_dev.deviance[0].is_finite() && metal_dev.deviance[0] > 1e34,
             "Metal top-binade exp(88.5f) should stay finite, got {}",
             metal_dev.deviance[0]
+        );
+    }
+    if let Ok(cuda) = open(DeviceKind::Cuda) {
+        let cuda_dev = cuda
+            .prepare(&small_yield_model, &no_probe)
+            .unwrap()
+            .evaluate(&one_toy, &top_binade_point)
+            .unwrap();
+        assert!(
+            cuda_dev.deviance[0].is_finite() && cuda_dev.deviance[0] > 1e34,
+            "CUDA top-binade exp(88.5f) should stay finite, got {}",
+            cuda_dev.deviance[0]
         );
     }
 }

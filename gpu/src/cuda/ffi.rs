@@ -27,37 +27,38 @@ pub(super) fn has_compiler() -> bool {
     unsafe { cudarc::nvrtc::sys::is_culib_present() }
 }
 
-/// `Dispatch` in `kernels/nll.h`, where `real` is `double`.
+/// `Dispatch` in `kernels/nll.h`, where `real` is `f32` or `f64`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DispatchArgument {
+pub(super) struct DispatchArgument<R> {
     pub passes: u32,
     pub most_evaluations: u32,
-    pub tolerance: f64,
+    pub tolerance: R,
 }
 
-// SAFETY: the kernel's structure has the same fields in the same order, and `repr(C)` lays them out as C++ does.
-unsafe impl DeviceRepr for DispatchArgument {}
+// SAFETY: `R` is `f32` or `f64` (`DeviceRepr`), the kernel's `Dispatch` structure has the same fields in the same
+// order with zero padding, and `repr(C)` lays them out identically to C++.
+unsafe impl<R: DeviceRepr> DeviceRepr for DispatchArgument<R> {}
 
 /// The arrays of a kernel, in the order of `KERNEL_ARGUMENTS`.
-pub(super) struct Arrays {
+pub(super) struct Arrays<R> {
     pub layout: CudaSlice<u32>,
-    pub model_reals: CudaSlice<f64>,
+    pub model_reals: CudaSlice<R>,
     pub model_indices: CudaSlice<u32>,
-    pub settings: CudaSlice<f64>,
-    pub data: CudaSlice<f64>,
-    pub memory: CudaSlice<f64>,
+    pub settings: CudaSlice<R>,
+    pub data: CudaSlice<R>,
+    pub memory: CudaSlice<R>,
     pub counters: CudaSlice<u32>,
-    pub exchange: CudaSlice<f64>,
+    pub exchange: CudaSlice<R>,
     pub active_toys: CudaSlice<u32>,
 }
 
 /// Run `threads` threads of a kernel of `kernels/nll.h` and wait for them.
-pub(super) fn run(
+pub(super) fn run<R: DeviceRepr>(
     stream: &Arc<CudaStream>,
     kernel: &CudaFunction,
-    dispatch: DispatchArgument,
-    arrays: &mut Arrays,
+    dispatch: DispatchArgument<R>,
+    arrays: &mut Arrays<R>,
     threads: u32,
 ) -> Result<(), DriverError> {
     if threads == 0 {

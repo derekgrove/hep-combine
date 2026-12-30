@@ -5,7 +5,7 @@
 //! that are not pushed against an end of their range,
 //!
 //! - the estimated vertical distance to the minimum (EDM), g^T H^-1 g / 2, is at most `largest_distance`, and
-//! - every free gradient component satisfies `|g_k| <= sqrt(2.5 * largest_distance * H_conservative,kk)`, where
+//! - every free gradient component satisfies `|g_k| <= sqrt(4 * largest_distance * H_conservative,kk)`, where
 //!   `H_conservative,kk` accounts for bifurcated-Gaussian curvature drops (`sigma_up != sigma_down`).
 //!
 //! Scaling each gradient check by `sqrt(H_conservative,kk)` rather than raw `|NLL|` makes certification invariant
@@ -43,8 +43,8 @@ impl Certificate {
     /// For a value that depends on the fitted point, like the distances between distributions in tests of goodness of
     /// fit: it is wrong in proportion to the square root of the distance.
     pub const OF_THE_POINT: Certificate = Certificate {
-        largest_distance: 1e-13,
-        most_steps: 16,
+        largest_distance: 1e-15,
+        most_steps: 24,
     };
 }
 

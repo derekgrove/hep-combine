@@ -8,7 +8,8 @@
 //
 // The same source is compiled by
 //   - Metal on macOS, where `real` is `float` (Apple GPUs have no doubles),
-//   - CUDA (NVRTC) on Linux and Windows, where `real` is `double`,
+//   - CUDA (NVRTC) on Linux and Windows, where `real` is `double` on full-rate FP64 GPUs and `float`
+//     (`-DCUDA_SINGLE_PRECISION=1`) on GPUs whose FP64 throughput is throttled relative to FP32,
 //   - any C++14 compiler, for the tests.
 // `src/reference.rs` is the same algorithm in safe Rust.
 //
@@ -67,13 +68,31 @@ using std::sqrt;
 #define FUNCTION_IN_CLASS
 #endif
 
-typedef double real;
 typedef unsigned int uint;
 typedef unsigned long long offset_t;
 #define SHARED const
 #define SETTINGS const
 #define PER_TOY
 #define LOCAL
+
+#if defined(CUDA_SINGLE_PRECISION)
+typedef float real;
+#define REAL_EPSILON 1.1920929e-7f
+#if defined(INFINITY)
+#define REAL_INFINITY float(INFINITY)
+#elif defined(__CUDACC_RTC__) || defined(__CUDACC__)
+#define REAL_INFINITY __int_as_float(0x7f800000)
+#else
+#define REAL_INFINITY (1e30f * 1e30f)
+#endif
+#define MAX_EXPONENT_ARG 88.72283f
+#define MIN_EXPONENT_ARG (-104.0f)
+#define SMALL_EDM 1e-6f
+// |rest| <= ln(2)/2 < 0.347 => 0.347^10 / 10! < 7e-12 << f32 epsilon; |u| < 0.05 => 0.05^9 / 9 < 2.2e-13.
+#define EXPONENTIAL_TERMS 9
+#define DEVIANCE_TERMS 8
+#else
+typedef double real;
 #define REAL_EPSILON 2.220446049250313e-16
 #if defined(INFINITY)
 #define REAL_INFINITY double(INFINITY)
@@ -88,6 +107,7 @@ typedef unsigned long long offset_t;
 // |rest| <= ln(2)/2 < 0.347 => 0.347^18 / 18! < 9e-25 << f64 epsilon; |u| < 0.05 => 0.05^14 / 14 < 4.4e-20.
 #define EXPONENTIAL_TERMS 17
 #define DEVIANCE_TERMS 13
+#endif
 
 #endif
 
@@ -244,7 +264,13 @@ FUNCTION void store4(device real* to, real4 values) { *(device real4*)to = value
 
 #else
 
-struct real4 {
+#if (defined(__CUDACC_RTC__) || defined(__CUDACC__)) && !defined(HOST_BUILD)
+#define ALIGN_REAL4 alignas(16)
+#else
+#define ALIGN_REAL4
+#endif
+
+struct ALIGN_REAL4 real4 {
     real lane[LANES];
     FUNCTION_IN_CLASS real& operator[](uint i) { return lane[i]; }
     FUNCTION_IN_CLASS real operator[](uint i) const { return lane[i]; }
@@ -254,12 +280,17 @@ FUNCTION real4 make4(real a, real b, real c, real d) {
     return v;
 }
 FUNCTION real4 all4(real x) { return make4(x, x, x, x); }
+#if (defined(__CUDACC_RTC__) || defined(__CUDACC__)) && !defined(HOST_BUILD)
+FUNCTION real4 load4(const real* from) { return *(const real4*)from; }
+FUNCTION void store4(real* to, real4 values) { *(real4*)to = values; }
+#else
 FUNCTION real4 load4(const real* from) { return make4(from[0], from[1], from[2], from[3]); }
 FUNCTION void store4(real* to, real4 values) {
     for (uint i = 0; i < LANES; ++i) {
         to[i] = values[i];
     }
 }
+#endif
 FUNCTION real4 operator+(real4 a, real4 b) { return make4(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]); }
 FUNCTION real4 operator-(real4 a, real4 b) { return make4(a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]); }
 FUNCTION real4 operator*(real4 a, real4 b) { return make4(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]); }

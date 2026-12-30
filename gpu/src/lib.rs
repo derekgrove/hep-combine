@@ -51,7 +51,8 @@ pub(crate) const KERNEL_SOURCE: &str = include_str!("../kernels/nll.h");
 pub enum DeviceKind {
     /// An Apple GPU, in single precision (macOS).
     Metal,
-    /// An NVIDIA GPU, in double precision (Linux and Windows).
+    /// An NVIDIA GPU, in double precision on full-rate FP64 devices or compensated single precision on
+    /// FP64-throttled devices (Linux and Windows).
     Cuda,
     /// The same algorithm in safe Rust on the processor, in single precision.
     Reference,

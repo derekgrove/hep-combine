@@ -14,6 +14,7 @@
 
 // What NVRTC provides.
 #define __CUDACC_RTC__
+#define HOST_BUILD 1
 #define __device__
 #define __global__
 using std::copysign;

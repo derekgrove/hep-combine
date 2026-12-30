@@ -104,9 +104,11 @@ all toys of a point, or of a belt, at the same time. The CPU remains the judge o
 1. The CPU draws the toys, with the random numbers they always have.
 2. The GPU minimizes: the L-BFGS of the CPU's fits, with the inverse Hessian of the Asimov dataset as its first metric,
    one toy per thread. Metal computes in single precision, with error-free sums of the yields of a bin and a deviance
-   without cancellations; CUDA in double precision. The GPU returns end points, never a test statistic.
+   without cancellations; CUDA uses native double precision on full-rate FP64 GPUs (`V100`, `A100`, `H100`, `B200`) and
+   the same compensated single precision on FP64-throttled GPUs (`Tesla T4`, `L4`, `A10`, GeForce RTX). The GPU returns
+   end points, never a test statistic.
 3. The CPU evaluates its own likelihood and gradient at each end point in double precision, and accepts it as a minimum
-   if the estimated vertical distance is at most $10^{-8}$ ($10^{-10}$ for expected-limit grids; $10^{-13}$ for the
+   if the estimated vertical distance is at most $10^{-8}$ ($10^{-10}$ for expected-limit grids; $10^{-15}$ for the
    fitted point that `KS` and `AD` need) and every free slope satisfies $|g_k| \le \sqrt{4 \, \mathrm{EDM}_{\max} \, H_{\mathrm{cons},kk}}$
    (where $H_{\mathrm{cons},kk}$ subtracts any bifurcated-Gaussian stiffness jump). Points that miss this narrowly get a
    few monotone double-precision quasi-Newton steps. All test statistics are computed from these likelihoods.
