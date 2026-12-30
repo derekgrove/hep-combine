@@ -37,16 +37,16 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "objc2-core-foundation",
 ] }
 
-# The CUDA libraries are loaded at run time, so neither building nor starting needs a CUDA toolkit. cudarc wants to
-# know which version's interface to declare: the toolkit's if there is one, else the latest.
+# The CUDA libraries (`libcuda` and `libnvrtc`) are loaded dynamically at run time, so neither building nor starting
+# needs a CUDA toolkit or `nvcc`. Pinning the baseline CUDA 12.0 ABI (`cuda-12000`) ensures deterministic builds and
+# resolves both `libnvrtc.so` and `libnvrtc.so.12` across CUDA 12+ drivers without requiring CUDA 13-only symbols.
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cudarc = { version = "0.19", default-features = false, features = [
     "std",
     "driver",
     "nvrtc",
-    "fallback-dynamic-loading",
-    "cuda-version-from-build-system",
-    "fallback-latest",
+    "dynamic-loading",
+    "cuda-12000",
 ] }
 
 [lints.rust]

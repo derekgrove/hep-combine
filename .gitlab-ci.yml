@@ -64,3 +64,25 @@ python:
     - pip install --quiet bindings/python/dist/*.whl
     - python3 -m unittest discover -v bindings/python/tests
     - python3 -m py_compile references/validate_datacards/run_vd.py references/stats_oracle.py references/small_card_oracle.py
+
+# Hardware NVIDIA CUDA validation and benchmark job on CERN's shared `k8s-gpu` runner.
+# Manual by default per CERN shared-GPU runner etiquette so routine CPU pushes do not consume GPU slots.
+cuda:
+  image: registry.cern.ch/docker.io/nvidia/cuda:12.6.3-base-ubuntu24.04
+  tags:
+    - k8s-gpu
+  when: manual
+  allow_failure: false
+  variables:
+    NVIDIA_VISIBLE_DEVICES: "all"
+    NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq curl ca-certificates build-essential cuda-nvrtc-dev-12-6 > /dev/null
+    - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.91.0
+    - export PATH="$HOME/.cargo/bin:$PATH"
+    - export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+  script:
+    - nvidia-smi
+    - cargo test -p hep-combine-gpu --locked -- --nocapture
+    - cargo test --features gpu --test gpu_ensemble_parity --locked -- --nocapture
+    - cargo run --release --features gpu --locked --example bench_gpu
