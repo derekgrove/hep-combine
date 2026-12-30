@@ -217,22 +217,58 @@ fn host_fitter() -> Option<DeviceFitter<HostBackend>> {
     host_build::fitter(&model())
 }
 
-/// The devices with single precision that this machine has.
-fn single_precision_fitters() -> Vec<Box<dyn EnsembleFitter>> {
-    let reference = open(DeviceKind::Reference).unwrap();
-    let empty = ToyData::default();
-    let nothing_to_probe = Probe {
-        data: &empty,
+fn empty_probe() -> Probe<'static> {
+    static EMPTY: ToyData = ToyData {
+        toys: 0,
+        observed: Vec::new(),
+        shift_observed: Vec::new(),
+        global_observed: Vec::new(),
+    };
+    Probe {
+        data: &EMPTY,
         points: &[],
         deviance: &[],
         gradient: &[],
         deviance_tolerance: &[],
         gradient_tolerance: &[],
-    };
-    let mut fitters = vec![reference.prepare(&model(), &nothing_to_probe).unwrap()];
-    match open(DeviceKind::Metal) {
-        Ok(metal) => fitters.push(metal.prepare(&model(), &nothing_to_probe).unwrap()),
-        Err(why) => eprintln!("without Metal: {why}"),
+    }
+}
+
+/// The CUDA GPU of this machine, if it has one.
+fn cuda_fitter() -> Option<Box<dyn EnsembleFitter>> {
+    if DeviceKind::native_gpu() != DeviceKind::Cuda {
+        return None;
+    }
+    match open(DeviceKind::Cuda) {
+        Ok(cuda) => {
+            eprintln!("testing CUDA: {}", cuda.info().name);
+            Some(cuda.prepare(&model(), &empty_probe()).unwrap())
+        }
+        Err(GpuError::Unavailable(why)) => {
+            eprintln!("without CUDA: {why}");
+            None
+        }
+        Err(other) => panic!("CUDA failed to prepare test model: {other}"),
+    }
+}
+
+/// Every device available on this machine (`Reference`, plus `Metal` on macOS or `Cuda` on Linux/Windows).
+fn available_fitters() -> Vec<Box<dyn EnsembleFitter>> {
+    let reference = open(DeviceKind::Reference).unwrap();
+    let probe = empty_probe();
+    let mut fitters = vec![reference.prepare(&model(), &probe).unwrap()];
+    if DeviceKind::native_gpu() == DeviceKind::Metal {
+        match open(DeviceKind::Metal) {
+            Ok(metal) => {
+                eprintln!("testing Metal: {}", metal.info().name);
+                fitters.push(metal.prepare(&model(), &probe).unwrap());
+            }
+            Err(GpuError::Unavailable(why)) => eprintln!("without Metal: {why}"),
+            Err(other) => panic!("Metal failed to prepare test model: {other}"),
+        }
+    }
+    if let Some(cuda) = cuda_fitter() {
+        fitters.push(cuda);
     }
     fitters
 }
@@ -402,7 +438,7 @@ fn a_batch_with_a_wrong_setting_or_start_is_refused() {
             tolerance,
             max_evaluations,
         };
-        let results = single_precision_fitters()
+        let results = available_fitters()
             .into_iter()
             .map(|fitter| fitter.fit(&batch));
         let errors: Vec<Option<GpuError>> = results.map(Result::err).collect();
@@ -446,30 +482,39 @@ fn a_batch_with_a_wrong_setting_or_start_is_refused() {
 
 #[test]
 fn the_gradient_is_the_derivative_of_the_likelihood() {
-    let Some(fitter) = host_fitter() else { return };
-    let toys = 45;
-    let (data, points) = (data(toys), points(toys));
-    let at = fitter.evaluate(&data, &points).unwrap();
-    for (k, nominal) in NOMINAL.into_iter().enumerate() {
-        let step = 1e-5 * f64::max(nominal, 1.0);
-        let moved = |by: f64| {
-            let mut moved = points.clone();
-            moved
-                .iter_mut()
-                .skip(k)
-                .step_by(PARAMETERS)
-                .for_each(|x| *x += by);
-            fitter.evaluate(&data, &moved).unwrap().deviance
-        };
-        let (up, down) = (moved(step), moved(-step));
-        for toy in 0..toys {
-            let derivative = (up[toy] - down[toy]) / (2.0 * step);
-            let slope = at.gradient[toy * PARAMETERS + k];
-            let error = (derivative - slope).abs();
-            assert!(
-                error <= 1e-5 * (1.0 + slope.abs()),
-                "toy {toy}, parameter {k}: {derivative} and {slope}"
-            );
+    let mut double_fitters: Vec<Box<dyn EnsembleFitter>> = Vec::new();
+    if let Some(host) = host_fitter() {
+        double_fitters.push(Box::new(host));
+    }
+    if let Some(cuda) = cuda_fitter() {
+        double_fitters.push(cuda);
+    }
+    for fitter in double_fitters {
+        let toys = 45;
+        let (data, points) = (data(toys), points(toys));
+        let at = fitter.evaluate(&data, &points).unwrap();
+        for (k, nominal) in NOMINAL.into_iter().enumerate() {
+            let step = 1e-5 * f64::max(nominal, 1.0);
+            let moved = |by: f64| {
+                let mut moved = points.clone();
+                moved
+                    .iter_mut()
+                    .skip(k)
+                    .step_by(PARAMETERS)
+                    .for_each(|x| *x += by);
+                fitter.evaluate(&data, &moved).unwrap().deviance
+            };
+            let (up, down) = (moved(step), moved(-step));
+            for toy in 0..toys {
+                let derivative = (up[toy] - down[toy]) / (2.0 * step);
+                let slope = at.gradient[toy * PARAMETERS + k];
+                let error = (derivative - slope).abs();
+                assert!(
+                    error <= 1e-5 * (1.0 + slope.abs()),
+                    "{}, toy {toy}, parameter {k}: {derivative} and {slope}",
+                    fitter.info().name
+                );
+            }
         }
     }
 }
@@ -490,16 +535,16 @@ fn difference(a: &Evaluations, b: &Evaluations) -> f64 {
 fn all_devices_compute_the_same_likelihood() {
     let toys = 100;
     let (data, points) = (data(toys), points(toys));
-    let single: Vec<Evaluations> = single_precision_fitters()
+    let evaluated: Vec<Evaluations> = available_fitters()
         .iter()
         .map(|fitter| fitter.evaluate(&data, &points).unwrap())
         .collect();
-    for found in &single {
-        assert!(difference(&single[0], found) < 2e-5);
+    for found in &evaluated {
+        assert!(difference(&evaluated[0], found) < 2e-5);
     }
     if let Some(host) = host_fitter() {
         let double = host.evaluate(&data, &points).unwrap();
-        assert!(difference(&double, &single[0]) < 2e-5);
+        assert!(difference(&double, &evaluated[0]) < 2e-5);
     }
 }
 
@@ -507,7 +552,7 @@ fn all_devices_compute_the_same_likelihood() {
 fn all_devices_find_the_same_minima() {
     let toys = 100;
     let sigmas = metric().inverse_poi_free;
-    let mut found: Vec<FitBatchEnd> = single_precision_fitters()
+    let mut found: Vec<FitBatchEnd> = available_fitters()
         .iter()
         .map(|fitter| fit_twice(fitter.as_ref(), toys))
         .collect();
@@ -552,7 +597,7 @@ fn a_fit_that_runs_out_of_evaluations_says_so() {
             start: NOMINAL.to_vec(),
         })
     };
-    for fitter in single_precision_fitters() {
+    for fitter in available_fitters() {
         let batch = FitBatch {
             data: &data(7),
             settings: &settings,
@@ -573,9 +618,7 @@ fn a_fit_that_runs_out_of_evaluations_says_so() {
 fn a_device_that_computes_another_likelihood_is_refused() {
     let (data, points) = (data(1), points(1));
     let device = open(DeviceKind::Reference).unwrap();
-    let expected = single_precision_fitters()[0]
-        .evaluate(&data, &points)
-        .unwrap();
+    let expected = available_fitters()[0].evaluate(&data, &points).unwrap();
     let probe = |deviance: f64, slope: f64| {
         let gradient: Vec<f64> = expected.gradient.iter().map(|g| g + slope).collect();
         let probe = Probe {
@@ -610,14 +653,14 @@ fn a_device_of_another_system_is_unavailable() {
 fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
     // Regression test for C3 (mu >> n poisson_deviance cancellation/NaN), H1 (exponential finite overflow/underflow),
     // M1 (non-finite start reports converged == false), M2 (+Inf deviance preserved without NaN), and M9 (1e-9 floor tie-break).
-    let mut fitters = single_precision_fitters();
+    let mut fitters = available_fitters();
     let host = host_fitter();
 
-    // 1. mu >> n (r = 250_000 => mu ~ 1e7 vs n ~ 40), yield/variance overflow (+Inf, not NaN),
+    // 1. mu >> n (r = 250_000 => mu ~ 1e7 vs n ~ 40), yield/variance overflow (+Inf, not NaN, using exponent 720 > ln(DBL_MAX)),
     //    and zero expected yield with positive observed counts (+Inf, not NaN).
     let mut extreme_points = Vec::new();
     extreme_points.extend([250_000.0, 0.0, 0.0, 1.0, 50.0, 0.7]);
-    extreme_points.extend([1.0, 0.0, 0.0, 1.0, 50.0, 442.5]); // 60 * exp(88.5) > FLT_MAX => +INFINITY (not NaN!)
+    extreme_points.extend([1.0, 0.0, 0.0, 1.0, 50.0, 3600.0]); // 0.2 * 3600 = 720 > ln(DBL_MAX) => +INFINITY on both f32 and f64!
     extreme_points.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.7]); // zero expected yield with n > 0 => +INFINITY (not NaN!)
     let three_toys = data(3);
 
@@ -631,7 +674,7 @@ fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
         assert_eq!(
             eval.deviance[1],
             f64::INFINITY,
-            "cell yield overflow past FLT_MAX must yield +Inf, not NaN"
+            "cell yield overflow must yield +Inf, not NaN"
         );
         assert_eq!(
             eval.deviance[2],
@@ -741,7 +784,7 @@ fn setting_index_truncation_and_zero_toy_batches_are_handled_safely() {
             start: NOMINAL.to_vec(),
         })
     };
-    for fitter in single_precision_fitters() {
+    for fitter in available_fitters() {
         let err = fitter
             .fit(&FitBatch {
                 data: &data(1),

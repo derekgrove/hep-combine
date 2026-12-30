@@ -37,15 +37,20 @@ jobs:
               raise SystemExit(f"TAG must start with 'v', got {tag!r}")
           expected = tag.removeprefix("v")
           with open("Cargo.toml", "rb") as fh:
-              root_ver = tomllib.load(fh)["package"]["version"]
+              root_toml = tomllib.load(fh)
+              root_ver = root_toml["package"]["version"]
+              gpu_dep_ver = root_toml["dependencies"]["hep-combine-gpu"]["version"]
+          with open("gpu/Cargo.toml", "rb") as fh:
+              gpu_ver = tomllib.load(fh)["package"]["version"]
           with open("bindings/python/Cargo.toml", "rb") as fh:
               py_ver = tomllib.load(fh)["package"]["version"]
-          if root_ver != py_ver:
+          if len({root_ver, gpu_dep_ver, gpu_ver, py_ver}) != 1:
               raise SystemExit(
-                  f"Root Cargo.toml ({root_ver}) and bindings/python/Cargo.toml ({py_ver}) disagree"
+                  f"Version mismatch: Cargo.toml={root_ver} (gpu dep={gpu_dep_ver}), "
+                  f"gpu/Cargo.toml={gpu_ver}, bindings/python/Cargo.toml={py_ver}"
               )
           if os.environ.get("GITHUB_EVENT_NAME") == "push" and py_ver != expected:
-              raise SystemExit(f"Tag {tag} does not match bindings/python/Cargo.toml version {py_ver}")
+              raise SystemExit(f"Tag {tag} does not match crate version {py_ver}")
           print(f"Release check OK: tag={tag}, crate version={py_ver}")
           PY
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -55,9 +60,30 @@ jobs:
       - run: cargo check --no-default-features --all-targets --locked
       - run: cargo test --no-default-features --all-targets --locked
       - run: cargo test --no-default-features --doc --locked
-      # Verify crate tarball contents and compile-check the packaged crate (publish dry-run).
-      - run: cargo package --list --locked --allow-dirty
-      - run: cargo package --locked --allow-dirty
+      # Opt-in GPU leaf crate + `--features gpu` ensemble engine gates.
+      - run: cargo clippy -p hep-combine-gpu --all-targets --locked -- -D warnings
+      - run: cargo clippy --features gpu --all-targets --locked -- -D warnings
+      - run: cargo test -p hep-combine-gpu --locked
+      - run: cargo test --features gpu --lib ensemble::statistics --locked
+      - run: cargo test --features gpu --test gpu_ensemble_parity --locked
+      - run: cargo test --features gpu --doc --locked
+      # Verify crate tarball contents and compile-check the packaged crates (`hep-combine-gpu` must be published to
+      # crates.io before cutting a `v*` release tag so `cargo package -p hep-combine` resolves it).
+      - run: cargo package -p hep-combine-gpu --list --locked --allow-dirty
+      - run: cargo package -p hep-combine-gpu --locked --allow-dirty
+      - run: cargo package -p hep-combine --list --locked --allow-dirty
+      - run: cargo package -p hep-combine --locked --allow-dirty
+
+  check-macos-gpu:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
+      - run: cargo clippy -p hep-combine-gpu --all-targets --locked -- -D warnings
+      - run: cargo clippy --features gpu --all-targets --locked -- -D warnings
+      - run: cargo test -p hep-combine-gpu --locked
+      - run: cargo test --features gpu --test gpu_ensemble_parity --locked
 
   wheels:
     needs: check
@@ -120,10 +146,11 @@ jobs:
 
   # Nothing is published until every check, wheel test, and sdist build has passed.
   pypi:
-    needs: [check, test-wheels, sdist]
+    needs: [check, check-macos-gpu, test-wheels, sdist]
     if: >-
       !cancelled() &&
       needs.check.result == 'success' &&
+      needs.check-macos-gpu.result == 'success' &&
       needs.test-wheels.result == 'success' &&
       needs.sdist.result == 'success'
     runs-on: ubuntu-24.04

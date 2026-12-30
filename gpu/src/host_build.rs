@@ -20,8 +20,9 @@ fn program() -> Option<Arc<PathBuf>> {
 }
 
 fn compile() -> Option<PathBuf> {
-    // Store the host C++ test harness under gitignored `target/` rather than leaving `/tmp` directories behind.
+    // Store the host C++ test harness under the workspace's gitignored `target/` directory.
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
         .join("target")
         .join(format!("host_build_{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();

@@ -1,0 +1,43 @@
+# Continuous integration on Linux (x86_64) and Apple Silicon macOS (arm64):
+# verifies default CPU builds, `--no-default-features`, the `hep-combine-gpu` leaf crate
+# (CUDA dynamic-loader + host C++14 `f64` kernel on Linux; `objc2-metal` + Metal shader compilation on macOS),
+# and `--features gpu` paired statistical parity tests.
+name: ci
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUST: "1.91"
+
+jobs:
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
+      # Default CPU build (`default = ["plots"]`, `#![forbid(unsafe_code)]`)
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --test gpu_ensemble_parity --locked
+      - run: cargo check --no-default-features --all-targets --locked
+      # Opt-in GPU leaf crate + `--features gpu` ensemble parity suite
+      - run: cargo clippy -p hep-combine-gpu --all-targets --locked -- -D warnings
+      - run: cargo clippy --features gpu --all-targets --locked -- -D warnings
+      - run: cargo test -p hep-combine-gpu --locked
+      - run: cargo test --features gpu --lib ensemble::statistics --locked
+      - run: cargo test --features gpu --test gpu_ensemble_parity --locked
+      - run: cargo test --features gpu --doc --locked
+      # Verify `hep-combine-gpu` packaging tarball compiles cleanly
+      - run: cargo package -p hep-combine-gpu --list --locked --allow-dirty
+      - run: cargo package -p hep-combine-gpu --locked --allow-dirty
+      - run: cargo package -p hep-combine --list --locked --allow-dirty

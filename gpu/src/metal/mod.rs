@@ -204,7 +204,10 @@ mod tests {
 
     #[test]
     fn the_kernels_compile_in_safe_math_mode() {
-        let device = MetalDevice::open().unwrap();
-        assert!(!device.info.name.is_empty());
+        match MetalDevice::open() {
+            Ok(device) => assert!(!device.info.name.is_empty()),
+            Err(GpuError::Unavailable(why)) => assert!(!why.is_empty()),
+            Err(other) => panic!("{other}"),
+        }
     }
 }
