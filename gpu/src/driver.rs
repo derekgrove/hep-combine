@@ -22,6 +22,7 @@ const STREAMS: usize = 2;
 pub(crate) const FIT_STARTS: u32 = 0;
 pub(crate) const FIT_CONVERGED: u32 = 2;
 pub(crate) const FIT_STALLED: u32 = 3;
+#[cfg(test)]
 pub(crate) const FIT_FAILED: u32 = 4;
 
 /// The two entry points of `kernels/nll.h`.
@@ -135,18 +136,17 @@ impl<'a, R: Real> Mailbox<'a, R> {
             *self.counter(toy, layout.iterations_at),
         );
         let status = *self.counter(toy, layout.status_at);
-        if status == FIT_CONVERGED || status == FIT_STALLED {
-            let setting_idx = *self.counter(toy, layout.setting_at) as usize;
-            let setting = &batch.settings[setting_idx];
-            let accepted = self.numbers(toy, layout.host_point_at, layout.parameters);
-            let last_step = self.numbers(toy, layout.host_step_at, layout.parameters);
-            return Some(FitEnd::new(setting, &accepted, &last_step, counts));
+        if status < FIT_CONVERGED && counts.0 < batch.max_evaluations {
+            return None;
         }
-        if status >= FIT_FAILED || counts.0 >= batch.max_evaluations {
-            let current = self.numbers(toy, layout.host_point_at, layout.parameters);
-            return Some(FitEnd::unconverged(current, counts));
+        // the accepted point, or still the start if the evaluations ran out
+        let point = self.numbers(toy, layout.host_point_at, layout.parameters);
+        if status != FIT_CONVERGED && status != FIT_STALLED {
+            return Some(FitEnd::unconverged(point, counts));
         }
-        None
+        let last_step = self.numbers(toy, layout.host_step_at, layout.parameters);
+        let setting = &batch.settings[*self.counter(toy, layout.setting_at) as usize];
+        Some(FitEnd::new(setting, &point, &last_step, counts))
     }
 }
 
@@ -306,7 +306,7 @@ impl<B: Backend> EnsembleFitter for DeviceFitter<B> {
                 result
                     .deviance
                     .extend(mailbox.numbers(toy, layout.host_nll_at, 1));
-                // `evaluate_toys` writes the gradient vector into `host_step_at`.
+                // `evaluate_toys` puts the gradient in the place of the step
                 result.gradient.extend(mailbox.numbers(
                     toy,
                     layout.host_step_at,

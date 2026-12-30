@@ -243,28 +243,23 @@ impl Engine {
         if toys.is_empty() || settings.is_empty() {
             return Ok(vec![Vec::new(); toys.len()]);
         }
-        let first_start = |ensemble: &Ensemble<T>| {
-            let first = ensemble.fits.first();
-            // (the start point itself, as on the CPU: a guess for held values that are far from it can lead to
-            // another minimum, if there are several)
-            first.map(|fit| {
-                let mut start = ensemble.start.to_vec();
-                fit.clamp(&mut start);
-                start
-            })
-        };
-        let first_starts: Vec<Option<Vec<f64>>> = ensembles.iter().map(first_start).collect();
-        let next_fit = |toy_idx: usize, prior_ends: &[FitEnd]| {
-            let item = &toys[toy_idx];
-            let fit = item.ensemble.fits.get(prior_ends.len())?;
-            let start = match prior_ends {
-                [] => first_starts[item.ensemble_index].clone()?,
-                [best] if !(item.ensemble.needs_all)(&best.point) => return None,
+        let next_fit = |i: usize, ends: &[FitEnd]| {
+            let toy = &toys[i];
+            let fit = toy.ensemble.fits.get(ends.len())?;
+            let start = match ends {
+                // the start point itself, as on the CPU: a guess for held values that are far from it can lead to
+                // another minimum, if there are several
+                [] => {
+                    let mut start = toy.ensemble.start.to_vec();
+                    fit.clamp(&mut start);
+                    start
+                }
+                [best] if !(toy.ensemble.needs_all)(&best.point) => return None,
                 [.., last] if !last.converged => return None,
                 [.., last] => fit.start_from(&last.point),
             };
             Some(NextFit {
-                setting: item.first_setting + prior_ends.len(),
+                setting: toy.first_setting + ends.len(),
                 start,
             })
         };
@@ -288,7 +283,6 @@ impl Engine {
 /// A toy of a batch.
 struct Toy<'a, T> {
     ensemble: &'a Ensemble<'a, T>,
-    ensemble_index: usize,
     /// The setting of the ensemble's first fit in the batch.
     first_setting: usize,
     /// The number of the toy in its ensemble.
@@ -303,19 +297,15 @@ impl<'a, T> Toy<'a, T> {
 
 fn toys_of<'a, T>(ensembles: &'a [Ensemble<'a, T>]) -> impl Iterator<Item = Toy<'a, T>> {
     let mut settings = 0;
-    ensembles
-        .iter()
-        .enumerate()
-        .flat_map(move |(ensemble_index, ensemble)| {
-            let first_setting = settings;
-            settings += ensemble.fits.len();
-            (0..ensemble.toys.len()).map(move |number| Toy {
-                ensemble,
-                ensemble_index,
-                first_setting,
-                number,
-            })
+    ensembles.iter().flat_map(move |ensemble| {
+        let first_setting = settings;
+        settings += ensemble.fits.len();
+        (0..ensemble.toys.len()).map(move |number| Toy {
+            ensemble,
+            first_setting,
+            number,
         })
+    })
 }
 
 /// What a device should compute at `point`, in double precision: the negative logarithm of the likelihood, relative to
@@ -344,8 +334,8 @@ struct TestPoints {
 }
 
 impl TestPoints {
-    /// The nominal point and perturbed points spanning both interior and exterior kink regions (`|theta| > 0.5`,
-    /// `|x| > 1.0`, and `rateParam` shifts), for the data of the model.
+    /// For the data of the model, the nominal point and two more, inside and outside the smooth regions of the
+    /// interpolations. The last candidates are for models that are impossible at one of these.
     fn new(model: &Model, flattened: &FlattenedModel) -> Result<Self, String> {
         let parameters = model.names.len();
         let data = model.data_overlay();
@@ -387,14 +377,12 @@ impl TestPoints {
             );
         }
         let toys = deviance.len();
-        let mut gradient_tolerance = vec![0.0; parameters];
-        if parameters > 0 {
-            for slopes in gradient.chunks_exact(parameters) {
-                for (tolerance, slope) in gradient_tolerance.iter_mut().zip(slopes) {
-                    *tolerance = f64::max(*tolerance, 1e-3 * (1.0 + slope.abs()));
-                }
-            }
-        }
+        let gradient_tolerance = (0..parameters).map(|k| {
+            let slopes = gradient.iter().skip(k).step_by(parameters);
+            slopes.fold(0.0, |largest, slope| {
+                f64::max(largest, 1e-3 * (1.0 + slope.abs()))
+            })
+        });
         Ok(Self {
             data: flattened.pack_toys(&vec![&data; toys]),
             points,
@@ -403,8 +391,8 @@ impl TestPoints {
                 .map(|value| 1e-4 * (1.0 + value.abs()))
                 .collect(),
             deviance,
+            gradient_tolerance: gradient_tolerance.collect(),
             gradient,
-            gradient_tolerance,
         })
     }
 

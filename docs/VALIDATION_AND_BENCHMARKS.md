@@ -110,8 +110,8 @@ Measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10`, tightened `--rR
 | `MultiDimFit --algo singles --robustFit 1` 68% endpoints | `-0.264690 / +0.281156` | `3.80e-4` / `6.07e-4` rel |
 | `AsymptoticLimits` observed (`95%` CLs) | `1.088452` | `1.64e-6` rel (`hep-combine`: `1.088450`) |
 | `AsymptoticLimits` all 5 expected quantiles (`-2σ`..`+2σ`) | `exp0 = 0.514603` (`0.2730..1.0045`) | `<= 2.97e-5` max rel (`hep-combine` `exp0 = 0.514589`) |
-| `Significance` observed $Z$ | `2.345674` | `8.41e-8` rel |
-| `Significance` Asimov expected $Z$ (`--expectSignal 1`) | `3.884011` | `7.90e-8` rel |
+| `Significance` observed Z | `2.345674` | `8.41e-8` rel |
+| `Significance` Asimov expected Z (`--expectSignal 1`) | `3.884011` | `7.90e-8` rel |
 | `MultiDimFit` 10-pt 1D grid (`r in [0, 2]`) `ΔNLL` | `0.0..9.050661` | `1.17e-6` max abs (`1.01e-5` max rel) |
 | Top-3 `Impacts` (`jer_res`, `sf_bkg4`, `sf_bkg3`) `Δr` shifts | `0.08229`, `0.06607`, `0.06360` | `1.62e-4` max abs |
 
@@ -198,36 +198,47 @@ Measured on this release (`hep-combine 2.1.0`) with `cargo run --release --examp
 | Kernel `Model::nll()` vs `Model::nll_and_grad()` | **24.5 µs** vs **69.2 µs** | **2.82×** value-only speedup (`LnnGroups` compression) |
 | 8-pt fixed-`r` profile scan (`fit::minimize` + exact HVP `Metric` + Hessian-preconditioned active-set L-BFGS-B) | **15.8 ms** (**1.98 ms/pt**) | `27.1` mean evals/pt; metric build **1.2–1.6 ms** |
 | `AsymptoticLimits` (obs + 5 expected quantiles) | **125 ms** | `obs = 1.088451`, `exp0 = 0.514590` (`1.6e-6`–`3.0e-5` rel vs Combine `v10.3.1`) |
-| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **133 ms** | Exact $\Delta\mathrm{NLL} = 0.5$ profile intervals |
+| Full `Impacts` (44 nuisances, `rayon`-parallel with shared `Metric`) | **133 ms** | Exact ΔNLL = 0.5 profile intervals |
 | 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **41.4 ms** (**0.83 ms/pt**) | `50/50` converged |
 | 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.61 s** | `CLs = 0.11585 ± 0.01557` |
 
-#### Fits of toys on a GPU (`cargo run --release --features gpu --example bench_gpu`)
+#### Fits of toys on a GPU
 
-Apple M5 with 10 CPU cores (all used by the CPU columns) and 10 GPU cores, wall-clock times of whole ensembles. *Reference* is the algorithm of the GPU on the CPU (`--backend reference`): what it gains over the usual fits comes from the algorithm (one shared metric and flattened model for all toys), not from the GPU. *From the GPU* is the fraction of toys whose fits by the device were certified, directly or after a few double-precision steps; the CPU fitted the others. $\mathrm{CL}_s$ and all p-values were identical in every row.
+`cargo run --release --features gpu --example bench_gpu` times whole ensembles on the CPU and on a GPU, and compares every test statistic. $\mathrm{CL}_s$ and all p-values were bit-identical in every ensemble on both GPUs.
 
-| Card | Ensemble | Toys | CPU | GPU (Metal) | Speedup | Reference | From the GPU | Largest $\lvert\Delta q\rvert$ |
+| Ensemble of 10,000 toys of `scale_500bin` (500 bins, 545 parameters) | Apple M5 (Metal 4), 32 bits | NVIDIA Tesla T4 (CUDA), 32 bits |
+|---|---|---|
+| HybridNew (LHC, r = 1) | **29×** to **32×** | **70×** |
+| FeldmanCousins (5 points) | **28×** | **55×** |
+| GoodnessOfFit (saturated) | **85×** to **89×** | **172×** |
+| Largest Δq | ≤ `1.2e-8` | ≤ `1.2e-8` |
+
+These are the speedups over the usual fits on all cores of the CPU next to the GPU: the 10 cores of the M5, and an Intel Xeon (AVX-512) for the T4. So they compare the two sides of one machine, not the two GPUs. The range on the M5 is that of three runs. The kernels alone, without the drawing of the toys and the checks, are 33× to 45× as fast on the T4 as the same algorithm on all cores of its Xeon (`--backend reference`).
+
+The Apple M5 in detail, with 10 CPU cores (all used by the CPU columns) and 10 GPU cores, in wall-clock times. *Reference* is the algorithm of the GPU on the CPU (`--backend reference`): what it gains over the usual fits comes from the algorithm (one shared metric and flattened model for all toys), not from the GPU. *From the GPU* is the fraction of toys whose fits by the device were certified, directly or after a few double-precision steps; the CPU fitted the others.
+
+| Card | Ensemble | Toys | CPU | GPU (Metal) | Speedup | Reference | From the GPU | Largest Δq |
 |---|---|---|---|---|---|---|---|---|
-| `scale_500bin` | HybridNew (LHC, r = 1) | 500 | 1.31 s | 210 ms | **6.2×** | 153 ms (8.6×) | 100.00% | `5.8e-09` |
-| `scale_500bin` | HybridNew (LHC, r = 1) | 2,500 | 6.14 s | 340 ms | **18.1×** | 460 ms (13.3×) | 99.92% | `1.1e-08` |
-| `scale_500bin` | HybridNew (LHC, r = 1) | 10,000 | 24.50 s | 755 ms | **32.4×** | 1.56 s (15.7×) | 99.91% | `1.1e-08` |
-| `scale_500bin` | FeldmanCousins (5 points) | 500 | 1.36 s | 303 ms | **4.5×** | 208 ms (6.5×) | 100.00% | `3.8e-09` |
-| `scale_500bin` | FeldmanCousins (5 points) | 2,500 | 6.39 s | 386 ms | **16.6×** | 533 ms (12.0×) | 100.00% | `1.1e-08` |
-| `scale_500bin` | FeldmanCousins (5 points) | 10,000 | 24.95 s | 890 ms | **28.0×** | 1.81 s (13.8×) | 99.96% | `1.1e-08` |
-| `scale_500bin` | GoodnessOfFit (saturated) | 500 | 2.20 s | 124 ms | **17.8×** | 78 ms (28.3×) | 100.00% | `4.6e-09` |
-| `scale_500bin` | GoodnessOfFit (saturated) | 2,500 | 10.91 s | 204 ms | **53.6×** | 299 ms (36.5×) | 99.88% | `7.3e-09` |
-| `scale_500bin` | GoodnessOfFit (saturated) | 10,000 | 43.74 s | 498 ms | **87.9×** | 1.08 s (40.6×) | 99.93% | `8.6e-09` |
-| `quick_demo` | HybridNew (LHC, r = 1) | 500 | 6 ms | 6 ms | **1.0×** | 5 ms (1.2×) | 100.00% | `1.5e-10` |
-| `quick_demo` | HybridNew (LHC, r = 1) | 2,500 | 24 ms | 9 ms | **2.7×** | 16 ms (1.5×) | 100.00% | `1.5e-10` |
-| `quick_demo` | HybridNew (LHC, r = 1) | 10,000 | 90 ms | 21 ms | **4.2×** | 54 ms (1.7×) | 99.97% | `2.7e-10` |
-| `quick_demo` | FeldmanCousins (5 points) | 500 | 7 ms | 6 ms | **1.1×** | 6 ms (1.1×) | 100.00% | `2.1e-10` |
+| `scale_500bin` | HybridNew (LHC, r = 1) | 500 | 1.32 s | 236 ms | **5.6×** | 161 ms (8.2×) | 100.00% | `5.8e-09` |
+| `scale_500bin` | HybridNew (LHC, r = 1) | 2,500 | 6.33 s | 380 ms | **16.7×** | 519 ms (12.2×) | 99.92% | `1.1e-08` |
+| `scale_500bin` | HybridNew (LHC, r = 1) | 10,000 | 25.80 s | 822 ms | **31.4×** | 1.87 s (13.8×) | 99.91% | `1.1e-08` |
+| `scale_500bin` | FeldmanCousins (5 points) | 500 | 1.41 s | 340 ms | **4.1×** | 226 ms (6.2×) | 100.00% | `3.8e-09` |
+| `scale_500bin` | FeldmanCousins (5 points) | 2,500 | 6.67 s | 429 ms | **15.5×** | 607 ms (11.0×) | 100.00% | `1.1e-08` |
+| `scale_500bin` | FeldmanCousins (5 points) | 10,000 | 26.33 s | 932 ms | **28.2×** | 2.08 s (12.6×) | 99.96% | `1.1e-08` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 500 | 2.32 s | 140 ms | **16.5×** | 87 ms (26.7×) | 100.00% | `4.6e-09` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 2,500 | 11.34 s | 231 ms | **49.0×** | 337 ms (33.7×) | 99.88% | `7.3e-09` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 10,000 | 46.67 s | 523 ms | **89.3×** | 1.22 s (38.1×) | 99.93% | `8.6e-09` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 500 | 6 ms | 6 ms | **1.1×** | 5 ms (1.2×) | 100.00% | `1.5e-10` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 2,500 | 24 ms | 10 ms | **2.4×** | 18 ms (1.3×) | 100.00% | `1.5e-10` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 10,000 | 86 ms | 22 ms | **4.0×** | 58 ms (1.5×) | 99.97% | `2.7e-10` |
+| `quick_demo` | FeldmanCousins (5 points) | 500 | 6 ms | 7 ms | **0.9×** | 6 ms (1.1×) | 100.00% | `2.1e-10` |
 | `quick_demo` | FeldmanCousins (5 points) | 2,500 | 26 ms | 11 ms | **2.3×** | 19 ms (1.4×) | 100.00% | `2.6e-10` |
-| `quick_demo` | FeldmanCousins (5 points) | 10,000 | 101 ms | 28 ms | **3.7×** | 62 ms (1.6×) | 100.00% | `3.2e-10` |
-| `quick_demo` | GoodnessOfFit (saturated) | 500 | 35 ms | 9 ms | **4.0×** | 4 ms (9.0×) | 100.00% | `1.1e-10` |
-| `quick_demo` | GoodnessOfFit (saturated) | 2,500 | 169 ms | 9 ms | **17.9×** | 13 ms (12.7×) | 100.00% | `2.0e-10` |
-| `quick_demo` | GoodnessOfFit (saturated) | 10,000 | 694 ms | 22 ms | **31.7×** | 44 ms (15.8×) | 100.00% | `2.0e-10` |
+| `quick_demo` | FeldmanCousins (5 points) | 10,000 | 100 ms | 28 ms | **3.6×** | 69 ms (1.5×) | 100.00% | `3.2e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 500 | 35 ms | 5 ms | **7.6×** | 4 ms (8.0×) | 100.00% | `1.1e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 2,500 | 168 ms | 8 ms | **21.0×** | 14 ms (12.3×) | 100.00% | `2.0e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 10,000 | 692 ms | 22 ms | **32.1×** | 48 ms (14.5×) | 100.00% | `2.0e-10` |
 
-A GPU needs many toys: below about 1,000 toys of the large card, the reference is faster, and a small ensemble of a small card gains nothing. The first use in a process, which has the kernels compiled, takes longer: 0.04 to 0.2 s in all for 500 toys of the small card on this Mac. It is not in the table.
+A GPU needs many toys: below about 1,000 toys of the large card, the reference is faster, and a small ensemble of a small card gains nothing. The first use in a process, which has the kernels compiled, takes up to 0.2 s longer on this Mac. That is not in the table.
 
 ### 3.2 Scaling, Parallelism & Historical Timings
 

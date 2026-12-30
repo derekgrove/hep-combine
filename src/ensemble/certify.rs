@@ -1,23 +1,30 @@
 //! The proof that the end point of a device is a minimum, in double precision.
 //!
 //! A device returns where its fits ended and nothing else. Here the unmodified likelihood of the CPU is evaluated at
-//! these points. A point is a minimum if the likelihood and its gradient are finite there and, over the parameters
+//! these points. A point is a minimum if the likelihood and its gradient g are finite there and, over the parameters
 //! that are not pushed against an end of their range,
 //!
 //! - the estimated vertical distance to the minimum (EDM), g^T H^-1 g / 2, is at most `largest_distance`, and
-//! - every free gradient component satisfies `|g_k| <= sqrt(4 * largest_distance * H_conservative,kk)`, where
-//!   `H_conservative,kk` accounts for bifurcated-Gaussian curvature drops (`sigma_up != sigma_down`).
+//! - no slope is larger than such a distance allows: g_k^2 <= 2 EDM H_kk for any g, up to `SLOPE_HEADROOM`.
 //!
-//! Scaling each gradient check by `sqrt(H_conservative,kk)` rather than raw `|NLL|` makes certification invariant
-//! under both parameter rescaling and large data-only Poisson `n log n` NLL offsets.
+//! H is the curvature that all toys of an ensemble share, so the second condition is there for the toys that have
+//! another one. It takes the smallest H_kk that an asymmetric constraint can have. Neither condition changes with the
+//! units of a parameter or with the size of the likelihood.
 //!
-//! A point that misses this narrowly is polished with a few monotone quasi-Newton steps. All values of the likelihood
+//! A point that misses this narrowly is polished: quasi-Newton steps that never go up. All values of the likelihood
 //! that enter a test statistic are those computed here.
 
 use super::setup::FitSetup;
 
-/// Extra factor over the exact Cauchy-Schwarz bound `sqrt(2 * largest_distance * H_kk)` to absorb BB-lite / toy curvature shifts.
-const SLOPE_HEADROOM: f64 = 4.0;
+/// By how much the square of a slope may exceed 2 EDM H_kk, for a toy with another curvature than H.
+const SLOPE_HEADROOM: f64 = 2.0;
+/// By how much the steps taken so far may lower the EDM that H alone gives. More is not a correction.
+const EDM_HEADROOM: f64 = 100.0;
+/// A step teaches something about the curvature if the slope along it rises by this part of what H predicts. Less is
+/// rounding noise or a kink (as for `remember_step` of the device).
+const LEAST_RISE: f64 = 0.01;
+/// The rounding error of the likelihood, relative to 1 or its size: a step that raises it by less does not go up.
+const NLL_ROUNDING: f64 = 1e-11;
 
 /// How close a point has to be to the minimum, and how much is done for that.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,14 +41,14 @@ impl Certificate {
         largest_distance: 1e-8,
         most_steps: 4,
     };
-    /// For `HybridNew` expected-limit quantiles where toy pairs are compared against `TAIL_EPS = 1e-9`
-    /// (`2 * 1e-10 = 2e-10 << 1e-9`, while remaining comfortably above `f64::EPSILON * |NLL|` on large multi-bin cards).
+    /// For test statistics of toys that are compared with each other, for the quantiles of an expected limit: they
+    /// may be wrong by much less than `TAIL_EPS`, the 1e-9 within which two of them are equal.
     pub const OF_THE_GRID: Certificate = Certificate {
         largest_distance: 1e-10,
         most_steps: 6,
     };
     /// For a value that depends on the fitted point, like the distances between distributions in tests of goodness of
-    /// fit: it is wrong in proportion to the square root of the distance.
+    /// fit: it is wrong in proportion to the square root of the distance. This one is 4.5e-8 standard deviations.
     pub const OF_THE_POINT: Certificate = Certificate {
         largest_distance: 1e-15,
         most_steps: 24,
@@ -72,11 +79,28 @@ struct Evaluated {
     gradient: Vec<f64>,
 }
 
-/// A quasi-Newton secant pair `(s, y)` from polishing, with a minimum positive curvature threshold.
+/// A step of the polishing, how it changed the gradient, and the product of the two.
 struct SecantPair {
     step: Vec<f64>,
     change: Vec<f64>,
-    min_curvature: f64,
+    curvature: f64,
+}
+
+impl SecantPair {
+    /// The step from `before` to `after`, which is `damping` times the full one, over the parameters `moving`. `None` if
+    /// it teaches nothing about the curvature.
+    fn new(moving: &[usize], before: &Evaluated, after: &Evaluated, damping: f64) -> Option<Self> {
+        let step = difference(&after.point, &before.point);
+        let change = difference(&after.gradient, &before.gradient);
+        let curvature = dot(moving, &step, &change);
+        let predicted = -damping * dot(moving, &step, &before.gradient);
+        let is_known = curvature.is_finite() && curvature > LEAST_RISE * predicted.max(0.0);
+        is_known.then_some(Self {
+            step,
+            change,
+            curvature,
+        })
+    }
 }
 
 /// Check that `end` is a minimum of `likelihood` within `setup`, after some steps if it is close to one.
@@ -105,11 +129,14 @@ pub fn certify(
 
     setup.snap(&mut end, precision_bits);
     let mut now = evaluate(end).ok_or(NotAMinimum)?;
+    // the steps so far, all of them with the same parameters moving
     let mut pairs: Vec<SecantPair> = Vec::new();
     let mut moved: Vec<usize> = Vec::new();
-    let max_edm = setup.certificate.largest_distance;
-    let max_scaled_slope = (SLOPE_HEADROOM * max_edm).sqrt();
-    for steps in 0..=setup.certificate.most_steps {
+    let Certificate {
+        largest_distance,
+        most_steps,
+    } = setup.certificate;
+    for steps in 0..=most_steps {
         let (moving, at_bound): (Vec<usize>, Vec<usize>) = setup
             .free
             .iter()
@@ -117,21 +144,20 @@ pub fn certify(
         if moving != moved {
             pairs.clear();
         }
+        let gradient = &now.gradient;
+        let edm_of = |to_minimum: &[f64]| 0.5 * dot(&moving, gradient, to_minimum);
         let to_minimum =
-            inverse_curvature_times(setup, &moving, &now.gradient, &pairs).ok_or(NotAMinimum)?;
-        let edm = 0.5 * dot(&moving, &now.gradient, &to_minimum);
-        let is_flat = moving.iter().all(|&k| {
-            let curvature_scale = setup.conservative_curvature[k].sqrt();
-            now.gradient[k].abs() <= max_scaled_slope * curvature_scale
-        });
-        let base_edm_ok = pairs.is_empty()
-            || inverse_curvature_times(setup, &moving, &now.gradient, &[]).is_some_and(
-                |base_step| {
-                    let base_edm = 0.5 * dot(&moving, &now.gradient, &base_step);
-                    (0.0..=100.0 * max_edm).contains(&base_edm)
-                },
-            );
-        if is_flat && base_edm_ok && (0.0..=max_edm).contains(&edm) {
+            inverse_curvature_times(setup, &moving, gradient, &pairs).ok_or(NotAMinimum)?;
+        let is_near = (0.0..=largest_distance).contains(&edm_of(&to_minimum))
+            && moving.iter().all(|&k| {
+                let limit = 2.0 * SLOPE_HEADROOM * largest_distance * setup.least_curvature[k];
+                gradient[k].abs() <= limit.sqrt()
+            })
+            && (pairs.is_empty()
+                || inverse_curvature_times(setup, &moving, gradient, &[]).is_some_and(|step| {
+                    (0.0..=EDM_HEADROOM * largest_distance).contains(&edm_of(&step))
+                }));
+        if is_near {
             return Ok(Minimum {
                 point: now.point,
                 nll: now.nll,
@@ -139,30 +165,19 @@ pub fn certify(
                 steps,
             });
         }
-        if steps == setup.certificate.most_steps {
+        if steps == most_steps {
             break;
         }
-        // Monotone backtracking polish: reject steps that raise NLL beyond double-precision rounding.
-        let nll_limit = now.nll + 1e-11 * (1.0 + now.nll.abs());
-        let mut accepted = None;
-        for damping in [1.0, 0.5, 0.25, 0.1] {
+
+        let highest_nll = now.nll + NLL_ROUNDING * (1.0 + now.nll.abs());
+        let lower = [1.0, 0.5, 0.25, 0.1].into_iter().find_map(|damping| {
             let mut trial = scaled_difference(&now.point, damping, &to_minimum);
             setup.clamp(&mut trial);
-            if let Some(evaluated) = evaluate(trial) {
-                if evaluated.nll <= nll_limit {
-                    accepted = Some(evaluated);
-                    break;
-                }
-            }
-        }
-        let after = accepted.ok_or(NotAMinimum)?;
-        let actual_step = difference(&after.point, &now.point);
-        let expected_drop = -dot(&moving, &actual_step, &now.gradient);
-        pairs.push(SecantPair {
-            change: difference(&after.gradient, &now.gradient),
-            step: actual_step,
-            min_curvature: 1e-2 * expected_drop.max(0.0),
+            let after = evaluate(trial)?;
+            (after.nll <= highest_nll).then_some((damping, after))
         });
+        let (damping, after) = lower.ok_or(NotAMinimum)?;
+        pairs.extend(SecantPair::new(&moving, &now, &after, damping));
         moved = moving;
         now = after;
     }
@@ -191,26 +206,21 @@ fn inverse_curvature_times(
     pairs: &[SecantPair],
 ) -> Option<Vec<f64>> {
     let mut residual = gradient.to_vec();
-    let mut used = Vec::with_capacity(pairs.len());
+    let mut projections = Vec::with_capacity(pairs.len());
     for pair in pairs.iter().rev() {
-        let curvature = dot(moving, &pair.step, &pair.change);
-        if !curvature.is_finite() || curvature <= pair.min_curvature {
-            // Skip steps dominated by gradient rounding noise or kinks.
-            continue;
-        }
-        let projection = dot(moving, &pair.step, &residual) / curvature;
+        let projection = dot(moving, &pair.step, &residual) / pair.curvature;
         for &k in moving {
             residual[k] -= projection * pair.change[k];
         }
-        used.push((pair, curvature, projection));
+        projections.push(projection);
     }
     let of_metric = setup.curvature.solve(moving, &residual)?;
     let mut result = vec![0.0; gradient.len()];
     for (&k, value) in moving.iter().zip(&of_metric) {
         result[k] = *value;
     }
-    for (pair, curvature, projection) in used.into_iter().rev() {
-        let correction = projection - dot(moving, &pair.change, &result) / curvature;
+    for (pair, projection) in pairs.iter().zip(projections.iter().rev()) {
+        let correction = projection - dot(moving, &pair.change, &result) / pair.curvature;
         for &k in moving {
             result[k] += correction * pair.step[k];
         }

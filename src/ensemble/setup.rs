@@ -102,8 +102,8 @@ pub struct FitSetup {
     pub lower: Vec<f64>,
     pub upper: Vec<f64>,
     pub curvature: Curvature,
-    /// Per-parameter lower-bound curvature estimate accounting for bifurcated Gaussian width jumps (`sigma_up != sigma_down`).
-    pub conservative_curvature: Vec<f64>,
+    /// The least curvature of the likelihood in every parameter.
+    pub least_curvature: Vec<f64>,
     /// The curvature for the device.
     pub metric: FlatMetric,
     /// What the end points have to fulfil.
@@ -154,7 +154,7 @@ impl FitSetup {
             let response = response_to(metric, k, &free, &curvature)?;
             Some((k, response))
         });
-        let conservative_curvature = conservative_curvatures(model, &curvature);
+        let least_curvature = least_curvature(model, &curvature);
         Some(Self {
             responses: responses.collect(),
             lower: bounds.iter().map(|range| range.0).collect(),
@@ -162,7 +162,7 @@ impl FitSetup {
             held,
             free,
             curvature,
-            conservative_curvature,
+            least_curvature,
             metric: metric_of_device,
             certificate: Certificate::OF_THE_LIKELIHOOD,
         })
@@ -200,8 +200,8 @@ impl FitSetup {
         }
     }
 
-    /// The end point of a 32-bit device in double precision: a parameter that the device put at a finite end of its
-    /// range is placed exactly there rather than at its `f32`-rounded bound. On 64-bit devices only clamping runs.
+    /// Put the end point of a device into the ranges. A device in single precision knows only the rounded ends of a
+    /// range: a parameter that is at one of them is put at the exact end.
     pub fn snap(&self, point: &mut [f64], precision_bits: u32) {
         if precision_bits == 32 {
             for ((x, &lower), &upper) in point.iter_mut().zip(&self.lower).zip(&self.upper) {
@@ -221,33 +221,23 @@ impl FitSetup {
     }
 }
 
-/// Lower-bound diagonal curvature per parameter: subtracts any asymmetric bifurcated-Gaussian stiffness jump
-/// `(max_weight - min_weight)` so a toy on the loose side cannot pass gradient certification via the tight side's `H`.
-fn conservative_curvatures(model: &Model, curvature: &Curvature) -> Vec<f64> {
-    let parameters = model.names.len();
-    let mut diag: Vec<f64> = (0..parameters)
-        .map(|k| {
-            let h_kk = curvature.diagonal(k);
-            if h_kk > 0.0 && h_kk.is_finite() {
-                h_kk
-            } else {
-                1.0
-            }
-        })
+/// The diagonal of `curvature`, for an asymmetric constraint with the smaller of its two weights: the curvature is that
+/// of one point, and a toy can be on the other side of the constraint. 1 where there is none.
+fn least_curvature(model: &Model, curvature: &Curvature) -> Vec<f64> {
+    let is_usable = |of_k: &f64| of_k.is_finite() && *of_k > 0.0;
+    let diagonal = (0..model.names.len()).map(|k| curvature.diagonal(k));
+    let mut least: Vec<f64> = diagonal
+        .map(|of_k| Some(of_k).filter(is_usable).unwrap_or(1.0))
         .collect();
-    for c in &model.constraints {
-        if model.is_constraint_ignored(c.index) {
-            continue;
-        }
-        let w_down = c.sigma_down.powi(-2);
-        let w_up = c.sigma_up.powi(-2);
-        let min_w = w_down.min(w_up);
-        let max_w = w_down.max(w_up);
-        if max_w > min_w && min_w.is_finite() && max_w.is_finite() {
-            diag[c.index] = (diag[c.index] - (max_w - min_w)).max(min_w);
+    let constraints = model.constraints.iter();
+    for c in constraints.filter(|c| !model.is_constraint_ignored(c.index)) {
+        let (down, up) = (c.sigma_down.powi(-2), c.sigma_up.powi(-2));
+        let (smaller, larger) = (down.min(up), down.max(up));
+        if larger > smaller && larger.is_finite() {
+            least[c.index] = (least[c.index] - (larger - smaller)).max(smaller);
         }
     }
-    diag
+    least
 }
 
 /// d(free) / d(k) along the minima: -H_FF^-1 H_Fk.

@@ -38,6 +38,11 @@ impl Real for f64 {
     }
 }
 
+/// `values` in the precision of a device.
+pub(crate) fn converted<R: Real>(values: &[f64]) -> impl Iterator<Item = R> + '_ {
+    values.iter().map(|&value| R::from_f64(value))
+}
+
 macro_rules! define_layout {
     ($($field:ident)*) => {
         /// Sizes, and the first element of every array: `Layout` in `kernels/nll.h`.
@@ -414,7 +419,6 @@ fn place_counters(layout: &mut Layout) -> Result<u32, GpuError> {
 
 fn place_exchange(model: &FlatModel, layout: &mut Layout) -> Result<u32, GpuError> {
     let mut exchange = Allocation::default();
-    // `host_step_at` transfers the final Newton step in `fit_toys` and the gradient in `evaluate_toys`.
     layout.host_point_at = exchange.reserve(model.parameters)?;
     layout.host_step_at = exchange.reserve(model.parameters)?;
     layout.host_nll_at = exchange.reserve(1)?;
@@ -426,6 +430,11 @@ pub(crate) fn interleaved_length(toys: usize, per_toy: u32) -> Result<usize, Gpu
     toys.checked_next_multiple_of(TOYS_PER_GROUP)
         .and_then(|padded_toys| padded_toys.checked_mul(per_toy as usize))
         .ok_or_else(|| GpuError::Execution("batch buffer size overflows address space".to_owned()))
+}
+
+/// The most toys up to `toys` that fill their groups, as the buffers have only whole ones. At least 1.
+pub(crate) fn whole_groups(toys: usize) -> usize {
+    (toys / TOYS_PER_GROUP * TOYS_PER_GROUP).max(1)
 }
 
 /// Where number `item` of toy `toy` is in a buffer with `per_toy` numbers of each (`first_number` and `interleaved` in

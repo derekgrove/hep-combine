@@ -5,8 +5,8 @@
 //! without either, in plain Rust ([`DeviceKind::Reference`]).
 //!
 //! It knows nothing about datacards. It gets a likelihood as arrays ([`FlatModel`]) and returns where the fits ended
-//! ([`FitBatchEnd`]). It never returns a test statistic: a device's single-precision end point is only a very good
-//! guess, which `hep-combine` checks, and if needed improves, with its own double-precision likelihood.
+//! ([`FitBatchEnd`]). It never returns a test statistic: where a fit ends on a device is only a very good guess, which
+//! `hep-combine` checks, and if needed improves, with its own double-precision likelihood.
 //!
 //! ```no_run
 //! # fn example(model: hep_combine_gpu::FlatModel, probe: hep_combine_gpu::Probe,
@@ -51,8 +51,7 @@ pub(crate) const KERNEL_SOURCE: &str = include_str!("../kernels/nll.h");
 pub enum DeviceKind {
     /// An Apple GPU, in single precision (macOS).
     Metal,
-    /// An NVIDIA GPU, in double precision on full-rate FP64 devices or compensated single precision on
-    /// FP64-throttled devices (Linux and Windows).
+    /// An NVIDIA GPU, in double precision, or in single precision if it is slow with doubles (Linux and Windows).
     Cuda,
     /// The same algorithm in safe Rust on the processor, in single precision.
     Reference,

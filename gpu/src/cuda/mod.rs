@@ -9,13 +9,14 @@ use std::fmt::Display;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use cudarc::driver::sys::CUdevice_attribute;
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaSlice, CudaStream, DeviceRepr, ValidAsZeroBits,
 };
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileError, CompileOptions, Ptx};
 
 use crate::driver::{Backend, BatchArrays, DeviceFitter, Dispatch, Kernel};
-use crate::packed::{interleaved_length, PackedModel, Real, TOYS_PER_GROUP};
+use crate::packed::{converted, interleaved_length, whole_groups, PackedModel, Real};
 use crate::{
     Device, DeviceInfo, DeviceKind, EnsembleFitter, FlatModel, GpuError, Probe, KERNEL_SOURCE,
 };
@@ -25,9 +26,9 @@ use ffi::{Arrays, DispatchArgument};
 const MEMORY_FRACTION: usize = 4;
 /// More toys at once than this keep no more of the GPU busy.
 const MOST_TOYS: usize = 1 << 16;
-/// Highest FP32-to-FP64 throughput ratio treated as a full-rate FP64 GPU (`V100`, `A100`, `H100`, `B200` report `2`;
-/// `Tesla T4`, `L4`, `A10`, and GeForce GPUs throttle FP64 to `32` or `64`).
-const MAX_FULL_RATE_FP64_RATIO: i32 = 4;
+/// A GPU computes in double precision if single precision is at most this many times as fast. The ratio is 2 for the
+/// GPUs that are made for doubles (V100, A100, H100, B200), and 32 or 64 for the others (T4, L4, A10, GeForce).
+const MOST_RATIO_FOR_DOUBLES: i32 = 4;
 
 /// The GPU with the compiled kernels. They do not depend on the model, so one compilation serves the process.
 struct CudaDevice {
@@ -48,48 +49,53 @@ fn unavailable(why: impl Display) -> GpuError {
     GpuError::Unavailable(why.to_string())
 }
 
+fn uncompiled(why: impl Display) -> GpuError {
+    GpuError::Compilation(why.to_string())
+}
+
 fn failed(why: impl Display) -> GpuError {
     GpuError::Execution(why.to_string())
 }
 
-/// Compile the kernels for `context`'s compute capability (falling back to NVRTC's default virtual architecture
-/// if a brand-new GPU is newer than the installed NVRTC library).
-fn compile(context: &CudaContext, single_precision: bool) -> Result<Ptx, GpuError> {
-    let base_options = |arch_flag: Option<String>| {
-        let mut extra = vec!["--std=c++14".to_owned()];
-        if single_precision {
-            extra.push("-DCUDA_SINGLE_PRECISION=1".to_owned());
+/// The precision that suits the GPU: 64 bits, or 32 if it is slow with those.
+fn precision_bits(context: &CudaContext) -> u32 {
+    let ratio = context
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO);
+    match ratio {
+        Ok(ratio) if ratio > MOST_RATIO_FOR_DOUBLES => 32,
+        _ => 64,
+    }
+}
+
+/// Compile the kernels for the GPU, or for NVRTC's default if the GPU is newer than NVRTC. That runs on it as well.
+fn compile(context: &CudaContext, precision_bits: u32) -> Result<Ptx, GpuError> {
+    let compile_for = |architecture: Option<String>| {
+        let mut options = vec!["--std=c++14".to_owned()];
+        options.extend(architecture);
+        if precision_bits == 32 {
+            options.push("-DCUDA_SINGLE_PRECISION=1".to_owned());
         }
-        if let Some(flag) = arch_flag {
-            extra.push(flag);
-        }
-        CompileOptions {
+        let options = CompileOptions {
             name: Some("nll.h".to_owned()),
             // the kernels rely on the order of their operations, on infinities and on NaN
             fmad: Some(false),
             prec_div: Some(true),
             prec_sqrt: Some(true),
             ftz: Some(false),
-            options: extra,
+            options,
             ..CompileOptions::default()
-        }
+        };
+        compile_ptx_with_opts(KERNEL_SOURCE, options)
     };
-    let arch_flag = context
-        .compute_capability()
-        .ok()
-        .filter(|&(major, minor)| major > 0 && minor >= 0)
-        .map(|(major, minor)| format!("--gpu-architecture=compute_{major}{minor}"));
-    let result = match arch_flag {
-        Some(flag) => compile_ptx_with_opts(KERNEL_SOURCE, base_options(Some(flag)))
-            .or_else(|_| compile_ptx_with_opts(KERNEL_SOURCE, base_options(None))),
-        None => compile_ptx_with_opts(KERNEL_SOURCE, base_options(None)),
-    };
-    result.map_err(|error| match error {
-        CompileError::CompileError { log, .. } => {
-            GpuError::Compilation(log.to_string_lossy().into_owned())
-        }
-        other => GpuError::Compilation(other.to_string()),
-    })
+    let capability = context.compute_capability().ok();
+    let architecture =
+        capability.map(|(major, minor)| format!("--gpu-architecture=compute_{major}{minor}"));
+    compile_for(architecture)
+        .or_else(|_| compile_for(None))
+        .map_err(|error| match error {
+            CompileError::CompileError { log, .. } => uncompiled(log.to_string_lossy()),
+            other => uncompiled(other),
+        })
 }
 
 impl CudaDevice {
@@ -105,31 +111,34 @@ impl CudaDevice {
             ));
         }
         let context = CudaContext::new(0).map_err(unavailable)?;
-        let fp32_to_fp64_ratio = context
-            .attribute(
-                cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_SINGLE_TO_DOUBLE_PRECISION_PERF_RATIO,
-            )
-            .unwrap_or(2);
-        let single_precision = fp32_to_fp64_ratio > MAX_FULL_RATE_FP64_RATIO;
-        let precision_bits = if single_precision { 32 } else { 64 };
-        let module = context
-            .load_module(compile(&context, single_precision)?)
-            .map_err(|error| GpuError::Compilation(error.to_string()))?;
-        let kernel = |name| {
-            module
-                .load_function(name)
-                .map_err(|error| GpuError::Compilation(error.to_string()))
+        let info = DeviceInfo {
+            kind: DeviceKind::Cuda,
+            name: context.name().map_err(unavailable)?,
+            precision_bits: precision_bits(&context),
         };
+        let module = context
+            .load_module(compile(&context, info.precision_bits)?)
+            .map_err(uncompiled)?;
+        let kernel = |name| module.load_function(name).map_err(uncompiled);
         Ok(Self {
-            info: DeviceInfo {
-                kind: DeviceKind::Cuda,
-                name: context.name().map_err(unavailable)?,
-                precision_bits,
-            },
+            info,
             evaluate: kernel("evaluate_toys")?,
             fit: kernel("fit_toys")?,
             context,
         })
+    }
+
+    fn prepare_in<R: CudaReal>(
+        &self,
+        model: &FlatModel,
+        probe: &Probe,
+    ) -> Result<Box<dyn EnsembleFitter>, GpuError> {
+        let packed = PackedModel::new(model)?;
+        let fitter = DeviceFitter::new(self.info.clone(), model, packed, |packed| {
+            CudaBackend::<R>::new(self, packed)
+        })?;
+        probe.check(&fitter)?;
+        Ok(Box::new(fitter))
     }
 }
 
@@ -143,22 +152,17 @@ impl Device for CudaDevice {
         model: &FlatModel,
         probe: &Probe,
     ) -> Result<Box<dyn EnsembleFitter>, GpuError> {
-        let packed = PackedModel::new(model)?;
-        if self.info.precision_bits == 32 {
-            let fitter = DeviceFitter::new(self.info.clone(), model, packed, |packed| {
-                CudaBackend::<f32>::new(self, packed)
-            })?;
-            probe.check(&fitter)?;
-            Ok(Box::new(fitter))
-        } else {
-            let fitter = DeviceFitter::new(self.info.clone(), model, packed, |packed| {
-                CudaBackend::<f64>::new(self, packed)
-            })?;
-            probe.check(&fitter)?;
-            Ok(Box::new(fitter))
+        match self.info.precision_bits {
+            32 => self.prepare_in::<f32>(model, probe),
+            _ => self.prepare_in::<f64>(model, probe),
         }
     }
 }
+
+/// `real` in `kernels/nll.h`.
+trait CudaReal: Real + DeviceRepr + ValidAsZeroBits {}
+impl CudaReal for f32 {}
+impl CudaReal for f64 {}
 
 /// A model in the GPU's memory, and the arrays of a batch, which are used again by the next one.
 struct CudaBackend<R> {
@@ -169,19 +173,16 @@ struct CudaBackend<R> {
     /// The host's copies of what the host and the toys exchange, equal to the GPU's after every dispatch.
     counters: Vec<u32>,
     exchange: Vec<R>,
-    /// Reused host conversion buffer for settings and per-toy data uploads.
-    converted: Vec<R>,
+    /// The data and the settings of a batch on their way to the GPU.
+    outgoing: Vec<R>,
 }
 
-impl<R> CudaBackend<R>
-where
-    R: Real + DeviceRepr + ValidAsZeroBits,
-{
+impl<R: CudaReal> CudaBackend<R> {
     fn new(device: &CudaDevice, packed: &PackedModel) -> Result<Self, GpuError> {
         let stream = device.context.new_stream().map_err(failed)?;
-        let model_reals: Vec<R> = packed.reals.iter().map(|&x| R::from_f64(x)).collect();
+        let model_reals: Vec<R> = converted(&packed.reals).collect();
         let arrays = Arrays {
-            layout: stream.clone_htod(&packed.layout.words()).map_err(failed)?,
+            layout: new_array(&stream, &packed.layout.words())?,
             model_reals: new_array(&stream, &model_reals)?,
             model_indices: new_array(&stream, &packed.indices)?,
             settings: new_array(&stream, &[])?,
@@ -198,7 +199,7 @@ where
             arrays,
             counters: Vec::new(),
             exchange: Vec::new(),
-            converted: Vec::new(),
+            outgoing: Vec::new(),
         })
     }
 }
@@ -209,11 +210,12 @@ where
     T: DeviceRepr + ValidAsZeroBits,
 {
     let mut array = stream.alloc_zeros(values.len().max(1)).map_err(failed)?;
-    stream.memcpy_htod(values, &mut array).map_err(failed)?;
+    copy_to(stream, values, &mut array)?;
     Ok(array)
 }
 
-/// Copy `values` to the start of `array`, or to a new one if it is too short.
+/// Copy `values` to the start of `array`, which is replaced if it is too short. A copy goes on after the call that
+/// starts it, so this waits: then `values` may change.
 fn copy_to<T>(
     stream: &Arc<CudaStream>,
     values: &[T],
@@ -223,30 +225,25 @@ where
     T: DeviceRepr + ValidAsZeroBits,
 {
     if array.len() < values.len() {
-        *array = new_array(stream, values)?;
-        return Ok(());
+        *array = stream.alloc_zeros(values.len()).map_err(failed)?;
     }
-    stream.memcpy_htod(values, array).map_err(failed)
+    stream.memcpy_htod(values, array).map_err(failed)?;
+    stream.synchronize().map_err(failed)
 }
 
-/// Copy the start of `array` to `values`.
-fn copy_back<T>(
+/// Copy the start of `array` to `values`, and wait until they are there.
+fn copy_back<T: DeviceRepr>(
     stream: &Arc<CudaStream>,
     array: &CudaSlice<T>,
     values: &mut [T],
-) -> Result<(), GpuError>
-where
-    T: DeviceRepr,
-{
+) -> Result<(), GpuError> {
     stream
         .memcpy_dtoh(&array.slice(..values.len()), values)
-        .map_err(failed)
+        .map_err(failed)?;
+    stream.synchronize().map_err(failed)
 }
 
-impl<R> Backend for CudaBackend<R>
-where
-    R: Real + DeviceRepr + ValidAsZeroBits,
-{
+impl<R: CudaReal> Backend for CudaBackend<R> {
     type Real = R;
 
     fn most_toys(&self, model: &PackedModel) -> usize {
@@ -256,48 +253,37 @@ where
             layout.memory_per_toy,
             layout.exchange_per_toy,
         ];
-        let bytes_of_reals: usize = reals.iter().map(|&n| n as usize * size_of::<R>()).sum();
-        let bytes_per_toy =
-            (bytes_of_reals + layout.counters_per_toy as usize * size_of::<u32>()).max(1);
-        let free = self
-            .stream
-            .context()
-            .mem_get_info()
-            .map_or(0, |(free, _)| free);
-        let raw = (free / MEMORY_FRACTION / bytes_per_toy).clamp(1, MOST_TOYS);
-        if raw >= TOYS_PER_GROUP {
-            (raw / TOYS_PER_GROUP) * TOYS_PER_GROUP
-        } else {
-            1
-        }
+        let reals: usize = reals.iter().map(|&count| count as usize).sum();
+        let counters = layout.counters_per_toy as usize;
+        let bytes_per_toy = reals * size_of::<R>() + counters * size_of::<u32>();
+        let memory = self.stream.context().mem_get_info();
+        let free = memory.map_or(0, |(free, _)| free);
+        whole_groups((free / MEMORY_FRACTION / bytes_per_toy).min(MOST_TOYS))
     }
 
     fn upload(&mut self, model: &PackedModel, batch: &BatchArrays) -> Result<(), GpuError> {
         let layout = &model.layout;
         let length = |per_toy| interleaved_length(batch.toys(), per_toy);
-        let data_len = length(layout.data_per_toy)?;
-        let memory_len = length(layout.memory_per_toy)?;
-        let counters_len = length(layout.counters_per_toy)?;
-        let exchange_len = length(layout.exchange_per_toy)?;
 
-        self.converted.clear();
-        self.converted.resize(data_len, R::default());
-        batch.write_data(layout, &mut self.converted);
-        copy_to(&self.stream, &self.converted, &mut self.arrays.data)?;
+        self.outgoing.clear();
+        self.outgoing.extend(converted::<R>(batch.settings));
+        copy_to(&self.stream, &self.outgoing, &mut self.arrays.settings)?;
 
-        self.converted.clear();
-        self.converted
-            .extend(batch.settings.iter().map(|&x| R::from_f64(x)));
-        copy_to(&self.stream, &self.converted, &mut self.arrays.settings)?;
+        self.outgoing.clear();
+        self.outgoing
+            .resize(length(layout.data_per_toy)?, R::default());
+        batch.write_data(layout, &mut self.outgoing);
+        copy_to(&self.stream, &self.outgoing, &mut self.arrays.data)?;
 
-        if self.arrays.memory.len() < memory_len {
-            let memory = self.stream.alloc_zeros(memory_len);
-            self.arrays.memory = memory.map_err(failed)?;
+        let memory = length(layout.memory_per_toy)?;
+        if self.arrays.memory.len() < memory {
+            self.arrays.memory = self.stream.alloc_zeros(memory).map_err(failed)?;
         }
         self.counters.clear();
-        self.counters.resize(counters_len, 0);
+        self.counters.resize(length(layout.counters_per_toy)?, 0);
         self.exchange.clear();
-        self.exchange.resize(exchange_len, R::default());
+        self.exchange
+            .resize(length(layout.exchange_per_toy)?, R::default());
         Ok(())
     }
 
@@ -306,9 +292,10 @@ where
     }
 
     fn run(&mut self, kernel: Kernel, active: &[u32], dispatch: Dispatch) -> Result<f64, GpuError> {
-        copy_to(&self.stream, &self.counters, &mut self.arrays.counters)?;
-        copy_to(&self.stream, &self.exchange, &mut self.arrays.exchange)?;
-        copy_to(&self.stream, active, &mut self.arrays.active_toys)?;
+        let (stream, arrays) = (&self.stream, &mut self.arrays);
+        copy_to(stream, &self.counters, &mut arrays.counters)?;
+        copy_to(stream, &self.exchange, &mut arrays.exchange)?;
+        copy_to(stream, active, &mut arrays.active_toys)?;
         let kernel = match kernel {
             Kernel::Evaluate => &self.evaluate,
             Kernel::Fit => &self.fit,
@@ -318,21 +305,11 @@ where
             most_evaluations: dispatch.most_evaluations,
             tolerance: R::from_f64(dispatch.tolerance),
         };
-        self.stream.synchronize().map_err(failed)?;
         let start = Instant::now();
-        ffi::run(
-            &self.stream,
-            kernel,
-            dispatch,
-            &mut self.arrays,
-            active.len() as u32,
-        )
-        .map_err(failed)?;
+        ffi::run(stream, kernel, dispatch, arrays, active.len() as u32).map_err(failed)?;
         let ms = start.elapsed().as_secs_f64() * 1e3;
-        copy_back(&self.stream, &self.arrays.counters, &mut self.counters)?;
-        copy_back(&self.stream, &self.arrays.exchange, &mut self.exchange)?;
-        // `memcpy_dtoh` queues async copies onto `stream`; wait before host reads `counters`/`exchange`.
-        self.stream.synchronize().map_err(failed)?;
+        copy_back(stream, &arrays.counters, &mut self.counters)?;
+        copy_back(stream, &arrays.exchange, &mut self.exchange)?;
         Ok(ms)
     }
 }
@@ -346,14 +323,13 @@ mod tests {
         match CudaDevice::open() {
             Ok(device) => {
                 assert!(!device.info.name.is_empty());
-                assert!(matches!(device.info.precision_bits, 32 | 64));
-                let double_ptx = compile(&device.context, false).unwrap().to_src();
-                assert!(double_ptx.contains(".f64"));
-                let single_ptx = compile(&device.context, true).unwrap().to_src();
-                assert!(
-                    !single_ptx.contains(".f64"),
-                    "single-precision CUDA PTX must not contain FP64 instructions"
-                );
+                let has_doubles = |bits| {
+                    let ptx = compile(&device.context, bits).unwrap();
+                    ptx.to_src().contains(".f64")
+                };
+                assert!(has_doubles(64));
+                // where doubles are slow, one that slipped in would cost more than all the rest
+                assert!(!has_doubles(32));
             }
             Err(GpuError::Unavailable(why)) => assert!(!why.is_empty()),
             Err(other) => panic!("{other}"),

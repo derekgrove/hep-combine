@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [2.4.0] - 2026-12-30
+
+Toy ensembles can be fitted on a GPU. Without `--features gpu` and `--backend`, nothing changes: the CPU is still the
+default, with the same results to the last bit.
+
 ### Added
 
 - **The fits of toys on a GPU** (`--features gpu`, off by default): `--backend gpu` (or `metal`, `cuda`, `reference`) for
@@ -16,8 +23,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `saturated_gof_with_backend`. The GPU only minimizes: the CPU proves every end point to be a minimum in double
   precision, computes every test statistic, and fits the toys near the observed value itself, so tail counts, p-values
   and limits are the same. Models with parts the kernels lack are refused by name. The Metal and CUDA code is in the new
-  crate `hep-combine-gpu` (`gpu/`), which has to be published before this one. CUDA has been compiled and its kernels
-  run on a CPU, but not yet on an NVIDIA GPU.
+  crate `hep-combine-gpu` (`gpu/`), which has to be published before this one.
+- **CUDA in the precision that suits the GPU:** double precision where that runs at full rate (V100, A100, H100, B200),
+  and compensated single precision, as on Apple GPUs, where it is throttled (Tesla T4, L4, A10, GeForce RTX).
+- **Verified on both kinds of GPU:** for 10,000 toys of a card with 500 bins and 545 parameters, an Apple M5 (Metal 4)
+  is 29× as fast as all cores of its CPU for `HybridNew`, 28× for `FeldmanCousins` and 85× for `GoodnessOfFit`. An
+  NVIDIA Tesla T4 (CUDA) is 70×, 55× and 172× as fast as the Xeon next to it; its kernels alone are 33×–45× as fast as
+  the same algorithm on that Xeon. Test statistics agree within 1.2e-8, and CLs and p-values are bit-identical
+  ([benchmarks](docs/VALIDATION_AND_BENCHMARKS.md#fits-of-toys-on-a-gpu)).
 - `api::Backend`, `api::EnsembleStats` and `backend::EnsembleMonitor`: backend selection and per-toy certification telemetry.
 - `examples/bench_gpu.rs`: times of the backends, and a comparison of their results.
 

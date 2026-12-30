@@ -103,18 +103,20 @@ all toys of a point, or of a belt, at the same time. The CPU remains the judge o
 
 1. The CPU draws the toys, with the random numbers they always have.
 2. The GPU minimizes: the L-BFGS of the CPU's fits, with the inverse Hessian of the Asimov dataset as its first metric,
-   one toy per thread. Metal computes in single precision, with error-free sums of the yields of a bin and a deviance
-   without cancellations; CUDA uses native double precision on full-rate FP64 GPUs (`V100`, `A100`, `H100`, `B200`) and
-   the same compensated single precision on FP64-throttled GPUs (`Tesla T4`, `L4`, `A10`, GeForce RTX). The GPU returns
-   end points, never a test statistic.
+   one toy per thread. CUDA computes in double precision on GPUs that have it at full rate (V100, A100, H100, B200).
+   Metal, and CUDA on GPUs whose double precision is throttled (Tesla T4, L4, A10, GeForce RTX), compute in single
+   precision, with error-free sums of the yields of a bin and a deviance without cancellations. The GPU returns end
+   points, never a test statistic.
 3. The CPU evaluates its own likelihood and gradient at each end point in double precision, and accepts it as a minimum
-   if the estimated vertical distance is at most $10^{-8}$ ($10^{-10}$ for expected-limit grids; $10^{-15}$ for the
-   fitted point that `KS` and `AD` need) and every free slope satisfies $|g_k| \le \sqrt{4 \, \mathrm{EDM}_{\max} \, H_{\mathrm{cons},kk}}$
-   (where $H_{\mathrm{cons},kk}$ subtracts any bifurcated-Gaussian stiffness jump). Points that miss this narrowly get a
-   few monotone double-precision quasi-Newton steps. All test statistics are computed from these likelihoods.
+   if the estimated vertical distance is at most $d = 10^{-8}$ ($10^{-10}$ for expected limits, where toys are compared
+   with each other; $10^{-15}$ for `KS` and `AD`, which depend on the fitted point itself) and no free slope is larger
+   than $|g_k| = \sqrt{4 \, d \, H_{kk}}$. For an asymmetric constraint, $H_{kk}$ has the curvature of its wider side.
+   Points that miss this narrowly get a few double-precision quasi-Newton steps that never go up. All test statistics
+   are computed from these likelihoods.
 4. The CPU repeats the whole fit of a toy whose end points cannot be made minima or contradict each other, whose $q$ is
    within $10^{-4}$ of the observed one, or whose $\hat{r}$ is within $10^{-4}$ of the value where a one-sided statistic
-   becomes 0. So tail counts, p-values and limits are the same as without a GPU.
+   becomes 0. For `KS` and `AD` the margin is relative, $10^{-4}$ of the observed value and at least $10^{-5}$, in total
+   and in every channel. So tail counts, p-values and limits are the same as without a GPU.
 
 One case is not covered: a likelihood with several minima, which strong one-sided uncertainties can make. A certificate
 proves a minimum, not that it is the one that the CPU's fit would have found; the CPU's own answer then depends on where

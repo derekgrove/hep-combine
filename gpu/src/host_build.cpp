@@ -3,7 +3,7 @@
 //   host_build <kernel> <input file> <output file>
 //
 // The input file has the arguments of the kernel in their order, every array after its length. The output file gets
-// the three arrays that a kernel writes to.
+// the three arrays that a kernel writes to. The files have all real numbers in double precision, whatever `real` is.
 
 #include <cmath>
 #include <cstdint>
@@ -12,8 +12,7 @@
 #include <cstring>
 #include <vector>
 
-// What NVRTC provides.
-#define __CUDACC_RTC__
+// What NVRTC provides, and what `nll.h` asks for in a host build.
 #define HOST_BUILD 1
 #define __device__
 #define __global__
@@ -33,6 +32,14 @@ static ThreadPosition blockIdx = {0};
 static ThreadPosition blockDim = {1};
 static ThreadPosition threadIdx = {0};
 
+/// Stop where a GPU could not load four numbers at once.
+static void require_alignment(const void* address, std::size_t alignment) {
+    if (reinterpret_cast<std::uintptr_t>(address) % alignment != 0) {
+        std::fprintf(stderr, "a load or store of four numbers is not aligned to %zu bytes\n", alignment);
+        std::abort();
+    }
+}
+
 #include "nll.h"
 
 template <typename T>
@@ -48,6 +55,11 @@ static std::vector<T> read_array(std::FILE* file) {
     return values;
 }
 
+static std::vector<real> read_reals(std::FILE* file) {
+    std::vector<double> values = read_array<double>(file);
+    return std::vector<real>(values.begin(), values.end());
+}
+
 template <typename T>
 static void write_array(std::FILE* file, const std::vector<T>& values) {
     if (std::fwrite(values.data(), sizeof(T), values.size(), file) != values.size()) {
@@ -55,21 +67,28 @@ static void write_array(std::FILE* file, const std::vector<T>& values) {
     }
 }
 
+static void write_reals(std::FILE* file, const std::vector<real>& values) {
+    write_array(file, std::vector<double>(values.begin(), values.end()));
+}
+
 int main(int count, char** arguments) {
     if (count != 4) {
         return 1;
     }
     std::FILE* input = std::fopen(arguments[2], "rb");
+    if (input == nullptr) {
+        return 2;
+    }
     std::vector<uint> layout_words = read_array<uint>(input);
     std::vector<uint> evaluations = read_array<uint>(input);
-    std::vector<real> tolerance = read_array<real>(input);
-    std::vector<real> model = read_array<real>(input);
+    std::vector<real> tolerance = read_reals(input);
+    std::vector<real> model = read_reals(input);
     std::vector<uint> index = read_array<uint>(input);
-    std::vector<real> settings = read_array<real>(input);
-    std::vector<real> data = read_array<real>(input);
-    std::vector<real> memory = read_array<real>(input);
+    std::vector<real> settings = read_reals(input);
+    std::vector<real> data = read_reals(input);
+    std::vector<real> memory = read_reals(input);
     std::vector<uint> counters = read_array<uint>(input);
-    std::vector<real> exchange = read_array<real>(input);
+    std::vector<real> exchange = read_reals(input);
     std::vector<uint> active_toys = read_array<uint>(input);
     std::fclose(input);
 
@@ -88,8 +107,11 @@ int main(int count, char** arguments) {
     }
 
     std::FILE* output = std::fopen(arguments[3], "wb");
-    write_array(output, memory);
+    if (output == nullptr) {
+        return 3;
+    }
+    write_reals(output, memory);
     write_array(output, counters);
-    write_array(output, exchange);
+    write_reals(output, exchange);
     return std::fclose(output);
 }

@@ -475,10 +475,10 @@ impl FitEnd {
         }
     }
 
-    /// The end of a fit that ran out of evaluations: nothing is known about the minimum.
-    pub(crate) fn unconverged(start: Vec<f64>, (evaluations, iterations): (u32, u32)) -> Self {
+    /// The end of a fit that failed or ran out of evaluations: nothing is known about the minimum.
+    pub(crate) fn unconverged(point: Vec<f64>, (evaluations, iterations): (u32, u32)) -> Self {
         Self {
-            point: start,
+            point,
             converged: false,
             evaluations,
             iterations,

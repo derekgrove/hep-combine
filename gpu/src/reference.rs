@@ -1,8 +1,8 @@
 //! The algorithm of `kernels/nll.h` in safe Rust and single precision, function by function.
 //!
-//! It is what a device is compared with, and it makes the batched fits run where there is no GPU: with the numbers of
-//! a Metal device up to the rounding of the exponential and the logarithm. It is not a fast path: the
-//! double-precision fits of `hep-combine` are the ones for a CPU.
+//! It is what a device is compared with, and it makes the batched fits run where there is no GPU. Its numbers are those
+//! of a single-precision device up to rounding: it adds the same terms, but one at a time instead of four. It is not a
+//! fast path: the double-precision fits of `hep-combine` are the ones for a CPU.
 
 #![forbid(unsafe_code)]
 
@@ -19,9 +19,12 @@ use crate::{Device, DeviceInfo, DeviceKind, EnsembleFitter, GpuError, Probe};
 /// Combine's floor of a morphed template bin (`SMALLEST_SHAPE` in `kernels/nll.h`).
 const SMALLEST_SHAPE: f32 = 1e-9;
 
-/// Terms of the series of exp(x) - 1 and of u - log(1 + u) that matter in single precision.
-const EXPONENTIAL_TERMS: u32 = 9;
-const DEVIANCE_TERMS: u32 = 8;
+// The constants of single precision in `kernels/nll.h`.
+const MAX_EXPONENT_ARG: f32 = 88.722_83;
+const MIN_EXPONENT_ARG: f32 = -104.0;
+pub(crate) const EXPONENTIAL_TERMS: u32 = 9;
+pub(crate) const DEVIANCE_TERMS: u32 = 8;
+const SMALL_EDM: f32 = 1e-6;
 
 /// The reference implementation as a device.
 pub(crate) struct ReferenceDevice {
@@ -247,7 +250,7 @@ impl Pair {
         self.high + self.low
     }
 
-    /// `self + b`, for a running sum, preserving non-finite +/-Inf and NaN without `Inf - Inf = NaN`.
+    /// `self + b`, for a running sum. A sum that is infinite stays so, where `two_sum` would subtract infinities.
     fn add(self, b: f32) -> Self {
         if !self.high.is_finite() || !b.is_finite() {
             return Self {
@@ -289,8 +292,6 @@ impl Pair {
 /// exp(x) as 2^k (1 + expm1(rest)): a rounded exponential would scale all cells that share the factor in the same
 /// direction.
 fn exponential(x: f32) -> Pair {
-    const MAX_EXPONENT_ARG: f32 = 88.722_83;
-    const MIN_EXPONENT_ARG: f32 = -104.0;
     if x.is_nan() {
         return Pair { high: x, low: x };
     }
@@ -311,18 +312,21 @@ fn exponential(x: f32) -> Pair {
     for term in (2..=EXPONENTIAL_TERMS).rev() {
         series = (rest * series).mul_add(1.0 / term as f32, 1.0);
     }
+    // 2^k in two factors: just below the largest number, 2^k itself is infinite while 2^k (1 + expm1(rest)) is not
     let k = power as i32;
-    let half_k = k / 2;
-    let scale1 = (half_k as f32).exp2();
-    let scale2 = ((k - half_k) as f32).exp2();
+    let (first_scale, second_scale) = (power_of_two(k / 2), power_of_two(k - k / 2));
     let unscaled = two_sum(1.0, rest * series);
-    let high = (unscaled.high * scale1) * scale2;
-    let low = if high.is_finite() {
-        (unscaled.low * scale1) * scale2
-    } else {
-        0.0
+    let high = unscaled.high * first_scale * second_scale;
+    let low = match high.is_finite() {
+        true => unscaled.low * first_scale * second_scale,
+        false => 0.0,
     };
     Pair { high, low }
+}
+
+/// 2^k, for |k| < 127.
+fn power_of_two(k: i32) -> f32 {
+    f32::from_bits(((127 + k) as u32) << 23)
 }
 
 // ---- bins ----
@@ -336,15 +340,14 @@ struct BinTerm {
     error_slope: f32,
 }
 
-/// n (u - log(1 + u)) with u = (mu - n) / n and one_minus_slope = n / mu = 1 / (1 + u), for n > 0 and mu > 0.
-fn poisson_deviance(observed: f32, u: f32, one_minus_slope: f32, expected: f32) -> f32 {
-    if u.abs() >= 0.05 {
-        let log_ratio = if one_minus_slope > 0.0 {
-            one_minus_slope.ln()
-        } else {
-            observed.ln() - expected.ln()
-        };
-        return observed * (u + log_ratio);
+/// n (u - log(1 + u)) for n = `observed` > 0 and mu > 0, with u = (mu - n) / n. The sum 1 + u = mu / n is only exact
+/// enough for mu > n, so the caller also gives its inverse n / mu.
+fn poisson_deviance(observed: f32, u: f32, inverse_ratio: f32) -> f32 {
+    if u >= 0.05 {
+        return observed * (u - (1.0 + u).ln());
+    }
+    if u <= -0.05 {
+        return observed * (u + inverse_ratio.ln());
     }
     let terms = (2..=DEVIANCE_TERMS).rev();
     let series = terms.fold(0.0, |series: f32, power| {
@@ -368,12 +371,9 @@ fn data_term(excess: f32, observed: f32) -> BinTerm {
         };
     }
     if expected > 0.0 {
-        let slope = excess / expected;
-        let u = excess / observed;
-        let one_minus_slope = observed / expected;
         return BinTerm {
-            nll: poisson_deviance(observed, u, one_minus_slope, expected),
-            slope,
+            nll: poisson_deviance(observed, excess / observed, observed / expected),
+            slope: excess / expected,
             error_slope: 0.0,
         };
     }
@@ -398,26 +398,19 @@ struct BinData {
 fn profile_bin(bin: &BinData, total: Pair, variance: f32) -> BinTerm {
     let observed = bin.observed;
     let is_masked = bin.flags & bin_flag::IS_MASKED != 0;
-    if bin.flags & bin_flag::HAS_SHIFT == 0 {
-        if is_masked {
-            return BinTerm::default();
-        }
-        if !total.high.is_finite() {
-            return BinTerm {
-                nll: if total.high > 0.0 { f32::INFINITY } else { 0.0 },
-                slope: 1.0,
-                error_slope: 0.0,
-            };
-        }
-        return data_term(total.add(-observed).value(), observed);
-    }
-
-    if !is_masked && (!total.high.is_finite() || !variance.is_finite()) {
+    let has_shift = bin.flags & bin_flag::HAS_SHIFT != 0;
+    if !is_masked && !(total.high.is_finite() && (variance.is_finite() || !has_shift)) {
         return BinTerm {
             nll: f32::INFINITY,
             slope: 1.0,
             error_slope: 0.0,
         };
+    }
+    if !has_shift {
+        if is_masked {
+            return BinTerm::default();
+        }
+        return data_term(total.add(-observed).value(), observed);
     }
 
     let is_frozen = bin.flags & bin_flag::SHIFT_IS_FROZEN != 0;
@@ -425,7 +418,7 @@ fn profile_bin(bin: &BinData, total: Pair, variance: f32) -> BinTerm {
     let mut shift = if is_frozen {
         bin.frozen
     } else {
-        bin.centre.max(bin.lower).min(bin.upper)
+        bin.centre.clamp(bin.lower, bin.upper)
     };
 
     if !is_masked && !is_frozen && error > 0.0 {
@@ -434,31 +427,26 @@ fn profile_bin(bin: &BinData, total: Pair, variance: f32) -> BinTerm {
         let m_plus_t2 = unshifted + variance;
         let m_minus_t2 = unshifted - variance;
         let root = (m_minus_t2 * m_minus_t2 + 4.0 * variance * observed).sqrt();
-        let slope = if m_plus_t2 < 0.0 {
-            (m_plus_t2 - root) / (2.0 * variance)
-        } else if m_plus_t2 + root > 0.0 {
-            2.0 * difference / (m_plus_t2 + root)
-        } else {
-            0.0
-        };
+        let mut slope = 0.0;
+        let mut inverse_ratio = 1.0; // n / mu
+        if m_plus_t2 < 0.0 {
+            slope = (m_plus_t2 - root) / (2.0 * variance);
+            inverse_ratio = 1.0 - slope;
+        } else if m_plus_t2 + root != 0.0 {
+            let root_minus_m = if m_minus_t2 > 0.0 {
+                4.0 * variance * observed / (root + m_minus_t2)
+            } else {
+                root - m_minus_t2
+            };
+            slope = 2.0 * difference / (m_plus_t2 + root);
+            inverse_ratio = (root_minus_m + 2.0 * observed) / (m_plus_t2 + root);
+        }
         let free_shift = bin.centre - error * slope;
         if free_shift >= bin.lower && free_shift <= bin.upper {
             let deviance = if observed == 0.0 {
                 (unshifted - variance * slope).max(0.0)
             } else {
-                let one_minus_slope = if m_plus_t2 >= 0.0 && m_plus_t2 + root > 0.0 {
-                    let root_minus_delta = if m_minus_t2 <= 0.0 {
-                        root - m_minus_t2
-                    } else {
-                        4.0 * variance * observed / (root + m_minus_t2)
-                    };
-                    (root_minus_delta + 2.0 * observed) / (m_plus_t2 + root)
-                } else {
-                    1.0 - slope
-                };
-                let u = slope / one_minus_slope;
-                let expected = (unshifted - variance * slope).max(observed / one_minus_slope);
-                poisson_deviance(observed, u, one_minus_slope, expected)
+                poisson_deviance(observed, slope / inverse_ratio, inverse_ratio)
             };
             return BinTerm {
                 nll: deviance + 0.5 * variance * slope * slope,
@@ -466,7 +454,7 @@ fn profile_bin(bin: &BinData, total: Pair, variance: f32) -> BinTerm {
                 error_slope: slope * free_shift / error,
             };
         }
-        shift = free_shift.max(bin.lower).min(bin.upper);
+        shift = free_shift.clamp(bin.lower, bin.upper);
     }
 
     let mut term = BinTerm::default();
@@ -627,14 +615,9 @@ impl<'a> ToyLikelihood<'a> {
             *shift = match is_log {
                 true if base > 0.0 => base * shift.exp(),
                 true => 0.0,
-                false => {
-                    let raw = base + *shift;
-                    if raw < SMALLEST_SHAPE {
-                        -SMALLEST_SHAPE
-                    } else {
-                        raw
-                    }
-                }
+                // the sign says that the bin does not move with the shift: `morphed` in `kernels/nll.h`
+                false if base + *shift < SMALLEST_SHAPE => -SMALLEST_SHAPE,
+                false => base + *shift,
             };
             total = total.add(shift.abs());
         }
@@ -685,9 +668,10 @@ impl<'a> ToyLikelihood<'a> {
                 let group_factor =
                     self.memory.group_factor[indices.strip_group[strip] as usize].high;
                 let cell = indices.strip_cell_start[strip] as usize + bin;
-                let cell_var = model.cell_variance[cell];
-                if cell_var > 0.0 {
-                    variance = cell_var.mul_add(group_factor * group_factor, variance);
+                // a cell without an MC error has none for any factor, but 0 times infinity is no number
+                if model.cell_variance[cell] > 0.0 {
+                    variance =
+                        model.cell_variance[cell].mul_add(group_factor * group_factor, variance);
                 }
             }
             let j = channel.bins.start + bin;
@@ -726,9 +710,8 @@ impl<'a> ToyLikelihood<'a> {
             let shape = self.memory.shape[i * bins + bin];
             let shape_slope = match flags & template_flag::IS_LOG != 0 {
                 true => shape,
-                // linear bins clamped below SMALLEST_SHAPE were stored as -SMALLEST_SHAPE (< 0)
                 false if shape > 0.0 => 1.0,
-                false => 0.0,
+                false => 0.0, // at the floor (`compute_template`)
             };
             let slope = self.memory.bin_slope[bin] * model.cell_yield[first_cell + bin] * factor
                 - mean_slope;
@@ -748,6 +731,10 @@ impl<'a> ToyLikelihood<'a> {
     /// The chain rule from the bins of a channel to the normalisation factors of its strips and to their templates.
     fn pull_back_strips(&mut self, channel: &ChannelRange) {
         let (model, indices) = (self.model, &self.model.indices);
+        let slopes = &self.memory.bin_slope[..channel.bins.len()];
+        if slopes.iter().all(|&slope| slope == 0.0) {
+            return; // the factors of a masked channel may be infinite, and 0 times infinity is no number
+        }
         for (i, strip) in channel.strips.clone().enumerate() {
             let mut yield_adjoint = 0.0;
             let mut variance_adjoint = 0.0;
@@ -969,7 +956,8 @@ impl<'a, 'm> ToyFit<'a, 'm> {
             return;
         }
         let slope = self.slope_at_trial();
-        // small changes of the value say nothing, those of the slope do
+        // The rounding errors of hundreds of bins add up to as much as 1000 units in the last place. Near the minimum
+        // the likelihood changes by less, and it is the slope that has to fall.
         let rounding = 1000.0 * f32::EPSILON * (1.0 + self.nll.abs());
         let is_lower =
             trial_nll.is_finite() && slope.is_finite() && trial_nll <= self.nll + rounding;
@@ -1022,9 +1010,8 @@ impl<'a, 'm> ToyFit<'a, 'm> {
             self.end(FitStatus::Converged, true);
             return;
         }
-        const SMALL_DISTANCE: f32 = 1e-6;
         const MOST_STALLS: u32 = 6;
-        if distance > SMALL_DISTANCE || distance < 0.5 * self.distance {
+        if distance > SMALL_EDM || distance < 0.5 * self.distance {
             self.stalls = 0;
             self.distance = distance;
         } else {
@@ -1063,7 +1050,7 @@ impl<'a, 'm> ToyFit<'a, 'm> {
         let ranges = self.setting.lower.iter().zip(&self.setting.upper);
         targets
             .zip(ranges)
-            .map(|((x, d), (&lower, &upper))| (x + step * d).max(lower).min(upper))
+            .map(|((x, d), (&lower, &upper))| (x + step * d).clamp(lower, upper))
             .collect()
     }
 

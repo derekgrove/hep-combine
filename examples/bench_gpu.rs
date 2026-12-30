@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use hep_combine::backend::{Backend, EnsembleMonitor, EnsembleStats};
 use hep_combine::combine_cli::saturated_gof_with_backend;
+use hep_combine::ensemble::Engine;
 use hep_combine::toys::{
     eval_hypo_test, feldman_cousins_1d_with_refine, FeldmanCousinsOptions,
     FeldmanCousinsRefineOptions, HybridNewOptions,
@@ -257,9 +258,13 @@ fn run() -> Result<(), String> {
         for &backend in &arguments.backends {
             // the first use compiles the kernels
             let start = Instant::now();
-            Method::HybridNew.run(&model, 5, backend, &EnsembleMonitor::default())?;
+            let engine = Engine::new(&model, backend, &EnsembleMonitor::default())?;
             let ms = start.elapsed().as_secs_f64() * 1e3;
-            println!("(first use of {backend}, not counted below: {ms:.0} ms)");
+            let device = engine.device();
+            println!(
+                "{backend}: {}, {} bits (first use, not counted below: {ms:.0} ms)",
+                device.name, device.precision_bits
+            );
         }
         println!(
             "\n| ensemble | toys | backend | wall ms | speedup | device ms | checks ms \

@@ -5,7 +5,7 @@ exclude = ["bindings/python"]
 
 [package]
 name = "hep-combine"
-version = "2.3.1"
+version = "2.4.0"
 description = "Read a CMS Combine datacard and fit it: the same likelihood as Combine (asymmetric log-normals, rateParams, autoMCStats), with every step visible"
 keywords = ["cms", "combine", "datacard", "likelihood", "hep"]
 categories = ["science", "mathematics", "command-line-utilities"]
@@ -22,7 +22,7 @@ exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }
-hep-combine-gpu = { path = "gpu", version = "2.3.1", optional = true }
+hep-combine-gpu = { path = "gpu", version = "2.4.0", optional = true }
 hep-root = "0.8.1"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }

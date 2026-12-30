@@ -36,8 +36,8 @@ pub(super) struct DispatchArgument<R> {
     pub tolerance: R,
 }
 
-// SAFETY: `R` is `f32` or `f64` (`DeviceRepr`), the kernel's `Dispatch` structure has the same fields in the same
-// order with zero padding, and `repr(C)` lays them out identically to C++.
+// SAFETY: the kernel's `Dispatch` has the same fields in the same order, and `repr(C)` places them as C++ does. There is
+// no padding, for an `R` of four bytes as for one of eight.
 unsafe impl<R: DeviceRepr> DeviceRepr for DispatchArgument<R> {}
 
 /// The arrays of a kernel, in the order of `KERNEL_ARGUMENTS`.

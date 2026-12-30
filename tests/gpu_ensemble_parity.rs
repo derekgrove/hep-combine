@@ -240,10 +240,11 @@ mod with_devices {
 
     use super::*;
 
-    /// How much two backends may differ in a likelihood-ratio test statistic of a toy (`O(EDM)` at the minimum).
+    /// How much two backends may differ in the likelihood ratio of a toy. Near a minimum it changes with the square of
+    /// the distance to it.
     const PRECISION: f64 = 2e-6;
-    /// How much two backends may differ in a non-stationary CDF distance (`KS`/`AD`, which varies at first order
-    /// `O(sqrt(EDM))` with `Backend::Cpu`'s `fit(..., 1e-6)` stopping point, well inside the `1e-5` contested margin).
+    /// The same for a distance between two distributions, which changes with the distance to the minimum itself. The
+    /// CPU's fits stop earlier than what a certificate asks for, so the difference is mostly theirs.
     const DISTANCE_PRECISION: f64 = 5e-6;
 
     /// The backends of this machine: the reference, and its GPU if it has one.
@@ -296,6 +297,17 @@ bkg         lnN  -    1.2  -    1.2  -    1.2  -    1.2  -    1.2
         );
         model.bb = vec![true; 5];
         model.structure_mut().rel_err = vec![0.1, 0.4, 0.1, 0.3, 0.1, 0.35, 0.05, 0.2, 0.05, 0.1];
+        model
+    }
+
+    /// The "quick_demo" with four free parameters: the CPU stops earlier in the fits of a small model.
+    fn with_few_free_parameters() -> Model {
+        let mut model = example("quick_demo");
+        let poi = model.primary_poi();
+        let others = (0..model.names.len()).filter(|&k| k != poi && !model.constant.contains(&k));
+        let held: Vec<usize> = others.skip(3).collect();
+        assert!(!held.is_empty());
+        model.constant.extend(held);
         model
     }
 
@@ -825,7 +837,8 @@ lumi lnN    1.05 1.1  1.05 1.1
 
     #[test]
     fn distance_tests_of_goodness_of_fit_are_the_same() {
-        for (name, model, factor) in models() {
+        let small = ("a small model", with_few_free_parameters(), 4);
+        for (name, model, factor) in models().into_iter().chain([small]) {
             for algorithm in [
                 GofAlgorithm::KolmogorovSmirnov,
                 GofAlgorithm::AndersonDarling,
@@ -840,6 +853,9 @@ lumi lnN    1.05 1.1  1.05 1.1
                     assert_same_ensemble_within(&name, DISTANCE_PRECISION, |backend, monitor| {
                         let options = options.clone().with_backend(backend).with_monitor(monitor);
                         let found = run_gof_extra(&model, algorithm, &options, &quiet)?;
+                        // the statistic of a channel with one bin is always 0
+                        let has_shape = found.observed.channels.iter().any(|c| c.n_bins > 1);
+                        assert_eq!(found.toy_values.iter().any(|&x| x > 0.0), has_shape);
                         let channels = found.channel_p_values.iter();
                         let mut conclusions: Vec<f64> =
                             channels.map(|(_, p)| p.unwrap_or(-1.0)).collect();
@@ -1064,9 +1080,11 @@ lumi lnN    1.05 1.1  1.05 1.1
         }
     }
 
-    #[test]
-    fn high_count_bifurcated_certification_and_infinite_bound_snap_are_sound() {
-        let card = "\
+    /// Millions of events, and `asym`, a parameter with an asymmetric constraint and no upper end of its range. The
+    /// setup is for a point on the side where the constraint is ten times as narrow.
+    fn setup_on_the_narrow_side() -> (Model, usize, FitSetup) {
+        let mut model = model_of(
+            "\
 imax 2
 jmax 1
 kmax *
@@ -1081,93 +1099,67 @@ rate        1000      5000000   0.001     0.001
 ---
 asym        rateParam ch2       bkg       1.0   [0.1,10.0]
 asym        param     1.0       -0.1/+1.0
-";
-        let mut model = model_of(card);
-        let asym_idx = model.index("asym").unwrap();
-        model.bounds[asym_idx] = (0.1, f64::INFINITY);
-
-        let mut tight_point = model.nominal(1.0);
-        tight_point[asym_idx] = 0.99; // below gobs = 1.0 => tight `sigma_down = 0.1` (`H ≈ 100`) side
-        let metric = Metric::from_model(&model, &tight_point, &[]).unwrap();
+",
+        );
+        let asym = model.index("asym").unwrap();
+        model.bounds[asym] = (0.1, f64::INFINITY);
+        let mut below = model.nominal(1.0);
+        below[asym] = 0.99;
+        let metric = Metric::from_model(&model, &below, &[]).unwrap();
         let setup = FitSetup::new(&model, &metric, &[], &model.pois, None).unwrap();
-
-        let mut probe_snap = tight_point.clone();
-        probe_snap[asym_idx] = 1e39;
-        setup.snap(&mut probe_snap, 32);
-        assert!(
-            probe_snap[asym_idx].is_finite(),
-            "snap turned finite f64 > f32::MAX into infinity"
-        );
-
-        // Shift `asym` global observable to 2.0 and ch2 obs to 1 so the toy minimum sits on the loose
-        // `sigma_up = 1.0` (`H ≈ 1`) side (`asym_hat > 2.0`) while raw Poisson NLL has magnitude > 7e7.
-        let mut gobs = model.gobs.clone();
-        gobs[asym_idx] = 2.0;
-        let toy = model.with_data(Some(vec![5_000_000.0, 1.0]), Some(gobs), None);
-        let exact = fit(&toy, &[], None, &quiet).unwrap();
-        assert!(
-            exact.nll.abs() > 1e7,
-            "expected large raw NLL, got {}",
-            exact.nll
-        );
-        assert!(
-            exact.point[asym_idx] > 2.0,
-            "expected loose-side fit, got {}",
-            exact.point[asym_idx]
-        );
-
-        let mut displaced = exact.point.clone();
-        displaced[asym_idx] += 1e-3; // |g| ≈ 1e-3, tight base_edm ≈ 5e-9 <= 1e-8, true EDM ≈ 5e-7 > 1e-8
-        let mut evals = 0;
-        let certified = certify(&setup, 32, |p| toy.nll_and_grad(p), displaced, &mut evals)
-            .expect("polishes to true minimum");
-        assert!(
-            certified.steps > 0,
-            "endpoint with true EDM 5e-7 must not be certified directly without polishing"
-        );
-        assert!(
-            (certified.point[asym_idx] - exact.point[asym_idx]).abs() <= 2e-4,
-            "polished point {} differs from exact {}",
-            certified.point[asym_idx],
-            exact.point[asym_idx]
-        );
-        // 1 ULP of |-7.21e7| in IEEE-754 f64 is 2^-26 = 1.49e-8.
-        assert!(
-            (certified.nll - exact.nll).abs() <= 2e-8,
-            "polished NLL {} differs from exact {}",
-            certified.nll,
-            exact.nll
-        );
+        (model, asym, setup)
     }
 
     #[test]
-    fn template_floor_filler_bins_match_cpu_gradient_at_nominal() {
+    fn a_large_value_is_not_put_at_an_infinite_end_of_its_range() {
+        let (model, asym, setup) = setup_on_the_narrow_side();
+        let mut point = model.nominal(1.0);
+        point[asym] = 1e39; // infinite in single precision
+        setup.snap(&mut point, 32);
+        assert_eq!(point[asym], 1e39);
+    }
+
+    #[test]
+    fn a_toy_on_the_wide_side_of_a_constraint_is_not_certified_too_early() {
+        let (model, asym, setup) = setup_on_the_narrow_side();
+        let mut observed = model.gobs.clone();
+        observed[asym] = 2.0;
+        let toy = model.with_data(Some(vec![5_000_000.0, 1.0]), Some(observed), None);
+        let exact = fit(&toy, &[], None, &quiet).unwrap();
+        assert!(exact.point[asym] > 2.0);
+
+        // The curvature of the setup, 100, says that this is 5e-9 above the minimum, which is allowed. The curvature
+        // there is 1, and it is 5e-7.
+        let mut end = exact.point.clone();
+        end[asym] += 1e-3;
+        let minimum = certify(&setup, 32, |point| toy.nll_and_grad(point), end, &mut 0).unwrap();
+        assert!(minimum.steps > 0);
+        assert!((minimum.point[asym] - exact.point[asym]).abs() <= 2e-4);
+        // the last digit of a likelihood of 7e7 is 1.5e-8
+        assert!(exact.nll.abs() > 1e7);
+        assert!((minimum.nll - exact.nll).abs() <= 2e-8);
+    }
+
+    #[test]
+    fn a_template_bin_at_its_floor_has_the_slope_of_the_cpu() {
         let mut model = example("quick_demo");
-        let syst_idx = {
-            let first_template = &mut model.structure_mut().templates[0];
-            first_template.log = false;
-            first_template.h0[0] = 1e-9;
-            first_template.morphs[0].diff[0] = 0.5;
-            first_template.morphs[0].sum[0] = 0.0;
-            first_template.morphs[0].param
-        };
+        let template = &mut model.structure_mut().templates[0];
+        template.log = false;
+        template.h0[0] = 1e-9;
+        let morph = &mut template.morphs[0];
+        (morph.diff[0], morph.sum[0]) = (0.5, 0.0);
+        let nuisance = morph.param;
 
         let nominal = model.nominal(1.0);
-        let (_, cpu_grad) = deviance_and_gradient(&model, &nominal);
-        assert!(
-            cpu_grad[syst_idx].abs() > 1e-6,
-            "expected non-zero CPU slope"
-        );
+        let expected = deviance_and_gradient(&model, &nominal).1[nuisance];
+        assert!(expected.abs() > 1e-6);
         for backend in devices() {
             let engine = Engine::new(&model, backend, &EnsembleMonitor::default()).unwrap();
-            let eval = engine
-                .device_likelihood(&[model.data_overlay()], &nominal)
-                .unwrap();
-            let gpu_slope = eval.gradient[syst_idx];
+            let found = engine.device_likelihood(&[model.data_overlay()], &nominal);
+            let slope = found.unwrap().gradient[nuisance];
             assert!(
-                (gpu_slope - cpu_grad[syst_idx]).abs() <= 1e-5 * (1.0 + cpu_grad[syst_idx].abs()),
-                "{backend}: slope at 1e-9 floor is {gpu_slope}, CPU has {}",
-                cpu_grad[syst_idx]
+                (slope - expected).abs() <= 1e-5 * (1.0 + expected.abs()),
+                "{backend}: {slope} instead of {expected}"
             );
         }
     }

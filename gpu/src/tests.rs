@@ -1,12 +1,11 @@
 //! The devices against each other, on a small likelihood that has everything a [`FlatModel`] can have.
 
-use crate::driver::DeviceFitter;
-use crate::host_build::{self, HostBackend};
-use crate::packed::{interleaved, Layout, HISTORY, LANES, TOYS_PER_GROUP};
+use crate::packed::{interleaved, whole_groups, Layout, HISTORY, LANES, TOYS_PER_GROUP};
 use crate::plan::{bin_flag, template_flag, NO_TEMPLATE};
 use crate::{
-    open, DeviceKind, EnsembleFitter, Evaluations, FitBatch, FitBatchEnd, FitEnd, FitSetting,
-    FlatMetric, FlatModel, GpuError, NextFit, Probe, ToyData, KERNEL_SOURCE,
+    driver, host_build, open, reference, DeviceKind, EnsembleFitter, Evaluations, FitBatch,
+    FitBatchEnd, FitEnd, FitSetting, FlatMetric, FlatModel, GpuError, NextFit, Probe, ToyData,
+    KERNEL_SOURCE,
 };
 
 const PARAMETERS: usize = 6;
@@ -15,6 +14,8 @@ const POI: usize = 0;
 /// The parameter that all fits hold.
 const HELD: usize = 5;
 const NOMINAL: [f64; PARAMETERS] = [1.0, 0.0, 0.0, 1.0, 50.0, 0.7];
+const LOWER: [f64; PARAMETERS] = [0.0, -7.0, -7.0, 0.0, 0.0, NOMINAL[HELD]];
+const UPPER: [f64; PARAMETERS] = [10.0, 7.0, 7.0, 5.0, 200.0, NOMINAL[HELD]];
 
 /// Two channels with six and three bins. The parameters are a signal strength, a nuisance parameter with an lnN and a
 /// shape effect, one with a shape effect and an asymmetric constraint, a free normalisation, one with a Poisson
@@ -174,13 +175,11 @@ const HELD_AT_2: usize = 1;
 /// whose number is a multiple of 5 only get the first.
 fn fit_twice(fitter: &dyn EnsembleFitter, toys: usize) -> FitBatchEnd {
     let metric = metric();
-    let lower = [0.0, -7.0, -7.0, 0.0, 0.0, NOMINAL[HELD]];
-    let upper = [10.0, 7.0, 7.0, 5.0, 200.0, NOMINAL[HELD]];
     let hold_poi = |mut range: [f64; PARAMETERS]| {
         range[POI] = 2.0;
         range
     };
-    let (held_lower, held_upper) = (hold_poi(lower), hold_poi(upper));
+    let (held_lower, held_upper) = (hold_poi(LOWER), hold_poi(UPPER));
     let next_fit = |toy: usize, ends: &[FitEnd]| match ends {
         [] => Some(NextFit {
             setting: BEST_FIT,
@@ -196,8 +195,8 @@ fn fit_twice(fitter: &dyn EnsembleFitter, toys: usize) -> FitBatchEnd {
         data: &data(toys),
         settings: &[
             FitSetting {
-                lower: &lower,
-                upper: &upper,
+                lower: &LOWER,
+                upper: &UPPER,
                 metric: &metric,
             },
             FitSetting {
@@ -213,70 +212,61 @@ fn fit_twice(fitter: &dyn EnsembleFitter, toys: usize) -> FitBatchEnd {
     fitter.fit(&batch).unwrap()
 }
 
-fn host_fitter() -> Option<DeviceFitter<HostBackend<f64>>> {
-    host_build::fitter(&model())
-}
-
-fn host_fitter_f32() -> Option<DeviceFitter<HostBackend<f32>>> {
-    host_build::fitter_f32(&model())
-}
-
-fn empty_probe() -> Probe<'static> {
-    static EMPTY: ToyData = ToyData {
-        toys: 0,
-        observed: Vec::new(),
-        shift_observed: Vec::new(),
-        global_observed: Vec::new(),
+/// One fit of every toy from `start`.
+fn fit_once(
+    fitter: &dyn EnsembleFitter,
+    toys: usize,
+    start: [f64; PARAMETERS],
+    max_evaluations: u32,
+) -> FitBatchEnd {
+    let next_fit = |_: usize, ends: &[FitEnd]| {
+        ends.is_empty().then(|| NextFit {
+            setting: 0,
+            start: start.to_vec(),
+        })
     };
-    Probe {
-        data: &EMPTY,
+    let batch = FitBatch {
+        data: &data(toys),
+        settings: &[FitSetting {
+            lower: &LOWER,
+            upper: &UPPER,
+            metric: &metric(),
+        }],
+        next_fit: &next_fit,
+        tolerance: 1e-9,
+        max_evaluations,
+    };
+    fitter.fit(&batch).unwrap()
+}
+
+/// Every way to fit `model` on this machine: the reference implementation, the GPU if there is one, and the CUDA
+/// kernels in both precisions if there is a C++ compiler.
+fn fitters_of(model: &FlatModel) -> Vec<Box<dyn EnsembleFitter>> {
+    let nothing = ToyData::default();
+    let probe = Probe {
+        data: &nothing,
         points: &[],
         deviance: &[],
         gradient: &[],
         deviance_tolerance: &[],
         gradient_tolerance: &[],
-    }
-}
-
-/// The CUDA GPU of this machine, if it has one.
-fn cuda_fitter() -> Option<Box<dyn EnsembleFitter>> {
-    if DeviceKind::native_gpu() != DeviceKind::Cuda {
-        return None;
-    }
-    match open(DeviceKind::Cuda) {
-        Ok(cuda) => {
-            eprintln!(
-                "testing CUDA: {} ({}-bit)",
-                cuda.info().name,
-                cuda.info().precision_bits
-            );
-            Some(cuda.prepare(&model(), &empty_probe()).unwrap())
-        }
-        Err(GpuError::Unavailable(why)) => {
-            eprintln!("without CUDA: {why}");
-            None
-        }
-        Err(other) => panic!("CUDA failed to prepare test model: {other}"),
-    }
-}
-
-/// Every device available on this machine (`Reference`, plus `Metal` on macOS or `Cuda` on Linux/Windows).
-fn available_fitters() -> Vec<Box<dyn EnsembleFitter>> {
+    };
     let reference = open(DeviceKind::Reference).unwrap();
-    let probe = empty_probe();
-    let mut fitters = vec![reference.prepare(&model(), &probe).unwrap()];
-    if DeviceKind::native_gpu() == DeviceKind::Metal {
-        match open(DeviceKind::Metal) {
-            Ok(metal) => {
-                eprintln!("testing Metal: {}", metal.info().name);
-                fitters.push(metal.prepare(&model(), &probe).unwrap());
-            }
-            Err(GpuError::Unavailable(why)) => eprintln!("without Metal: {why}"),
-            Err(other) => panic!("Metal failed to prepare test model: {other}"),
+    let mut fitters = vec![reference.prepare(model, &probe).unwrap()];
+    match open(DeviceKind::native_gpu()) {
+        Ok(gpu) => {
+            let info = gpu.info();
+            eprintln!("testing {} in {} bits", info.name, info.precision_bits);
+            fitters.push(gpu.prepare(model, &probe).unwrap());
         }
+        Err(GpuError::Unavailable(why)) => eprintln!("without a GPU: {why}"),
+        Err(other) => panic!("{other}"),
     }
-    if let Some(cuda) = cuda_fitter() {
-        fitters.push(cuda);
+    if let Some(single) = host_build::fitter::<f32>(model) {
+        fitters.push(Box::new(single));
+    }
+    if let Some(double) = host_build::fitter::<f64>(model) {
+        fitters.push(Box::new(double));
     }
     fitters
 }
@@ -311,49 +301,31 @@ fn constant_in_kernel(name: &str, separator: &str) -> u32 {
 
 #[test]
 fn the_constants_have_the_same_values_in_the_kernel() {
-    assert_eq!(
-        constant_in_kernel("#define TOYS_PER_GROUP", " "),
-        TOYS_PER_GROUP as u32
-    );
-    assert_eq!(constant_in_kernel("#define LANES", " "), LANES as u32);
-    assert_eq!(constant_in_kernel("#define HISTORY", " "), HISTORY as u32);
-    assert_eq!(constant_in_kernel("#define NO_TEMPLATE", " "), NO_TEMPLATE);
-    assert_eq!(
-        constant_in_kernel("BIN_IS_MASKED", " = "),
-        bin_flag::IS_MASKED
-    );
-    assert_eq!(
-        constant_in_kernel("BIN_HAS_SHIFT", " = "),
-        bin_flag::HAS_SHIFT
-    );
-    assert_eq!(
-        constant_in_kernel("BIN_SHIFT_IS_FROZEN", " = "),
-        bin_flag::SHIFT_IS_FROZEN
-    );
-    assert_eq!(
-        constant_in_kernel("TEMPLATE_IS_LOG", " = "),
-        template_flag::IS_LOG
-    );
-    assert_eq!(
-        constant_in_kernel("TEMPLATE_IS_DENSITY", " = "),
-        template_flag::IS_DENSITY
-    );
-    assert_eq!(
-        constant_in_kernel("FIT_STARTS", " = "),
-        crate::driver::FIT_STARTS
-    );
-    assert_eq!(
-        constant_in_kernel("FIT_CONVERGED", " = "),
-        crate::driver::FIT_CONVERGED
-    );
-    assert_eq!(
-        constant_in_kernel("FIT_STALLED", " = "),
-        crate::driver::FIT_STALLED
-    );
-    assert_eq!(
-        constant_in_kernel("FIT_FAILED", " = "),
-        crate::driver::FIT_FAILED
-    );
+    for (name, value) in [
+        ("TOYS_PER_GROUP", TOYS_PER_GROUP as u32),
+        ("LANES", LANES as u32),
+        ("HISTORY", HISTORY as u32),
+        ("NO_TEMPLATE", NO_TEMPLATE),
+        // the first of the two values, that in single precision
+        ("EXPONENTIAL_TERMS", reference::EXPONENTIAL_TERMS),
+        ("DEVIANCE_TERMS", reference::DEVIANCE_TERMS),
+    ] {
+        let define = format!("#define {name}");
+        assert_eq!(constant_in_kernel(&define, " "), value, "{name}");
+    }
+    for (name, value) in [
+        ("BIN_IS_MASKED", bin_flag::IS_MASKED),
+        ("BIN_HAS_SHIFT", bin_flag::HAS_SHIFT),
+        ("BIN_SHIFT_IS_FROZEN", bin_flag::SHIFT_IS_FROZEN),
+        ("TEMPLATE_IS_LOG", template_flag::IS_LOG),
+        ("TEMPLATE_IS_DENSITY", template_flag::IS_DENSITY),
+        ("FIT_STARTS", driver::FIT_STARTS),
+        ("FIT_CONVERGED", driver::FIT_CONVERGED),
+        ("FIT_STALLED", driver::FIT_STALLED),
+        ("FIT_FAILED", driver::FIT_FAILED),
+    ] {
+        assert_eq!(constant_in_kernel(name, " = "), value, "{name}");
+    }
 }
 
 #[test]
@@ -364,6 +336,11 @@ fn no_two_numbers_of_a_batch_share_a_place() {
         .collect();
     places.sort_unstable();
     assert_eq!(places, (0..64 * per_toy as usize).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_device_gets_whole_groups_of_toys() {
+    assert_eq!([0, 31, 32, 100].map(whole_groups), [1, 1, 32, 96]);
 }
 
 // ---- the checks on what goes to a device ----
@@ -446,7 +423,7 @@ fn a_batch_with_a_wrong_setting_or_start_is_refused() {
             tolerance,
             max_evaluations,
         };
-        let results = available_fitters()
+        let results = fitters_of(&model())
             .into_iter()
             .map(|fitter| fitter.fit(&batch));
         let errors: Vec<Option<GpuError>> = results.map(Result::err).collect();
@@ -459,6 +436,10 @@ fn a_batch_with_a_wrong_setting_or_start_is_refused() {
     let start = NOMINAL.to_vec();
     assert_eq!(fits(0, start.clone(), &[good], 1e-6, 50), None);
     assert!(fits(1, start.clone(), &[good], 1e-6, 50)
+        .unwrap()
+        .contains("setting"));
+    // the index of a setting has 32 bits on a device
+    assert!(fits(1 << 32, start.clone(), &[good], 1e-6, 50)
         .unwrap()
         .contains("setting"));
     assert!(fits(0, vec![1.0; 5], &[good], 1e-6, 50)
@@ -490,16 +471,10 @@ fn a_batch_with_a_wrong_setting_or_start_is_refused() {
 
 #[test]
 fn the_gradient_is_the_derivative_of_the_likelihood() {
-    let mut double_fitters: Vec<Box<dyn EnsembleFitter>> = Vec::new();
-    if let Some(host) = host_fitter() {
-        double_fitters.push(Box::new(host));
-    }
-    if let Some(cuda) = cuda_fitter() {
-        if cuda.info().precision_bits == 64 {
-            double_fitters.push(cuda);
-        }
-    }
-    for fitter in double_fitters {
+    let mut fitters = fitters_of(&model());
+    // differences of likelihoods need double precision
+    fitters.retain(|fitter| fitter.info().precision_bits == 64);
+    for fitter in fitters {
         let toys = 45;
         let (data, points) = (data(toys), points(toys));
         let at = fitter.evaluate(&data, &points).unwrap();
@@ -545,20 +520,12 @@ fn difference(a: &Evaluations, b: &Evaluations) -> f64 {
 fn all_devices_compute_the_same_likelihood() {
     let toys = 100;
     let (data, points) = (data(toys), points(toys));
-    let evaluated: Vec<Evaluations> = available_fitters()
+    let evaluated: Vec<Evaluations> = fitters_of(&model())
         .iter()
         .map(|fitter| fitter.evaluate(&data, &points).unwrap())
         .collect();
     for found in &evaluated {
         assert!(difference(&evaluated[0], found) < 2e-5);
-    }
-    if let Some(host) = host_fitter() {
-        let double = host.evaluate(&data, &points).unwrap();
-        assert!(difference(&double, &evaluated[0]) < 2e-5);
-    }
-    if let Some(host_f32) = host_fitter_f32() {
-        let single = host_f32.evaluate(&data, &points).unwrap();
-        assert!(difference(&single, &evaluated[0]) < 2e-5);
     }
 }
 
@@ -566,12 +533,10 @@ fn all_devices_compute_the_same_likelihood() {
 fn all_devices_find_the_same_minima() {
     let toys = 100;
     let sigmas = metric().inverse_poi_free;
-    let mut found: Vec<FitBatchEnd> = available_fitters()
+    let found: Vec<FitBatchEnd> = fitters_of(&model())
         .iter()
         .map(|fitter| fit_twice(fitter.as_ref(), toys))
         .collect();
-    found.extend(host_fitter().map(|host| fit_twice(&host, toys)));
-    found.extend(host_fitter_f32().map(|host| fit_twice(&host, toys)));
     for (toy, expected) in found[0].toys.iter().enumerate() {
         assert_eq!(expected.len(), if toy % 5 == 0 { 1 } else { 2 });
         for fits in found.iter().map(|end| &end.toys[toy]) {
@@ -596,31 +561,8 @@ fn all_devices_find_the_same_minima() {
 
 #[test]
 fn a_fit_that_runs_out_of_evaluations_says_so() {
-    let metric = metric();
-    let (lower, upper) = (
-        [0.0, -7.0, -7.0, 0.0, 0.0, 0.7],
-        [10.0, 7.0, 7.0, 5.0, 200.0, 0.7],
-    );
-    let settings = [FitSetting {
-        lower: &lower,
-        upper: &upper,
-        metric: &metric,
-    }];
-    let next_fit = |_: usize, ends: &[FitEnd]| {
-        ends.is_empty().then(|| NextFit {
-            setting: 0,
-            start: NOMINAL.to_vec(),
-        })
-    };
-    for fitter in available_fitters() {
-        let batch = FitBatch {
-            data: &data(7),
-            settings: &settings,
-            next_fit: &next_fit,
-            tolerance: 1e-9,
-            max_evaluations: 3,
-        };
-        for fits in fitter.fit(&batch).unwrap().toys {
+    for fitter in fitters_of(&model()) {
+        for fits in fit_once(fitter.as_ref(), 7, NOMINAL, 3).toys {
             assert_eq!(
                 (fits.len(), fits[0].converged, fits[0].evaluations),
                 (1, false, 3)
@@ -633,7 +575,7 @@ fn a_fit_that_runs_out_of_evaluations_says_so() {
 fn a_device_that_computes_another_likelihood_is_refused() {
     let (data, points) = (data(1), points(1));
     let device = open(DeviceKind::Reference).unwrap();
-    let expected = available_fitters()[0].evaluate(&data, &points).unwrap();
+    let expected = fitters_of(&model())[0].evaluate(&data, &points).unwrap();
     let probe = |deviance: f64, slope: f64| {
         let gradient: Vec<f64> = expected.gradient.iter().map(|g| g + slope).collect();
         let probe = Probe {
@@ -665,177 +607,93 @@ fn a_device_of_another_system_is_unavailable() {
 }
 
 #[test]
-fn extreme_yield_ratios_and_exponentials_stay_accurate_and_finite() {
-    // Regression test for C3 (mu >> n poisson_deviance cancellation/NaN), H1 (exponential finite overflow/underflow),
-    // M1 (non-finite start reports converged == false), M2 (+Inf deviance preserved without NaN), and M9 (1e-9 floor tie-break).
-    let mut fitters = available_fitters();
-    if let Some(host_f32) = host_fitter_f32() {
-        fitters.push(Box::new(host_f32));
+fn a_batch_without_toys_has_no_results() {
+    for fitter in fitters_of(&model()) {
+        let evaluated = fitter.evaluate(&ToyData::default(), &[]).unwrap();
+        assert_eq!(evaluated, Evaluations::default());
+        assert!(fit_once(fitter.as_ref(), 0, NOMINAL, 50).toys.is_empty());
     }
-    let host = host_fitter();
+}
 
-    // 1. mu >> n (r = 250_000 => mu ~ 1e7 vs n ~ 40), yield/variance overflow (+Inf, not NaN, using exponent 720 > ln(DBL_MAX)),
-    //    and zero expected yield with positive observed counts (+Inf, not NaN).
-    let mut extreme_points = Vec::new();
-    extreme_points.extend([250_000.0, 0.0, 0.0, 1.0, 50.0, 0.7]);
-    extreme_points.extend([1.0, 0.0, 0.0, 1.0, 50.0, 3600.0]); // 0.2 * 3600 = 720 > ln(DBL_MAX) => +INFINITY on both f32 and f64!
-    extreme_points.extend([0.0, 0.0, 0.0, 0.0, 0.0, 0.7]); // zero expected yield with n > 0 => +INFINITY (not NaN!)
-    let three_toys = data(3);
+// ---- where numbers get large ----
 
-    for fitter in &mut fitters {
-        let eval = fitter.evaluate(&three_toys, &extreme_points).unwrap();
-        assert!(
-            eval.deviance[0].is_finite() && eval.deviance[0] > 1e6,
-            "mu >> n deviance should be finite, got {}",
-            eval.deviance[0]
-        );
-        assert_eq!(
-            eval.deviance[1],
-            f64::INFINITY,
-            "cell yield overflow must yield +Inf, not NaN"
-        );
-        assert_eq!(
-            eval.deviance[2],
-            f64::INFINITY,
-            "zero expected yield with n > 0 must yield +Inf, not NaN"
-        );
+/// Where the exponent of group 4 is 720: its factor is infinite in both precisions.
+const OVERFLOW: [f64; PARAMETERS] = [1.0, 0.0, 0.0, 1.0, 50.0, 3600.0];
 
-        // Non-finite start point (`r = 0` -> `NLL = +Inf`) must report `converged == false` (`FIT_FAILED`), not `true`.
-        let metric = metric();
-        let lower = [0.0, -7.0, -7.0, 0.0, 0.0, NOMINAL[HELD]];
-        let upper = [10.0, 7.0, 7.0, 5.0, 200.0, NOMINAL[HELD]];
-        let settings = [FitSetting {
-            lower: &lower,
-            upper: &upper,
-            metric: &metric,
-        }];
-        let bad_start = [0.0, 0.0, 0.0, 0.0, 0.0, NOMINAL[HELD]];
-        let next_fit = |_: usize, ends: &[FitEnd]| {
-            ends.is_empty().then(|| NextFit {
-                setting: 0,
-                start: bad_start.to_vec(),
-            })
-        };
-        let end = fitter
-            .fit(&FitBatch {
-                data: &data(1),
-                settings: &settings,
-                next_fit: &next_fit,
-                tolerance: 1e-8,
-                max_evaluations: 20,
-            })
-            .unwrap();
-        assert!(
-            !end.toys[0][0].converged,
-            "fit starting at +Inf NLL must report converged = false"
-        );
-    }
-
-    if let Some(host) = &host {
-        let double_eval = host.evaluate(&three_toys, &extreme_points).unwrap();
-        let single_eval = fitters[0].evaluate(&three_toys, &extreme_points).unwrap();
-        let rel_err = (double_eval.deviance[0] - single_eval.deviance[0]).abs()
-            / double_eval.deviance[0].abs();
-        assert!(
-            rel_err < 1e-5,
-            "mu >> n relative error too large: {rel_err:e}"
-        );
-        assert_eq!(double_eval.deviance[2], f64::INFINITY);
-    }
-
-    // 2. Direct top-binade `exp(88.5f)` (`k = 128, rest < 0`, `exp(88.5) = 2.72e38 < FLT_MAX`) with tiny cell_yield = 1e-4:
-    let mut small_yield_model = model();
-    for y in &mut small_yield_model.cell_yield {
-        *y *= 1e-4;
-    }
-    small_yield_model.cell_variance.fill(0.0);
-    let empty = ToyData::default();
-    let no_probe = Probe {
-        data: &empty,
-        points: &[],
-        deviance: &[],
-        gradient: &[],
-        deviance_tolerance: &[],
-        gradient_tolerance: &[],
-    };
-    let top_binade_point = [1.0, 0.0, 0.0, 1.0, 50.0, 442.5];
-    let one_toy = data(1);
-    let ref_dev = open(DeviceKind::Reference)
-        .unwrap()
-        .prepare(&small_yield_model, &no_probe)
-        .unwrap()
-        .evaluate(&one_toy, &top_binade_point)
-        .unwrap();
-    assert!(
-        ref_dev.deviance[0].is_finite() && ref_dev.deviance[0] > 1e34,
-        "top-binade exp(88.5f) should stay finite, got {}",
-        ref_dev.deviance[0]
-    );
-    if let Some(host_f32) = host_build::fitter_f32(&small_yield_model) {
-        let host_dev = host_f32.evaluate(&one_toy, &top_binade_point).unwrap();
-        assert!(
-            host_dev.deviance[0].is_finite() && host_dev.deviance[0] > 1e34,
-            "host f32 top-binade exp(88.5f) should stay finite, got {}",
-            host_dev.deviance[0]
-        );
-    }
-    if let Ok(metal) = open(DeviceKind::Metal) {
-        let metal_dev = metal
-            .prepare(&small_yield_model, &no_probe)
-            .unwrap()
-            .evaluate(&one_toy, &top_binade_point)
-            .unwrap();
-        assert!(
-            metal_dev.deviance[0].is_finite() && metal_dev.deviance[0] > 1e34,
-            "Metal top-binade exp(88.5f) should stay finite, got {}",
-            metal_dev.deviance[0]
-        );
-    }
-    if let Ok(cuda) = open(DeviceKind::Cuda) {
-        let cuda_dev = cuda
-            .prepare(&small_yield_model, &no_probe)
-            .unwrap()
-            .evaluate(&one_toy, &top_binade_point)
-            .unwrap();
-        assert!(
-            cuda_dev.deviance[0].is_finite() && cuda_dev.deviance[0] > 1e34,
-            "CUDA top-binade exp(88.5f) should stay finite, got {}",
-            cuda_dev.deviance[0]
-        );
+#[test]
+fn the_likelihood_is_exact_for_a_yield_far_above_the_count() {
+    // 1e7 expected and 40 observed: 1 - n / mu is 1 to rounding
+    let point = [250_000.0, 0.0, 0.0, 1.0, 50.0, 0.7];
+    let deviance: Vec<f64> = fitters_of(&model())
+        .iter()
+        .map(|fitter| fitter.evaluate(&data(1), &point).unwrap().deviance[0])
+        .collect();
+    // the last one has double precision if there is a C++ compiler
+    let expected = deviance[deviance.len() - 1];
+    assert!(expected > 1e6);
+    for found in deviance {
+        assert!((found / expected - 1.0).abs() < 1e-5, "{found}, {expected}");
     }
 }
 
 #[test]
-fn setting_index_truncation_and_zero_toy_batches_are_handled_safely() {
-    // Regression test for M3 (`1usize << 32` setting index truncation) and M4/M5 (empty 0-toy evaluation/fit).
-    let metric = metric();
-    let (lower, upper) = ([0.0; PARAMETERS], [9.0; PARAMETERS]);
-    let settings = [FitSetting {
-        lower: &lower,
-        upper: &upper,
-        metric: &metric,
-    }];
-    let truncated_setting = 1usize << 32;
-    let next_fit = |_: usize, ends: &[FitEnd]| {
-        ends.is_empty().then(|| NextFit {
-            setting: truncated_setting,
-            start: NOMINAL.to_vec(),
-        })
-    };
-    for fitter in available_fitters() {
-        let err = fitter
-            .fit(&FitBatch {
-                data: &data(1),
-                settings: &settings,
-                next_fit: &next_fit,
-                tolerance: 1e-6,
-                max_evaluations: 10,
-            })
-            .unwrap_err();
-        assert!(matches!(err, GpuError::InvalidPlan(_)), "{err:?}");
+fn the_likelihood_is_infinite_where_the_data_are_impossible() {
+    let without_yields = [0.0, 0.0, 0.0, 0.0, 0.0, 0.7];
+    for fitter in fitters_of(&model()) {
+        for point in [without_yields, OVERFLOW] {
+            let found = fitter.evaluate(&data(1), &point).unwrap();
+            assert_eq!(found.deviance, [f64::INFINITY], "{point:?}");
+        }
+        // and no fit that starts there claims to have found a minimum
+        let end = fit_once(fitter.as_ref(), 1, without_yields, 20);
+        assert!(!end.toys[0][0].converged);
+    }
+}
 
-        let empty = ToyData::default();
-        let empty_eval = fitter.evaluate(&empty, &[]).unwrap();
-        assert!(empty_eval.deviance.is_empty() && empty_eval.gradient.is_empty());
+#[test]
+fn an_empty_cell_with_an_infinite_factor_has_no_likelihood() {
+    use bin_flag::{HAS_SHIFT, IS_MASKED};
+    // only the first bin of the second channel is in the likelihood, and its cell in group 4 is empty
+    for flags in [0, HAS_SHIFT] {
+        let mut model = model();
+        model.cell_yield[21] = 0.0;
+        model.bin_flags[6..].copy_from_slice(&[flags, IS_MASKED, IS_MASKED]);
+        for fitter in fitters_of(&model) {
+            let found = fitter.evaluate(&data(1), &OVERFLOW).unwrap();
+            assert_eq!(found.deviance, [f64::INFINITY]);
+        }
+    }
+}
+
+#[test]
+fn a_masked_channel_may_overflow() {
+    let mut model = model();
+    for flags in &mut model.bin_flags[6..] {
+        *flags |= bin_flag::IS_MASKED;
+    }
+    for fitter in fitters_of(&model) {
+        let expected = fitter.evaluate(&data(1), &NOMINAL).unwrap();
+        assert!(expected.deviance[0].is_finite());
+        // parameter 5 only changes that channel
+        assert_eq!(fitter.evaluate(&data(1), &OVERFLOW).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_factor_just_below_the_largest_number_is_finite() {
+    let mut model = model();
+    // so small that the yields do not overflow either
+    model.cell_yield.iter_mut().for_each(|cell| *cell *= 1e-4);
+    model.cell_variance.fill(0.0);
+    for fitter in fitters_of(&model) {
+        // a factor of exp(88.5) = 2.7e38 or exp(709.5) = 1.4e308, both more than half the largest number
+        let (exponent, least) = match fitter.info().precision_bits {
+            32 => (88.5, 1e34),
+            _ => (709.5, 1e304),
+        };
+        let mut point = NOMINAL;
+        point[HELD] = exponent / 0.2;
+        let deviance = fitter.evaluate(&data(1), &point).unwrap().deviance[0];
+        assert!(deviance.is_finite() && deviance > least, "{deviance}");
     }
 }

@@ -66,8 +66,8 @@ struct Ratio {
 }
 
 impl Ratio {
-    /// Whether a toy needs its conditional fit, given the end of its best fit on the device.
-    /// Uses `2 * CONTESTED_POI` because `best` here is pre-certification (before `f64` polishing).
+    /// Whether a toy needs its conditional fit, given the end of its best fit on the device. Polishing may still move
+    /// that end, so more toys are near the edge here than for the verdict.
     fn needs_conditional_fit(&self, best: &[f64]) -> bool {
         let is_near_edge = |edge: f64| (best[self.poi] - edge).abs() <= 2.0 * CONTESTED_POI;
         !self.side.is_zero_at(best[self.poi]) || self.side.edge().is_some_and(is_near_edge)
@@ -101,13 +101,15 @@ impl Ratio {
     }
 }
 
-/// Specification of a hypothesis-test statistic to evaluate across a batch of toys.
+/// A test statistic of a hypothesis, for a batch of toys.
 #[derive(Clone, Copy)]
 pub(crate) struct TestedStat {
     pub kind: TestStatKind,
+    /// The tested signal strength.
     pub mu: f64,
+    /// The test statistic of the data, which the toys will be compared with.
     pub observed: f64,
-    /// Use `Certificate::OF_THE_GRID` (`1e-12` EDM) when pairwise S+B vs B-only quantile comparisons are active.
+    /// Whether the toys are also compared with each other ([`Certificate::OF_THE_GRID`]).
     pub tight_for_grid: bool,
 }
 
@@ -124,10 +126,9 @@ pub(crate) struct BeltToys<'a> {
 }
 
 impl Engine {
-    /// The test statistic `spec.kind` at `spec.mu` of every toy: what `on_cpu` gives, to the precision of a fit.
+    /// The test statistic `spec` of every toy: what `on_cpu` gives, to the precision of a fit.
     ///
-    /// `spec.observed` is the test statistic of the data, which the toys will be compared with, and `start` the point
-    /// where they were generated, with the curvature of the likelihood there.
+    /// `start` is the point where the toys were generated, with the curvature of the likelihood there.
     pub(crate) fn test_statistics(
         &self,
         spec: TestedStat,

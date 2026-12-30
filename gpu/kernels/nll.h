@@ -7,11 +7,12 @@
 // every array starts at a multiple of four and is padded with zeros to a multiple of four.
 //
 // The same source is compiled by
-//   - Metal on macOS, where `real` is `float` (Apple GPUs have no doubles),
-//   - CUDA (NVRTC) on Linux and Windows, where `real` is `double` on full-rate FP64 GPUs and `float`
-//     (`-DCUDA_SINGLE_PRECISION=1`) on GPUs whose FP64 throughput is throttled relative to FP32,
-//   - any C++14 compiler, for the tests.
-// `src/reference.rs` is the same algorithm in safe Rust.
+//   - Metal on macOS, in single precision (Apple GPUs have no doubles),
+//   - CUDA (NVRTC) on Linux and Windows, in double precision, or in single precision (`CUDA_SINGLE_PRECISION`) for GPUs
+//     that are slow with doubles,
+//   - a C++14 compiler, for the tests, in both precisions: `src/host_build.cpp` defines what CUDA has and C++ lacks,
+//     and `HOST_BUILD`.
+// `src/reference.rs` is the same algorithm in safe Rust, in single precision.
 //
 // Single precision is enough because no large numbers are subtracted after they have been rounded:
 //   - a yield is summed as a pair of numbers (`two_sum`) and the observed count is taken from that pair, so that the
@@ -32,83 +33,60 @@
 using namespace metal;
 #pragma METAL fp contract(off)
 
-typedef float real;
 typedef ulong offset_t;
 #define FUNCTION static inline
 #define SHARED const device  // read-only, one copy for all toys
 #define SETTINGS constant    // the same, for a small structure
 #define PER_TOY device       // written by the toy it belongs to
 #define LOCAL thread
-#define REAL_EPSILON 1.1920929e-7f
-#define REAL_INFINITY INFINITY
-#define MAX_EXPONENT_ARG 88.72283f
-#define MIN_EXPONENT_ARG (-104.0f)
-#define SMALL_EDM 1e-6f
-// |rest| <= ln(2)/2 < 0.347 => 0.347^10 / 10! < 7e-12 << f32 epsilon; |u| < 0.05 => 0.05^9 / 9 < 2.2e-13.
-#define EXPONENTIAL_TERMS 9
-#define DEVIANCE_TERMS 8
 
 #else
-
-#if defined(__CUDACC_RTC__) || defined(__CUDACC__)
-#define FUNCTION __device__ static inline
-#define FUNCTION_IN_CLASS __device__
-#else
-#include <cmath>
-using std::copysign;
-using std::exp;
-using std::fabs;
-using std::fma;
-using std::isfinite;
-using std::ldexp;
-using std::log;
-using std::rint;
-using std::sqrt;
-#define FUNCTION static inline
-#define FUNCTION_IN_CLASS
-#endif
 
 typedef unsigned int uint;
 typedef unsigned long long offset_t;
+#define FUNCTION __device__ static inline
 #define SHARED const
 #define SETTINGS const
 #define PER_TOY
 #define LOCAL
 
-#if defined(CUDA_SINGLE_PRECISION)
-typedef float real;
-#define REAL_EPSILON 1.1920929e-7f
-#if defined(INFINITY)
-#define REAL_INFINITY float(INFINITY)
-#elif defined(__CUDACC_RTC__) || defined(__CUDACC__)
-#define REAL_INFINITY __int_as_float(0x7f800000)
-#else
-#define REAL_INFINITY (1e30f * 1e30f)
-#endif
-#define MAX_EXPONENT_ARG 88.72283f
-#define MIN_EXPONENT_ARG (-104.0f)
-#define SMALL_EDM 1e-6f
-// |rest| <= ln(2)/2 < 0.347 => 0.347^10 / 10! < 7e-12 << f32 epsilon; |u| < 0.05 => 0.05^9 / 9 < 2.2e-13.
-#define EXPONENTIAL_TERMS 9
-#define DEVIANCE_TERMS 8
-#else
-typedef double real;
-#define REAL_EPSILON 2.220446049250313e-16
-#if defined(INFINITY)
-#define REAL_INFINITY double(INFINITY)
-#elif defined(__CUDACC_RTC__) || defined(__CUDACC__)
-#define REAL_INFINITY __longlong_as_double(0x7ff0000000000000LL)
-#else
-#define REAL_INFINITY (1e300 * 1e300)
-#endif
-#define MAX_EXPONENT_ARG 709.782712893384
-#define MIN_EXPONENT_ARG (-745.1332191019412)
-#define SMALL_EDM 1e-12
-// |rest| <= ln(2)/2 < 0.347 => 0.347^18 / 18! < 9e-25 << f64 epsilon; |u| < 0.05 => 0.05^14 / 14 < 4.4e-20.
-#define EXPONENTIAL_TERMS 17
-#define DEVIANCE_TERMS 13
 #endif
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Precision
+//
+// exp(x) is infinite for x above `MAX_EXPONENT_ARG` and 0 below `MIN_EXPONENT_ARG`. The series have as many terms as
+// matter: the first one left out of exp(x) - 1, with |x| <= log(2) / 2, is below 0.347^10 / 10! = 7e-12 in single and
+// 0.347^18 / 18! = 9e-25 in double precision, and that of u - log(1 + u), with |u| < 0.05, below 0.05^9 / 9 = 2e-13 and
+// 0.05^14 / 14 = 4e-20. Below `SMALL_EDM`, rounding errors may keep a fit from getting closer to the minimum.
+// ---------------------------------------------------------------------------------------------------------------------
+
+#if defined(__METAL_VERSION__) || defined(CUDA_SINGLE_PRECISION)
+
+typedef float real;
+#define REAL_EPSILON 1.1920929e-7f
+#define MAX_EXPONENT_ARG 88.72283f
+#define MIN_EXPONENT_ARG (-104.0f)
+#define EXPONENTIAL_TERMS 9
+#define DEVIANCE_TERMS 8
+#define SMALL_EDM 1e-6f
+
+#else
+
+typedef double real;
+#define REAL_EPSILON 2.220446049250313e-16
+#define MAX_EXPONENT_ARG 709.782712893384
+#define MIN_EXPONENT_ARG (-745.1332191019412)
+#define EXPONENTIAL_TERMS 17
+#define DEVIANCE_TERMS 13
+#define SMALL_EDM 1e-12
+
+#endif
+
+#if defined(INFINITY)
+#define REAL_INFINITY real(INFINITY)
+#else  // NVRTC has no <math.h>
+#define REAL_INFINITY real(__int_as_float(0x7f800000))
 #endif
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -142,7 +120,7 @@ enum FitStatus {
     FIT_RUNS = 1,              // the trial point is the start, or a step from the last accepted point
     FIT_CONVERGED = 2,         // the estimated distance to the minimum is below the tolerance
     FIT_STALLED = 3,           // rounding errors keep the fit from getting closer near a minimum
-    FIT_FAILED = 4             // non-finite start, failed line search, or non-descent direction
+    FIT_FAILED = 4             // no likelihood at the start, or no way down from the accepted point
 };
 
 /// Where every array starts: `*_at` counts elements of the buffer the array is in. The host fills it in (`Layout` in
@@ -244,8 +222,8 @@ struct Layout {
     uint newest_at;
     uint shrinks_at;
     uint stalls_at;
-    // what the host and a toy exchange (`host_step_at` holds the final Newton step in `fit_toys`,
-    // and the evaluated gradient vector in `evaluate_toys`)
+    // what the host and a toy exchange: a point, and the step left to take there (`fit_toys`) or the likelihood and its
+    // gradient, in the place of the step (`evaluate_toys`)
     uint host_point_at;
     uint host_step_at;
     uint host_nll_at;
@@ -264,33 +242,35 @@ FUNCTION void store4(device real* to, real4 values) { *(device real4*)to = value
 
 #else
 
-#if (defined(__CUDACC_RTC__) || defined(__CUDACC__)) && !defined(HOST_BUILD)
-#define ALIGN_REAL4 alignas(16)
-#else
-#define ALIGN_REAL4
-#endif
-
-struct ALIGN_REAL4 real4 {
+/// Aligned, so that a GPU loads and stores all four numbers with one instruction, or two if they are doubles.
+struct alignas(16) real4 {
     real lane[LANES];
-    FUNCTION_IN_CLASS real& operator[](uint i) { return lane[i]; }
-    FUNCTION_IN_CLASS real operator[](uint i) const { return lane[i]; }
+    __device__ real& operator[](uint i) { return lane[i]; }
+    __device__ real operator[](uint i) const { return lane[i]; }
 };
 FUNCTION real4 make4(real a, real b, real c, real d) {
     real4 v = {{a, b, c, d}};
     return v;
 }
 FUNCTION real4 all4(real x) { return make4(x, x, x, x); }
-#if (defined(__CUDACC_RTC__) || defined(__CUDACC__)) && !defined(HOST_BUILD)
-FUNCTION real4 load4(const real* from) { return *(const real4*)from; }
-FUNCTION void store4(real* to, real4 values) { *(real4*)to = values; }
-#else
-FUNCTION real4 load4(const real* from) { return make4(from[0], from[1], from[2], from[3]); }
+
+#if defined(HOST_BUILD)
+// Number by number, as C++ wants it, but only from where a GPU could load all four.
+FUNCTION real4 load4(const real* from) {
+    require_alignment(from, alignof(real4));
+    return make4(from[0], from[1], from[2], from[3]);
+}
 FUNCTION void store4(real* to, real4 values) {
+    require_alignment(to, alignof(real4));
     for (uint i = 0; i < LANES; ++i) {
         to[i] = values[i];
     }
 }
+#else
+FUNCTION real4 load4(const real* from) { return *(const real4*)from; }
+FUNCTION void store4(real* to, real4 values) { *(real4*)to = values; }
 #endif
+
 FUNCTION real4 operator+(real4 a, real4 b) { return make4(a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]); }
 FUNCTION real4 operator-(real4 a, real4 b) { return make4(a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]); }
 FUNCTION real4 operator*(real4 a, real4 b) { return make4(a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]); }
@@ -321,8 +301,8 @@ struct Toy {
     PER_TOY real* exchange;
 };
 
-/// Where the numbers of toy `toy` start in a buffer with `per_toy` numbers of each, a multiple of four.
-/// Computed in 64-bit `offset_t` so large batches (`toys * per_toy > 2^32`) never wrap 32-bit integers.
+/// Where the numbers of toy `toy` start in a buffer with `per_toy` numbers of each, a multiple of four. A buffer may
+/// have more than 2^32 numbers, unlike those of one toy.
 FUNCTION offset_t first_number(uint toy, uint per_toy) {
     return offset_t(toy / TOYS_PER_GROUP) * offset_t(TOYS_PER_GROUP) * offset_t(per_toy) +
            offset_t(toy % TOYS_PER_GROUP) * offset_t(LANES);
@@ -373,7 +353,7 @@ FUNCTION PairOf<Number> two_sum(Number a, Number b) {
     return sum;
 }
 
-/// a + b, for a running scalar sum, preserving non-finite +/-Inf and NaN without `Inf - Inf = NaN` in `two_sum`.
+/// a + b, for a running sum. A sum that is infinite stays so, where `two_sum` would subtract infinities.
 FUNCTION Pair add(Pair a, real b) {
     if (!isfinite(a.high) || !isfinite(b)) {
         Pair non_finite = {a.high + b, real(0)};
@@ -384,14 +364,14 @@ FUNCTION Pair add(Pair a, real b) {
     return sum;
 }
 
-/// a + b, for a four-lane running sum of finite cell yields.
+/// The same for four sums, without the care for infinities: the low part of an infinite sum has no meaning.
 FUNCTION Pair4 add4(Pair4 a, real4 b) {
     Pair4 sum = two_sum(a.high, b);
     sum.low = sum.low + a.low;
     return sum;
 }
 
-/// The error-free product, plus `a.low * b`.
+/// a * b.
 FUNCTION Pair multiply(Pair a, real b) {
     Pair product;
     product.high = a.high * b;
@@ -439,13 +419,12 @@ FUNCTION Pair exponential(real x) {
     for (int term = EXPONENTIAL_TERMS; term > 1; --term) {
         series = fma(rest * series, real(1) / real(term), real(1));
     }
-    // Split 2^k into 2^(k/2) * 2^(k - k/2) so k = 128 (or 1024) with rest < 0 never overflows 2^k before multiplying.
+    // 2^k in two factors: just below the largest number, 2^k itself is infinite while 2^k (1 + expm1(rest)) is not
     int k = int(power);
-    int half_k = k / 2;
-    real scale1 = ldexp(real(1), half_k);
-    real scale2 = ldexp(real(1), k - half_k);
+    real first_scale = ldexp(real(1), k / 2);
+    real second_scale = ldexp(real(1), k - k / 2);
     Pair unscaled = two_sum(real(1), rest * series);
-    Pair scaled = {(unscaled.high * scale1) * scale2, (unscaled.low * scale1) * scale2};
+    Pair scaled = {unscaled.high * first_scale * second_scale, unscaled.low * first_scale * second_scale};
     if (!isfinite(scaled.high)) {
         scaled.low = real(0);
     }
@@ -558,19 +537,18 @@ FUNCTION Template template_at(LOCAL const Toy& t, uint i) {
     return found;
 }
 
-/// The bin of a template with nominal value `base`, moved by `shift`.
-/// For linear morphing (`!is_log`), bins clamped below `SMALLEST_SHAPE` are stored as `-SMALLEST_SHAPE` so
-/// `pull_back_template` distinguishes `base + shift < SMALLEST_SHAPE` (slope 0) from `base + shift >= SMALLEST_SHAPE`
-/// (slope 1, matching CPU `Model` at `base = 1e-9, shift = 0`).
+/// The bin of a template with nominal value `base`, moved by `shift`. Below the floor of linear morphing it is
+/// `-SMALLEST_SHAPE`: the size is that of the bin, and the sign says that it does not move with the shift. A bin exactly
+/// at the floor does, as in the likelihood of the host.
 FUNCTION real morphed(LOCAL const Template& shape, real base, real shift) {
     if (shape.is_log) {
         return base > real(0) ? base * exp(shift) : real(0);
     }
-    real raw = base + shift;
-    return raw < SMALLEST_SHAPE ? -SMALLEST_SHAPE : raw;
+    real moved = base + shift;
+    return moved < SMALLEST_SHAPE ? -SMALLEST_SHAPE : moved;
 }
 
-/// The bins of a morphed template, before they are normalised, in `shape_at`. Returns their sum.
+/// The bins of a morphed template, before they are normalised, in `shape_at` (see `morphed`). Returns their sum.
 FUNCTION Pair compute_template(LOCAL const Toy& t, LOCAL const Channel& channel, LOCAL const Template& shape,
                                uint shape_at) {
     SETTINGS Layout& at = *t.layout;
@@ -608,12 +586,14 @@ struct BinTerm {
     real error_slope;
 };
 
-/// n (u - log(1 + u)) with u = (mu - n) / n and one_minus_slope = n / mu = 1 / (1 + u), for n > 0 and mu > 0.
-/// Passing `u` and `one_minus_slope` directly avoids catastrophic `1 - slope` cancellation when mu >> n (`slope -> 1`).
-FUNCTION real poisson_deviance(real observed, real u, real one_minus_slope, real expected) {
-    if (fabs(u) >= real(0.05)) {
-        real log_ratio = one_minus_slope > real(0) ? log(one_minus_slope) : (log(observed) - log(expected));
-        return observed * (u + log_ratio);
+/// n (u - log(1 + u)) for n = `observed` > 0 and mu > 0, with u = (mu - n) / n. The sum 1 + u = mu / n is only exact
+/// enough for mu > n, so the caller also gives its inverse n / mu.
+FUNCTION real poisson_deviance(real observed, real u, real inverse_ratio) {
+    if (u >= real(0.05)) {
+        return observed * (u - log(real(1) + u));
+    }
+    if (u <= real(-0.05)) {
+        return observed * (u + log(inverse_ratio));
     }
     real series = real(0);
     for (int power = DEVIANCE_TERMS; power >= 2; --power) {
@@ -633,44 +613,41 @@ FUNCTION BinTerm data_term(real excess, real observed) {
             term.slope = real(1);
         }
     } else if (expected > real(0)) {
+        term.nll = poisson_deviance(observed, excess / observed, observed / expected);
         term.slope = excess / expected;
-        real u = excess / observed;
-        real one_minus_slope = observed / expected;
-        term.nll = poisson_deviance(observed, u, one_minus_slope, expected);
     } else {
         term.nll = REAL_INFINITY;
     }
     return term;
 }
 
-/// The likelihood of a bin with summed cell yield V (`yield`) and MC variance T^2 (`variance`).
+/// The likelihood of a bin with summed cell yield V (`yield`) and MC variance T^2 (`variance`). It is infinite where
+/// these are no numbers.
 ///
 /// Its parameter x shifts the expected yield to mu = V + T x and is constrained by (x - g)^2 / 2. At the minimum in x,
 /// x = g - T s, where s = 1 - n / mu is the slope of the likelihood in V. With m = V + T g, the yield at x = g, this is
 ///   T^2 s^2 - (m + T^2) s + (m - n) = 0,
 /// whose smaller root is the solution. Written for s instead of x, the only difference of large numbers is m - n,
-/// which `yield` has the precision for.
+/// which `yield` has the precision for. With the square root R = sqrt((m - T^2)^2 + 4 T^2 n) of the discriminant,
+///   s = 2 (m - n) / (m + T^2 + R)   and   n / mu = 1 - s = (R - (m - T^2) + 2 n) / (m + T^2 + R),
+/// where 1 - s itself would lose everything if mu is much larger than n.
 FUNCTION BinTerm profile_bin(LOCAL const Toy& t, uint bin, Pair yield, real variance) {
     SETTINGS Layout& at = *t.layout;
     uint flags = t.index[at.bin_flags_at + bin];
     real observed = data_of(t, at.observed_at + bin);
     bool is_masked = (flags & BIN_IS_MASKED) != 0;
-    if ((flags & BIN_HAS_SHIFT) == 0) {
+    bool has_shift = (flags & BIN_HAS_SHIFT) != 0;
+    if (!is_masked && !(isfinite(yield.high) && (isfinite(variance) || !has_shift))) {
+        BinTerm overflow = {REAL_INFINITY, real(1), real(0)};
+        return overflow;
+    }
+    if (!has_shift) {
         if (is_masked) {
             BinTerm none = {real(0), real(0), real(0)};
             return none;
         }
-        if (!isfinite(yield.high)) {
-            BinTerm overflow = {yield.high > real(0) ? REAL_INFINITY : real(0), real(1), real(0)};
-            return overflow;
-        }
         Pair excess = add(yield, -observed);
         return data_term(excess.high + excess.low, observed);
-    }
-
-    if (!is_masked && (!isfinite(yield.high) || !isfinite(variance))) {
-        BinTerm overflow = {REAL_INFINITY, real(1), real(0)};
-        return overflow;
     }
 
     real centre = data_of(t, at.shift_observed_at + bin);
@@ -687,28 +664,22 @@ FUNCTION BinTerm profile_bin(LOCAL const Toy& t, uint bin, Pair yield, real vari
         real m_plus_t2 = unshifted + variance;
         real m_minus_t2 = unshifted - variance;
         real root = sqrt(m_minus_t2 * m_minus_t2 + real(4) * variance * observed);
-        real slope =
-            m_plus_t2 >= real(0) ? real(2) * difference / (m_plus_t2 + root) : (m_plus_t2 - root) / (real(2) * variance);
-        if (!(m_plus_t2 + root > real(0)) && m_plus_t2 >= real(0)) {
-            slope = real(0);
+        real slope = real(0);
+        real inverse_ratio = real(1);  // n / mu
+        if (m_plus_t2 < real(0)) {
+            slope = (m_plus_t2 - root) / (real(2) * variance);
+            inverse_ratio = real(1) - slope;
+        } else if (m_plus_t2 + root != real(0)) {
+            real root_minus_m = m_minus_t2 > real(0) ? real(4) * variance * observed / (root + m_minus_t2)
+                                                     : root - m_minus_t2;
+            slope = real(2) * difference / (m_plus_t2 + root);
+            inverse_ratio = (root_minus_m + real(2) * observed) / (m_plus_t2 + root);
         }
         real free_shift = centre - error * slope;
         if (free_shift >= lower && free_shift <= upper) {
             BinTerm term;
-            if (observed == real(0)) {
-                term.nll = larger(unshifted - variance * slope, real(0));
-            } else {
-                real one_minus_slope = real(1) - slope;
-                if (m_plus_t2 >= real(0) && m_plus_t2 + root > real(0)) {
-                    real root_minus_delta = m_minus_t2 <= real(0)
-                                                ? (root - m_minus_t2)
-                                                : (real(4) * variance * observed / (root + m_minus_t2));
-                    one_minus_slope = (root_minus_delta + real(2) * observed) / (m_plus_t2 + root);
-                }
-                real u = slope / one_minus_slope;
-                real expected = larger(unshifted - variance * slope, observed / one_minus_slope);
-                term.nll = poisson_deviance(observed, u, one_minus_slope, expected);
-            }
+            term.nll = observed == real(0) ? larger(unshifted - variance * slope, real(0))
+                                           : poisson_deviance(observed, slope / inverse_ratio, inverse_ratio);
             term.nll += real(0.5) * variance * slope * slope;
             term.slope = slope;
             term.error_slope = slope * free_shift / error;
@@ -780,16 +751,17 @@ FUNCTION Pair compute_bins(LOCAL const Toy& t, LOCAL const Channel& channel, Pai
             real4 low = all4(memory_of(t, at.strip_low_at + strip));
             yield = add4(yield, fma(cells, high, cells * low));
             real factor = memory_of(t, at.group_high_at + t.index[at.strip_group_at + channel.first_strip + strip]);
-            real factor_sq = factor * factor;
+            real squared_factor = factor * factor;
             uint cell = channel.first_cell + strip * channel.stride + first;
-            real4 cell_var = load4(t.model + at.cell_variance_at + cell);
-            if (isfinite(factor_sq)) {
-                variance = fma(cell_var, all4(factor_sq), variance);
-            } else {
-                for (uint lane = 0; lane < LANES; ++lane) {
-                    if (cell_var[lane] > real(0)) {
-                        variance[lane] = REAL_INFINITY;
-                    }
+            real4 variances = load4(t.model + at.cell_variance_at + cell);
+            if (isfinite(squared_factor)) {
+                variance = fma(variances, all4(squared_factor), variance);
+                continue;
+            }
+            for (uint lane = 0; lane < LANES; ++lane) {
+                // a cell without an MC error has none for any factor, but 0 times infinity is no number
+                if (variances[lane] > real(0)) {
+                    variance[lane] = REAL_INFINITY;
                 }
             }
         }
@@ -797,9 +769,7 @@ FUNCTION Pair compute_bins(LOCAL const Toy& t, LOCAL const Channel& channel, Pai
         real4 error_slopes = all4(real(0));
         for (uint lane = 0; lane < LANES; ++lane) {
             if (first + lane < channel.bins) {
-                real high_lane = yield.high[lane];
-                real low_lane = isfinite(high_lane) ? yield.low[lane] : real(0);
-                Pair of_bin = {high_lane, low_lane};
+                Pair of_bin = {yield.high[lane], yield.low[lane]};
                 BinTerm term = profile_bin(t, channel.first_bin + first + lane, of_bin, variance[lane]);
                 nll = add(nll, term.nll);
                 slopes[lane] = term.slope;
@@ -829,7 +799,7 @@ FUNCTION void pull_back_template(LOCAL const Toy& t, LOCAL const Channel& channe
             real4 slope = load_memory(t, at.bin_slope_at + first) * yields * factor - mean_slope;
             real4 bins = load_memory(t, at.shape_at + position);
             for (uint lane = 0; lane < LANES; ++lane) {
-                // d(bin) / d(shift): linear bins clamped below SMALLEST_SHAPE were stored as -SMALLEST_SHAPE (< 0).
+                // times d(bin) / d(shift), which is 0 for a linear bin at the floor (`morphed`)
                 slope[lane] *= shape.is_log ? bins[lane] : (bins[lane] > real(0) ? real(1) : real(0));
             }
             for (uint lane = 0; lane < LANES; ++lane) {
@@ -849,9 +819,25 @@ FUNCTION void pull_back_template(LOCAL const Toy& t, LOCAL const Channel& channe
     }
 }
 
+/// Whether the likelihood changes with the yields of a channel. It does not if the channel is masked.
+FUNCTION bool has_slopes(LOCAL const Toy& t, LOCAL const Channel& channel) {
+    for (uint first = 0; first < channel.bins; first += LANES) {
+        real4 slopes = load_memory(t, t.layout->bin_slope_at + first);
+        for (uint lane = 0; lane < LANES; ++lane) {
+            if (slopes[lane] != real(0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /// The chain rule from the bins of a channel to the normalisation factors of its strips and to their templates.
 FUNCTION void pull_back_strips(LOCAL const Toy& t, LOCAL const Channel& channel) {
     SETTINGS Layout& at = *t.layout;
+    if (!has_slopes(t, channel)) {
+        return;  // the factors of a masked channel may be infinite, and 0 times infinity is no number
+    }
     for (uint strip = 0; strip < channel.strips; ++strip) {
         real yield_adjoint = real(0);
         real variance_adjoint = real(0);
@@ -881,7 +867,7 @@ FUNCTION void pull_back_parameters(LOCAL const Toy& t, uint point_at, uint gradi
         real4 factor = load_memory(t, at.group_high_at + first);
         real4 log_adjoint = all4(real(0));
         for (uint lane = 0; lane < LANES; ++lane) {
-            // Avoid 0 * Inf = NaN on masked channels whose group factor overflowed.
+            // (see `pull_back_strips`)
             if (adjoint[lane] != real(0)) {
                 log_adjoint[lane] = adjoint[lane] * factor[lane];
             }
@@ -1019,7 +1005,7 @@ FUNCTION bool update_free_parameters(LOCAL const Toy& t) {
     return all_pois_held;
 }
 
-/// Zero out held lanes by conditional selection rather than multiplying by 0 (which turns +/-Inf into NaN).
+/// The values of the free parameters, and 0 for the held ones: not a product, as a held one may have an infinite slope.
 FUNCTION real4 mask_free(real4 values, real4 is_free) {
     real4 out = all4(real(0));
     for (uint lane = 0; lane < LANES; ++lane) {
@@ -1043,8 +1029,8 @@ FUNCTION real compute_direction(LOCAL const Toy& t, uint metric_at) {
     }
     for (uint age = 0; age < remembered; ++age) {
         uint slot = (newest + HISTORY - age) % HISTORY;
-        real projection =
-            memory_of(t, at.inverse_curvature_at + slot) * inner_product(t, at.steps_at + slot * stride, at.residual_at);
+        real projection = memory_of(t, at.inverse_curvature_at + slot) *
+                          inner_product(t, at.steps_at + slot * stride, at.residual_at);
         memory_of(t, at.projection_at + slot) = projection;
         add_scaled(t, at.residual_at, -projection, at.changes_at + slot * stride);
     }
@@ -1062,18 +1048,17 @@ FUNCTION real compute_direction(LOCAL const Toy& t, uint metric_at) {
     }
     for (uint age = remembered; age > 0; --age) {
         uint slot = (newest + HISTORY - (age - 1)) % HISTORY;
-        real correction =
-            memory_of(t, at.projection_at + slot) -
-            memory_of(t, at.inverse_curvature_at + slot) * inner_product(t, at.changes_at + slot * stride, at.direction_at);
+        real correction = memory_of(t, at.projection_at + slot) -
+                          memory_of(t, at.inverse_curvature_at + slot) *
+                              inner_product(t, at.changes_at + slot * stride, at.direction_at);
         add_scaled(t, at.direction_at, correction, at.steps_at + slot * stride);
     }
     real slope = real(0);
     for (uint first = 0; first < at.parameters; first += LANES) {
-        real4 free_mask = load_memory(t, at.is_free_at + first);
-        real4 direction = mask_free(all4(real(0)) - load_memory(t, at.direction_at + first), free_mask);
+        real4 is_free = load_memory(t, at.is_free_at + first);
+        real4 direction = mask_free(all4(real(0)) - load_memory(t, at.direction_at + first), is_free);
         store_memory(t, at.direction_at + first, direction);
-        real4 free_grad = mask_free(load_memory(t, at.gradient_at + first), free_mask);
-        slope = add_products(slope, direction, free_grad);
+        slope = add_products(slope, direction, mask_free(load_memory(t, at.gradient_at + first), is_free));
     }
     return slope;
 }
@@ -1102,10 +1087,10 @@ FUNCTION real slope_at_trial(LOCAL const Toy& t) {
         real4 upper = load4(t.setting + at.upper_at + first);
         real4 trial = load_memory(t, at.trial_at + first);
         real4 direction = load_memory(t, at.direction_at + first);
-        real4 trial_grad = load_memory(t, at.trial_gradient_at + first);
+        real4 gradient = load_memory(t, at.trial_gradient_at + first);
         for (uint lane = 0; lane < LANES; ++lane) {
             if (trial[lane] > lower[lane] && trial[lane] < upper[lane]) {
-                slope = fma(direction[lane], trial_grad[lane], slope);
+                slope = fma(direction[lane], gradient[lane], slope);
             }
         }
     }
@@ -1252,8 +1237,8 @@ FUNCTION void advance(LOCAL const Toy& t, real trial_nll, real tolerance) {
     }
     real slope = slope_at_trial(t);
     real nll = memory_of(t, at.nll_at);
-    // Across hundreds of bins, per-bin deviance accumulation noise can span ~10^2-10^3 ULPs near a flat minimum;
-    // curvature condition `slope <= 0.9 * |slope_0|` still enforces genuine directional progress when NLL noise dominates.
+    // The rounding errors of hundreds of bins add up to as much as 1000 units in the last place. Near the minimum the
+    // likelihood changes by less, and it is the slope that has to fall.
     real rounding = real(1000) * REAL_EPSILON * (real(1) + fabs(nll));
     bool is_lower = isfinite(trial_nll) && isfinite(slope) && trial_nll <= nll + rounding;
     bool is_too_far = slope > real(0.9) * fabs(memory_of(t, at.slope_at));
@@ -1354,9 +1339,9 @@ kernel void fit_toys(KERNEL_ARGUMENTS) {
     continue_fit(toy_in(&layout, buffers, active_toys[thread_index]), dispatch);
 }
 
-#elif defined(__CUDACC_RTC__) || defined(__CUDACC__)
+#else
 
-/// The arguments of both kernels, in the order of `launch` in `src/cuda/ffi.rs`.
+/// The arguments of both kernels, in the order of `run` in `src/cuda/ffi.rs`.
 #define KERNEL_ARGUMENTS                                                                                      \
     const Layout *layout, const Dispatch dispatch, SHARED real *model, SHARED uint *index,                    \
         SHARED real *settings, SHARED real *data, PER_TOY real *memory, PER_TOY uint *counters,               \

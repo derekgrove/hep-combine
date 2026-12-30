@@ -5,7 +5,7 @@ mod ffi;
 use std::sync::{Arc, OnceLock};
 
 use crate::driver::{Backend, BatchArrays, DeviceFitter, Dispatch, Kernel};
-use crate::packed::{interleaved_length, PackedModel, Real, TOYS_PER_GROUP};
+use crate::packed::{converted, interleaved_length, whole_groups, PackedModel, Real};
 use crate::{
     Device, DeviceInfo, DeviceKind, EnsembleFitter, FlatModel, GpuError, Probe, KERNEL_SOURCE,
 };
@@ -14,7 +14,7 @@ use ffi::{Argument, Pipeline, Queue, SharedArray};
 /// The part of the GPU's recommended memory that the arrays of a batch may take.
 const MEMORY_FRACTION: u64 = 4;
 /// More toys at once than this keep no more of the GPU busy.
-const MOST_TOYS: usize = 1 << 15;
+const MOST_TOYS: u64 = 1 << 15;
 
 /// The GPU with the compiled kernels. They do not depend on the model, so one compilation serves the process.
 struct MetalDevice {
@@ -110,8 +110,8 @@ impl MetalBackend {
 }
 
 fn copy_converted(values: &[f64], out: &mut [f32]) {
-    for (out, &value) in out.iter_mut().zip(values) {
-        *out = f32::from_f64(value);
+    for (out, value) in out.iter_mut().zip(converted(values)) {
+        *out = value;
     }
 }
 
@@ -126,25 +126,12 @@ impl Backend for MetalBackend {
             layout.counters_per_toy,
             layout.exchange_per_toy,
         ];
-        let bytes_per_toy: u64 = numbers
-            .iter()
-            .map(|&n| u64::from(n) * size_of::<f32>() as u64)
-            .sum();
-        let largest_per_toy: u64 = numbers
-            .iter()
-            .map(|&n| u64::from(n) * size_of::<f32>() as u64)
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let in_total = self.queue.recommended_memory() / MEMORY_FRACTION / bytes_per_toy.max(1);
-        let in_one_array = self.queue.largest_array() / largest_per_toy;
-        let raw = in_total.min(in_one_array).clamp(1, MOST_TOYS as u64) as usize;
-        // Interleaved buffers round up to multiples of TOYS_PER_GROUP; round down so upload stays within budget.
-        if raw >= TOYS_PER_GROUP {
-            (raw / TOYS_PER_GROUP) * TOYS_PER_GROUP
-        } else {
-            1
-        }
+        let bytes = numbers.map(|count| u64::from(count) * size_of::<f32>() as u64);
+        let in_total =
+            self.queue.recommended_memory() / MEMORY_FRACTION / bytes.iter().sum::<u64>();
+        let in_one_array = bytes.map(|bytes| self.queue.largest_array() / bytes.max(1));
+        let toys = in_one_array.into_iter().fold(in_total, u64::min);
+        whole_groups(toys.min(MOST_TOYS) as usize)
     }
 
     fn upload(&mut self, model: &PackedModel, batch: &BatchArrays) -> Result<(), GpuError> {

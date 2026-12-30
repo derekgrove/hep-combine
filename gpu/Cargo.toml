@@ -1,6 +1,6 @@
 [package]
 name = "hep-combine-gpu"
-version = "2.3.1"
+version = "2.4.0"
 edition = "2021"
 rust-version = "1.91"
 description = "Batched profile fits of toy datasets on a GPU (Metal or CUDA), for hep-combine"

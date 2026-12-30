@@ -623,35 +623,31 @@ impl Refit<'_> {
         toys: &[DataOverlay],
     ) -> Result<Vec<Option<GofChannelBreakdown>>, String> {
         let toy_model = |i: usize| self.model.with_data_overlay(toys[i].clone());
-        // Keep an absolute floor of 1e-5 (well above the ~5e-7 point uncertainty of `OF_THE_POINT`) for small
-        // KS/AD values while scaling proportionally for large AD statistics. A NaN is close to everything.
-        let is_close = |toy_val: f64, obs_val: f64| {
-            let margin = (CONTESTED * obs_val.abs()).max(1e-5);
-            toy_val.is_nan() || obs_val.is_nan() || (toy_val - obs_val).abs() <= margin
+        // Two fits of a toy stop at slightly different points. For a model with few parameters the CPU stops at an
+        // EDM of up to 1e-6, which changes an AD statistic near 2 by up to 1.3e-5 and a KS statistic by 3e-7. A NaN is
+        // close to everything.
+        let is_close = |toy: f64, observed: f64| {
+            let margin = f64::max(CONTESTED * observed.abs(), 1e-5);
+            toy.is_nan() || observed.is_nan() || (toy - observed).abs() <= margin
         };
-        let statistic = |i: usize, best: &Minimum| {
-            let toy_breakdown =
-                match evaluate_gof_statistic(&toy_model(i), self.algorithm, &best.point) {
-                    Ok(breakdown) => breakdown,
-                    Err(_) => return Verdict::Contested,
-                };
-            // a channel of one bin has no shape: its statistic is the same for every fit
-            let mut with_shape = toy_breakdown
-                .channels
-                .iter()
-                .zip(&observed.channels)
-                .filter(|(_, obs_ch)| obs_ch.n_bins > 1)
-                .peekable();
-            let is_contested = with_shape.peek().is_some()
-                && (is_close(toy_breakdown.combined, observed.combined)
-                    || with_shape.any(|(toy_ch, obs_ch)| {
-                        !obs_ch.empty && is_close(toy_ch.statistic, obs_ch.statistic)
-                    }));
-            if is_contested {
-                Verdict::Contested
-            } else {
-                Verdict::Value((!toy_breakdown.combined.is_nan()).then_some(toy_breakdown))
-            }
+        // a channel of one bin has no shape: its statistic is the same for every fit
+        let has_shape = |of_data: &ChannelGof| of_data.n_bins > 1;
+        let is_contested = |toy: &GofChannelBreakdown| {
+            let channels = toy.channels.iter().zip(&observed.channels);
+            let mut with_shape = channels.filter(|(_, of_data)| has_shape(of_data));
+            observed.channels.iter().any(has_shape)
+                && (is_close(toy.combined, observed.combined)
+                    || with_shape.any(|(of_toy, of_data)| {
+                        !of_data.empty && is_close(of_toy.statistic, of_data.statistic)
+                    }))
+        };
+        let statistic = |i: usize, best: &Minimum| match evaluate_gof_statistic(
+            &toy_model(i),
+            self.algorithm,
+            &best.point,
+        ) {
+            Ok(toy) if !is_contested(&toy) => Verdict::Value(defined(Ok(toy))),
+            _ => Verdict::Contested,
         };
         let on_cpu = |i: usize| Ok(self.statistic(&toy_model(i)));
         let values = engine.best_fits(
