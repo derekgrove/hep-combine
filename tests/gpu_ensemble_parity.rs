@@ -240,8 +240,11 @@ mod with_devices {
 
     use super::*;
 
-    /// How much two backends may differ in the test statistic of a toy.
+    /// How much two backends may differ in a likelihood-ratio test statistic of a toy (`O(EDM)` at the minimum).
     const PRECISION: f64 = 2e-6;
+    /// How much two backends may differ in a non-stationary CDF distance (`KS`/`AD`, which varies at first order
+    /// `O(sqrt(EDM))` with `Backend::Cpu`'s `fit(..., 1e-6)` stopping point, well inside the `1e-5` contested margin).
+    const DISTANCE_PRECISION: f64 = 5e-6;
 
     /// The backends of this machine: the reference, and its GPU if it has one.
     fn devices() -> Vec<Backend> {
@@ -500,9 +503,18 @@ bkg         lnN  -    1.2  -    1.2  -    1.2  -    1.2  -    1.2
         conclusions: Vec<f64>,
     }
 
-    /// Run the same ensemble on the CPU and on all devices, and compare.
+    /// Run the same ensemble on the CPU and on all devices, and compare within `PRECISION`.
     fn assert_same_ensemble(
         name: &str,
+        run: impl Fn(Backend, &EnsembleMonitor) -> Result<Outcome, String>,
+    ) {
+        assert_same_ensemble_within(name, PRECISION, run);
+    }
+
+    /// Run the same ensemble on the CPU and on all devices, and compare within `precision`.
+    fn assert_same_ensemble_within(
+        name: &str,
+        precision: f64,
         run: impl Fn(Backend, &EnsembleMonitor) -> Result<Outcome, String>,
     ) {
         let monitor = EnsembleMonitor::default();
@@ -522,7 +534,7 @@ bkg         lnN  -    1.2  -    1.2  -    1.2  -    1.2  -    1.2
             let difference = |(a, b): (&f64, &f64)| if a == b { 0.0 } else { (a - b).abs() };
             let largest = pairs.map(difference).fold(0.0, f64::max);
             println!("{name}, {backend}: largest difference {largest:.1e}; {stats}");
-            assert!(largest <= PRECISION, "{name}, {backend}: {largest:e}");
+            assert!(largest <= precision, "{name}, {backend}: {largest:e}");
             let bits = |values: &[f64]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(
                 bits(&device.conclusions),
@@ -825,7 +837,7 @@ lumi lnN    1.05 1.1  1.05 1.1
                         ..GofExtraOptions::default()
                     };
                     let name = format!("{} of {name}, r {fixed_r:?}", algorithm.as_str());
-                    assert_same_ensemble(&name, |backend, monitor| {
+                    assert_same_ensemble_within(&name, DISTANCE_PRECISION, |backend, monitor| {
                         let options = options.clone().with_backend(backend).with_monitor(monitor);
                         let found = run_gof_extra(&model, algorithm, &options, &quiet)?;
                         let channels = found.channel_p_values.iter();
