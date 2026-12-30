@@ -464,6 +464,7 @@ fn toy14_hybrid_new_and_feldman_cousins_accuracy_and_determinism() {
         points: 11,
         r_min: 0.0,
         r_max: 2.5,
+        ..FeldmanCousinsOptions::default()
     };
     let fc1 = feldman_cousins_1d(&quick, &fc_opts, &quiet).expect("fc 1d");
     let fc1_crn = feldman_cousins_1d_crn(&quick, &fc_opts, &quiet).expect("fc 1d crn");

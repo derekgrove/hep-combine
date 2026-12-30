@@ -27,7 +27,7 @@ Welcome to the documentation hub for **`hep-combine`** — a pure safe Rust (`#!
 
 - **Target parity:** CLI option surface tracks CMS Combine `v10.3.1` / `v11.1.0` (plus `CombineHarvester` `ValidateDatacards.py`); stored numerical oracles are measured against live CMS Combine `v10.3.1` (ROOT `6.34.10` / `6.30.07`).
 - **Minimum Supported Rust Version (MSRV):** Rust `1.91`.
-- **Feature flags:** `plots` is enabled by default (vector PDF/SVG and PNG rendering via bundled DejaVu Sans fonts — derived from Bitstream Vera with Arev glyphs; see [`assets/fonts/LICENSE_DEJAVU`](../assets/fonts/LICENSE_DEJAVU)); install or build with `--no-default-features` for a leaner headless build.
+- **Feature flags:** `plots` is enabled by default (vector PDF/SVG and PNG rendering via bundled DejaVu Sans fonts — derived from Bitstream Vera with Arev glyphs; see [`assets/fonts/LICENSE_DEJAVU`](../assets/fonts/LICENSE_DEJAVU)); install or build with `--no-default-features` for a leaner headless build. `gpu` (off by default) adds `--backend gpu` for the fits of toys: Metal on macOS, CUDA on Linux and Windows ([details](STATISTICAL_METHODS.md#41-fits-of-toys-on-a-gpu)).
 - **Historical crate names:** Published as `cardfit` through `0.3.0`, `combine-fit` through `0.3.2`, and `hep-combine` thereafter.
 
 ---

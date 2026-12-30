@@ -14,9 +14,18 @@
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
+use crate::backend::{Backend, EnsembleMonitor};
+#[cfg(feature = "gpu")]
+use crate::ensemble::{
+    certify::{Certificate, Minimum},
+    statistics::CONTESTED,
+    Engine, Verdict,
+};
 use crate::fit::fit;
+#[cfg(feature = "gpu")]
+use crate::model::DataOverlay;
 use crate::model::Model;
-use crate::toys::{derive_toy_seed, OtherPoisPolicy, ToyGeneratorState, ToyMode};
+use crate::toys::{derive_toy_seed, OtherPoisPolicy, ToyDataset, ToyGeneratorState, ToyMode};
 use crate::zscore::{GofQuantiles, GofSummary};
 
 /// Non-saturated Goodness-of-Fit test statistic (`G4.02`).
@@ -133,6 +142,10 @@ pub struct GofExtraOptions {
     pub fit_toys: bool,
     /// Mass hypothesis recorded in `gof.json` output (default: `120.0`).
     pub mass: f64,
+    /// Where the fits of the toys run (`--backend`, default [`Backend::Cpu`]).
+    pub backend: Backend,
+    /// Collects what a device did with the toys.
+    pub monitor: EnsembleMonitor,
 }
 
 impl Default for GofExtraOptions {
@@ -144,7 +157,23 @@ impl Default for GofExtraOptions {
             fixed_r: None,
             fit_toys: true,
             mass: 120.0,
+            backend: Backend::Cpu,
+            monitor: EnsembleMonitor::default(),
         }
+    }
+}
+
+impl GofExtraOptions {
+    /// Select where the fits of the toys run (`--backend cpu|gpu|metal|cuda|reference`).
+    pub fn with_backend(mut self, backend: Backend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Collect in `monitor` what a device does with the toys.
+    pub fn with_monitor(mut self, monitor: &EnsembleMonitor) -> Self {
+        self.monitor = monitor.clone();
+        self
     }
 }
 
@@ -421,6 +450,8 @@ pub fn run_gof_extra_at_gen_pois(
         }
     }
 
+    opts.backend.check_available()?;
+
     let poi_idx = model.primary_poi();
     let fixed: Vec<(String, f64)> = opts
         .fixed_r
@@ -466,25 +497,33 @@ pub fn run_gof_extra_at_gen_pois(
         GofAlgorithm::KolmogorovSmirnov => 0x4B53_0001_0000_0001,
         GofAlgorithm::AndersonDarling => 0x4144_0002_0000_0002,
     };
-    // The statistic of a toy; a NaN is a failure, an infinite one is not (TOY-15).
-    let evaluate_toy = |i: usize| -> Option<GofChannelBreakdown> {
+    let draw = |i: usize| {
         let seed = derive_toy_seed(opts.seed, stream_tag, i);
-        let toy = toy_state.sample_one(model, i, seed).to_model(model);
-        let statistic = if opts.fit_toys {
-            let fitted = fit(&toy, &fixed, Some(generated_from), &crate::quiet).ok()?;
-            if !fitted.nll.is_finite() {
-                return None;
-            }
-            evaluate_gof_statistic(&toy, algo, &fitted.point)
-        } else {
-            evaluate_gof_statistic(&toy, algo, generated_from)
-        };
-        statistic.ok().filter(|toy| !toy.combined.is_nan())
+        toy_state.sample_one(model, i, seed)
     };
-    let toys: Vec<GofChannelBreakdown> = (0..opts.n_toys)
-        .into_par_iter()
-        .filter_map(evaluate_toy)
-        .collect();
+    let refit = Refit {
+        model,
+        algorithm: algo,
+        fixed: &fixed,
+        start: generated_from,
+    };
+    let evaluate_toy = |i: usize| -> Option<GofChannelBreakdown> {
+        let toy = draw(i).to_model(model);
+        if opts.fit_toys {
+            return refit.statistic(&toy);
+        }
+        defined(evaluate_gof_statistic(&toy, algo, generated_from))
+    };
+    let toys: Vec<GofChannelBreakdown> = if opts.fit_toys && !opts.backend.is_cpu() {
+        let drawn: Vec<ToyDataset> = (0..opts.n_toys).into_par_iter().map(draw).collect();
+        let evaluated = refit.statistics_of(&drawn, &observed, opts.backend, &opts.monitor)?;
+        evaluated.into_iter().flatten().collect()
+    } else {
+        (0..opts.n_toys)
+            .into_par_iter()
+            .filter_map(evaluate_toy)
+            .collect()
+    };
     let toy_values: Vec<f64> = toys.iter().map(|toy| toy.combined).collect();
     let n_dropped = opts.n_toys - toys.len();
 
@@ -524,6 +563,107 @@ pub fn run_gof_extra_at_gen_pois(
         observed_fit_nll: obs_fit.nll,
         mass: opts.mass,
     })
+}
+
+/// A statistic that is a number. A NaN is a failure, an infinite one is not (TOY-15).
+fn defined(statistic: Result<GofChannelBreakdown, String>) -> Option<GofChannelBreakdown> {
+    statistic.ok().filter(|toy| !toy.combined.is_nan())
+}
+
+/// The statistics of toys that are fitted first.
+pub(crate) struct Refit<'a> {
+    pub(crate) model: &'a Model,
+    pub(crate) algorithm: GofAlgorithm,
+    /// The parameters that are held in the fits.
+    pub(crate) fixed: &'a [(String, f64)],
+    /// Where the fits start.
+    pub(crate) start: &'a [f64],
+}
+
+impl Refit<'_> {
+    /// The statistic of the toy that `toy` has as its data, or `None` if there is none.
+    pub(crate) fn statistic(&self, toy: &Model) -> Option<GofChannelBreakdown> {
+        let fitted = fit(toy, self.fixed, Some(self.start), &crate::quiet).ok()?;
+        if !fitted.nll.is_finite() {
+            return None;
+        }
+        defined(evaluate_gof_statistic(toy, self.algorithm, &fitted.point))
+    }
+
+    /// [`Self::statistic`] of all `toys`, which will be compared with `observed`, from fits on `backend`.
+    pub(crate) fn statistics_of(
+        &self,
+        toys: &[ToyDataset],
+        observed: &GofChannelBreakdown,
+        backend: Backend,
+        monitor: &EnsembleMonitor,
+    ) -> Result<Vec<Option<GofChannelBreakdown>>, String> {
+        backend.check_available()?;
+        #[cfg(feature = "gpu")]
+        if let Some(engine) = Engine::unless_cpu(self.model, backend, monitor)? {
+            let toys: Vec<DataOverlay> =
+                toys.iter().map(|toy| toy.clone().into_overlay()).collect();
+            return self.statistics_on_device(&engine, observed, &toys);
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = (observed, monitor);
+        let toys = toys.par_iter();
+        Ok(toys
+            .map(|toy| self.statistic(&toy.to_model(self.model)))
+            .collect())
+    }
+
+    /// The toys are compared with `observed` in total and channel by channel, so the CPU fits those that are close to
+    /// it in any of these numbers.
+    #[cfg(feature = "gpu")]
+    fn statistics_on_device(
+        &self,
+        engine: &Engine,
+        observed: &GofChannelBreakdown,
+        toys: &[DataOverlay],
+    ) -> Result<Vec<Option<GofChannelBreakdown>>, String> {
+        let toy_model = |i: usize| self.model.with_data_overlay(toys[i].clone());
+        // Keep an absolute floor of 1e-5 (well above the ~5e-7 point uncertainty of `OF_THE_POINT`) for small
+        // KS/AD values while scaling proportionally for large AD statistics. A NaN is close to everything.
+        let is_close = |toy_val: f64, obs_val: f64| {
+            let margin = (CONTESTED * obs_val.abs()).max(1e-5);
+            toy_val.is_nan() || obs_val.is_nan() || (toy_val - obs_val).abs() <= margin
+        };
+        let statistic = |i: usize, best: &Minimum| {
+            let toy_breakdown =
+                match evaluate_gof_statistic(&toy_model(i), self.algorithm, &best.point) {
+                    Ok(breakdown) => breakdown,
+                    Err(_) => return Verdict::Contested,
+                };
+            // a channel of one bin has no shape: its statistic is the same for every fit
+            let mut with_shape = toy_breakdown
+                .channels
+                .iter()
+                .zip(&observed.channels)
+                .filter(|(_, obs_ch)| obs_ch.n_bins > 1)
+                .peekable();
+            let is_contested = with_shape.peek().is_some()
+                && (is_close(toy_breakdown.combined, observed.combined)
+                    || with_shape.any(|(toy_ch, obs_ch)| {
+                        !obs_ch.empty && is_close(toy_ch.statistic, obs_ch.statistic)
+                    }));
+            if is_contested {
+                Verdict::Contested
+            } else {
+                Verdict::Value((!toy_breakdown.combined.is_nan()).then_some(toy_breakdown))
+            }
+        };
+        let on_cpu = |i: usize| Ok(self.statistic(&toy_model(i)));
+        let values = engine.best_fits(
+            self.fixed,
+            Certificate::OF_THE_POINT,
+            self.start,
+            toys,
+            statistic,
+            on_cpu,
+        )?;
+        values.into_iter().collect()
+    }
 }
 
 /// The fraction of the toys with at least the observed statistic, if there are toys and it is a number.

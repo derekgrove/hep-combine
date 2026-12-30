@@ -2133,6 +2133,7 @@ sr autoMCStats 0 0 1
         points: 9,
         r_min: 0.0,
         r_max: 2.0,
+        ..FeldmanCousinsOptions::default()
     };
     let fc_p0 = feldman_cousins_point(&model, &[("r".into(), 0.0)], &fc_opts).unwrap();
     let fc_p10 = feldman_cousins_point(&model, &[("r".into(), 1.0)], &fc_opts).unwrap();

@@ -84,6 +84,7 @@ For observed counts $n_i$ and expected yields $\mu_i(\vec{\theta})$ across unmas
   - **`HybridNew`:** Implements all six test statistics (`LHC`, `LHCFC`, `Profile`, `LEP`, `TEV`, `MLZ`), Combine `main` (`684754e`) AND-convergence (`r_abs_acc = 0.0`, `r_rel_acc = 0.05`, fixing Combine `v11.1.0`'s premature OR-stopping at small $r$), race-free JSON grid persistence/merging (`--grid-out`, `--from-grid`), and `--expectedFromGrid` quantile extraction. In `combine -M HybridNew`, omitting `--LHCmode` defaults to `(LEP, prior-predictive, CLs)` matching CMS Combine `v10.3.1` (pass `--LHCmode LHC-limits` for LHC $\tilde{q}_\mu$ frequentist toys). *(Note: audited common random numbers `HybridNewOptions::with_crn` and weighted importance-sampling `HybridNewOptions::with_importance_sampling` — carrying `w_sb`/`w_b` weights on `HypoTestPoint` across `recompute_at_q`, `expected_metric`, JSON/ROOT I/O, and `merge_grids` — are exposed as Rust library APIs in `src/toys/hybrid_new.rs`.)*
   - **`FeldmanCousins`:** Parallel 1D/2D unified confidence belt construction.
   - **Gross–Vitells LEE (`lee`):** Exact trial-factor and global $p$-value calculation from 1D scan upcrossings at reference level $c_0$.
+  - **Fits of toys on a GPU (`--backend gpu`, builds with `--features gpu`):** see [4.1](#41-fits-of-toys-on-a-gpu).
 - **Goodness-of-Fit (`gof`, `GoodnessOfFit`):**
   - Toy-calibrated Baker–Cousins `saturated` likelihood ratio, discrete-bin Kolmogorov–Smirnov (`KS`), and Anderson–Darling (`AD`) statistics with empirical $p$-value, binomial error, and quantiles.
 - **Bayesian inference (`bayesian`, `BayesianSimple`, `BayesianToyMC`, `MarkovChainMC`):**
@@ -94,6 +95,36 @@ For observed counts $n_i$ and expected yields $\mu_i(\vec{\theta})$ across unmas
   - `mcmc` / `hmc`: parallel multi-chain Metropolis–Hastings (Hessian-covariance proposal with Robbins–Monro adaptation) and **Hessian-preconditioned Hamiltonian Monte Carlo** using exact analytic gradients, unconstrained bijection transforms with exact log-Jacobians, Hoffman–Gelman dual averaging, split-$\hat{R}$, Geyer autocorrelation ESS, divergence counts, and `--chains-json` (`debugChains.py` replacement).
 - **`ChannelCompatibilityCheck` (`ccc`):**
   - Splits the primary POI into per-channel or per-group `r_<group>` parameters with shared correlated nuisances, computing $\chi^2_{\text{compat}} = 2(\mathrm{NLL}_{\text{nom}} - \mathrm{NLL}_{\text{alt}})$, exact $\chi^2$ $p$-value, Hesse uncertainties, and parallel Minos $1\sigma$ intervals.
+
+### 4.1 Fits of toys on a GPU
+
+With `--backend gpu` (Metal on macOS, CUDA on Linux and Windows), `HybridNew`, `FeldmanCousins` and `GoodnessOfFit` fit
+all toys of a point, or of a belt, at the same time. The CPU remains the judge of every number:
+
+1. The CPU draws the toys, with the random numbers they always have.
+2. The GPU minimizes: the L-BFGS of the CPU's fits, with the inverse Hessian of the Asimov dataset as its first metric,
+   one toy per thread. Metal computes in single precision, with error-free sums of the yields of a bin and a deviance
+   without cancellations; CUDA in double precision. The GPU returns end points, never a test statistic.
+3. The CPU evaluates its own likelihood and gradient at each end point in double precision, and accepts it as a minimum
+   if the estimated vertical distance is at most $10^{-8}$ ($10^{-10}$ for expected-limit grids; $10^{-13}$ for the
+   fitted point that `KS` and `AD` need) and every free slope satisfies $|g_k| \le \sqrt{4 \, \mathrm{EDM}_{\max} \, H_{\mathrm{cons},kk}}$
+   (where $H_{\mathrm{cons},kk}$ subtracts any bifurcated-Gaussian stiffness jump). Points that miss this narrowly get a
+   few monotone double-precision quasi-Newton steps. All test statistics are computed from these likelihoods.
+4. The CPU repeats the whole fit of a toy whose end points cannot be made minima or contradict each other, whose $q$ is
+   within $10^{-4}$ of the observed one, or whose $\hat{r}$ is within $10^{-4}$ of the value where a one-sided statistic
+   becomes 0. So tail counts, p-values and limits are the same as without a GPU.
+
+One case is not covered: a likelihood with several minima, which strong one-sided uncertainties can make. A certificate
+proves a minimum, not that it is the one that the CPU's fit would have found; the CPU's own answer then depends on where
+its fit starts, too. On a counting card built to provoke this, 2 of 50,000 toys had another `Profile` statistic and 66 of
+50,000 another `TEV` one, without a change of $\mathrm{CL}_s$; on the example cards of the repository, 0 of 110,000 toys
+had.
+
+**Models:** `lnN` (also asymmetric), `shape` and `shapeN` morphing, `rateParam`s that are plain numbers, `param`
+constraints (also asymmetric), `gmN`, merged `autoMCStats`, masked channels, and frozen or constant parameters. A model
+with `rateParam` formulas, `constr` lines, `gmM`/`trG`/`unif`/`dFD` constraints, per-process MC-statistics parameters or
+yields scaled by expressions is refused with the reason, as is importance sampling: nothing falls back to the CPU in
+silence. The `LEP` statistic, the default of `combine -M HybridNew`, has no fits, so a GPU gains nothing there.
 
 ---
 

@@ -1,0 +1,53 @@
+[package]
+name = "hep-combine-gpu"
+version = "2.3.1"
+edition = "2021"
+rust-version = "1.91"
+description = "Batched profile fits of toy datasets on a GPU (Metal or CUDA), for hep-combine"
+authors = ["Derek Grove <derek.william.grove@cern.ch>"]
+license = "MIT"
+repository = "https://gitlab.cern.ch/dgrove/hep-combine"
+readme = "README.md"
+include = ["src/", "kernels/", "README.md", "LICENSE"]
+
+[dependencies]
+
+# Only what compute kernels need of the bindings.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSError",
+    "NSObject",
+    "NSString",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLResource",
+    "MTLTypes",
+    "objc2-core-foundation",
+] }
+
+# The CUDA libraries are loaded at run time, so neither building nor starting needs a CUDA toolkit. cudarc wants to
+# know which version's interface to declare: the toolkit's if there is one, else the latest.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+cudarc = { version = "0.19", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

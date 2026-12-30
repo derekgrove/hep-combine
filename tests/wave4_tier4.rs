@@ -684,6 +684,7 @@ fn gof_extra_well_specified_vs_severely_misspecified_pvalues() {
         fixed_r: Some(0.0),
         fit_toys: true,
         mass: 125.0,
+        ..GofExtraOptions::default()
     };
 
     let ks_good = run_gof_extra(&well_model, GofAlgorithm::KolmogorovSmirnov, &opts, &quiet)

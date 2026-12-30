@@ -34,7 +34,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
-use crate::model::Model;
+use crate::model::{DataOverlay, Model};
 
 use crn::CommonNumbers;
 use generator::Streams;
@@ -163,6 +163,15 @@ impl ToyDataset {
             Some(self.gobs.clone()),
             Some(self.bb_gobs.clone()),
         )
+    }
+
+    /// The data of this toy, for the model they were drawn from.
+    pub fn into_overlay(self) -> DataOverlay {
+        DataOverlay {
+            n_obs: self.n_obs,
+            gobs: self.gobs,
+            bb_gobs: self.bb_gobs,
+        }
     }
 
     /// Serialize this toy dataset to a JSON value.

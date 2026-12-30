@@ -6,11 +6,17 @@ use std::ops::Range;
 use rayon::prelude::*;
 
 use super::{HybridNewOptions, HybridRule, HypoTestPoint};
+#[cfg(feature = "gpu")]
+use crate::ensemble::{statistics::TestedStat, Engine};
 use crate::error::{EngineError, EngineResult};
+#[cfg(feature = "gpu")]
+use crate::model::DataOverlay;
 use crate::model::Model;
 use crate::pyfmt::g;
 use crate::toys::crn::CommonNumbers;
 use crate::toys::generator::{NearestStarts, Streams, ToyGeneratorState};
+#[cfg(feature = "gpu")]
+use crate::toys::test_stats::WarmStart;
 use crate::toys::test_stats::{evaluate_test_stat, test_statistic, TailDirection, TestStatKind};
 use crate::toys::{CrnSequence, ToyDataset};
 
@@ -51,7 +57,7 @@ pub fn eval_hypo_test(
     r: f64,
     opts: &HybridNewOptions,
 ) -> Result<HypoTestPoint, String> {
-    check_not_both(opts, "HybridNew")?;
+    check_options(opts, "HybridNew")?;
     if opts.use_importance_sampling {
         return super::eval_hypo_test_importance(model, r, opts).map(|p| p.to_hypo_test_point());
     }
@@ -108,18 +114,29 @@ pub fn eval_hypo_test_crn_with_sequence(
     Ok(evaluator.first_toys(r)?.0)
 }
 
-pub(super) fn check_not_both(opts: &HybridNewOptions, ctx: &str) -> EngineResult<()> {
+/// Refuse options that contradict each other, or that this build cannot do.
+pub(super) fn check_options(opts: &HybridNewOptions, ctx: &str) -> EngineResult<()> {
     if opts.use_crn && opts.use_importance_sampling {
         return Err(EngineError::invalid_argument(
             ctx,
             "use_crn and use_importance_sampling cannot both be enabled simultaneously",
         ));
     }
+    (opts.backend.check_available()).map_err(|why| EngineError::invalid_argument(ctx, why))?;
+    if opts.use_importance_sampling && !opts.backend.is_cpu() {
+        return Err(EngineError::invalid_argument(
+            ctx,
+            format!(
+                "importance sampling runs on the CPU only: it cannot be combined with backend '{}'",
+                opts.backend
+            ),
+        ));
+    }
     Ok(())
 }
 
 pub(super) fn check_point(model: &Model, r: f64, opts: &HybridNewOptions) -> Result<(), String> {
-    check_not_both(opts, "HybridNew")?;
+    check_options(opts, "HybridNew")?;
     if !r.is_finite() {
         return Err(format!("eval_hypo_test: r must be finite, got {r}"));
     }
@@ -176,6 +193,26 @@ pub(super) struct PointEvaluator<'a> {
     starts: NearestStarts,
     /// The first background-only toys, which with common random numbers are the same at all signal strengths.
     b_toys: Vec<ToyDataset>,
+    /// Fits the toys, if that is not left to the CPU (`--backend`).
+    #[cfg(feature = "gpu")]
+    engine: Option<Engine>,
+}
+
+/// What toys are compared with: a signal strength, and the test statistic of the data there.
+#[derive(Clone, Copy)]
+pub(super) struct Tested {
+    pub(super) r: f64,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(super) q_obs: f64,
+}
+
+impl From<&HypoTestPoint> for Tested {
+    fn from(point: &HypoTestPoint) -> Self {
+        Self {
+            r: point.r,
+            q_obs: point.q_obs,
+        }
+    }
 }
 
 impl<'a> PointEvaluator<'a> {
@@ -185,10 +222,13 @@ impl<'a> PointEvaluator<'a> {
         streams: Streams,
     ) -> Result<Self, String> {
         let mut starts = NearestStarts::default();
+        let fitted = fitted_model(model, opts.fit_nuisances);
         Ok(PointEvaluator {
             model,
             opts,
-            fitted: fitted_model(model, opts.fit_nuisances),
+            #[cfg(feature = "gpu")]
+            engine: Engine::unless_cpu(&fitted, opts.backend, &opts.monitor)?,
+            fitted,
             state_b: starts.prepare(model, 0.0, opts.toy_mode)?,
             streams,
             tail: opts.test_stat.tail_direction(),
@@ -280,15 +320,16 @@ impl<'a> PointEvaluator<'a> {
         let mut step = n_b.max(self.opts.toys_per_point / 2).max(1);
         let mut round = 1;
         while point.k_b(self.tail) < MIN_CLB_TAIL_COUNT && point.q_b.len() < max_b {
+            let tested = Tested::from(&*point);
             let r = point.r;
             let start = point.q_b.len();
             let n = step.min(max_b - start);
             self.keep_b_toys(start + n);
             let more = if self.has_common_numbers() {
-                self.common_b_toys(r, start..start + n, "adaptive B-only")?
+                self.common_b_toys(tested, start..start + n, "adaptive B-only")?
             } else {
                 let tag = stream(r, round, ADDED_B_TOYS);
-                let toys = self.independent_toys(r, &self.state_b, tag, n);
+                let toys = self.independent_toys(tested, &self.state_b, tag, n)?;
                 if toys.failed > 0 {
                     eprintln!(
                         "combine: warning (HybridNew): {} of {n} adaptive B-only toy fit(s) failed at r = {}",
@@ -314,18 +355,25 @@ impl<'a> PointEvaluator<'a> {
         n_b: usize,
         batch: u64,
     ) -> Result<(), String> {
+        let tested = Tested::from(&*point);
         let r = point.r;
         let n_sb = self.opts.toys_per_point;
         if self.has_common_numbers() {
             let next = |known: &[f64], n: usize| known.len()..known.len() + n;
             let toy = |i| Cow::Owned(state_sb.toy(self.model, &self.streams, 0, i));
-            let sb = self.common_toys(r, state_sb, next(&point.q_sb, n_sb), toy, "S+B")?;
-            let b = self.common_b_toys(r, next(&point.q_b, n_b), "B-only")?;
+            let (sb, b) = self.both(
+                || self.common_toys(tested, state_sb, next(&point.q_sb, n_sb), toy, "S+B"),
+                || self.common_b_toys(tested, next(&point.q_b, n_b), "B-only"),
+            );
+            let (sb, b) = (sb?, b?);
             point.q_sb.extend(sb);
             point.q_b.extend(b);
         } else {
-            let sb = self.independent_toys(r, state_sb, stream(r, batch, SB_TOYS), n_sb);
-            let b = self.independent_toys(r, &self.state_b, stream(r, batch, B_TOYS), n_b);
+            let (sb, b) = self.both(
+                || self.independent_toys(tested, state_sb, stream(r, batch, SB_TOYS), n_sb),
+                || self.independent_toys(tested, &self.state_b, stream(r, batch, B_TOYS), n_b),
+            );
+            let (sb, b) = (sb?, b?);
             if sb.failed + b.failed > 0 {
                 eprintln!(
                     "combine: warning (HybridNew): {} of {} toy fit(s) failed at r = {} ({}/{n_sb} S+B, {}/{n_b} B-only)",
@@ -345,21 +393,34 @@ impl<'a> PointEvaluator<'a> {
         Ok(())
     }
 
-    /// The test statistics at `r` of `n` toys of `state` from stream `tag`.
+    /// Do both, at the same time if a device fits the toys: it computes one batch while the CPU works on the other.
+    fn both<A: Send, B: Send>(
+        &self,
+        a: impl FnOnce() -> A + Send,
+        b: impl FnOnce() -> B + Send,
+    ) -> (A, B) {
+        #[cfg(feature = "gpu")]
+        if self.engine.is_some() {
+            return rayon::join(a, b);
+        }
+        (a(), b())
+    }
+
+    /// The test statistics of `n` toys of `state` from stream `tag`.
     pub(super) fn independent_toys(
         &self,
-        r: f64,
+        tested: Tested,
         state: &ToyGeneratorState,
         tag: u64,
         n: usize,
-    ) -> FittedToys {
+    ) -> Result<FittedToys, String> {
         let toy = |i| Cow::Owned(state.toy(self.model, &self.streams, tag, i));
         let mut fitted = FittedToys {
             q: Vec::with_capacity(n),
             failed: 0,
             first_error: None,
         };
-        for result in self.statistics(r, state, 0..n, toy) {
+        for result in self.statistics(tested, state, 0..n, toy)? {
             match result {
                 Ok(q) if q.is_finite() => fitted.q.push(q),
                 Ok(_) => fitted.failed += 1,
@@ -369,20 +430,20 @@ impl<'a> PointEvaluator<'a> {
                 }
             }
         }
-        fitted
+        Ok(fitted)
     }
 
-    /// The test statistics at `r` of toys with common random numbers. None of them may fail, because those of different
+    /// The test statistics of toys with common random numbers. None of them may fail, because those of different
     /// points are compared one by one; `name` is what they are called then.
     fn common_toys<'t>(
         &self,
-        r: f64,
+        tested: Tested,
         state: &ToyGeneratorState,
         indices: Range<usize>,
         toy: impl Fn(usize) -> Cow<'t, ToyDataset> + Sync,
         name: &str,
     ) -> Result<Vec<f64>, String> {
-        let results = self.statistics(r, state, indices.clone(), toy);
+        let results = self.statistics(tested, state, indices.clone(), toy)?;
         let finite = |(i, result): (usize, Result<f64, String>)| {
             let q = result?;
             if q.is_finite() {
@@ -390,19 +451,24 @@ impl<'a> PointEvaluator<'a> {
             } else {
                 Err(format!(
                     "HybridNew(CRN): non-finite {name} test statistic on toy {i} at r = {}",
-                    g(r, 6)
+                    g(tested.r, 6)
                 ))
             }
         };
         indices.zip(results).map(finite).collect()
     }
 
-    fn common_b_toys(&self, r: f64, indices: Range<usize>, name: &str) -> Result<Vec<f64>, String> {
+    fn common_b_toys(
+        &self,
+        tested: Tested,
+        indices: Range<usize>,
+        name: &str,
+    ) -> Result<Vec<f64>, String> {
         let toy = |i| match self.b_toys.get(i) {
             Some(toy) => Cow::Borrowed(toy),
             None => Cow::Owned(self.state_b.toy(self.model, &self.streams, 0, i)),
         };
-        self.common_toys(r, &self.state_b, indices, toy, name)
+        self.common_toys(tested, &self.state_b, indices, toy, name)
     }
 
     /// Keep the first `n` background-only toys for the next points, if those have the same.
@@ -416,22 +482,44 @@ impl<'a> PointEvaluator<'a> {
         }
     }
 
-    /// The test statistics at `r` of the toys `indices` that `state` generates, with fits that start from it.
+    /// The test statistics of the toys `indices` that `state` generates, with fits that start from it.
     fn statistics<'t>(
         &self,
-        r: f64,
+        tested: Tested,
         state: &ToyGeneratorState,
         indices: Range<usize>,
         toy: impl Fn(usize) -> Cow<'t, ToyDataset> + Sync,
-    ) -> Vec<Result<f64, String>> {
+    ) -> Result<Vec<Result<f64, String>>, String> {
         let warm = state.warm_start(self.model, self.opts.fit_nuisances);
-        indices
+        let evaluate =
+            |toy_model: Model| test_statistic(&toy_model, self.opts.test_stat, tested.r, warm);
+        #[cfg(feature = "gpu")]
+        if let Some(engine) = &self.engine {
+            let toys: Vec<DataOverlay> = (indices.into_par_iter())
+                .map(|i| toy(i).into_owned().into_overlay())
+                .collect();
+            let on_cpu = |i: usize| evaluate(self.fitted.with_data_overlay(toys[i].clone()));
+            // the CPU does without a metric if only the signal strength is fitted, a device does not
+            let own_metric = match warm.metric {
+                None => state.curvature(&self.fitted),
+                Some(_) => None,
+            };
+            let start = WarmStart {
+                metric: warm.metric.or(own_metric.as_ref()),
+                ..warm
+            };
+            let spec = TestedStat {
+                kind: self.opts.test_stat,
+                mu: tested.r,
+                observed: tested.q_obs,
+                tight_for_grid: !self.opts.expected_quantiles.is_empty(),
+            };
+            return engine.test_statistics(spec, start, &toys, on_cpu);
+        }
+        Ok(indices
             .into_par_iter()
-            .map(|i| {
-                let toy_model = toy(i).to_model(&self.fitted);
-                test_statistic(&toy_model, self.opts.test_stat, r, warm)
-            })
-            .collect()
+            .map(|i| evaluate(toy(i).to_model(&self.fitted)))
+            .collect())
     }
 }
 

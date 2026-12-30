@@ -149,7 +149,7 @@ pub fn evaluate_test_stat_multi_poi(
 /// What is known about the fits to a toy before they start, from the point the toy was generated at (`PERF-02`,
 /// `PERF-05`, `TOY-14`).
 #[derive(Clone, Copy, Default)]
-pub(super) struct WarmStart<'a> {
+pub(crate) struct WarmStart<'a> {
     /// All parameters at that point: the first start of the best fit.
     pub point: Option<&'a [f64]>,
     /// The curvature of the likelihood there.

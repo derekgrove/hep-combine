@@ -524,6 +524,7 @@ pub const COMBINE_OPTIONS: &[CombineOptionSpec] = combine_options! {
     "--generateNuisances" BoolArg("0|1") [HybridNew] "Fluctuate nuisances/global observables in HybridNew toys (0|1)";
     "--fitNuisances" BoolArg("0|1") [HybridNew] "Profile nuisances when evaluating HybridNew test statistics (0|1)";
     "--fork" Value("N") [HybridNew, FeldmanCousins] "Number of parallel worker threads for toy evaluation (0 = default pool)";
+    "--backend" Value("BACKEND") [HybridNew, FeldmanCousins, GoodnessOfFit] "Where the fits of toys run: cpu (default)|gpu|metal|cuda|reference (all but cpu need a build with --features gpu)";
     "--toysH" "-T" Value("N") [HybridNew, FeldmanCousins] "Number of toys per hypothesis test point (default: 500)";
     "--clsAcc" Value("ACC") [HybridNew] "Target absolute accuracy on CLs during adaptive search (default: 0.005)";
     "--fullBToys" Flag [HybridNew] "Generate full B-only toy distribution at each tested point";

@@ -26,6 +26,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use statrs::distribution::{Beta, ContinuousCDF};
 
+use crate::backend::{Backend, EnsembleMonitor};
 use crate::pyfmt::g;
 
 use super::test_stats::{TailDirection, TestStatKind};
@@ -53,7 +54,7 @@ pub use significance::{hybrid_new_significance, HybridSignificanceResult};
 /// Discrete-model tie-breaking tolerance (matching Combine's `HybridNew::EPS` concept without
 /// distorting continuous distributions: toys with `q_toy == q_obs` within floating-point rounding
 /// are included in the tail).
-pub(super) const TAIL_EPS: f64 = 1e-9;
+pub(crate) const TAIL_EPS: f64 = 1e-9;
 
 /// Exclusion rule used by `HybridNew` (`--rule CLs` or `--rule Pmu`; per Combine `IR-06`,
 /// `--rule CLsplusb` is rejected by Combine and must not be silently accepted).
@@ -140,6 +141,10 @@ pub struct HybridNewOptions {
     /// Barlow–Beeston-lite bin parameters are held fixed during test-statistic evaluation even
     /// when toys fluctuate nuisances (`--generateNuisances 1 --fitNuisances 0`).
     pub fit_nuisances: bool,
+    /// Where the fits of the toys run (`--backend`, default [`Backend::Cpu`]).
+    pub backend: Backend,
+    /// Collects what a device did with the toys.
+    pub monitor: EnsembleMonitor,
 }
 
 impl Default for HybridNewOptions {
@@ -162,6 +167,8 @@ impl Default for HybridNewOptions {
             use_crn: false,
             use_importance_sampling: false,
             fit_nuisances: true,
+            backend: Backend::Cpu,
+            monitor: EnsembleMonitor::default(),
         }
     }
 }
@@ -182,6 +189,18 @@ impl HybridNewOptions {
     /// Enable or disable nuisance profiling in test-statistic evaluations (`--fitNuisances 0|1`).
     pub fn with_fit_nuisances(mut self, fit_nuisances: bool) -> Self {
         self.fit_nuisances = fit_nuisances;
+        self
+    }
+
+    /// Select where the fits of the toys run (`--backend cpu|gpu|metal|cuda|reference`).
+    pub fn with_backend(mut self, backend: Backend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Collect in `monitor` what a device does with the toys.
+    pub fn with_monitor(mut self, monitor: &EnsembleMonitor) -> Self {
+        self.monitor = monitor.clone();
         self
     }
 

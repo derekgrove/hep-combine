@@ -372,6 +372,7 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
             points: 21,
             r_min: 0.0,
             r_max: 5.0,
+            ..FeldmanCousinsOptions::default()
         },
         &quiet,
     )
@@ -406,6 +407,7 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
             points: 11,
             r_min: 0.0,
             r_max: 5.0,
+            ..FeldmanCousinsOptions::default()
         },
         &quiet,
     )
@@ -430,6 +432,7 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
             points: 11,
             r_min: 3.0,
             r_max: 15.0,
+            ..FeldmanCousinsOptions::default()
         },
         &quiet,
     )
@@ -453,6 +456,7 @@ fn toy06_and_toy10_feldman_cousins_c8_auto_extends_and_flags_truncated_edges() {
             points: 41,
             r_min: 0.0,
             r_max: 10.0,
+            ..FeldmanCousinsOptions::default()
         },
         &quiet,
     )
@@ -543,6 +547,7 @@ lumi lnN     1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05 1.05
         fixed_r: None,
         fit_toys: true,
         mass: 125.0,
+        ..GofExtraOptions::default()
     };
 
     for algo in [

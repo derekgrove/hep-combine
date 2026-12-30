@@ -1775,6 +1775,7 @@ fn oracle_w4_o4_ks_ad_gof_exotic_pdfs_and_semantic_rtd() {
         fixed_r: Some(1.0),
         fit_toys: true,
         mass: 125.0,
+        ..GofExtraOptions::default()
     };
     let good_ks = run_gof_extra(
         &gof_model,

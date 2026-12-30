@@ -134,20 +134,25 @@ impl ToyGeneratorState {
     /// initialization if a worker steals another task calling `metric()` on the same state (`REV-03`).
     fn metric(&self, model: &Model) -> Option<&Metric> {
         if self.metric.get().is_none() {
-            let bins = model.bins.len();
-            let (n_obs, shifts) = if self.expected_counts.len() != bins {
-                model.expected(&self.base_params)
-            } else if self.bb_x_hat.len() != bins {
-                (self.expected_counts.clone(), model.bb_gobs.clone())
-            } else {
-                (self.expected_counts.clone(), self.bb_x_hat.clone())
-            };
-            let gobs = observables_moved_to(model, &self.base_params);
-            let asimov = model.with_data(Some(n_obs), Some(gobs), Some(shifts));
             // another thread may have been faster, with the same result
-            let _ = (self.metric).set(Metric::from_model(&asimov, &self.base_params, &[]));
+            let _ = (self.metric).set(self.curvature(model));
         }
         self.metric.get().and_then(Option::as_ref)
+    }
+
+    /// The curvature of the likelihood of `model` for the Asimov dataset of `base_params`, there.
+    pub(crate) fn curvature(&self, model: &Model) -> Option<Metric> {
+        let bins = model.bins.len();
+        let (n_obs, shifts) = if self.expected_counts.len() != bins {
+            model.expected(&self.base_params)
+        } else if self.bb_x_hat.len() != bins {
+            (self.expected_counts.clone(), model.bb_gobs.clone())
+        } else {
+            (self.expected_counts.clone(), self.bb_x_hat.clone())
+        };
+        let gobs = observables_moved_to(model, &self.base_params);
+        let asimov = model.with_data(Some(n_obs), Some(gobs), Some(shifts));
+        Metric::from_model(&asimov, &self.base_params, &[])
     }
 
     /// What the fits to the toys start from; `with_metric` if they move many parameters.

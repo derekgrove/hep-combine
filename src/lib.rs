@@ -22,6 +22,8 @@
 
 pub mod api;
 #[doc(hidden)]
+pub mod backend;
+#[doc(hidden)]
 pub mod bayesian;
 #[doc(hidden)]
 pub mod cards;
@@ -37,6 +39,9 @@ pub mod diagnostics;
 pub mod differentiable;
 #[doc(hidden)]
 pub mod discrete;
+#[cfg(feature = "gpu")]
+#[doc(hidden)]
+pub mod ensemble;
 mod equilibrated;
 pub mod error;
 #[doc(hidden)]

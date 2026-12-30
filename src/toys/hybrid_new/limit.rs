@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use super::evaluate::{check_not_both, check_point, PointEvaluator};
+use super::evaluate::{check_options, check_point, PointEvaluator};
 use super::grid::{Crossing, CurvePoint};
 use super::{
     limit_from_grid, summarize_crn_grid, CrnSummary, HybridNewGrid, HybridNewOptions, HybridRule,
@@ -118,7 +118,7 @@ pub fn hybrid_new_limit(
     opts: &HybridNewOptions,
     log: &dyn Fn(&str),
 ) -> Result<HybridNewResult, String> {
-    check_not_both(opts, "HybridNew")?;
+    check_options(opts, "HybridNew")?;
     if opts.use_crn {
         return hybrid_new_limit_crn(model, opts, log);
     }
@@ -146,7 +146,7 @@ pub fn hybrid_new_limit_typed(
     log: &dyn Fn(&str),
 ) -> EngineResult<HybridNewResult> {
     let invalid = |message: String| EngineError::invalid_argument("HybridNew", message);
-    check_not_both(opts, "HybridNew")?;
+    check_options(opts, "HybridNew")?;
     check_limit(model, opts, "HybridNew")?;
     if !opts.cls_acc.is_finite() || opts.cls_acc < 0.0 {
         return Err(invalid(format!(

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::backend::{Backend, EnsembleMonitor};
 use crate::datacard::Datacard;
 use crate::discrete::DiscreteModel;
 use crate::exotic_pdfs::SemanticRtdConfig;
@@ -285,6 +286,10 @@ pub(super) struct Options {
     pub(super) generate_nuisances: Option<bool>,
     pub(super) fit_nuisances: Option<bool>,
     pub(super) fork: Option<usize>,
+    /// Where the fits of toys run, and what a device did with them.
+    pub(super) backend: Backend,
+    pub(super) backend_given: bool,
+    pub(super) monitor: EnsembleMonitor,
     pub(super) toys_h: Option<usize>,
     pub(super) cls_acc: f64,
     pub(super) full_b_toys: bool,
@@ -1003,6 +1008,12 @@ pub(super) fn parse(args: &[String]) -> Result<Options, String> {
                 let n = n.map_err(|_| format!("--fork {text}: must be non-negative"));
                 o.fork = Some(refused.keep(n));
             }
+            "--backend" => {
+                o.backend_given = true;
+                let available = |backend: Backend| backend.check_available().map(|()| backend);
+                let backend = text.parse().and_then(available);
+                o.backend = refused.keep(backend.map_err(|why| format!("--backend: {why}")));
+            }
             "--toysFrequentist" => o.toys_frequentist = on,
             "--toysNoSystematics" => o.toys_no_systematics = on,
             "--toysPriorPredictive" => o.toys_prior_predictive = on,
@@ -1319,6 +1330,16 @@ pub(super) fn unknown_to_the_method(o: &Options) -> Option<String> {
         "none" | "poi" | "all"
     ) {
         return Some(format!("--minos {}: expected none, poi, or all", o.minos));
+    }
+    let has_toys_to_fit = matches!(
+        o.method.as_str(),
+        "HybridNew" | "FeldmanCousins" | "GoodnessOfFit"
+    );
+    if o.backend_given && !has_toys_to_fit {
+        return Some(format!(
+            "--backend {}: {} runs on the CPU only (HybridNew, FeldmanCousins and GoodnessOfFit have other backends)",
+            o.backend, o.method
+        ));
     }
     let algo = o.algo.as_str();
     match o.method.as_str() {

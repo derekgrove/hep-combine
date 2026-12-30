@@ -8,6 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **The fits of toys on a GPU** (`--features gpu`, off by default): `--backend gpu` (or `metal`, `cuda`, `reference`) for
+  `hybrid-limits`, `feldman-cousins`, `gof`, and `combine -M HybridNew|FeldmanCousins|GoodnessOfFit`; `with_backend` on
+  `HybridNewOptions`, `FeldmanCousinsOptions`, `GofExtraOptions`, `HybridConfig` and `GofConfig`; and
+  `saturated_gof_with_backend`. The GPU only minimizes: the CPU proves every end point to be a minimum in double
+  precision, computes every test statistic, and fits the toys near the observed value itself, so tail counts, p-values
+  and limits are the same. Models with parts the kernels lack are refused by name. The Metal and CUDA code is in the new
+  crate `hep-combine-gpu` (`gpu/`), which has to be published before this one. CUDA has been compiled and its kernels
+  run on a CPU, but not yet on an NVIDIA GPU.
+- `api::Backend`, `api::EnsembleStats` and `backend::EnsembleMonitor`: backend selection and per-toy certification telemetry.
+- `examples/bench_gpu.rs`: times of the backends, and a comparison of their results.
+
+### Changed
+
+- `HybridNewOptions`, `FeldmanCousinsOptions` and `GofExtraOptions` have the new fields `backend` and `monitor`. Code
+  that lists all their fields has to end with `..Default::default()`.
+- In `combine` mode, the prefix `--b` is ambiguous for `HybridNew`, `FeldmanCousins` and `GoodnessOfFit`; `--by` still
+  means `--bypassFrequentistFit`.
+
 ---
 
 ## [2.3.1] - 2026-12-29

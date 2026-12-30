@@ -1029,6 +1029,7 @@ fn all_12_api_facade_functions_end_to_end() {
                         fixed_r: None,
                         fit_toys: true,
                         mass: 125.0,
+                        ..GofExtraOptions::default()
                     },
                     &hep_combine::quiet,
                 )

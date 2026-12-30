@@ -13,10 +13,11 @@ license = "MIT AND Bitstream-Vera"
 # The Python reference, bindings sub-workspace, synthetic examples, validation files, integration tests
 # (which depend on excluded repository fixtures under research/ and references/), CI, and audit archives
 # stay in the repository, not in the published crate.
-exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms_combine_showcase/", "tests/", ".github/"]
+exclude = ["python/", "bindings/", "examples/", "references/", "research/", "cms_combine_showcase/", "tests/", ".github/", "gpu/"]
 
 [dependencies]
 delaunator = { version = "1.1", optional = true }
+hep-combine-gpu = { path = "gpu", version = "2.3.1", optional = true }
 hep-root = "0.8.1"
 rayon = "1"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
@@ -33,6 +34,13 @@ ttf-parser = { version = "0.25", optional = true }
 default = ["plots"]
 # The plots (exclusion map, limit bands, stacks, pulls, impacts) as PNG, SVG and PDF.
 plots = ["dep:resvg", "dep:svg2pdf", "dep:delaunator", "dep:ttf-parser"]
+# The fits of toys in batches on a GPU (`--backend gpu`): Metal on macOS, CUDA on Linux and Windows.
+gpu = ["dep:hep-combine-gpu"]
+
+# The toys of HybridNew, FeldmanCousins and GoodnessOfFit on the GPU and on the CPU, timed and compared.
+[[example]]
+name = "bench_gpu"
+required-features = ["gpu"]
 
 [profile.release]
 debug = 1

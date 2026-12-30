@@ -21,6 +21,11 @@ use super::generator::{NearestStarts, Streams, ToyGeneratorState};
 use super::hybrid_new::{clopper_pearson_1sigma, tail_indicators, TAIL_EPS};
 use super::test_stats::{feldman_cousins_ratio, TailDirection, WarmStart};
 use super::{derive_toy_seed, hash_pois, in_order, CrnSequence, ToyMode};
+use crate::backend::{Backend, EnsembleMonitor};
+#[cfg(feature = "gpu")]
+use crate::ensemble::{statistics::BeltToys, Engine};
+#[cfg(feature = "gpu")]
+use crate::model::DataOverlay;
 use crate::model::Model;
 use crate::pyfmt::g;
 
@@ -81,6 +86,10 @@ pub struct FeldmanCousinsOptions {
     pub r_min: f64,
     /// Upper edge of the 1D scan (default `5.0`).
     pub r_max: f64,
+    /// Where the fits of the toys run (`--backend`, default [`Backend::Cpu`]).
+    pub backend: Backend,
+    /// Collects what a device did with the toys.
+    pub monitor: EnsembleMonitor,
 }
 
 impl Default for FeldmanCousinsOptions {
@@ -93,7 +102,23 @@ impl Default for FeldmanCousinsOptions {
             points: 21,
             r_min: 0.0,
             r_max: 5.0,
+            backend: Backend::Cpu,
+            monitor: EnsembleMonitor::default(),
         }
+    }
+}
+
+impl FeldmanCousinsOptions {
+    /// Select where the fits of the toys run (`--backend cpu|gpu|metal|cuda|reference`).
+    pub fn with_backend(mut self, backend: Backend) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Collect in `monitor` what a device does with the toys.
+    pub fn with_monitor(mut self, monitor: &EnsembleMonitor) -> Self {
+        self.monitor = monitor.clone();
+        self
     }
 }
 
@@ -159,7 +184,7 @@ pub fn feldman_cousins_point(
     poi_vals: &[(String, f64)],
     opts: &FeldmanCousinsOptions,
 ) -> Result<FcPointResult, String> {
-    Belt::new(model, opts).single_point(poi_vals)
+    Belt::new(model, opts)?.single_point(poi_vals)
 }
 
 /// Evaluate a single $K$-dimensional Feldman–Cousins point using Common Random Numbers (CRN)
@@ -169,7 +194,7 @@ pub fn feldman_cousins_point_crn(
     poi_vals: &[(String, f64)],
     opts: &FeldmanCousinsOptions,
 ) -> Result<FcPointResult, String> {
-    Belt::with_common_numbers(model, opts).single_point(poi_vals)
+    Belt::with_common_numbers(model, opts)?.single_point(poi_vals)
 }
 
 /// Construct a 1D unified Feldman–Cousins confidence belt over `[opts.r_min, opts.r_max]` on the
@@ -192,7 +217,7 @@ pub fn feldman_cousins_1d_with_refine(
     refine: &FeldmanCousinsRefineOptions,
     log: &dyn Fn(&str),
 ) -> Result<FeldmanCousinsResult, String> {
-    Belt::new(model, opts).scan_1d(refine, log)
+    Belt::new(model, opts)?.scan_1d(refine, log)
 }
 
 /// Construct a 1D unified Feldman–Cousins confidence belt over `[opts.r_min, opts.r_max]` reusing
@@ -213,7 +238,7 @@ pub fn feldman_cousins_1d_crn_with_refine(
     refine: &FeldmanCousinsRefineOptions,
     log: &dyn Fn(&str),
 ) -> Result<FeldmanCousinsResult, String> {
-    Belt::with_common_numbers(model, opts).scan_1d(refine, log)
+    Belt::with_common_numbers(model, opts)?.scan_1d(refine, log)
 }
 
 /// Evaluate a 2D Feldman–Cousins confidence belt over the Cartesian product of `(poi_x, xs)` and
@@ -224,7 +249,7 @@ pub fn feldman_cousins_2d(
     poi_y: (&str, &[f64]),
     opts: &FeldmanCousinsOptions,
 ) -> Result<Vec<FcPointResult>, String> {
-    Belt::new(model, opts).scan_2d(poi_x, poi_y)
+    Belt::new(model, opts)?.scan_2d(poi_x, poi_y)
 }
 
 /// Evaluate a 2D Feldman–Cousins confidence belt over `(poi_x, xs) × (poi_y, ys)` reusing Common
@@ -235,7 +260,7 @@ pub fn feldman_cousins_2d_crn(
     poi_y: (&str, &[f64]),
     opts: &FeldmanCousinsOptions,
 ) -> Result<Vec<FcPointResult>, String> {
-    Belt::with_common_numbers(model, opts).scan_2d(poi_x, poi_y)
+    Belt::with_common_numbers(model, opts)?.scan_2d(poi_x, poi_y)
 }
 
 /// Compute exact paired `(delta_p, paired_err, unpaired_err)` between two CRN-evaluated
@@ -264,26 +289,43 @@ struct Belt<'a> {
     common: Option<Streams>,
     /// What follows the names of the functions and of the method in messages.
     suffixes: (&'static str, &'static str),
+    /// Fits the toys, if that is not left to the CPU (`--backend`).
+    #[cfg(feature = "gpu")]
+    engine: Option<Engine>,
+}
+
+/// A point of a belt to test.
+struct ToTest<'s> {
+    poi_vals: Vec<(String, f64)>,
+    /// What its toys are generated from.
+    state: &'s ToyGeneratorState,
+    /// The seed of its toys, unless all points share their random numbers.
+    seed: u64,
 }
 
 impl<'a> Belt<'a> {
-    fn new(model: &'a Model, opts: &'a FeldmanCousinsOptions) -> Self {
-        Belt {
+    fn new(model: &'a Model, opts: &'a FeldmanCousinsOptions) -> Result<Self, String> {
+        opts.backend.check_available()?;
+        Ok(Belt {
             model,
             opts,
             common: None,
             suffixes: ("", ""),
-        }
+            #[cfg(feature = "gpu")]
+            engine: Engine::unless_cpu(model, opts.backend, &opts.monitor)?,
+        })
     }
 
-    fn with_common_numbers(model: &'a Model, opts: &'a FeldmanCousinsOptions) -> Self {
+    fn with_common_numbers(
+        model: &'a Model,
+        opts: &'a FeldmanCousinsOptions,
+    ) -> Result<Self, String> {
         let numbers = CommonNumbers::new(model, opts.seed, CrnSequence::Sobol);
-        Belt {
-            model,
-            opts,
+        Ok(Belt {
             common: Some(Streams::Common(numbers)),
             suffixes: ("_crn", "-CRN"),
-        }
+            ..Self::new(model, opts)?
+        })
     }
 
     fn check_toys(&self) -> Result<(), String> {
@@ -306,20 +348,42 @@ impl<'a> Belt<'a> {
             ));
         }
         let state = ToyGeneratorState::prepare(self.model, poi_vals, self.opts.toy_mode, None)?;
-        self.test(poi_vals, &state, self.opts.seed)
+        self.test(poi_vals.to_vec(), &state, self.opts.seed)
     }
 
     /// Test the point `poi_vals` with toys of `state`, from `seed` unless all points share their random numbers.
     fn test(
         &self,
-        poi_vals: &[(String, f64)],
+        poi_vals: Vec<(String, f64)>,
         state: &ToyGeneratorState,
         seed: u64,
     ) -> Result<FcPointResult, String> {
-        let model = self.model;
+        let point = ToTest {
+            poi_vals,
+            state,
+            seed,
+        };
+        let tested = self.test_all(vec![point])?;
+        tested
+            .into_iter()
+            .next()
+            .ok_or("no point was tested".into())
+    }
+
+    /// Test all `points`, on the CPU in parallel.
+    fn test_all(&self, points: Vec<ToTest>) -> Result<Vec<FcPointResult>, String> {
+        #[cfg(feature = "gpu")]
+        if let Some(engine) = &self.engine {
+            return self.test_on_device(engine, &points);
+        }
+        in_order(points.into_par_iter().map(|point| self.test_on_cpu(&point)))
+    }
+
+    fn test_on_cpu(&self, point: &ToTest) -> Result<FcPointResult, String> {
+        let (model, poi_vals, state) = (self.model, &point.poi_vals, point.state);
         let q_obs = feldman_cousins_ratio(model, poi_vals, WarmStart::default())?;
 
-        let own = Streams::Independent { seed };
+        let own = Streams::Independent { seed: point.seed };
         let streams = self.common.as_ref().unwrap_or(&own);
         let tag = hash_pois(poi_vals, POINT_HASH);
         let warm = state.warm_start(model, true);
@@ -327,8 +391,91 @@ impl<'a> Belt<'a> {
             let toy = state.toy(model, streams, tag, i);
             feldman_cousins_ratio(&toy.to_model(model), poi_vals, warm)
         });
-        let q_toys = in_order(toys)?;
+        Ok(self.result(point, q_obs, in_order(toys)?))
+    }
 
+    /// Test `points` with the toys of as many of them as possible in one batch: a device does thousands of toys in
+    /// about the time of a few.
+    #[cfg(feature = "gpu")]
+    fn test_on_device(
+        &self,
+        engine: &Engine,
+        points: &[ToTest],
+    ) -> Result<Vec<FcPointResult>, String> {
+        /// The most toys whose data are kept in memory at once.
+        const TOYS_AT_ONCE: usize = 1 << 14;
+        let points_at_once = (TOYS_AT_ONCE / self.opts.toys_per_point).max(1);
+        let mut results = Vec::with_capacity(points.len());
+        for points in points.chunks(points_at_once) {
+            let observed = points.par_iter().map(|point| {
+                feldman_cousins_ratio(self.model, &point.poi_vals, WarmStart::default())
+            });
+            let observed = in_order(observed)?;
+            let toys: Vec<Vec<DataOverlay>> =
+                points.iter().map(|point| self.toys_of(point)).collect();
+            // the states keep their curvatures, so that `for_device` finds them
+            points.par_iter().for_each(|point| {
+                point.state.warm_start(self.model, true);
+            });
+            let belt_toys = points.iter().zip(&toys).zip(&observed);
+            let belt_toys: Vec<BeltToys> = (belt_toys)
+                .map(|((point, toys), &q_obs)| self.for_device(point, toys, q_obs))
+                .collect::<Result<_, _>>()?;
+            let ratios = engine.feldman_cousins_ratios(belt_toys)?;
+            for ((point, q_obs), q_toys) in points.iter().zip(observed).zip(ratios) {
+                let q_toys = q_toys.into_iter().collect::<Result<Vec<f64>, _>>()?;
+                results.push(self.result(point, q_obs, q_toys));
+            }
+        }
+        Ok(results)
+    }
+
+    /// The data of the toys of `point`: the same that [`Self::test_on_cpu`] fits.
+    #[cfg(feature = "gpu")]
+    fn toys_of(&self, point: &ToTest) -> Vec<DataOverlay> {
+        let own = Streams::Independent { seed: point.seed };
+        let streams = self.common.as_ref().unwrap_or(&own);
+        let tag = hash_pois(&point.poi_vals, POINT_HASH);
+        (0..self.opts.toys_per_point)
+            .into_par_iter()
+            .map(|i| point.state.toy(self.model, streams, tag, i).into_overlay())
+            .collect()
+    }
+
+    #[cfg(feature = "gpu")]
+    fn for_device<'t>(
+        &'t self,
+        point: &'t ToTest,
+        toys: &'t [DataOverlay],
+        observed: f64,
+    ) -> Result<BeltToys<'t>, String> {
+        let start = point.state.warm_start(self.model, true);
+        let index_of = |(name, value): &(String, f64)| {
+            let index = self.model.index(name);
+            index
+                .map(|k| (k, *value))
+                .ok_or_else(|| format!("unknown POI '{name}'"))
+        };
+        let tested = point
+            .poi_vals
+            .iter()
+            .map(index_of)
+            .collect::<Result<_, _>>()?;
+        let on_cpu = move |i: usize| {
+            let toy = self.model.with_data_overlay(toys[i].clone());
+            feldman_cousins_ratio(&toy, &point.poi_vals, start)
+        };
+        Ok(BeltToys {
+            toys,
+            tested,
+            observed,
+            start,
+            on_cpu: Box::new(on_cpu),
+        })
+    }
+
+    /// The result at a point with the ratios `q_obs` of the data and `q_toys` of the toys.
+    fn result(&self, point: &ToTest, q_obs: f64, q_toys: Vec<f64>) -> FcPointResult {
         let n = q_toys.len();
         let k = q_toys.iter().filter(|&&q| q >= q_obs - TAIL_EPS).count();
         let p_value = k as f64 / n as f64;
@@ -336,15 +483,15 @@ impl<'a> Belt<'a> {
         let mut sorted = q_toys.clone();
         sorted.sort_by(f64::total_cmp);
         let at_quantile = ((self.opts.cl * n as f64).floor() as usize).min(n - 1);
-        Ok(FcPointResult {
-            poi_vals: poi_vals.to_vec(),
+        FcPointResult {
+            poi_vals: point.poi_vals.clone(),
             q_obs,
             q_crit: sorted[at_quantile],
             p_value,
             p_value_err,
             in_belt: p_value >= 1.0 - self.opts.cl,
             q_toys,
-        })
+        }
     }
 
     fn scan_2d(
@@ -376,14 +523,13 @@ impl<'a> Belt<'a> {
         } else {
             self.independent_states(&points)?
         };
-        let tested = (points.par_iter().zip(&states).enumerate()).map(|(i, (point, state))| {
-            self.test(
-                point,
-                state,
-                derive_toy_seed(self.opts.seed, SCAN_2D_SEEDS, i),
-            )
+        let to_test = points.into_iter().zip(&states).enumerate();
+        let to_test = to_test.map(|(i, (poi_vals, state))| ToTest {
+            poi_vals,
+            state,
+            seed: derive_toy_seed(self.opts.seed, SCAN_2D_SEEDS, i),
         });
-        in_order(tested)
+        self.test_all(to_test.collect())
     }
 
     /// The states at `points`, whose generation does not need a fit.
@@ -488,11 +634,13 @@ impl<'a> Belt<'a> {
         let mut starts = NearestStarts::default();
         let test_all = |rs: &[f64], starts: &mut NearestStarts, n_before: usize| {
             let states = self.states_1d(rs, starts)?;
-            let tested = (rs.par_iter().zip(&states).enumerate()).map(|(i, (&r, state))| {
-                let seed = derive_toy_seed(opts.seed, SCAN_SEEDS, n_before + i);
-                self.test(&self.at(r), state, seed)
+            let to_test = rs.iter().zip(&states).enumerate();
+            let to_test = to_test.map(|(i, (&r, state))| ToTest {
+                poi_vals: self.at(r),
+                state,
+                seed: derive_toy_seed(opts.seed, SCAN_SEEDS, n_before + i),
             });
-            in_order(tested)
+            self.test_all(to_test.collect())
         };
         let rs: Vec<f64> = std::iter::once(opts.r_min)
             .chain(steps(opts.r_min, opts.r_max, opts.points - 1))
@@ -548,7 +696,7 @@ impl<'a> Belt<'a> {
             let seed = derive_toy_seed(opts.seed, CROSSING_SEEDS, n_refined);
             n_refined += 1;
             let state = starts.prepare(model, r, opts.toy_mode)?;
-            self.test(&self.at(r), &state, seed)
+            self.test(self.at(r), &state, seed)
         };
         let mut crossing = |a: &FcPointResult, b: &FcPointResult| {
             find_crossing(a.into(), b.into(), alpha, refine, &mut test_between)

@@ -754,6 +754,7 @@ fn feldman_cousins_1d_boundary_n0_matches_prd57_table_iv() {
             points: 21,
             r_min: 0.0,
             r_max: 0.8,
+            ..FeldmanCousinsOptions::default()
         },
         &hep_combine::quiet,
     )
@@ -796,6 +797,7 @@ lumi lnN     1.05  1.05
             points: 17,
             r_min: 0.0,
             r_max: 5.0,
+            ..FeldmanCousinsOptions::default()
         },
         &hep_combine::quiet,
     )

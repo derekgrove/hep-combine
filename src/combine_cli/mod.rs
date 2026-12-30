@@ -36,7 +36,8 @@ use crate::toys::{self, OtherPoisPolicy, ToyDataset, ToyMode};
 pub use diagnostics::runaway_scan;
 pub use options::{SelectorFlag, SelectorFlagError};
 pub use toys_gof::{
-    hybrid_new_expected_search, parse_gof_extra_algo, saturated_gof, HybridExpectedResult,
+    hybrid_new_expected_search, parse_gof_extra_algo, saturated_gof, saturated_gof_with_backend,
+    HybridExpectedResult,
 };
 pub use wave4::{
     detect_binned_json, ensure_primary_poi, has_floating_discrete, is_workspace_or_parametric_path,
@@ -1044,6 +1045,9 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         "MarkovChainMC" => wave4::markov_chain_mc(&model, &o, &card_path)?,
         "ChannelCompatibilityCheck" => wave4::channel_compatibility_check(&model, &o, &card_path)?,
         _ => toys_gof::goodness_of_fit(&model, &o, &card_path, toys)?,
+    }
+    if !o.backend.is_cpu() {
+        eprintln!("combine: backend {}: {}", o.backend, o.monitor.stats());
     }
     Ok(0)
 }

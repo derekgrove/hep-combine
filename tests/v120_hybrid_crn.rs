@@ -405,6 +405,7 @@ fn crn_and_is_are_bit_identical_across_thread_counts() {
         points: 7,
         r_min: 0.0,
         r_max: 3.0,
+        ..FeldmanCousinsOptions::default()
     };
 
     let is_cfg = ImportanceSamplingConfig::default()
@@ -462,6 +463,7 @@ fn feldman_cousins_crn_recovers_exact_belt_and_smooths_scan() {
         points: 17,
         r_min: 0.0,
         r_max: 0.8,
+        ..FeldmanCousinsOptions::default()
     };
     let fc_bdy = feldman_cousins_1d_crn(&m_bdy, &opts_bdy, &hep_combine::quiet).unwrap();
     assert!(fc_bdy.at_lower_boundary);
@@ -489,6 +491,7 @@ fn feldman_cousins_crn_recovers_exact_belt_and_smooths_scan() {
         points: 15,
         r_min: 0.0,
         r_max: 2.8,
+        ..FeldmanCousinsOptions::default()
     };
     let std_fc = feldman_cousins_1d(&m_int, &opts_int, &hep_combine::quiet).unwrap();
     let crn_fc = feldman_cousins_1d_crn(&m_int, &opts_int, &hep_combine::quiet).unwrap();

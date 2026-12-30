@@ -202,6 +202,33 @@ Measured on this release (`hep-combine 2.1.0`) with `cargo run --release --examp
 | 50-pt 1D `MultiDimFit` grid (`r in [0, 2]`) | **41.4 ms** (**0.83 ms/pt**) | `50/50` converged |
 | 500-toy `HybridNew` single point (`r = 1.0`, seed `123456`) | **2.61 s** | `CLs = 0.11585 ± 0.01557` |
 
+#### Fits of toys on a GPU (`cargo run --release --features gpu --example bench_gpu`)
+
+Apple M5 with 10 CPU cores (all used by the CPU columns) and 10 GPU cores, wall-clock times of whole ensembles. *Reference* is the algorithm of the GPU on the CPU (`--backend reference`): what it gains over the usual fits comes from the algorithm (one shared metric and flattened model for all toys), not from the GPU. *From the GPU* is the fraction of toys whose fits by the device were certified, directly or after a few double-precision steps; the CPU fitted the others. $\mathrm{CL}_s$ and all p-values were identical in every row.
+
+| Card | Ensemble | Toys | CPU | GPU (Metal) | Speedup | Reference | From the GPU | Largest $\lvert\Delta q\rvert$ |
+|---|---|---|---|---|---|---|---|---|
+| `scale_500bin` | HybridNew (LHC, r = 1) | 500 | 1.31 s | 210 ms | **6.2×** | 153 ms (8.6×) | 100.00% | `5.8e-09` |
+| `scale_500bin` | HybridNew (LHC, r = 1) | 2,500 | 6.14 s | 340 ms | **18.1×** | 460 ms (13.3×) | 99.92% | `1.1e-08` |
+| `scale_500bin` | HybridNew (LHC, r = 1) | 10,000 | 24.50 s | 755 ms | **32.4×** | 1.56 s (15.7×) | 99.91% | `1.1e-08` |
+| `scale_500bin` | FeldmanCousins (5 points) | 500 | 1.36 s | 303 ms | **4.5×** | 208 ms (6.5×) | 100.00% | `3.8e-09` |
+| `scale_500bin` | FeldmanCousins (5 points) | 2,500 | 6.39 s | 386 ms | **16.6×** | 533 ms (12.0×) | 100.00% | `1.1e-08` |
+| `scale_500bin` | FeldmanCousins (5 points) | 10,000 | 24.95 s | 890 ms | **28.0×** | 1.81 s (13.8×) | 99.96% | `1.1e-08` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 500 | 2.20 s | 124 ms | **17.8×** | 78 ms (28.3×) | 100.00% | `4.6e-09` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 2,500 | 10.91 s | 204 ms | **53.6×** | 299 ms (36.5×) | 99.88% | `7.3e-09` |
+| `scale_500bin` | GoodnessOfFit (saturated) | 10,000 | 43.74 s | 498 ms | **87.9×** | 1.08 s (40.6×) | 99.93% | `8.6e-09` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 500 | 6 ms | 6 ms | **1.0×** | 5 ms (1.2×) | 100.00% | `1.5e-10` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 2,500 | 24 ms | 9 ms | **2.7×** | 16 ms (1.5×) | 100.00% | `1.5e-10` |
+| `quick_demo` | HybridNew (LHC, r = 1) | 10,000 | 90 ms | 21 ms | **4.2×** | 54 ms (1.7×) | 99.97% | `2.7e-10` |
+| `quick_demo` | FeldmanCousins (5 points) | 500 | 7 ms | 6 ms | **1.1×** | 6 ms (1.1×) | 100.00% | `2.1e-10` |
+| `quick_demo` | FeldmanCousins (5 points) | 2,500 | 26 ms | 11 ms | **2.3×** | 19 ms (1.4×) | 100.00% | `2.6e-10` |
+| `quick_demo` | FeldmanCousins (5 points) | 10,000 | 101 ms | 28 ms | **3.7×** | 62 ms (1.6×) | 100.00% | `3.2e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 500 | 35 ms | 9 ms | **4.0×** | 4 ms (9.0×) | 100.00% | `1.1e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 2,500 | 169 ms | 9 ms | **17.9×** | 13 ms (12.7×) | 100.00% | `2.0e-10` |
+| `quick_demo` | GoodnessOfFit (saturated) | 10,000 | 694 ms | 22 ms | **31.7×** | 44 ms (15.8×) | 100.00% | `2.0e-10` |
+
+A GPU needs many toys: below about 1,000 toys of the large card, the reference is faster, and a small ensemble of a small card gains nothing. The first use in a process, which has the kernels compiled, takes longer: 0.04 to 0.2 s in all for 500 toys of the small card on this Mac. It is not in the table.
+
 ### 3.2 Scaling, Parallelism & Historical Timings
 
 - **Matrix-free Krylov HVP & high-dimensional models:** `krylov-fit` and `global-impacts --krylov` evaluate exact dual-number Hessian-vector products (`nll_grad_hvp`, which also powers the cached Hessian `Metric` used across profile scans and `impacts`) in $O(\text{nnz})$ memory and time with zero $N \times N$ allocation (tested on synthetic 1,200-bin / 600-nuisance cards). `krylov-fit` computes POI errors only (no dense covariance matrix for yields/pulls/shapes); on routine `< 200`-nuisance cards, dense `fit` is comparable or faster.
@@ -212,7 +239,7 @@ Measured on this release (`hep-combine 2.1.0`) with `cargo run --release --examp
 
 ## 4. Security and Trust Boundaries
 
-- **Binary ROOT files (`hep-root 0.8.0`):** `hep-combine` enforces `#![forbid(unsafe_code)]` across the entire core crate, depends on `hep-root 0.8.0` (with `ruzstd 0.9.1`, clearing `RUSTSEC-2026-0344`) for hardened hostile-input parsing, and validates ROOT file headers, directory/key byte counts (`fNbytesInfo`, `fNbytesKeys`, key `fNbytes`/`fObjlen`), and decoded `RooWorkspace` collection sizes before opening or allocating (**`256 MiB` header cap**). Untrusted or externally crafted `.root` files should still be validated or processed in an isolated, memory-bounded environment.
+- **Binary ROOT files (`hep-root 0.8.0`):** `hep-combine` enforces `#![forbid(unsafe_code)]` across the entire core crate (the optional `gpu` feature adds the crate `hep-combine-gpu`, whose two driver modules, `metal/ffi.rs` and `cuda/ffi.rs`, need `unsafe`), depends on `hep-root 0.8.0` (with `ruzstd 0.9.1`, clearing `RUSTSEC-2026-0344`) for hardened hostile-input parsing, and validates ROOT file headers, directory/key byte counts (`fNbytesInfo`, `fNbytesKeys`, key `fNbytes`/`fObjlen`), and decoded `RooWorkspace` collection sizes before opening or allocating (**`256 MiB` header cap**). Untrusted or externally crafted `.root` files should still be validated or processed in an isolated, memory-bounded environment.
 - **Binary `RooWorkspace` read-only scope:** The text-datacard path carries the broadest live-Combine parity guarantee. `hep-combine` reads binary `.root` `RooWorkspace` files directly (read-only; it does not write binary `.root` `RooWorkspace` files) for the verified class subset — including 1D `FastVerticalInterpHistPdf2` (including unequal-bin `text2workspace.py` workspaces with and without `autoMCStats`), binary `CMSHistSum`, `VerticalInterpPdf`, `RooMultiVarGaussian`, `CMSHistFunc` horizontal morphing, nested `RooMultiPdf`, and `RooHistPdf` `intOrder >= 2` (live-verified against Combine `v10.3.1`), while remaining experimental for untested or custom C++ classes.
 - **Interchange formats (`HS3 v0.2`, `pyhf v1.0.0`, Simplified Likelihoods):**
   - `hs3 --to-hs3` emits HS3 `v0.2` JSON (`histfactory_dist` with auxiliary observables) validated bidirectionally against live `ROOT 6.34` `RooJSONFactoryWSTool::importJSON` / `exportJSON` in `tests/wave3a_arch_schema.rs`, plus Combine-specific extension keys where CMS Combine semantics extend core HistFactory.

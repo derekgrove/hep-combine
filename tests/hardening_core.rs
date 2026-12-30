@@ -1099,6 +1099,7 @@ kA rateParam A bkg (1+0.5*(@0-2)*(@0-2)) r
             points: 17,
             r_min: 0.0,
             r_max: 4.0,
+            ..FeldmanCousinsOptions::default()
         },
         &quiet,
     )

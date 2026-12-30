@@ -6,9 +6,14 @@ use std::path::Path;
 use hep_root::write::Column;
 use rayon::prelude::*;
 
+use crate::backend::{Backend, EnsembleMonitor};
 use crate::discrete::DiscreteModel;
+#[cfg(feature = "gpu")]
+use crate::ensemble::{certify::Certificate, statistics::CONTESTED, Engine, Verdict};
 use crate::fit::{fit, FitResult, Rng};
-use crate::gof_extra::{self, GofAlgorithm, GofExtraOptions};
+use crate::gof_extra::{self, GofAlgorithm, GofExtraOptions, Refit};
+#[cfg(feature = "gpu")]
+use crate::model::DataOverlay;
 use crate::model::Model;
 use crate::parametric;
 use crate::pyfmt::g;
@@ -140,6 +145,11 @@ fn saturated_with_fit(
     log: &dyn Fn(&str),
 ) -> Result<(f64, FitResult), String> {
     let f = fit(m, fixed, None, log)?;
+    Ok((above_saturated(m, fixed, f.nll, &f.point), f))
+}
+
+/// Twice the NLL `nll` of the best fit at `point`, above that of the saturated model.
+fn above_saturated(m: &Model, fixed: &[(String, f64)], nll: f64, point: &[f64]) -> f64 {
     let sat: f64 = m
         .n_obs
         .iter()
@@ -147,8 +157,8 @@ fn saturated_with_fit(
         .filter(|&(j, _)| !m.channel_mask[j])
         .map(|(_, &n)| if n > 0.0 { n - n * n.ln() } else { 0.0 })
         .sum();
-    let constraints = saturated_constraints_nll(m, fixed, &f.point);
-    Ok((2.0 * (f.nll - sat - constraints), f))
+    let constraints = saturated_constraints_nll(m, fixed, point);
+    2.0 * (nll - sat - constraints)
 }
 
 /// The saturated test statistic of a dataset: twice the NLL of the best fit above that of the saturated model, whose
@@ -247,6 +257,81 @@ fn held_pois(model: &Model, r: f64, value_of: impl Fn(usize) -> f64) -> Vec<(Str
         .collect()
 }
 
+/// The saturated statistic of a toy, and whether its fit converged; `None` if the fit failed.
+type SaturatedToy = Option<(f64, bool)>;
+
+/// The saturated tests of many toys. (A build without GPU support only needs some of the fields.)
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+struct SaturatedEnsemble<'a> {
+    model: &'a Model,
+    /// The parameters that are held in the fits.
+    fixed: &'a [(String, f64)],
+    /// The statistic that the toys are compared with; `None` if somebody else will compare them. The CPU fits the toys
+    /// that are close to it.
+    observed: Option<f64>,
+    backend: Backend,
+    monitor: &'a EnsembleMonitor,
+}
+
+impl SaturatedEnsemble<'_> {
+    fn on_cpu(&self, toy: &Model) -> SaturatedToy {
+        let (t, best) = saturated_with_fit(toy, self.fixed, &crate::quiet).ok()?;
+        Some((t, best.converged))
+    }
+
+    /// The statistics of the toys `toy(0)` to `toy(n_toys - 1)`. `point` is a point near all their best fits.
+    fn statistics(
+        &self,
+        n_toys: usize,
+        toy: impl Fn(usize) -> Model + Sync,
+        point: impl FnOnce() -> Result<Vec<f64>, String>,
+    ) -> Result<Vec<SaturatedToy>, String> {
+        self.backend.check_available()?;
+        if self.backend.is_cpu() {
+            let toys = (0..n_toys).into_par_iter();
+            return Ok(toys.map(|i| self.on_cpu(&toy(i))).collect());
+        }
+        #[cfg(feature = "gpu")]
+        return self.on_device(n_toys, toy, &point()?);
+        #[cfg(not(feature = "gpu"))]
+        {
+            let _ = point;
+            Err(format!("this build has no backend '{}'", self.backend))
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn on_device(
+        &self,
+        n_toys: usize,
+        toy: impl Fn(usize) -> Model + Sync,
+        point: &[f64],
+    ) -> Result<Vec<SaturatedToy>, String> {
+        let engine = Engine::new(self.model, self.backend, self.monitor)?;
+        let toys: Vec<DataOverlay> = (0..n_toys)
+            .into_par_iter()
+            .map(|i| toy(i).data_overlay())
+            .collect();
+        let toy_model = |i: usize| self.model.with_data_overlay(toys[i].clone());
+
+        let values = engine.best_fits(
+            self.fixed,
+            Certificate::OF_THE_LIKELIHOOD,
+            point,
+            &toys,
+            |i, best| {
+                let t = above_saturated(&toy_model(i), self.fixed, best.nll, &best.point);
+                match self.observed {
+                    Some(observed) if (t - observed).abs() <= CONTESTED => Verdict::Contested,
+                    _ => Verdict::Value(Some((t, true))),
+                }
+            },
+            |i| Ok(self.on_cpu(&toy_model(i))),
+        )?;
+        values.into_iter().collect()
+    }
+}
+
 /// Run the saturated Goodness-of-Fit test (observed + `toys` frequentist toys) and return a [`GofSummary`].
 pub fn saturated_gof(
     model: &Model,
@@ -254,6 +339,20 @@ pub fn saturated_gof(
     seed: u64,
     mass: f64,
 ) -> Result<GofSummary, String> {
+    let monitor = EnsembleMonitor::default();
+    saturated_gof_with_backend(model, toys, seed, mass, Backend::Cpu, &monitor)
+}
+
+/// [`saturated_gof`] with the fits of the toys on `backend`; `monitor` collects what a device did with them.
+pub fn saturated_gof_with_backend(
+    model: &Model,
+    toys: usize,
+    seed: u64,
+    mass: f64,
+    backend: Backend,
+    monitor: &EnsembleMonitor,
+) -> Result<GofSummary, String> {
+    backend.check_available()?;
     let obs = saturated(model, &[])?;
     let mut values = Vec::new();
     if toys > 0 {
@@ -263,11 +362,15 @@ pub fn saturated_gof(
         let base = fit(model, &base_fixed, None, &crate::quiet)?;
         let expected = model.expected(&base.point);
         let drawn = SaturatedToys::new(model, base.point, expected, seed);
-        let toy_vals: Vec<Option<f64>> = (0..toys)
-            .into_par_iter()
-            .map(|i| saturated(&drawn.draw(i), &[]).ok())
-            .collect();
-        values = toy_vals.into_iter().flatten().collect();
+        let ensemble = SaturatedEnsemble {
+            model,
+            fixed: &[],
+            observed: Some(obs),
+            backend,
+            monitor,
+        };
+        let toys = ensemble.statistics(toys, |i| drawn.draw(i), || Ok(drawn.point.clone()))?;
+        values = toys.into_iter().flatten().map(|(t, _)| t).collect();
     }
     Ok(GofSummary::new(mass, "saturated", obs, &values))
 }
@@ -399,23 +502,22 @@ struct DistanceTest {
 fn replay_distance_test(
     algorithm: GofAlgorithm,
     model: &Model,
+    o: &Options,
     fixed: &[(String, f64)],
     best_point: &[f64],
     batch: &[ToyDataset],
 ) -> Result<DistanceTest, String> {
     let observed = gof_extra::evaluate_gof_statistic(model, algorithm, best_point)?;
-    let statistic_of_toy = |(k, toy): (usize, &ToyDataset)| -> Option<LimitRow> {
-        let toy_model = toy.to_model(model);
-        let toy_fit = fit(&toy_model, fixed, Some(best_point), &crate::quiet).ok()?;
-        if !toy_fit.nll.is_finite() {
-            return None;
-        }
-        let toy = gof_extra::evaluate_gof_statistic(&toy_model, algorithm, &toy_fit.point).ok()?;
-        (!toy.combined.is_nan()).then_some((toy.combined, 0.0, k as i32 + 1, -1.0))
+    let refit = Refit {
+        model,
+        algorithm,
+        fixed,
+        start: best_point,
     };
-    let outcomes: Vec<Option<LimitRow>> =
-        batch.par_iter().enumerate().map(statistic_of_toy).collect();
-    let toy_rows: Vec<LimitRow> = outcomes.into_iter().flatten().collect();
+    let toys = refit.statistics_of(batch, &observed, o.backend, &o.monitor)?;
+    let toy_rows: Vec<LimitRow> = (toys.into_iter().enumerate())
+        .filter_map(|(k, toy)| Some((toy?.combined, 0.0, k as i32 + 1, -1.0)))
+        .collect();
     let as_far = |t: f64| {
         if observed.combined.is_infinite() {
             t == f64::INFINITY
@@ -447,7 +549,7 @@ fn distance_test(
     // Verify observed-data fit quality honestly (`EXT-29`).
     let obs_fit = checked_fit("GoodnessOfFit", name, model, fixed, None)?;
     let test = if let Some(batch) = toy_batch {
-        replay_distance_test(algorithm, model, fixed, &obs_fit.point, batch)?
+        replay_distance_test(algorithm, model, o, fixed, &obs_fit.point, batch)?
     } else {
         let opts = GofExtraOptions {
             n_toys: o.toys as usize,
@@ -456,6 +558,8 @@ fn distance_test(
             fixed_r: o.fixed_signal,
             fit_toys: true,
             mass: mh(o),
+            backend: o.backend,
+            monitor: o.monitor.clone(),
         };
         // Honor `--expectSignal` for KS / AD toys (`TOY-05`), clamping to POI bounds consistently.
         let expect_signal = o.expect_signal.map(|_| generated_signal(model, o));
@@ -521,21 +625,17 @@ fn distance_test(
     output.save_snapshot(Some(&obs_fit))
 }
 
-/// Evaluate the saturated statistic of `n_toys` toys, say how that went, and return the toys' rows.
-fn evaluate_saturated_toys(
-    n_toys: usize,
-    toy: impl Fn(usize) -> Model + Sync,
-    fixed: &[(String, f64)],
-) -> Vec<LimitRow> {
+/// Say how the saturated tests of `toys` went, and return the toys' rows.
+fn report_saturated_toys(toys: Vec<SaturatedToy>) -> Vec<LimitRow> {
+    let n_toys = toys.len();
     // a toy's row where it has a finite statistic, and whether its fit converged
-    let outcomes: Vec<(Option<LimitRow>, bool)> = (0..n_toys)
-        .into_par_iter()
-        .map(
-            |i| match saturated_with_fit(&toy(i), fixed, &crate::quiet) {
-                Ok((t, f)) if t.is_finite() => (Some((t, 0.0, i as i32 + 1, -1.0)), f.converged),
-                _ => (None, false),
-            },
-        )
+    let outcomes: Vec<(Option<LimitRow>, bool)> = (toys.into_iter().enumerate())
+        .map(|(i, toy)| match toy {
+            Some((t, converged)) if t.is_finite() => {
+                (Some((t, 0.0, i as i32 + 1, -1.0)), converged)
+            }
+            _ => (None, false),
+        })
         .collect();
     let n_unconverged = outcomes
         .iter()
@@ -574,15 +674,25 @@ fn saturated_test(
         output.write(&[(t, 0.0, 0, -1.0)], None, &[])?;
         return output.save_snapshot(Some(&f));
     }
-    let rows = if let Some(batch) = toy_batch {
-        evaluate_saturated_toys(batch.len(), |i| batch[i].to_model(model), fixed)
+    let ensemble = SaturatedEnsemble {
+        model,
+        fixed,
+        observed: None,
+        backend: o.backend,
+        monitor: &o.monitor,
+    };
+    let toys = if let Some(batch) = toy_batch {
+        let of_data = || Ok(fit(model, fixed, None, &crate::quiet)?.point);
+        ensemble.statistics(batch.len(), |i| batch[i].to_model(model), of_data)?
     } else {
         if !o.toys_frequentist {
             return Err("GoodnessOfFit toys: use --toysFrequentist, as Combine's documentation requires for the saturated test".into());
         }
         let drawn = saturated_toys(model, o)?;
-        evaluate_saturated_toys(o.toys as usize, |i| drawn.draw(i), fixed)
+        let generated_from = || Ok(drawn.point.clone());
+        ensemble.statistics(o.toys as usize, |i| drawn.draw(i), generated_from)?
     };
+    let rows = report_saturated_toys(toys);
     output.write(&rows, None, &[])?;
     output.save_snapshot_of_fit(fixed)
 }
@@ -1186,6 +1296,8 @@ fn hybrid_options(m: &Model, o: &Options) -> Result<(HybridNewOptions, bool), St
         r_min,
         r_max,
         fit_nuisances: o.fit_nuisances.unwrap_or(true),
+        backend: o.backend,
+        monitor: o.monitor.clone(),
         ..HybridNewOptions::default()
     };
     Ok((opts, significance))
@@ -1550,6 +1662,8 @@ pub(super) fn feldman_cousins(
         points: if o.points_given { o.points } else { 21 },
         r_min,
         r_max: initial_r_max,
+        backend: o.backend,
+        monitor: o.monitor.clone(),
     };
     let refine = FeldmanCousinsRefineOptions {
         r_abs_acc: o.r_abs_acc.unwrap_or(0.0),

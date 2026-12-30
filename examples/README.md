@@ -66,6 +66,9 @@ combine -M Significance     ws.root -m 125 -t -1 --expectSignal 1 -n .official
 # Reproduce the full tracked benchmark suite in one command:
 cargo run --release --example bench_scale
 
+# The fits of toys on the GPU and on the CPU, timed and compared
+cargo run --release --features gpu --example bench_gpu
+
 # Or run individual CLI subcommands directly:
 hep-combine validate       examples/scale_500bin/card.txt
 hep-combine fit            examples/scale_500bin/card.txt

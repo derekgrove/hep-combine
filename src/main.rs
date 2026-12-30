@@ -13,6 +13,7 @@ use std::process::ExitCode;
 
 use serde_json::{json, Map, Value};
 
+use hep_combine::backend::{Backend, EnsembleMonitor};
 use hep_combine::combine_cli::{self, BinnedJsonKind};
 use hep_combine::diagnostics::{self, FitDiagnosticsOptions, ProfileDiagnosticsOptions};
 use hep_combine::discrete::{self, DiscreteModel, EnvelopeStrategy};
@@ -164,7 +165,8 @@ options:
   --fast-scan         contour: hold nuisances fixed at global best fit during scan
   --r R               toys: signal strength at which to generate toys (default 1.0)
   --spec FILE         abcd: TOML/JSON ABCD or transfer-factor specification file
-  --backend B         batch-script: condor or slurm
+  --backend B         gof, hybrid-limits, feldman-cousins: where the fits of toys run: cpu (default), gpu, metal, cuda, reference
+                      (all but cpu need a build with --features gpu); batch-script: condor or slurm
   --command CMD       batch-script: worker command template
   --grid-points LIST  batch-script: comma-separated signal-strength grid points
   --name NAME         batch-script: campaign / job name (default hybrid_grid)
@@ -377,9 +379,9 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "gof",
         handler: gof_cmd,
-        synopsis: "<card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--json gof.json] [--plot gof.pdf]",
+        synopsis: "<card> [--algo saturated|ks|ad] [--toys 200] [--seed 1] [--mass M] [--backend cpu|gpu] [--json gof.json] [--plot gof.pdf]",
         options: &[
-            "--algo= --toys= --seed= --abcd-spec= --unfold-pois= --mask= --mass= --json= --plot=",
+            "--algo= --toys= --seed= --abcd-spec= --unfold-pois= --mask= --mass= --backend= --json= --plot=",
         ],
         ..ONE_CARD
     },
@@ -413,11 +415,11 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "hybrid-limits",
         handler: hybrid_limits_cmd,
-        synopsis: "<card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]\n                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]\n                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--json FILE]",
+        synopsis: "<card> [--test-stat LHC|LEP|TEV|LHCFC|Profile|MLZ] [--mode frequentist|prior|no-syst]\n                              [--rule CLs|Pmu] [--toys 500] [--cl 0.95] [--expected] [--significance] [--pvalue] [--r-min X] [--r-max Y] [--seed S]\n                              [--grid-out FILE] [--from-grid FILE] [--plot FILE] [--mass M] [--backend cpu|gpu] [--json FILE]",
         options: &[
             MODEL_OPTIONS,
             "--test-stat= --mode= --rule= --toys= --cl= --expected --significance --pvalue",
-            "--r-min= --r-max= --seed= --grid-out= --from-grid= --plot= --mass= --json=",
+            "--r-min= --r-max= --seed= --grid-out= --from-grid= --plot= --mass= --backend= --json=",
         ],
         arity: PositionalArity::OneOrZeroIfOption("--from-grid"),
         ..ONE_CARD
@@ -425,10 +427,10 @@ const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "feldman-cousins",
         handler: feldman_cousins_cmd,
-        synopsis: "<card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]\n                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--json FILE]",
+        synopsis: "<card> [--cl 0.90] [--toys 500] [--points 25] [--r-min X] [--r-max Y]\n                              [--mode frequentist|prior|no-syst] [--seed S] [--mass M] [--backend cpu|gpu] [--json FILE]",
         options: &[
             MODEL_OPTIONS,
-            "--cl= --toys= --points= --r-min= --r-max= --mode= --seed= --mass= --json=",
+            "--cl= --toys= --points= --r-min= --r-max= --mode= --seed= --mass= --backend= --json=",
         ],
         ..ONE_CARD
     },
@@ -2554,8 +2556,41 @@ fn plot_scan_cmd(args: &Args) -> Result<u8, String> {
     Ok(0)
 }
 
+/// Where the toys of a command are fitted, and what became of them there.
+#[derive(Default)]
+struct ToyFits {
+    backend: Backend,
+    monitor: EnsembleMonitor,
+}
+
+impl ToyFits {
+    fn from_args(args: &Args) -> Result<Self, String> {
+        let backend: Backend = args.get("--backend").unwrap_or("cpu").parse()?;
+        backend.check_available()?;
+        let monitor = EnsembleMonitor::default();
+        Ok(ToyFits { backend, monitor })
+    }
+
+    /// Say on stderr what a device did. The CPU says nothing, here and in the results file.
+    fn report(&self) {
+        if !self.backend.is_cpu() {
+            eprintln!("backend {}: {}", self.backend, self.monitor.stats());
+        }
+    }
+
+    /// The results `payload`, with what a device did.
+    fn add_to(&self, mut payload: Value) -> Value {
+        if !self.backend.is_cpu() {
+            payload["backend"] = json!(self.backend);
+            payload["ensemble"] = json!(self.monitor.stats());
+        }
+        payload
+    }
+}
+
 /// Parse a native GoF non-saturated algorithm (`ks` / `ad` and full names).
 fn gof_cmd(args: &Args) -> Result<u8, String> {
+    let fits = ToyFits::from_args(args)?;
     let model = load_binned_model(args)?;
     let algo = args.get("--algo").unwrap_or("saturated");
     let toys: usize = args.number("--toys", 200)?;
@@ -2565,11 +2600,30 @@ fn gof_cmd(args: &Args) -> Result<u8, String> {
         .parse()
         .map_err(|_| format!("--mass: not a valid number: {}", args.mass()))?;
     let summary = if algo.eq_ignore_ascii_case("saturated") {
-        let summary = combine_cli::saturated_gof(&model, toys, seed, mass)?;
+        let summary = combine_cli::saturated_gof_with_backend(
+            &model,
+            toys,
+            seed,
+            mass,
+            fits.backend,
+            &fits.monitor,
+        )?;
+        fits.report();
         println!("{}", summary.summary_line());
-        if let Some(path) = args.get("--json") {
-            summary.write_json(Path::new(path))?;
-            println!("wrote {path}");
+        if fits.backend.is_cpu() {
+            if let Some(path) = args.get("--json") {
+                summary.write_json(Path::new(path))?;
+                println!("wrote {path}");
+            }
+        } else {
+            args.save_json_with_dirs(|| {
+                let mut payload = summary.to_json();
+                let key = summary.mass_key();
+                if let Some(entry) = payload.get_mut(&key) {
+                    *entry = fits.add_to(entry.take());
+                }
+                payload
+            })?;
         }
         summary
     } else {
@@ -2586,8 +2640,11 @@ fn gof_cmd(args: &Args) -> Result<u8, String> {
             fixed_r: None,
             fit_toys: true,
             mass,
+            backend: fits.backend,
+            monitor: fits.monitor.clone(),
         };
         let result = gof_extra::run_gof_extra(&model, algo, &opts, &print)?;
+        fits.report();
         for ch in &result.observed.channels {
             if ch.empty {
                 println!("  channel {:20}: empty (0 events)", ch.channel);
@@ -2604,7 +2661,7 @@ fn gof_cmd(args: &Args) -> Result<u8, String> {
         }
         let summary = result.to_gof_summary();
         println!("{}", summary.summary_line());
-        args.save_json_with_dirs(|| result.to_json())?;
+        args.save_json_with_dirs(|| fits.add_to(result.to_json()))?;
         summary
     };
     if let Some(out) = args.get("--plot") {
@@ -2839,6 +2896,7 @@ fn unfold_cmd(args: &Args) -> Result<u8, String> {
 /// The model and the options that `hybrid-limits` generates toys with, for a limit or a significance.
 fn hybrid_model_and_options(
     args: &Args,
+    fits: &ToyFits,
     toy_mode: ToyMode,
     rule: HybridRule,
     cl: f64,
@@ -2853,19 +2911,23 @@ fn hybrid_model_and_options(
         .with_toys_per_point(args.number("--toys", 500)?)
         .with_seed(args.number("--seed", 123456)?)
         .with_r_min(r_min)
-        .with_r_max(r_max);
+        .with_r_max(r_max)
+        .with_backend(fits.backend)
+        .with_monitor(&fits.monitor);
     Ok((model, opts))
 }
 
 fn hybrid_significance(
     args: &Args,
+    fits: &ToyFits,
     toy_mode: ToyMode,
     rule: HybridRule,
     cl: f64,
 ) -> Result<u8, String> {
-    let (model, opts) = hybrid_model_and_options(args, toy_mode, rule, cl)?;
+    let (model, opts) = hybrid_model_and_options(args, fits, toy_mode, rule, cl)?;
     let opts = opts.with_test_stat(TestStatKind::Mlz);
     let sig = toys::hybrid_new_significance(&model, &opts)?;
+    fits.report();
     println!("{}", sig.format_summary(args.flag("--pvalue")));
     println!("  q0_obs = {}", g(sig.q0_obs, 6));
     args.save_json(|| {
@@ -2873,12 +2935,13 @@ fn hybrid_significance(
         payload["test_stat"] = json!(TestStatKind::Mlz.as_str());
         payload["toy_mode"] = json!(toy_mode.as_str());
         payload["seed"] = json!(opts.seed);
-        payload
+        fits.add_to(payload)
     })?;
     Ok(0)
 }
 
 fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
+    let fits = ToyFits::from_args(args)?;
     let mut test_stat = TestStatKind::parse(args.get("--test-stat").unwrap_or("LHC"))?;
     let toy_mode = args.toy_mode()?;
     let rule = HybridRule::parse(args.get("--rule").unwrap_or("CLs"))?;
@@ -2898,7 +2961,7 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
                     .into(),
             );
         }
-        return hybrid_significance(args, toy_mode, rule, cl);
+        return hybrid_significance(args, &fits, toy_mode, rule, cl);
     }
     let mut observed: Option<(f64, f64)> = None;
     let combine_cli::HybridExpectedResult {
@@ -2908,7 +2971,7 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
         converged,
         total_toys,
     } = if from_grids.is_empty() {
-        let (model, opts) = hybrid_model_and_options(args, toy_mode, rule, cl)?;
+        let (model, opts) = hybrid_model_and_options(args, &fits, toy_mode, rule, cl)?;
         let opts = opts
             .with_test_stat(test_stat)
             .with_full_b_toys(want_expected)
@@ -2951,6 +3014,9 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
         }
     };
 
+    if from_grids.is_empty() {
+        fits.report();
+    }
     if !converged {
         eprintln!("warning: hybrid-limits: limit search did not converge");
     }
@@ -3011,7 +3077,7 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             .iter()
             .map(|(q, lim, err)| json!({"quantile": q, "limit": lim, "limit_err": err}))
             .collect();
-        json!({
+        let payload = json!({
             "test_stat": test_stat.as_str(),
             "toy_mode": grid.toy_mode.as_str(),
             "rule": rule.as_str(),
@@ -3023,12 +3089,18 @@ fn hybrid_limits_cmd(args: &Args) -> Result<u8, String> {
             "converged": converged,
             "total_toys": total_toys,
             "n_grid_points": grid.points.len(),
-        })
+        });
+        if from_grids.is_empty() {
+            fits.add_to(payload)
+        } else {
+            payload
+        }
     })?;
     Ok(0)
 }
 
 fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
+    let fits = ToyFits::from_args(args)?;
     let model = load_card_model(args)?;
     let opts = toys::FeldmanCousinsOptions {
         cl: args.number("--cl", 0.90)?,
@@ -3038,8 +3110,11 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
         points: args.number("--points", 25)?,
         r_min: args.number("--r-min", 0.0)?,
         r_max: args.number("--r-max", 5.0)?,
+        backend: fits.backend,
+        monitor: fits.monitor.clone(),
     };
     let res = toys::feldman_cousins_1d(&model, &opts, &print)?;
+    fits.report();
     print_warnings(&res.warnings);
     let status_tag = match (
         res.converged,
@@ -3078,7 +3153,7 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
                 })
             })
             .collect();
-        json!({
+        fits.add_to(json!({
             "poi": model.poi,
             "cl": res.cl,
             "lower": res.lower,
@@ -3093,7 +3168,7 @@ fn feldman_cousins_cmd(args: &Args) -> Result<u8, String> {
             "warnings": res.warnings,
             "intervals": res.intervals,
             "scan": scan,
-        })
+        }))
     })?;
     Ok(if res.converged { 0 } else { EXIT_FIT_FAILED })
 }

@@ -24,6 +24,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::EnsembleMonitor;
+pub use crate::backend::{Backend, EnsembleStats};
 use crate::cards::format_datacard;
 use crate::cards::tools::{prune_uncertainties, PruneOptions, PruneReport};
 use crate::datacard::{self, Datacard};
@@ -1690,6 +1692,9 @@ pub struct GofConfig {
     pub fixed_r: Option<f64>,
     /// Mass label recorded in the summary (default `120.0`).
     pub mass: f64,
+    /// Where the fits of the toys run (default [`Backend::Cpu`]).
+    #[serde(skip_serializing_if = "Backend::is_cpu")]
+    pub backend: Backend,
 }
 
 impl Default for GofConfig {
@@ -1701,6 +1706,7 @@ impl Default for GofConfig {
             toy_mode: ApiToyMode::Frequentist,
             fixed_r: None,
             mass: 120.0,
+            backend: Backend::Cpu,
         }
     }
 }
@@ -1718,6 +1724,8 @@ setters! { GofConfig {
     with_fixed_r(fixed_r: f64) => Some(fixed_r);
     /// Set the mass label recorded in the summary.
     with_mass(mass: f64) => mass;
+    /// Select where the fits of the toys run.
+    with_backend(backend: Backend) => backend;
 }}
 
 /// Empirical quantiles of the Goodness-of-Fit toy distribution.
@@ -1758,6 +1766,9 @@ pub struct GofSummaryApi {
     pub quantiles: Option<GofQuantilesSummary>,
     /// Retained toy test-statistic values.
     pub toys: Vec<f64>,
+    /// What the backend did with the toys (`None` with [`Backend::Cpu`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble: Option<EnsembleStats>,
     /// Deterministic run provenance metadata.
     pub provenance: RunProvenance,
 }
@@ -1793,6 +1804,9 @@ pub struct HybridConfig {
     pub r_max: f64,
     /// Maximum adaptive root-finding iterations (default `30`).
     pub max_iters: usize,
+    /// Where the fits of the toys run (default [`Backend::Cpu`]).
+    #[serde(skip_serializing_if = "Backend::is_cpu")]
+    pub backend: Backend,
 }
 
 impl Default for HybridConfig {
@@ -1811,6 +1825,7 @@ impl Default for HybridConfig {
             r_min: 0.0,
             r_max: 20.0,
             max_iters: 30,
+            backend: Backend::Cpu,
         }
     }
 }
@@ -1842,6 +1857,8 @@ setters! { HybridConfig {
     with_r_max(r_max: f64) => r_max;
     /// Set the maximum adaptive root-finding iterations.
     with_max_iters(max_iters: usize) => max_iters;
+    /// Select where the fits of the toys run.
+    with_backend(backend: Backend) => backend;
 }}
 
 /// One expected-limit quantile entry from [`hybrid_limits`].
@@ -1906,6 +1923,9 @@ pub struct HybridSummary {
     pub total_toys: usize,
     /// Summary of every evaluated grid point, sorted ascending by `r`.
     pub grid_points: Vec<HybridPointSummary>,
+    /// What the backend did with the toys (`None` with [`Backend::Cpu`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble: Option<EnsembleStats>,
     /// Deterministic run provenance metadata.
     pub provenance: RunProvenance,
 }
@@ -2527,6 +2547,11 @@ pub fn envelope_scan(
     })
 }
 
+/// What a summary says about the backend: nothing for the CPU, whose output is the same as ever.
+fn ensemble_stats(backend: Backend, monitor: &EnsembleMonitor) -> Option<EnsembleStats> {
+    (!backend.is_cpu()).then(|| monitor.stats())
+}
+
 /// 10. Compute toy-calibrated Goodness-of-Fit (`saturated`, `KS`, or `AD`) on a [`BinnedModel`].
 pub fn goodness_of_fit(
     model: &BinnedModel,
@@ -2538,6 +2563,7 @@ pub fn goodness_of_fit(
         ));
     }
 
+    let monitor = EnsembleMonitor::default();
     let extra = |algorithm: GofAlgorithm| {
         let options = GofExtraOptions {
             n_toys: opts.toys,
@@ -2546,13 +2572,20 @@ pub fn goodness_of_fit(
             fixed_r: opts.fixed_r,
             fit_toys: true,
             mass: opts.mass,
+            backend: opts.backend,
+            monitor: monitor.clone(),
         };
         run_gof_extra(&model.model, algorithm, &options, &crate::quiet).map(|r| r.to_gof_summary())
     };
     let summary = match opts.algorithm {
-        ApiGofAlgorithm::Saturated => {
-            crate::combine_cli::saturated_gof(&model.model, opts.toys, opts.seed, opts.mass)
-        }
+        ApiGofAlgorithm::Saturated => crate::combine_cli::saturated_gof_with_backend(
+            &model.model,
+            opts.toys,
+            opts.seed,
+            opts.mass,
+            opts.backend,
+            &monitor,
+        ),
         ApiGofAlgorithm::Ks => extra(GofAlgorithm::KolmogorovSmirnov),
         ApiGofAlgorithm::Ad => extra(GofAlgorithm::AndersonDarling),
     }
@@ -2583,6 +2616,7 @@ pub fn goodness_of_fit(
         p_value_err: summary.p_value_err.and_then(finite_opt),
         quantiles,
         toys: summary.toys,
+        ensemble: ensemble_stats(opts.backend, &monitor),
         provenance: prov,
     })
 }
@@ -2604,6 +2638,7 @@ pub fn hybrid_limits(
         ));
     }
 
+    let monitor = EnsembleMonitor::default();
     let engine_opts = HybridNewOptions {
         test_stat: opts.test_stat.to_engine(),
         toy_mode: opts.toy_mode.to_engine(),
@@ -2618,6 +2653,8 @@ pub fn hybrid_limits(
         r_min: opts.r_min,
         r_max: opts.r_max,
         max_iters: opts.max_iters,
+        backend: opts.backend,
+        monitor: monitor.clone(),
         ..HybridNewOptions::default()
     };
 
@@ -2670,6 +2707,7 @@ pub fn hybrid_limits(
         converged: res.converged,
         total_toys: res.total_toys,
         grid_points,
+        ensemble: ensemble_stats(opts.backend, &monitor),
         provenance: prov,
     })
 }

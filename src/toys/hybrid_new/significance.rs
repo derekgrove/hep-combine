@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use super::evaluate::{check_not_both, PointEvaluator};
+use super::evaluate::{check_options, PointEvaluator, Tested};
 use super::{
     beta_quantile, clopper_pearson_1sigma, count_tail, hybrid_new_significance_importance,
     HybridNewOptions, ImportanceSamplingConfig,
@@ -129,7 +129,7 @@ pub fn hybrid_new_significance(
     opts: &HybridNewOptions,
 ) -> Result<HybridSignificanceResult, String> {
     let ctx = "hybrid_new_significance";
-    check_not_both(opts, ctx)?;
+    check_options(opts, ctx)?;
     if opts.use_importance_sampling {
         return significance_from_importance_sampling(model, opts);
     }
@@ -148,7 +148,11 @@ pub fn hybrid_new_significance(
     let opts = opts.clone().with_test_stat(TestStatKind::Mlz);
     let evaluator = PointEvaluator::new(model, &opts, Streams::Independent { seed: opts.seed })?;
     let q0_obs = evaluate_test_stat(&evaluator.fitted, TestStatKind::Mlz, 0.0)?;
-    let toys = evaluator.independent_toys(0.0, &evaluator.state_b, STREAM, n_toys);
+    let tested = Tested {
+        r: 0.0,
+        q_obs: q0_obs,
+    };
+    let toys = evaluator.independent_toys(tested, &evaluator.state_b, STREAM, n_toys)?;
     if toys.failed > 0 {
         eprintln!(
             "combine: warning (HybridNew significance): {} of {n_toys} B-only toy fit(s) failed",
