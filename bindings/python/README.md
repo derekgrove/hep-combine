@@ -6,10 +6,10 @@ Native Python bindings (`hep_combine`) for the pure safe Rust [`hep-combine`](ht
 >
 > The underlying Rust engine includes tracked CI oracles against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`) and live `ROOT 6.34` `RooJSONFactoryWSTool` HS3 round-trip tests; see the parity summary below. If you observe any unexpected behavior or discrepancy relative to official Combine, please report it to the developer by opening an issue on [GitLab](https://gitlab.cern.ch/dgrove/hep-combine/-/issues) or [GitHub](https://github.com/derekgrove/hep-combine/issues).
 
-- **CMS Combine likelihood without ROOT:** Reads text datacards (broadest live-Combine parity guarantee), ROOT shape histograms, and the verified binary `RooWorkspace` class subset (including 1D `FastVerticalInterpHistPdf2` from unequal-bin `text2workspace.py` with/without `autoMCStats`, binary `CMSHistSum`, `VerticalInterpPdf`, `CMSHistFunc` horizontal morphing, `RooMultiVarGaussian`, and nested `RooMultiPdf`; experimental for untested/custom C++ classes) directly via [`hep-root`](https://crates.io/crates/hep-root) `0.8.0` (CLI option surface tracks `v10.3.1` / `v11.1.0`; stored numerical oracles are measured against live Combine `v10.3.1`). `RooWorkspace` files are read (not written back as binary `.root` workspaces) and exported to HS3 `v0.2` JSON or declarative TOML.
-- **GIL-free multi-core Rust:** Every compute-heavy method (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`, `export_hs3`, `kink_report`, `parametric_fit`, `envelope_scan`, `bias_study`) releases the Python GIL while Rayon optimizes across CPU cores (bit-reproducible per platform, independent of `rayon` thread count).
-- **Typed `v2.1` API, kink diagnostics & portable HS3 `v0.2`:** Optional arguments after the first positional argument are **keyword-only** (unified `significance` / `api_significance` option ordering; legacy `Py*` aliases dropped from `__all__`). `FitResult` exposes `hessian_method` (`"FdStraddle"`) and `kink_sites`, `Model.kink_report(...)` inspects non-smooth likelihood boundaries at any parameter point, and `Model.export_hs3(...)` / `load_binned_hs3(...)` round-trip portable exact HS3 `v0.2` JSON compatible with live `pyhs3` (JAX `x64`) and ROOT `RooJSONFactoryWSTool`. One-shot helpers stamp FIPS 180-4 SHA-256 input digests and crate versions into returned dicts, and structured Rust errors map directly to Python `OSError`, `ValueError`, `NotImplementedError`, and `RuntimeError`.
-- **Full PEP 561 type annotations:** Ships `py.typed` and `__init__.pyi` stubs for IDE autocompletion and `mypy` / `pyright`.
+- **CMS Combine likelihood without ROOT:** Reads text datacards (broadest live-Combine parity guarantee), binary `.root` shape histograms, and the verified `RooWorkspace` class subset directly via [`hep-root`](https://crates.io/crates/hep-root), and exports workspaces to HS3 `v0.2` JSON or declarative TOML.
+- **GIL-free multi-core Rust:** Compute-heavy methods (`fit`, `limits`, `significance`, `impacts`, `profile_scan`, `multidim_singles`, `signal_grid`, `expected_significance_gradient`, `fit_poi_gradient`, `asymptotic_validity`, `export_hs3`, `parametric_fit`, `envelope_scan`, `bias_study`) release the Python GIL across Rayon worker threads.
+- **Typed `2.x` API, provenance & HS3 `v0.2`:** Keyword-only options, `FitResult` kink diagnostics (`hessian_method`, `kink_sites`), portable exact HS3 `v0.2` JSON round-trips (`pyhs3`/JAX and ROOT `RooJSONFactoryWSTool` compatible), SHA-256 input provenance stamps, and structured Python exceptions (`OSError`, `ValueError`, `NotImplementedError`, `RuntimeError`).
+- **PEP 561 type stubs:** Ships `py.typed` and `__init__.pyi` for IDE autocompletion, `mypy`, and `pyright`.
 
 ## Installation
 
@@ -163,7 +163,7 @@ sig_rebinned = hep_combine.apply_rebin_map(
 
 CLI option semantics track CMS Combine `v10.3.1` / `v11.1.0`; stored numerical oracles in the repository are measured against live **CMS Combine `v10.3.1`** (`ROOT 6.34.10` / `6.30.07`):
 
-### Repo-Reproducible Oracles (`hep-combine 2.0.0`, CI-Verified)
+### Repo-Reproducible Oracles (CI-Verified)
 
 | Artifact / Workflow | Measured Agreement vs Live CMS Combine `v10.3.1` |
 |---|---|
